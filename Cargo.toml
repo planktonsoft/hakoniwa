@@ -1,0 +1,12 @@
+[package]
+name = "hakoniwa"
+version = "0.1.0"
+edition = "2021"
+description = "Hakoniwa — isometric pixel-art virtual office TUI powered by ratatui and ratatui-image"
+
+[dependencies]
+crossterm = "0.28"
+image = "0.25"
+ratatui = "0.29"
+ratatui-image = { version = "4", default-features = false, features = ["crossterm", "image-defaults"] }
+tokio = { version = "1", features = ["full"] }
