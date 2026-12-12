@@ -2,9 +2,15 @@ use std::{cmp::Ordering, collections::VecDeque, path::Path};
 
 use image::{imageops, DynamicImage, Rgba, RgbaImage};
 use ratatui::{layout::Rect, Frame};
-use ratatui_image::{picker::Picker, protocol::StatefulProtocol, StatefulImage};
+use ratatui_image::{
+    picker::{Picker, ProtocolType},
+    protocol::StatefulProtocol,
+    StatefulImage,
+};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+use crate::config::{AgentConfig, AgentStyle, HexColor, Station, StudioConfig, WorkProp};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Facing {
     DownRight,
     DownLeft,
@@ -12,7 +18,7 @@ pub enum Facing {
     UpLeft,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AnimState {
     Idle,
     Walk,
@@ -23,7 +29,16 @@ pub struct IsometricAgent {
     pub id: String,
     pub name: String,
     pub role: String,
-    pub station: String,
+    pub station: Station,
+    pub home_station: Station,
+    pub command: Option<String>,
+    pub hotkey: Option<char>,
+    pub hotkey_station: Station,
+    pub outfit: HexColor,
+    pub hair: HexColor,
+    pub open_cardigan: bool,
+    pub style: AgentStyle,
+    pub prop: WorkProp,
     pub x: f32,
     pub y: f32,
     pub waypoints: VecDeque<(f32, f32)>,
@@ -33,25 +48,73 @@ pub struct IsometricAgent {
 }
 
 impl IsometricAgent {
-    pub fn new(id: &str, name: &str, role: &str, station: &str, idx: usize) -> Self {
-        let (x, y) = IsometricStudioRenderer::station_coords(station, idx);
+    pub fn from_config(cfg: &AgentConfig, idx: usize) -> Self {
+        let (x, y) = IsometricStudioRenderer::station_coords(cfg.station, idx);
         Self {
-            id: id.to_string(),
-            name: name.to_string(),
-            role: role.to_string(),
-            station: station.to_string(),
+            id: cfg.id.clone(),
+            name: cfg.name.clone(),
+            role: cfg.role.clone(),
+            station: cfg.station,
+            home_station: cfg.station,
+            command: cfg.command.clone(),
+            hotkey: cfg.hotkey,
+            hotkey_station: cfg.hotkey_station,
+            outfit: cfg.outfit,
+            hair: cfg.hair,
+            open_cardigan: cfg.open_cardigan,
+            style: cfg.style,
+            prop: cfg.prop,
             x,
             y,
             waypoints: VecDeque::new(),
             facing: Facing::DownRight,
-            anim: AnimState::Work,
-            is_alert: false,
+            anim: if cfg.alert {
+                AnimState::Idle
+            } else {
+                AnimState::Work
+            },
+            is_alert: cfg.alert,
         }
     }
 
+    #[cfg(test)]
+    pub fn new(id: &str, name: &str, role: &str, station: &str, idx: usize) -> Self {
+        let st = Station::parse(station).unwrap_or(Station::DevDesk);
+        let default_cfg = StudioConfig::default();
+        let template = default_cfg
+            .agents
+            .iter()
+            .find(|a| a.id == id)
+            .cloned()
+            .unwrap_or_else(|| AgentConfig {
+                id: id.to_string(),
+                name: name.to_string(),
+                role: role.to_string(),
+                station: st,
+                command: None,
+                hotkey: None,
+                hotkey_station: st,
+                outfit: HexColor::from_rgb(112, 198, 255),
+                hair: HexColor::from_rgb(42, 46, 62),
+                open_cardigan: false,
+                style: AgentStyle::Plain,
+                prop: WorkProp::None,
+                sprite: None,
+                alert: false,
+            });
+        let mut agent = Self::from_config(&template, idx);
+        agent.name = name.to_string();
+        agent.role = role.to_string();
+        agent.station = st;
+        let (x, y) = IsometricStudioRenderer::station_coords(st, idx);
+        agent.x = x;
+        agent.y = y;
+        agent
+    }
+
     /// Routes through a central hallway waypoint so agents walk around desks cleanly.
-    pub fn walk_to_station(&mut self, station: &str, idx: usize) {
-        self.station = station.to_string();
+    pub fn walk_to_station(&mut self, station: Station, idx: usize) {
+        self.station = station;
         let dest = IsometricStudioRenderer::station_coords(station, idx);
         let hallway = (435.0, 305.0);
         self.waypoints.clear();
@@ -104,9 +167,43 @@ impl IsometricAgent {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RenderMode {
+    NativePixel,
+    HdHalfblocks,
+    HdKitty,
+    HdSixel,
+    HdIterm2,
+}
+
+impl RenderMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::NativePixel => Self::HdHalfblocks,
+            Self::HdHalfblocks => Self::HdKitty,
+            Self::HdKitty => Self::HdSixel,
+            Self::HdSixel => Self::HdIterm2,
+            Self::HdIterm2 => Self::NativePixel,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NativePixel => "Native Pixel",
+            Self::HdHalfblocks => "HD Halfblocks",
+            Self::HdKitty => "HD Kitty",
+            Self::HdSixel => "HD Sixel",
+            Self::HdIterm2 => "HD iTerm2",
+        }
+    }
+}
+
 pub struct IsometricStudioRenderer {
+    mode: RenderMode,
     picker: Picker,
+    picker_queried: bool,
     image_state: Option<StatefulProtocol>,
+    last_hd_key: Option<u64>,
     bg_layer: RgbaImage,
     sheets: Vec<(String, RgbaImage)>,
     frame_w: u32,
@@ -114,35 +211,38 @@ pub struct IsometricStudioRenderer {
 }
 
 impl IsometricStudioRenderer {
-    pub fn new() -> Self {
-        let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)));
+    pub fn from_config(cfg: &StudioConfig) -> Self {
+        // Start in pure NativePixel mode without querying terminal graphics protocols,
+        // avoiding any terminal-initiated display prompts at startup.
+        let mut picker = Picker::from_fontsize((8, 16));
+        picker.set_protocol_type(ProtocolType::Halfblocks);
 
-        let load_rgba = |p: &str| -> Option<RgbaImage> {
-            if Path::new(p).is_file() {
+        let load_rgba = |p: &Path| -> Option<RgbaImage> {
+            if p.is_file() {
                 image::open(p).ok().map(|img| img.to_rgba8())
             } else {
                 None
             }
         };
 
-        let bg_layer = load_rgba("assets/office_bg.png").unwrap_or_else(Self::procedural_office_bg);
+        let bg_layer = load_rgba(&cfg.office_bg).unwrap_or_else(Self::procedural_office_bg);
 
-        let palette = [
-            ("sora", Rgba([112, 198, 255, 255])),
-            ("mina", Rgba([255, 134, 180, 255])),
-            ("ren", Rgba([138, 232, 168, 255])),
-        ];
-
-        let mut sheets = Vec::new();
-        for (id, color) in palette {
-            let sheet = load_rgba(&format!("assets/chars/{id}.png"))
-                .unwrap_or_else(|| Self::procedural_sprite_sheet(color));
-            sheets.push((id.to_string(), sheet));
+        let mut sheets = Vec::with_capacity(cfg.agents.len());
+        for agent in &cfg.agents {
+            let fallback_path = Path::new("assets/chars").join(format!("{}.png", agent.id));
+            let sprite_path = agent.sprite.as_deref().unwrap_or(&fallback_path);
+            let [r, g, b] = agent.outfit.0;
+            let sheet = load_rgba(sprite_path)
+                .unwrap_or_else(|| Self::procedural_sprite_sheet(Rgba([r, g, b, 255])));
+            sheets.push((agent.id.clone(), sheet));
         }
 
         Self {
+            mode: RenderMode::NativePixel,
             picker,
+            picker_queried: false,
             image_state: None,
+            last_hd_key: None,
             bg_layer,
             sheets,
             frame_w: 64,
@@ -150,13 +250,40 @@ impl IsometricStudioRenderer {
         }
     }
 
-    pub fn station_coords(station: &str, idx: usize) -> (f32, f32) {
+    pub fn protocol_name(&self) -> &'static str {
+        self.mode.label()
+    }
+
+    pub fn cycle_protocol(&mut self) {
+        self.mode = self.mode.next();
+        self.image_state = None;
+        self.last_hd_key = None;
+
+        if let Some(proto) = match self.mode {
+            RenderMode::NativePixel => None,
+            RenderMode::HdHalfblocks => Some(ProtocolType::Halfblocks),
+            RenderMode::HdKitty => Some(ProtocolType::Kitty),
+            RenderMode::HdSixel => Some(ProtocolType::Sixel),
+            RenderMode::HdIterm2 => Some(ProtocolType::Iterm2),
+        } {
+            if !self.picker_queried && proto != ProtocolType::Halfblocks {
+                if let Ok(queried) = Picker::from_query_stdio() {
+                    self.picker = queried;
+                }
+                self.picker_queried = true;
+            }
+            self.picker.set_protocol_type(proto);
+        }
+    }
+
+    pub fn station_coords(station: Station, idx: usize) -> (f32, f32) {
+        let jitter = ((idx / 3) as f32) * 26.0;
         match station {
-            "Whiteboard" => (255.0, 225.0),
-            "DevDesk" => (375.0, 255.0),
-            "ServerRack" => (555.0, 195.0),
-            "ApprovalGate" => (505.0, 345.0),
-            _ => (185.0 + (idx as f32) * 52.0, 340.0),
+            Station::Whiteboard => (265.0 + jitter, 200.0),
+            Station::DevDesk => (455.0 - jitter, 185.0),
+            Station::ServerRack => (565.0 + jitter, 205.0),
+            Station::ApprovalGate => (585.0 - jitter, 305.0),
+            Station::Lounge => (310.0 + ((idx % 4) as f32) * 44.0, 315.0 + ((idx % 3) as f32) * 14.0),
         }
     }
 
@@ -179,35 +306,66 @@ impl IsometricStudioRenderer {
         }
     }
 
-    pub fn render(&mut self, f: &mut Frame, area: Rect, agents: &[IsometricAgent], tick: usize) {
-        let mut canvas = self.bg_layer.clone();
-
-        let mut order: Vec<usize> = (0..agents.len()).collect();
-        order.sort_by(|&a, &b| agents[a].y.partial_cmp(&agents[b].y).unwrap_or(Ordering::Equal));
-
-        for idx in order {
-            let agent = &agents[idx];
-            let px = agent.x.round() as i64;
-            let py = agent.y.round() as i64;
-
-            // Soft contact shadow
-            let shadow = RgbaImage::from_pixel(34, 8, Rgba([12, 12, 20, 115]));
-            imageops::overlay(&mut canvas, &shadow, px + 15, py + (self.frame_h as i64) - 8);
-
-            if let Some((_, sheet)) = self.sheets.iter().find(|(id, _)| id == &agent.id) {
-                let frame = self.extract_frame(sheet, agent, tick);
-                imageops::overlay(&mut canvas, &frame, px, py);
-            }
-
-            if agent.is_alert && tick % 10 < 5 {
-                let beacon = RgbaImage::from_pixel(12, 12, Rgba([255, 92, 112, 240]));
-                imageops::overlay(&mut canvas, &beacon, px + 26, py - 14);
-            }
+    pub fn render(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        agents: &[IsometricAgent],
+        tick: usize,
+        midnight_mode: bool,
+        has_approval: bool,
+    ) {
+        if self.mode == RenderMode::NativePixel {
+            crate::micro_studio::render_micro_studio(
+                f.buffer_mut(),
+                area,
+                agents,
+                tick,
+                midnight_mode,
+                has_approval,
+            );
+            return;
         }
 
-        let dyn_img = DynamicImage::ImageRgba8(canvas);
-        let protocol = self.picker.new_resize_protocol(dyn_img);
-        self.image_state = Some(protocol);
+        // Compute a lightweight state key so HD image protocols only re-composite & re-encode
+        // when an animation frame, alert blink, or agent pixel position actually changes.
+        let mut hd_key = (tick / 3) as u64 ^ (((tick % 10 < 5) as u64) << 62);
+        for agent in agents {
+            hd_key = hd_key.wrapping_mul(1099511628211);
+            hd_key ^= (agent.x.round() as i64 as u64).wrapping_shl(16)
+                ^ (agent.y.round() as i64 as u64)
+                ^ ((agent.is_alert as u64) << 48);
+        }
+
+        if self.image_state.is_none() || self.last_hd_key != Some(hd_key) {
+            let mut canvas = self.bg_layer.clone();
+
+            let mut order: Vec<usize> = (0..agents.len()).collect();
+            order.sort_by(|&a, &b| agents[a].y.partial_cmp(&agents[b].y).unwrap_or(Ordering::Equal));
+
+            for idx in order {
+                let agent = &agents[idx];
+                let px = agent.x.round() as i64;
+                let py = agent.y.round() as i64;
+
+                let shadow = RgbaImage::from_pixel(34, 8, Rgba([12, 12, 20, 115]));
+                imageops::overlay(&mut canvas, &shadow, px + 15, py + (self.frame_h as i64) - 8);
+
+                if let Some((_, sheet)) = self.sheets.iter().find(|(id, _)| id == &agent.id) {
+                    let frame = self.extract_frame(sheet, agent, tick);
+                    imageops::overlay(&mut canvas, &frame, px, py);
+                }
+
+                if agent.is_alert && tick % 10 < 5 {
+                    let beacon = RgbaImage::from_pixel(12, 12, Rgba([255, 92, 112, 240]));
+                    imageops::overlay(&mut canvas, &beacon, px + 26, py - 14);
+                }
+            }
+
+            let dyn_img = DynamicImage::ImageRgba8(canvas);
+            self.image_state = Some(self.picker.new_resize_protocol(dyn_img));
+            self.last_hd_key = Some(hd_key);
+        }
 
         if let Some(ref mut proto) = self.image_state {
             f.render_stateful_widget(StatefulImage::default(), area, proto);
@@ -291,5 +449,101 @@ impl IsometricStudioRenderer {
             }
         }
         sheet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn test_renderer(mode: RenderMode) -> IsometricStudioRenderer {
+        let mut picker = Picker::from_fontsize((8, 16));
+        picker.set_protocol_type(ProtocolType::Halfblocks);
+        IsometricStudioRenderer {
+            mode,
+            picker,
+            picker_queried: true,
+            image_state: None,
+            last_hd_key: None,
+            bg_layer: IsometricStudioRenderer::procedural_office_bg(),
+            sheets: vec![
+                (
+                    "sora".to_string(),
+                    IsometricStudioRenderer::procedural_sprite_sheet(Rgba([112, 198, 255, 255])),
+                ),
+                (
+                    "mina".to_string(),
+                    IsometricStudioRenderer::procedural_sprite_sheet(Rgba([255, 134, 180, 255])),
+                ),
+                (
+                    "ren".to_string(),
+                    IsometricStudioRenderer::procedural_sprite_sheet(Rgba([138, 232, 168, 255])),
+                ),
+            ],
+            frame_w: 64,
+            frame_h: 96,
+        }
+    }
+
+    #[test]
+    fn native_pixel_renders_room_and_floating_badges_across_sizes() {
+        let mut renderer = test_renderer(RenderMode::NativePixel);
+        let agents = vec![
+            IsometricAgent::new("sora", "Sora", "/to-spec", "Whiteboard", 0),
+            IsometricAgent::new("mina", "Mina", "/tdd", "DevDesk", 1),
+            IsometricAgent::new("ren", "Ren", "/qa", "ServerRack", 2),
+        ];
+
+        // Edge & standard sizes must never panic
+        for &(w, h) in &[(0, 0), (3, 3), (24, 8), (84, 24), (140, 44)] {
+            let bw = w.max(1);
+            let bh = h.max(1);
+            let backend = TestBackend::new(bw, bh);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| renderer.render(f, Rect::new(0, 0, w, h), &agents, 7, false, true))
+                .unwrap();
+
+            if w >= 80 && h >= 22 {
+                let buf = terminal.backend().buffer();
+                let dump: String = (0..h)
+                    .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(dump.contains("▀"), "expected halfblock pixel art");
+                assert!(dump.contains("Sora"), "expected Sora floating badge");
+                assert!(dump.contains("Mina"), "expected Mina floating badge");
+                assert!(dump.contains("Ren"), "expected Ren floating badge");
+            }
+        }
+    }
+
+    #[test]
+    fn hd_halfblocks_renders_visible_cells() {
+        let mut renderer = test_renderer(RenderMode::HdHalfblocks);
+        let agents = vec![IsometricAgent::new("sora", "Sora", "/to-spec", "Whiteboard", 0)];
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| renderer.render(f, Rect::new(0, 0, 60, 20), &agents, 0, false, false))
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let non_blank = (0..20)
+            .flat_map(|y| (0..60).map(move |x| buf[(x, y)].symbol()))
+            .filter(|s| !s.trim().is_empty())
+            .count();
+        assert!(non_blank > 100, "expected rendered halfblock cells, got {non_blank}");
+    }
+
+    #[test]
+    fn render_mode_cycle_forms_closed_loop() {
+        let mut m = RenderMode::NativePixel;
+        for _ in 0..5 {
+            m = m.next();
+        }
+        assert_eq!(m, RenderMode::NativePixel);
     }
 }

@@ -1,0 +1,72 @@
+# Hakoniwa studio, agent roster, and pipeline configuration.
+# Edit freely — no recompilation needed!
+
+[studio]
+title = "HAKONIWA"
+midnight_mode = false
+events_file = ".hakoniwa/events.jsonl"
+decisions_file = ".hakoniwa/decisions.jsonl"
+office_bg = "assets/office_bg.png"
+
+# Valid stations: "Whiteboard", "DevDesk", "ServerRack", "ApprovalGate", "Lounge"
+# Valid styles:   "plain", "glasses", "ponytail", "cap"
+# Valid props:    "none", "notebook", "headphones", "tablet", "mug"
+
+[[agents]]
+id = "sora"
+name = "Sora"
+role = "/to-spec"
+station = "Whiteboard"
+command = "/to-spec"
+hotkey = "1"
+hotkey_station = "DevDesk"
+outfit = "#70C6FF"
+hair = "#2A2E3E"
+open_cardigan = true
+style = "glasses"
+prop = "notebook"
+sprite = "assets/chars/sora.png"
+
+[[agents]]
+id = "mina"
+name = "Mina"
+role = "/tdd"
+station = "DevDesk"
+command = "/tdd"
+hotkey = "2"
+hotkey_station = "Whiteboard"
+outfit = "#FF86B4"
+hair = "#5C382C"
+style = "ponytail"
+prop = "headphones"
+sprite = "assets/chars/mina.png"
+
+[[agents]]
+id = "ren"
+name = "Ren"
+role = "/qa"
+station = "ServerRack"
+command = "/qa"
+hotkey = "3"
+hotkey_station = "ApprovalGate"
+outfit = "#8AE8A8"
+hair = "#242830"
+style = "plain"
+prop = "tablet"
+sprite = "assets/chars/ren.png"
+
+[[pipeline]]
+name = "/to-spec"
+status = "done"
+
+[[pipeline]]
+name = "/tdd"
+status = "active"
+
+[[pipeline]]
+name = "/review"
+status = "pending"
+
+[[pipeline]]
+name = "/qa"
+status = "pending"

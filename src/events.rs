@@ -1,0 +1,563 @@
+//! Versioned JSONL wire protocol (`v = 1`), non-blocking file tailer, and `hakoniwa emit` CLI.
+//!
+//! External AI agents and shell hooks append JSON lines to `.hakoniwa/events.jsonl` (directly or
+//! via `hakoniwa emit ...`), which the TUI tails and folds into studio state.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{ConfigError, StageStatus, Station, StudioConfig};
+
+pub const WIRE_VERSION: u32 = 1;
+
+fn default_wire_version() -> u32 {
+    WIRE_VERSION
+}
+
+/// Versioned wire payload crossing the `.hakoniwa/events.jsonl` boundary.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireEvent {
+    #[serde(default = "default_wire_version")]
+    pub v: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub station: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alert: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolve: Option<bool>,
+}
+
+impl Default for WireEvent {
+    fn default() -> Self {
+        Self {
+            v: WIRE_VERSION,
+            agent: None,
+            station: None,
+            role: None,
+            log: None,
+            alert: None,
+            stage: None,
+            status: None,
+            approval: None,
+            branch: None,
+            resolve: None,
+        }
+    }
+}
+
+/// Validated domain event ready to fold into `App` state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StudioEvent {
+    pub agent: Option<String>,
+    pub station: Option<Station>,
+    pub role: Option<String>,
+    pub log: Option<String>,
+    pub alert: Option<bool>,
+    pub stage_update: Option<(String, StageStatus)>,
+    pub approval: Option<(String, String)>,
+    pub resolve: Option<bool>,
+}
+
+/// Versioned human sign-off decision written to `.hakoniwa/decisions.jsonl`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireDecision {
+    pub v: u32,
+    pub accepted: bool,
+    pub summary: String,
+    pub branch: String,
+}
+
+impl StudioEvent {
+    pub fn from_wire(wire: WireEvent) -> Result<Self, ConfigError> {
+        if wire.v != WIRE_VERSION {
+            return Err(ConfigError::new(format!(
+                "unsupported event schema version v={} (expected v={WIRE_VERSION})",
+                wire.v
+            )));
+        }
+
+        let station = match wire.station {
+            Some(ref s) => Some(Station::parse(s)?),
+            None => None,
+        };
+
+        let stage_update = match (wire.stage, wire.status) {
+            (Some(name), Some(st)) => {
+                if name.trim().is_empty() {
+                    return Err(ConfigError::new("event 'stage' cannot be empty"));
+                }
+                Some((name, StageStatus::parse(&st)?))
+            }
+            (Some(name), None) => {
+                return Err(ConfigError::new(format!(
+                    "event stage '{name}' requires a 'status' (done, active, or pending)"
+                )));
+            }
+            (None, Some(st)) => {
+                return Err(ConfigError::new(format!(
+                    "event status '{st}' requires a 'stage' name"
+                )));
+            }
+            (None, None) => None,
+        };
+
+        let approval = match wire.approval {
+            Some(summary) => {
+                if summary.trim().is_empty() {
+                    return Err(ConfigError::new("event 'approval' summary cannot be empty"));
+                }
+                let branch = wire.branch.unwrap_or_else(|| "main".to_string());
+                Some((summary, branch))
+            }
+            None => None,
+        };
+
+        let has_action = station.is_some()
+            || wire.role.is_some()
+            || wire.log.is_some()
+            || wire.alert.is_some()
+            || stage_update.is_some()
+            || approval.is_some()
+            || wire.resolve.is_some();
+
+        if !has_action {
+            return Err(ConfigError::new(
+                "event contains no action (provide station, role, log, alert, stage+status, approval, or resolve)",
+            ));
+        }
+
+        Ok(Self {
+            agent: wire.agent.filter(|s| !s.trim().is_empty()),
+            station,
+            role: wire.role.filter(|s| !s.trim().is_empty()),
+            log: wire.log.filter(|s| !s.trim().is_empty()),
+            alert: wire.alert,
+            stage_update,
+            approval,
+            resolve: wire.resolve,
+        })
+    }
+}
+
+/// Parses a single JSONL line into a validated `StudioEvent`, ignoring blank or `#` comment lines.
+pub fn parse_jsonl_line(line: &str) -> Result<Option<StudioEvent>, ConfigError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(None);
+    }
+    let wire: WireEvent = serde_json::from_str(trimmed)
+        .map_err(|e| ConfigError::with_cause(format!("invalid event JSON '{trimmed}'"), e))?;
+    StudioEvent::from_wire(wire).map(Some)
+}
+
+/// Appends one validated `WireEvent` line atomically to `path`, creating parent dirs if needed.
+pub fn append_wire_event(path: &Path, wire: &WireEvent) -> Result<(), ConfigError> {
+    // Validate before writing so bad CLI invocations fail fast without polluting the log.
+    let _ = StudioEvent::from_wire(wire.clone())?;
+    append_json_line(path, wire, "event")
+}
+
+pub fn append_decision(path: &Path, decision: &WireDecision) -> Result<(), ConfigError> {
+    append_json_line(path, decision, "decision")
+}
+
+fn append_json_line<T: Serialize>(path: &Path, value: &T, label: &str) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                ConfigError::with_cause(
+                    format!("failed to create directory '{}'", parent.display()),
+                    e,
+                )
+            })?;
+        }
+    }
+    let mut line = serde_json::to_string(value)
+        .map_err(|e| ConfigError::with_cause(format!("failed to serialize {label}"), e))?;
+    line.push('\n');
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| {
+            ConfigError::with_cause(
+                format!("failed to open '{}' for append", path.display()),
+                e,
+            )
+        })?;
+    file.write_all(line.as_bytes()).map_err(|e| {
+        ConfigError::with_cause(format!("failed to write {label} to '{}'", path.display()), e)
+    })
+}
+
+/// Incremental JSONL file reader that yields complete lines appended since startup.
+pub struct EventTailer {
+    path: PathBuf,
+    offset: u64,
+    partial: String,
+}
+
+impl EventTailer {
+    pub fn new(path: PathBuf, replay_existing: bool) -> Self {
+        let offset = if replay_existing {
+            0
+        } else {
+            fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+        };
+        Self {
+            path,
+            offset,
+            partial: String::new(),
+        }
+    }
+
+    pub fn poll(&mut self) -> Vec<Result<StudioEvent, ConfigError>> {
+        let Ok(meta) = fs::metadata(&self.path) else {
+            return Vec::new();
+        };
+        if meta.len() < self.offset {
+            // File was truncated or recreated by an external script
+            self.offset = 0;
+            self.partial.clear();
+        }
+        if meta.len() == self.offset {
+            return Vec::new();
+        }
+
+        let Ok(mut file) = File::open(&self.path) else {
+            return Vec::new();
+        };
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+
+        let mut chunk = String::new();
+        let Ok(bytes_read) = file.read_to_string(&mut chunk) else {
+            return Vec::new();
+        };
+        if bytes_read == 0 {
+            return Vec::new();
+        }
+
+        self.offset += bytes_read as u64;
+        self.partial.push_str(&chunk);
+
+        let mut out = Vec::new();
+        while let Some(nl) = self.partial.find('\n') {
+            let line: String = self.partial.drain(..=nl).collect();
+            match parse_jsonl_line(&line) {
+                Ok(Some(ev)) => out.push(Ok(ev)),
+                Ok(None) => {}
+                Err(err) => out.push(Err(err)),
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CliCommand {
+    RunTui {
+        config_path: Option<PathBuf>,
+        events_path: Option<PathBuf>,
+        replay: bool,
+    },
+    Emit {
+        config_path: Option<PathBuf>,
+        events_path: Option<PathBuf>,
+        wire: WireEvent,
+    },
+    Help,
+}
+
+pub fn cli_usage() -> &'static str {
+    "\
+hakoniwa — isometric pixel-art virtual office TUI for AI agents
+
+USAGE:
+  hakoniwa [--config <hakoniwa.toml>] [--events <events.jsonl>] [--replay]
+  hakoniwa emit [OPTIONS]
+
+TUI OPTIONS:
+  --config <path>       Path to TOML config (defaults to ./hakoniwa.toml if present)
+  --events <path>       Override JSONL events file path
+  --replay              Replay existing events in events.jsonl on startup
+
+EMIT OPTIONS (drive live agents from hooks, scripts, or Claude Code / Codex):
+  --agent <id|name>     Target agent id or name (e.g. sora, mina, ren)
+  --station <station>   Walk agent to Whiteboard | DevDesk | ServerRack | ApprovalGate | Lounge
+  --role <role>         Update agent's displayed role label
+  --log <message>       Append a message to the Activity Log
+  --alert <true|false>  Toggle alert indicator on target agent
+  --stage <name>        Pipeline stage name to update (requires --status)
+  --status <status>     Stage status: done | active | pending
+  --approval <summary>  Open an approval gate request (walks --agent to ApprovalGate)
+  --branch <branch>     Branch/worktree label for --approval (default: main)
+  --resolve <decision>  Resolve pending approval: approve | reject
+  --events <path>       Override JSONL events file (default: from hakoniwa.toml or .hakoniwa/events.jsonl)
+  --config <path>       Read events_file path from specified hakoniwa.toml
+"
+}
+
+pub fn parse_cli_args<I>(args: I) -> Result<CliCommand, ConfigError>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut it = args.into_iter();
+    let _bin = it.next();
+    let rest: Vec<String> = it.collect();
+
+    if rest.first().is_some_and(|a| a == "-h" || a == "--help" || a == "help") {
+        return Ok(CliCommand::Help);
+    }
+
+    if rest.first().is_some_and(|a| a == "emit") {
+        if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        return parse_emit_args(&rest[1..]);
+    }
+
+    let mut config_path = None;
+    let mut events_path = None;
+    let mut replay = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--config" | "-c" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| ConfigError::new("missing path after --config"))?;
+                config_path = Some(PathBuf::from(val));
+            }
+            "--events" | "-e" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| ConfigError::new("missing path after --events"))?;
+                events_path = Some(PathBuf::from(val));
+            }
+            "--replay" => replay = true,
+            unknown => {
+                return Err(ConfigError::new(format!(
+                    "unknown argument '{unknown}' (run 'hakoniwa --help' for usage)"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CliCommand::RunTui {
+        config_path,
+        events_path,
+        replay,
+    })
+}
+
+fn parse_emit_args(args: &[String]) -> Result<CliCommand, ConfigError> {
+    let mut config_path = None;
+    let mut events_path = None;
+    let mut wire = WireEvent::default();
+
+    let need_val = |idx: usize, flag: &str| -> Result<String, ConfigError> {
+        args.get(idx)
+            .cloned()
+            .ok_or_else(|| ConfigError::new(format!("missing value after {flag}")))
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        match flag {
+            "--config" | "-c" => {
+                i += 1;
+                config_path = Some(PathBuf::from(need_val(i, flag)?));
+            }
+            "--events" | "-e" => {
+                i += 1;
+                events_path = Some(PathBuf::from(need_val(i, flag)?));
+            }
+            "--agent" | "-a" => {
+                i += 1;
+                wire.agent = Some(need_val(i, flag)?);
+            }
+            "--station" | "-s" => {
+                i += 1;
+                wire.station = Some(need_val(i, flag)?);
+            }
+            "--role" => {
+                i += 1;
+                wire.role = Some(need_val(i, flag)?);
+            }
+            "--log" | "-m" => {
+                i += 1;
+                wire.log = Some(need_val(i, flag)?);
+            }
+            "--alert" => {
+                i += 1;
+                let v = need_val(i, flag)?;
+                wire.alert = Some(parse_bool_flag("--alert", &v)?);
+            }
+            "--stage" => {
+                i += 1;
+                wire.stage = Some(need_val(i, flag)?);
+            }
+            "--status" => {
+                i += 1;
+                wire.status = Some(need_val(i, flag)?);
+            }
+            "--approval" => {
+                i += 1;
+                wire.approval = Some(need_val(i, flag)?);
+            }
+            "--branch" => {
+                i += 1;
+                wire.branch = Some(need_val(i, flag)?);
+            }
+            "--resolve" => {
+                i += 1;
+                let v = need_val(i, flag)?;
+                wire.resolve = Some(match v.trim().to_ascii_lowercase().as_str() {
+                    "approve" | "approved" | "yes" | "y" | "true" => true,
+                    "reject" | "rejected" | "no" | "n" | "false" => false,
+                    _ => {
+                        return Err(ConfigError::new(format!(
+                            "invalid --resolve value '{v}' (expected approve or reject)"
+                        )));
+                    }
+                });
+            }
+            unknown => {
+                return Err(ConfigError::new(format!(
+                    "unknown emit flag '{unknown}' (run 'hakoniwa --help' for usage)"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CliCommand::Emit {
+        config_path,
+        events_path,
+        wire,
+    })
+}
+
+fn parse_bool_flag(flag: &str, raw: &str) -> Result<bool, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(ConfigError::new(format!(
+            "invalid boolean '{raw}' for {flag} (expected true or false)"
+        ))),
+    }
+}
+
+pub fn resolve_events_path(
+    explicit_events: Option<PathBuf>,
+    config_path: Option<&Path>,
+) -> Result<PathBuf, ConfigError> {
+    if let Some(p) = explicit_events {
+        return Ok(p);
+    }
+    let cfg = StudioConfig::load_or_default(config_path)?;
+    Ok(cfg.events_file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_event_v1_and_handwritten_json_both_parse() {
+        let handwritten = r#"{"agent":"mina","station":"DevDesk","log":"Running cargo test"}"#;
+        let ev = parse_jsonl_line(handwritten).unwrap().unwrap();
+        assert_eq!(ev.agent.as_deref(), Some("mina"));
+        assert_eq!(ev.station, Some(Station::DevDesk));
+        assert_eq!(ev.log.as_deref(), Some("Running cargo test"));
+
+        // Future incompatible version must fail explicitly
+        let v2 = r#"{"v":2,"agent":"mina","log":"hi"}"#;
+        assert!(parse_jsonl_line(v2)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported event schema version"));
+    }
+
+    #[test]
+    fn tailer_buffers_partial_lines_and_handles_truncation() {
+        let dir = std::env::temp_dir().join(format!("hakoniwa_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+
+        let mut tailer = EventTailer::new(path.clone(), false);
+        assert!(tailer.poll().is_empty());
+
+        // Write partial line without newline — tailer must wait for '\n'
+        fs::write(&path, r#"{"agent":"sora","station":"Whiteboard""#).unwrap();
+        assert!(tailer.poll().is_empty());
+
+        // Complete the first line and add a second
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, r#","log":"Spec ready"}}"#).unwrap();
+        writeln!(f, r#"{{"stage":"/tdd","status":"active"}}"#).unwrap();
+
+        let batch = tailer.poll();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].as_ref().unwrap().station, Some(Station::Whiteboard));
+        assert_eq!(
+            batch[1].as_ref().unwrap().stage_update,
+            Some(("/tdd".to_string(), StageStatus::Active))
+        );
+
+        // Truncate and overwrite file — tailer must reset offset to 0
+        fs::write(&path, "{\"agent\":\"ren\",\"station\":\"Lounge\"}\n").unwrap();
+        let after_trunc = tailer.poll();
+        assert_eq!(after_trunc.len(), 1);
+        assert_eq!(after_trunc[0].as_ref().unwrap().station, Some(Station::Lounge));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_emit_and_tui_flags_parse() {
+        let cmd = parse_cli_args(
+            ["hakoniwa", "emit", "--agent", "mina", "--approval", "Ship v1", "--branch", "feat/x"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+
+        match cmd {
+            CliCommand::Emit { wire, .. } => {
+                assert_eq!(wire.v, 1);
+                assert_eq!(wire.agent.as_deref(), Some("mina"));
+                assert_eq!(wire.approval.as_deref(), Some("Ship v1"));
+                assert_eq!(wire.branch.as_deref(), Some("feat/x"));
+            }
+            other => panic!("expected Emit, got {other:?}"),
+        }
+    }
+}
