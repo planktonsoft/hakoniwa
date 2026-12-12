@@ -1,4 +1,6 @@
-use crate::studio_renderer::IsometricAgent;
+use crate::studio_renderer::{IsometricAgent, WALK_SPEED};
+
+const MAX_LOGS: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StageStatus {
@@ -40,10 +42,22 @@ impl App {
             should_quit: false,
             agents: vec![sora, mina, ren],
             pipeline: vec![
-                PipelineStage { name: "/to-spec", status: StageStatus::Done },
-                PipelineStage { name: "/tdd", status: StageStatus::Active },
-                PipelineStage { name: "/review", status: StageStatus::Pending },
-                PipelineStage { name: "/qa", status: StageStatus::Pending },
+                PipelineStage {
+                    name: "/to-spec",
+                    status: StageStatus::Done,
+                },
+                PipelineStage {
+                    name: "/tdd",
+                    status: StageStatus::Active,
+                },
+                PipelineStage {
+                    name: "/review",
+                    status: StageStatus::Pending,
+                },
+                PipelineStage {
+                    name: "/qa",
+                    status: StageStatus::Pending,
+                },
             ],
             approval: Some(ApprovalRequest {
                 summary: "Apply patch to src/webhook.rs (+4/-0)".to_string(),
@@ -62,7 +76,15 @@ impl App {
     pub fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
         for agent in &mut self.agents {
-            agent.tick_walk(4.5);
+            agent.tick_walk(WALK_SPEED);
+        }
+    }
+
+    /// Appends to the activity log, keeping a bounded history.
+    pub fn log(&mut self, line: String) {
+        self.logs.push(line);
+        if self.logs.len() > MAX_LOGS {
+            self.logs.remove(0);
         }
     }
 
@@ -70,10 +92,8 @@ impl App {
         if let Some(agent) = self.agents.get_mut(agent_idx) {
             agent.is_alert = station == "ApprovalGate";
             agent.walk_to_station(station, agent_idx);
-            self.logs.push(format!("[{}] Walking to {}", agent.name, station));
-            if self.logs.len() > 8 {
-                self.logs.remove(0);
-            }
+            let line = format!("[{}] Walking to {}", agent.name, station);
+            self.log(line);
         }
     }
 
@@ -96,10 +116,7 @@ impl App {
             }
             "/quit" => self.should_quit = true,
             _ => {
-                self.logs.push(format!("> {cmd}"));
-                if self.logs.len() > 8 {
-                    self.logs.remove(0);
-                }
+                self.log(format!("> {cmd}"));
             }
         }
     }
@@ -107,8 +124,36 @@ impl App {
     pub fn approve(&mut self, accepted: bool) {
         if let Some(req) = self.approval.take() {
             let verb = if accepted { "APPROVED" } else { "REJECTED" };
-            self.logs.push(format!("[{verb}] {}", req.summary));
+            self.log(format!("[{verb}] {}", req.summary));
             self.send_agent_to(1, if accepted { "ServerRack" } else { "DevDesk" });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene;
+
+    #[test]
+    fn agents_walk_to_their_station_and_settle() {
+        let mut app = App::new();
+        for (idx, station) in ["Lounge", "ApprovalGate", "DevDesk"].iter().enumerate() {
+            app.send_agent_to(idx, station);
+        }
+        for _ in 0..1000 {
+            app.on_tick();
+        }
+        for (idx, station) in ["Lounge", "ApprovalGate", "DevDesk"].iter().enumerate() {
+            let a = &app.agents[idx];
+            let ((i, j), facing) = scene::station_spot(station, idx);
+            assert!(
+                (a.pos.0 - i).abs() < 1e-3 && (a.pos.1 - j).abs() < 1e-3,
+                "{} did not reach {station}",
+                a.name
+            );
+            assert_eq!(a.facing, facing);
+            assert!(a.waypoints.is_empty());
         }
     }
 }

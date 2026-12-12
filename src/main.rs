@@ -1,4 +1,5 @@
 mod app;
+mod scene;
 mod studio_renderer;
 mod ui;
 

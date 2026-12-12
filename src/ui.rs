@@ -1,125 +1,671 @@
 use ratatui::{
-    layout::{Constraint, Direction, Layout},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Paragraph},
     Frame,
 };
 
 use crate::{
     app::{App, StageStatus},
-    studio_renderer::IsometricStudioRenderer,
+    scene::{AgentLook, Theme},
+    studio_renderer::{AnimState, IsometricAgent, IsometricStudioRenderer},
 };
 
-pub fn draw(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer) {
-    let accent = if app.midnight_mode {
-        Color::Cyan
+/// Responsive layout tiers, chosen from the terminal size and how big the office can be drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LayoutMode {
+    /// Office beside a roomy sidebar.
+    Wide,
+    /// Office beside a compact sidebar.
+    Standard,
+    /// Office on top, panels underneath (narrow or portrait terminals).
+    Stacked,
+    /// No office art, text only (tiny terminals).
+    Mini,
+}
+
+const MAX_SIDEBAR: u16 = 44;
+const MIN_SIDEBAR: u16 = 28;
+/// Sidebars at least this wide show the agents' roles too.
+const WIDE_SIDEBAR: u16 = 40;
+/// Rows used by the header, approval bar and command prompt.
+const CHROME_ROWS: u16 = 1 + 1 + 3;
+
+pub fn layout_mode(area: Rect, renderer: &IsometricStudioRenderer) -> LayoutMode {
+    let (w, h) = (area.width, area.height);
+    if w < 40 || h < 14 {
+        return LayoutMode::Mini;
+    }
+    match sidebar_width(area, renderer) {
+        Some(s) if s >= WIDE_SIDEBAR => LayoutMode::Wide,
+        Some(_) => LayoutMode::Standard,
+        None if h >= 24 => LayoutMode::Stacked,
+        None => LayoutMode::Mini,
+    }
+}
+
+/// Width of the sidebar when the office can sit beside it at 1x or larger, else `None`.
+/// The sidebar shrinks (down to `MIN_SIDEBAR`) before the office is allowed to drop below 1x.
+fn sidebar_width(area: Rect, renderer: &IsometricStudioRenderer) -> Option<u16> {
+    let body_rows = area.height.saturating_sub(CHROME_ROWS);
+    let office_cols = renderer.cols_for_scale(1.0) + 2;
+    let office_rows = renderer.rows_for_scale(1.0) + 2;
+    if body_rows < office_rows.max(14) || area.width < office_cols + MIN_SIDEBAR {
+        return None;
+    }
+    let preferred = (area.width * 3 / 10).clamp(MIN_SIDEBAR, MAX_SIDEBAR);
+    Some(preferred.min(area.width - office_cols))
+}
+
+struct Palette {
+    accent: Color,
+    dim: Color,
+    text: Color,
+    border: Color,
+}
+
+fn palette(app: &App) -> Palette {
+    if app.midnight_mode {
+        Palette {
+            accent: Color::Rgb(115, 239, 247),
+            dim: Color::Rgb(86, 108, 134),
+            text: Color::Rgb(220, 226, 240),
+            border: Color::Rgb(59, 70, 105),
+        }
     } else {
-        Color::LightMagenta
-    };
+        Palette {
+            accent: Color::Rgb(255, 154, 190),
+            dim: Color::Rgb(120, 128, 150),
+            text: Color::Rgb(236, 230, 220),
+            border: Color::Rgb(92, 84, 110),
+        }
+    }
+}
 
-    let root = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(12),
-            Constraint::Length(5),
-        ])
-        .split(f.area());
-
-    // Top status bar
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(" ✦ HAKONIWA ✦ ", Style::default().fg(accent).add_modifier(Modifier::BOLD)),
-        Span::raw("AGENTS: 3 ACTIVE │ "),
-        Span::styled("[1] Sora  [2] Mina  [3] Ren  [g] Gate  [c] Coffee  [t] Theme  [q] Quit", Style::default().fg(Color::DarkGray)),
-    ]))
-    .block(Block::default().borders(Borders::ALL));
-    f.render_widget(header, root[0]);
-
-    // Main split: Isometric Office (72%) + Sidebar (28%)
-    let body = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(72), Constraint::Percentage(28)])
-        .split(root[1]);
-
-    let studio_block = Block::default()
-        .title(" VIRTUAL OFFICE ")
+fn panel<'a>(title: &'a str, p: &Palette) -> Block<'a> {
+    Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(accent));
-    let studio_inner = studio_block.inner(body[0]);
-    f.render_widget(studio_block, body[0]);
-    renderer.render(f, studio_inner, &app.agents, app.tick);
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.border))
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ))
+}
 
-    // Right sidebar
-    let side = Layout::default()
+pub fn draw(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer) {
+    renderer.set_theme(if app.midnight_mode {
+        Theme::Night
+    } else {
+        Theme::Day
+    });
+    let p = palette(app);
+    let area = f.area();
+    let mode = layout_mode(area, renderer);
+
+    let [header, body, approval, prompt] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(6),
-            Constraint::Length(7),
-            Constraint::Min(5),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(3),
         ])
-        .split(body[1]);
+        .areas(area);
 
-    let roster_lines: Vec<Line> = app
+    draw_header(f, header, app, &p, mode);
+    draw_approval(f, approval, app, &p);
+    draw_prompt(f, prompt, app, &p);
+
+    match mode {
+        LayoutMode::Wide | LayoutMode::Standard => {
+            let sidebar = sidebar_width(area, renderer).unwrap_or(MIN_SIDEBAR);
+            let [office, side] = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Min(1), Constraint::Length(sidebar)])
+                .areas(body);
+            draw_office(f, office, app, renderer, &p);
+
+            let roster_rows = app.agents.len() as u16 + 2;
+            let pipe_rows = app.pipeline.len() as u16 + 2;
+            let [roster, pipe, log] = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(roster_rows),
+                    Constraint::Length(pipe_rows),
+                    Constraint::Min(3),
+                ])
+                .areas(side);
+            draw_roster(f, roster, app, &p, mode == LayoutMode::Wide);
+            draw_pipeline_list(f, pipe, app, &p);
+            draw_log(f, log, app, &p);
+        }
+        LayoutMode::Stacked => {
+            // Give the office the largest crisp scale that leaves room for the panels.
+            let panel_rows = (app.agents.len() as u16 + 2).max(6);
+            let max_office = body.height.saturating_sub(panel_rows + 1);
+            let scale =
+                renderer.display_scale(body.width.saturating_sub(2), max_office.saturating_sub(2));
+            let office_rows = (renderer.rows_for_scale(scale) + 2).min(max_office);
+            let [office, chips, lower] = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(office_rows),
+                    Constraint::Length(1),
+                    Constraint::Min(3),
+                ])
+                .areas(body);
+            draw_office(f, office, app, renderer, &p);
+            draw_pipeline_chips(f, chips, app, &p);
+            if lower.width >= 70 {
+                let [roster, log] = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+                    .areas(lower);
+                draw_roster(f, roster, app, &p, false);
+                draw_log(f, log, app, &p);
+            } else {
+                let roster_rows = (app.agents.len() as u16 + 2).min(lower.height);
+                let [roster, log] = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(roster_rows), Constraint::Min(0)])
+                    .areas(lower);
+                draw_roster(f, roster, app, &p, false);
+                draw_log(f, log, app, &p);
+            }
+        }
+        LayoutMode::Mini => {
+            let roster_rows = (app.agents.len() as u16).min(body.height);
+            let [roster, chips, log] = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(roster_rows),
+                    Constraint::Length(1),
+                    Constraint::Min(0),
+                ])
+                .areas(body);
+            let lines: Vec<Line> = app
+                .agents
+                .iter()
+                .map(|a| roster_line(a, &p, false, roster.width))
+                .collect();
+            f.render_widget(Paragraph::new(lines), roster);
+            draw_pipeline_chips(f, chips, app, &p);
+            draw_log_lines(f, log, app, &p);
+        }
+    }
+}
+
+fn draw_header(f: &mut Frame, area: Rect, app: &App, p: &Palette, mode: LayoutMode) {
+    let waiting = app.agents.iter().filter(|a| a.is_alert).count();
+    let mut left = vec![
+        Span::styled(
+            " ✦ HAKONIWA ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(p.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("{} agents", app.agents.len()),
+            Style::default().fg(p.text),
+        ),
+    ];
+    if waiting > 0 {
+        left.push(Span::styled(
+            format!(" · {waiting} waiting"),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(left)), area);
+
+    let used: usize = 14 + 10 + if waiting > 0 { 12 } else { 0 };
+    let room = (area.width as usize).saturating_sub(used + 1);
+    let hints = [
+        "[1-3] move  [g] gate  [c] coffee  [t] theme  [q] quit ",
+        "[1-3] [g] [c] [t] theme [q] quit ",
+        "[t] theme [q] quit ",
+        "[q] ",
+    ];
+    if let Some(h) = hints.iter().find(|h| h.chars().count() <= room) {
+        let theme = if app.midnight_mode { "☾ " } else { "☀ " };
+        let text = if mode == LayoutMode::Mini {
+            h.to_string()
+        } else {
+            format!("{theme}{h}")
+        };
+        if text.chars().count() <= room {
+            f.render_widget(
+                Paragraph::new(Span::styled(text, Style::default().fg(p.dim)))
+                    .alignment(Alignment::Right),
+                area,
+            );
+        }
+    }
+}
+
+fn draw_office(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    renderer: &mut IsometricStudioRenderer,
+    p: &Palette,
+) {
+    let block = panel("OFFICE", p);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    renderer.render(f, inner, &app.agents, app.tick);
+}
+
+fn agent_status(a: &IsometricAgent) -> (&'static str, Color) {
+    if a.is_alert {
+        ("waiting", Color::Yellow)
+    } else {
+        match a.anim {
+            AnimState::Walk => ("walking", Color::Rgb(115, 239, 247)),
+            AnimState::Work => ("working", Color::Rgb(167, 240, 112)),
+            AnimState::Idle => ("resting", Color::Rgb(148, 176, 194)),
+        }
+    }
+}
+
+fn station_label(station: &str) -> &str {
+    match station {
+        "Whiteboard" => "whiteboard",
+        "DevDesk" => "desk",
+        "ServerRack" => "servers",
+        "ApprovalGate" => "gate",
+        "Lounge" => "lounge",
+        other => other,
+    }
+}
+
+fn swatch(a: &IsometricAgent) -> Color {
+    let c = AgentLook::for_id(&a.id).shirt;
+    Color::Rgb(c[0], c[1], c[2])
+}
+
+fn roster_line<'a>(a: &'a IsometricAgent, p: &Palette, wide: bool, width: u16) -> Line<'a> {
+    let (status, scol) = agent_status(a);
+    let mut spans = vec![
+        Span::styled(" ▐█▌", Style::default().fg(swatch(a))),
+        Span::styled(
+            format!(" {:<5}", a.name),
+            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" {:<8}", status), Style::default().fg(scol)),
+    ];
+    if width >= 30 {
+        spans.push(Span::styled(
+            format!(" {}", station_label(&a.station)),
+            Style::default().fg(p.dim),
+        ));
+    }
+    if wide {
+        spans.push(Span::styled(
+            format!("  {}", a.role),
+            Style::default().fg(p.dim),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn draw_roster(f: &mut Frame, area: Rect, app: &App, p: &Palette, wide: bool) {
+    let block = panel("TEAM", p);
+    let inner_w = block.inner(area).width;
+    let lines: Vec<Line> = app
         .agents
         .iter()
-        .map(|a| {
-            Line::from(vec![
-                Span::styled(format!(" • {:<5} ", a.name), Style::default().fg(accent).add_modifier(Modifier::BOLD)),
-                Span::raw(format!("{:<8} @ {}", a.role, a.station)),
-            ])
-        })
+        .map(|a| roster_line(a, p, wide, inner_w))
         .collect();
-    f.render_widget(
-        Paragraph::new(roster_lines).block(Block::default().title(" ✦ TEAM ROSTER ").borders(Borders::ALL)),
-        side[0],
-    );
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
 
-    let pipe_lines: Vec<Line> = app
+fn stage_style(s: StageStatus, p: &Palette) -> (&'static str, Style) {
+    match s {
+        StageStatus::Done => ("✓", Style::default().fg(Color::Rgb(56, 183, 100))),
+        StageStatus::Active => (
+            "▶",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        StageStatus::Pending => ("·", Style::default().fg(p.dim)),
+    }
+}
+
+fn draw_pipeline_list(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let lines: Vec<Line> = app
         .pipeline
         .iter()
         .map(|s| {
-            let (icon, col) = match s.status {
-                StageStatus::Done => ("✓", Color::Green),
-                StageStatus::Active => ("▶", Color::Yellow),
-                StageStatus::Pending => (" ", Color::DarkGray),
-            };
-            Line::from(Span::styled(format!(" [{icon}] {}", s.name), Style::default().fg(col)))
+            let (icon, style) = stage_style(s.status, p);
+            Line::from(vec![
+                Span::styled(format!(" {icon} "), style),
+                Span::styled(s.name, style),
+            ])
         })
         .collect();
-    f.render_widget(
-        Paragraph::new(pipe_lines).block(Block::default().title(" ✦ ACTIVE PIPELINE ").borders(Borders::ALL)),
-        side[1],
-    );
+    f.render_widget(Paragraph::new(lines).block(panel("PIPELINE", p)), area);
+}
 
-    let log_lines: Vec<Line> = app.logs.iter().map(|l| Line::from(l.as_str())).collect();
-    f.render_widget(
-        Paragraph::new(log_lines)
-            .wrap(Wrap { trim: true })
-            .block(Block::default().title(" ✦ ACTIVITY LOG ").borders(Borders::ALL)),
-        side[2],
-    );
+fn draw_pipeline_chips(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let mut spans = vec![Span::raw(" ")];
+    for (k, s) in app.pipeline.iter().enumerate() {
+        if k > 0 {
+            spans.push(Span::styled(" → ", Style::default().fg(p.border)));
+        }
+        let (icon, style) = stage_style(s.status, p);
+        spans.push(Span::styled(format!("{icon} {}", s.name), style));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
 
-    // Bottom bar: Approval gate + Slash command prompt
-    let bottom = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Length(3)])
-        .split(root[2]);
+fn log_line<'a>(l: &'a str, p: &Palette) -> Line<'a> {
+    // "[Name] message" → coloured name tag.
+    if let Some(rest) = l.strip_prefix('[') {
+        if let Some((tag, msg)) = rest.split_once(']') {
+            let col = match tag {
+                "APPROVED" => Color::Rgb(56, 183, 100),
+                "REJECTED" => Color::Rgb(177, 62, 83),
+                _ => p.accent,
+            };
+            return Line::from(vec![
+                Span::styled(
+                    format!("{tag:>8} "),
+                    Style::default().fg(col).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(msg.trim_start(), Style::default().fg(p.text)),
+            ]);
+        }
+    }
+    Line::from(Span::styled(l, Style::default().fg(p.dim)))
+}
 
-    let approval_line = if let Some(ref req) = app.approval {
+fn draw_log(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let block = panel("ACTIVITY", p);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    draw_log_lines(f, inner, app, p);
+}
+
+/// Shows the newest entries that fit, oldest at the top, clipped to the width.
+fn draw_log_lines(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let n = area.height as usize;
+    let start = app.logs.len().saturating_sub(n);
+    let lines: Vec<Line> = app.logs[start..].iter().map(|l| log_line(l, p)).collect();
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else if max <= 1 {
+        "…".chars().take(max).collect()
+    } else {
+        let mut t: String = s.chars().take(max - 1).collect();
+        t.push('…');
+        t
+    }
+}
+
+fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let w = area.width as usize;
+    let line = if let Some(ref req) = app.approval {
+        let badge = " ⚠ APPROVAL ";
+        let keys = if w >= 60 {
+            "  [Y] approve  [N] reject "
+        } else {
+            " [Y]/[N] "
+        };
+        let budget = w.saturating_sub(badge.chars().count() + keys.chars().count() + 1);
+        let detail = if budget > req.summary.chars().count() + req.branch.chars().count() + 4 {
+            format!(" {} ({})", req.summary, req.branch)
+        } else {
+            format!(" {}", truncate(&req.summary, budget.saturating_sub(1)))
+        };
         Line::from(vec![
-            Span::styled(" ⚠ APPROVAL: ", Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            Span::raw(format!(" {} ({})  ", req.summary, req.branch)),
-            Span::styled("[Y] APPROVE", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Span::raw(" / "),
-            Span::styled("[N] REJECT", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                badge,
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(detail, Style::default().fg(p.text)),
+            Span::styled(keys, Style::default().fg(Color::Yellow)),
         ])
     } else {
-        Line::from(Span::styled(" ✓ No pending approvals — try /to-spec, /tdd, /qa, /gate, /coffee", Style::default().fg(Color::DarkGray)))
+        Line::from(Span::styled(
+            truncate(
+                " ✓ No pending approvals · try /to-spec /tdd /qa /gate /coffee",
+                w,
+            ),
+            Style::default().fg(p.dim),
+        ))
     };
-    f.render_widget(Paragraph::new(approval_line), bottom[0]);
+    f.render_widget(Paragraph::new(line), area);
+}
 
-    let prompt = Paragraph::new(format!("> {}", app.input))
-        .block(Block::default().title(" COMMAND ").borders(Borders::ALL));
-    f.render_widget(prompt, bottom[1]);
+fn draw_prompt(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.accent));
+    let inner = block.inner(area);
+    // Keep the end of long input visible.
+    let room = (inner.width as usize).saturating_sub(3);
+    let shown: String = {
+        let n = app.input.chars().count();
+        app.input.chars().skip(n.saturating_sub(room)).collect()
+    };
+    let line = Line::from(vec![
+        Span::styled(
+            "› ",
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(shown.clone(), Style::default().fg(p.text)),
+        Span::styled(
+            if app.tick % 30 < 15 { "▏" } else { " " },
+            Style::default().fg(p.accent),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(line).block(block), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+    use ratatui_image::picker::Picker;
+
+    fn renderer() -> IsometricStudioRenderer {
+        IsometricStudioRenderer::with_picker(Picker::from_fontsize((1, 2)))
+    }
+
+    #[test]
+    fn layout_mode_tracks_terminal_size() {
+        let r = renderer();
+        let mode = |w, h| layout_mode(Rect::new(0, 0, w, h), &r);
+        assert_eq!(mode(30, 10), LayoutMode::Mini);
+        assert_eq!(mode(80, 20), LayoutMode::Mini);
+        assert_eq!(mode(80, 50), LayoutMode::Stacked);
+        assert_eq!(mode(130, 40), LayoutMode::Standard);
+        assert_eq!(mode(140, 45), LayoutMode::Wide);
+        assert_eq!(mode(200, 50), LayoutMode::Wide);
+    }
+
+    #[test]
+    fn draws_without_panicking_at_many_sizes() {
+        let mut app = App::new();
+        let mut r = renderer();
+        for (w, h) in [
+            (1, 1),
+            (20, 8),
+            (40, 14),
+            (60, 20),
+            (80, 24),
+            (80, 50),
+            (100, 30),
+            (120, 40),
+            (160, 48),
+            (240, 70),
+        ] {
+            for night in [false, true] {
+                app.midnight_mode = night;
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term.draw(|f| draw(f, &app, &mut r)).unwrap();
+                app.on_tick();
+            }
+        }
+    }
+}
+
+/// Visual snapshots for art and layout work. Run with:
+/// `cargo test snapshots -- --ignored`, then open the files in `target/snapshots/`.
+#[cfg(test)]
+mod snapshots {
+    use super::*;
+    use crate::scene::{AgentSprite, Pose, Scene, BASE_H, BASE_W};
+    use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
+    use ratatui_image::picker::Picker;
+    use std::fmt::Write as _;
+
+    fn color_css(c: Color, default: &str) -> String {
+        match c {
+            Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+            Color::Reset => default.to_string(),
+            Color::Black => "#000".into(),
+            Color::Yellow => "#e5c07b".into(),
+            Color::Green => "#98c379".into(),
+            Color::Red => "#e06c75".into(),
+            Color::Cyan => "#56b6c2".into(),
+            Color::DarkGray => "#5c6370".into(),
+            Color::Gray | Color::White => "#dcdfe4".into(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn buffer_html(buf: &Buffer) -> String {
+        let mut html = String::from(
+            "<html><body style=\"margin:0;background:#12131c\"><pre style=\"font:16px/18px 'DejaVu Sans Mono',monospace;margin:8px\">",
+        );
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let cell = &buf[(x, y)];
+                let fg = color_css(cell.fg, "#dcdfe4");
+                let bg = color_css(cell.bg, "#12131c");
+                let sym = match cell.symbol() {
+                    "<" => "&lt;",
+                    ">" => "&gt;",
+                    "&" => "&amp;",
+                    s => s,
+                };
+                let bold = if cell.modifier.contains(Modifier::BOLD) {
+                    "font-weight:bold;"
+                } else {
+                    ""
+                };
+                let _ = write!(
+                    html,
+                    "<span style=\"color:{fg};background:{bg};{bold}\">{sym}</span>"
+                );
+            }
+            html.push('\n');
+        }
+        html.push_str("</pre></body></html>");
+        html
+    }
+
+    #[test]
+    #[ignore]
+    fn snapshots() {
+        let dir = std::path::Path::new("target/snapshots");
+        std::fs::create_dir_all(dir).unwrap();
+
+        // Native art at 6x, both themes, with agents in every pose.
+        for (theme, name) in [(Theme::Day, "day"), (Theme::Night, "night")] {
+            let scene = Scene::new(theme, None);
+            let agents = [
+                AgentSprite {
+                    id: "sora",
+                    pos: (0.85, 2.6),
+                    pose: Pose::Work,
+                    front: false,
+                    flip: true,
+                    alert: false,
+                },
+                AgentSprite {
+                    id: "mina",
+                    pos: (2.75, 1.75),
+                    pose: Pose::Work,
+                    front: false,
+                    flip: false,
+                    alert: false,
+                },
+                AgentSprite {
+                    id: "ren",
+                    pos: (5.15, 1.55),
+                    pose: Pose::Work,
+                    front: false,
+                    flip: false,
+                    alert: false,
+                },
+                AgentSprite {
+                    id: "claude",
+                    pos: (6.05, 4.95),
+                    pose: Pose::Idle,
+                    front: true,
+                    flip: false,
+                    alert: true,
+                },
+                AgentSprite {
+                    id: "gemini",
+                    pos: (1.05, 5.45),
+                    pose: Pose::Sit,
+                    front: true,
+                    flip: false,
+                    alert: false,
+                },
+                AgentSprite {
+                    id: "qa-bot",
+                    pos: (4.0, 5.6),
+                    pose: Pose::Walk,
+                    front: true,
+                    flip: true,
+                    alert: false,
+                },
+            ];
+            let img = scene.compose(&agents, 3);
+            let big = image::imageops::resize(
+                &img,
+                BASE_W * 6,
+                BASE_H * 6,
+                image::imageops::FilterType::Nearest,
+            );
+            big.save(dir.join(format!("scene-{name}.png"))).unwrap();
+        }
+
+        // Whole TUI in half-block mode at several terminal sizes.
+        let mut app = App::new();
+        for _ in 0..40 {
+            app.on_tick();
+        }
+        for (w, h) in [(200, 56), (130, 40), (90, 48), (70, 20)] {
+            for night in [false, true] {
+                app.midnight_mode = night;
+                let mut r = IsometricStudioRenderer::with_picker(Picker::from_fontsize((1, 2)));
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term.draw(|f| draw(f, &app, &mut r)).unwrap();
+                let theme = if night { "night" } else { "day" };
+                std::fs::write(
+                    dir.join(format!("tui-{w}x{h}-{theme}.html")),
+                    buffer_html(term.backend().buffer()),
+                )
+                .unwrap();
+            }
+        }
+    }
 }
