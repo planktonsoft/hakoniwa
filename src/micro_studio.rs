@@ -812,7 +812,12 @@ fn draw_furniture(
             if s >= 3 {
                 grid.rect(bx - 4 * s, by - 11 * s, 8 * s, 1, [146, 98, 64]);
             }
-            let books = [[224, 102, 102], [112, 182, 235], [238, 198, 102], [138, 212, 152]];
+            let books = [
+                [224, 102, 102],
+                [112, 182, 235],
+                [238, 198, 102],
+                [138, 212, 152],
+            ];
             for (i, c) in books.iter().enumerate() {
                 grid.sprite_rect(bx, by, -3 + (i as i32) * 2, -9, 1, 3, s, *c);
                 grid.sprite_rect(bx, by, -3 + (i as i32) * 2, -5, 1, 3, s, books[(i + 2) % 4]);
@@ -906,8 +911,8 @@ fn draw_agent(
         AnimState::Work => ((tick / 4) % 2) as i32 * s,
         AnimState::Idle => ((tick / 10) % 2) as i32 * s,
     };
-    let facing_back = matches!(agent.facing, Facing::UpLeft | Facing::UpRight)
-        && agent.anim == AnimState::Walk;
+    let facing_back =
+        matches!(agent.facing, Facing::UpLeft | Facing::UpRight) && agent.anim == AnimState::Walk;
     let flip = matches!(agent.facing, Facing::DownLeft | Facing::UpLeft);
     let dir = if flip { -1 } else { 1 };
 
@@ -1104,7 +1109,10 @@ mod tests {
         let mut prev = PixelScale::Scale1;
         for rx_int in 8..=160 {
             let cur = PixelScale::from_rx(rx_int as f32);
-            assert!(cur >= prev, "scale regressed at rx={rx_int}: {prev:?} -> {cur:?}");
+            assert!(
+                cur >= prev,
+                "scale regressed at rx={rx_int}: {prev:?} -> {cur:?}"
+            );
             prev = cur;
         }
         assert_eq!(PixelScale::from_rx(30.0), PixelScale::Scale1);
@@ -1132,8 +1140,14 @@ mod tests {
             let (_, bot_floor_y) = r.project(1.0, 1.0, 0.0);
             let bot_y = bot_floor_y + r.rim_h;
 
-            assert!(left_x >= 0 && right_x < pw, "x overflow on {pw}x{ph}: {left_x}..={right_x}");
-            assert!(top_wall_y >= 0 && bot_y < ph, "y overflow on {pw}x{ph}: {top_wall_y}..={bot_y}");
+            assert!(
+                left_x >= 0 && right_x < pw,
+                "x overflow on {pw}x{ph}: {left_x}..={right_x}"
+            );
+            assert!(
+                top_wall_y >= 0 && bot_y < ph,
+                "y overflow on {pw}x{ph}: {top_wall_y}..={bot_y}"
+            );
 
             let fill_w = (right_x - left_x) as f32 / pw as f32;
             let fill_h = (bot_y - top_wall_y) as f32 / ph as f32;
@@ -1161,7 +1175,9 @@ mod tests {
             if area_w < 32 {
                 assert!(badges.iter().all(|b| b.label.chars().count() <= 2));
             } else if area_w < 64 {
-                assert!(badges.iter().all(|b| b.label.starts_with(['S', 'M', 'R', 'K'])));
+                assert!(badges
+                    .iter()
+                    .all(|b| b.label.starts_with(['S', 'M', 'R', 'K'])));
                 assert!(badges.iter().all(|b| !b.label.contains("Sora")));
             } else {
                 assert!(badges.iter().any(|b| b.label.contains("Sora")));
@@ -1170,7 +1186,10 @@ mod tests {
             // Containment + pairwise non-overlap law
             for (i, a) in badges.iter().enumerate() {
                 let a_end = a.start_col + a.label.chars().count() as i32;
-                assert!(a.start_col >= 0 && a_end <= area_w, "badge out of x bounds: {a:?}");
+                assert!(
+                    a.start_col >= 0 && a_end <= area_w,
+                    "badge out of x bounds: {a:?}"
+                );
                 assert!(a.row >= 0 && a.row < area_h, "badge out of y bounds: {a:?}");
 
                 for b in &badges[(i + 1)..] {

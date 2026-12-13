@@ -128,9 +128,9 @@ impl App {
 
     pub fn find_agent_index(&self, query: &str) -> Option<usize> {
         let q = query.trim();
-        self.agents.iter().position(|a| {
-            a.id.eq_ignore_ascii_case(q) || a.name.eq_ignore_ascii_case(q)
-        })
+        self.agents
+            .iter()
+            .position(|a| a.id.eq_ignore_ascii_case(q) || a.name.eq_ignore_ascii_case(q))
     }
 
     pub fn push_log(&mut self, msg: String) {
@@ -229,8 +229,7 @@ impl App {
         }
 
         if let (Some(idx), Some(station)) = (agent_idx, ev.station) {
-            self.agents[idx].is_alert =
-                ev.alert.unwrap_or(station == Station::ApprovalGate);
+            self.agents[idx].is_alert = ev.alert.unwrap_or(station == Station::ApprovalGate);
             self.agents[idx].walk_to_station(station, idx);
             if ev.log.is_none() {
                 let name = self.agents[idx].name.clone();
@@ -275,11 +274,13 @@ impl App {
         // Built-in commands: /move <agent> <station>, /gate [agent], /coffee, /quit
         let parts: Vec<&str> = cmd.split_whitespace().collect();
         match parts.as_slice() {
-            ["/move", agent_q, station_q] => match (self.find_agent_index(agent_q), Station::parse(station_q)) {
-                (Some(idx), Ok(st)) => self.send_agent_to(idx, st),
-                (None, _) => self.push_log(format!("[warn] Unknown agent '{agent_q}'")),
-                (_, Err(e)) => self.push_log(format!("[warn] {e}")),
-            },
+            ["/move", agent_q, station_q] => {
+                match (self.find_agent_index(agent_q), Station::parse(station_q)) {
+                    (Some(idx), Ok(st)) => self.send_agent_to(idx, st),
+                    (None, _) => self.push_log(format!("[warn] Unknown agent '{agent_q}'")),
+                    (_, Err(e)) => self.push_log(format!("[warn] {e}")),
+                }
+            }
             ["/gate"] => {
                 let idx = if self.agents.len() > 1 { 1 } else { 0 };
                 self.send_agent_to(idx, Station::ApprovalGate);
@@ -328,8 +329,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::parse_jsonl_line;
     use crate::config::AgentConfig;
+    use crate::events::parse_jsonl_line;
     use crate::studio_renderer::AnimState;
     use std::time::{Duration, Instant};
 
@@ -355,7 +356,9 @@ mod tests {
         settle(&mut app, t0);
         assert!(app.agents.iter().all(|a| a.anim == AnimState::Idle));
 
-        app.apply_event(event(r#"{"agent":"mina","station":"DevDesk","log":"Edited app.rs"}"#));
+        app.apply_event(event(
+            r#"{"agent":"mina","station":"DevDesk","log":"Edited app.rs"}"#,
+        ));
         settle(&mut app, secs(t0, 1));
         assert_eq!(app.agents[1].anim, AnimState::Work);
         assert_eq!(app.agents[0].anim, AnimState::Idle);
@@ -388,7 +391,9 @@ mod tests {
         let mut app = App::from_config(&StudioConfig::default());
         let t0 = Instant::now();
         app.on_tick_at(t0);
-        app.apply_event(event(r#"{"agent":"ren","approval":"Run rm -rf target","branch":"main"}"#));
+        app.apply_event(event(
+            r#"{"agent":"ren","approval":"Run rm -rf target","branch":"main"}"#,
+        ));
         settle(&mut app, secs(t0, 600));
         assert_eq!(app.agents[2].station, Station::ApprovalGate);
     }
@@ -406,14 +411,23 @@ mod tests {
     #[test]
     fn an_unknown_agent_joins_the_office() {
         let mut app = App::from_config(&StudioConfig::default());
-        app.apply_event(event(r#"{"agent":"claude-review","station":"DevDesk","log":"Read lib.rs"}"#));
+        app.apply_event(event(
+            r#"{"agent":"claude-review","station":"DevDesk","log":"Read lib.rs"}"#,
+        ));
         assert_eq!(app.agents.len(), 4);
         let new = &app.agents[3];
         assert_eq!(new.id, "claude-review");
         assert_eq!(new.name, "Claude-review");
         assert_eq!(new.station, Station::DevDesk);
-        assert!(app.logs.iter().any(|l| l.contains("[Claude-review] joined the office")));
-        assert!(app.logs.last().unwrap().contains("[Claude-review] Read lib.rs"));
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.contains("[Claude-review] joined the office")));
+        assert!(app
+            .logs
+            .last()
+            .unwrap()
+            .contains("[Claude-review] Read lib.rs"));
         assert!(!app.logs.iter().any(|l| l.contains("[warn]")));
 
         // Later events find the same agent instead of adding another.
@@ -427,12 +441,22 @@ mod tests {
         let mut app = App::from_config(&cfg);
         app.apply_event(event(r#"{"agent":"stranger","station":"DevDesk"}"#));
         assert_eq!(app.agents.len(), 3);
-        assert!(app.logs.iter().any(|l| l.contains("[warn] Unknown agent 'stranger'")));
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.contains("[warn] Unknown agent 'stranger'")));
     }
 
     #[test]
     fn a_spawned_agent_looks_the_same_every_time() {
-        let ids = ["claude", "gemini", "claude-review", "x", "subagent-42", "Ünïcødé"];
+        let ids = [
+            "claude",
+            "gemini",
+            "claude-review",
+            "x",
+            "subagent-42",
+            "Ünïcødé",
+        ];
         for id in ids {
             let a = AgentConfig::spawned(id);
             let b = AgentConfig::spawned(id);
@@ -444,8 +468,10 @@ mod tests {
             assert_eq!(a.id, id);
             assert_eq!(a.station, Station::Lounge);
         }
-        let outfits: std::collections::HashSet<_> =
-            ids.iter().map(|id| AgentConfig::spawned(id).outfit).collect();
+        let outfits: std::collections::HashSet<_> = ids
+            .iter()
+            .map(|id| AgentConfig::spawned(id).outfit)
+            .collect();
         assert!(outfits.len() > 2, "ids should not all share one colour");
     }
 

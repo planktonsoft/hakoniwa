@@ -200,13 +200,13 @@ fn append_json_line<T: Serialize>(path: &Path, value: &T, label: &str) -> Result
         .append(true)
         .open(path)
         .map_err(|e| {
-            ConfigError::with_cause(
-                format!("failed to open '{}' for append", path.display()),
-                e,
-            )
+            ConfigError::with_cause(format!("failed to open '{}' for append", path.display()), e)
         })?;
     file.write_all(line.as_bytes()).map_err(|e| {
-        ConfigError::with_cause(format!("failed to write {label} to '{}'", path.display()), e)
+        ConfigError::with_cause(
+            format!("failed to write {label} to '{}'", path.display()),
+            e,
+        )
     })
 }
 
@@ -348,7 +348,10 @@ where
     let _bin = it.next();
     let rest: Vec<String> = it.collect();
 
-    if rest.first().is_some_and(|a| a == "-h" || a == "--help" || a == "help") {
+    if rest
+        .first()
+        .is_some_and(|a| a == "-h" || a == "--help" || a == "help")
+    {
         return Ok(CliCommand::Help);
     }
 
@@ -363,7 +366,8 @@ where
         if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
             return Ok(CliCommand::Help);
         }
-        return crate::connect::parse_args(cmd == "disconnect", &rest[1..]).map(CliCommand::Connect);
+        return crate::connect::parse_args(cmd == "disconnect", &rest[1..])
+            .map(CliCommand::Connect);
     }
 
     if rest.first().is_some_and(|a| a == "hook") {
@@ -607,7 +611,10 @@ mod tests {
 
         let batch = tailer.poll();
         assert_eq!(batch.len(), 2);
-        assert_eq!(batch[0].as_ref().unwrap().station, Some(Station::Whiteboard));
+        assert_eq!(
+            batch[0].as_ref().unwrap().station,
+            Some(Station::Whiteboard)
+        );
         assert_eq!(
             batch[1].as_ref().unwrap().stage_update,
             Some(("/tdd".to_string(), StageStatus::Active))
@@ -617,7 +624,10 @@ mod tests {
         fs::write(&path, "{\"agent\":\"ren\",\"station\":\"Lounge\"}\n").unwrap();
         let after_trunc = tailer.poll();
         assert_eq!(after_trunc.len(), 1);
-        assert_eq!(after_trunc[0].as_ref().unwrap().station, Some(Station::Lounge));
+        assert_eq!(
+            after_trunc[0].as_ref().unwrap().station,
+            Some(Station::Lounge)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -628,7 +638,15 @@ mod tests {
         let parse = |v: &[&str]| parse_cli_args(v.iter().map(|s| s.to_string()));
 
         assert_eq!(
-            parse(&["hakoniwa", "connect", "claude", "--agent", "mina", "--dry-run"]).unwrap(),
+            parse(&[
+                "hakoniwa",
+                "connect",
+                "claude",
+                "--agent",
+                "mina",
+                "--dry-run"
+            ])
+            .unwrap(),
             CliCommand::Connect(ConnectOptions {
                 remove: false,
                 targets: vec![Target::Claude],
@@ -680,8 +698,17 @@ mod tests {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
         let cmd = parse_cli_args(args(&[
-            "hakoniwa", "hook", "--agent", "sora", "--harness", "gemini", "--events", "ev.jsonl",
-            "--config", "h.toml", "--verbose",
+            "hakoniwa",
+            "hook",
+            "--agent",
+            "sora",
+            "--harness",
+            "gemini",
+            "--events",
+            "ev.jsonl",
+            "--config",
+            "h.toml",
+            "--verbose",
         ]))
         .unwrap();
         assert_eq!(
@@ -712,9 +739,18 @@ mod tests {
     #[test]
     fn cli_emit_and_tui_flags_parse() {
         let cmd = parse_cli_args(
-            ["hakoniwa", "emit", "--agent", "mina", "--approval", "Ship v1", "--branch", "feat/x"]
-                .into_iter()
-                .map(String::from),
+            [
+                "hakoniwa",
+                "emit",
+                "--agent",
+                "mina",
+                "--approval",
+                "Ship v1",
+                "--branch",
+                "feat/x",
+            ]
+            .into_iter()
+            .map(String::from),
         )
         .unwrap();
 
