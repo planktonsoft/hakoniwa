@@ -124,6 +124,33 @@ impl IsometricAgent {
     }
 }
 
+/// Picks the image protocol to draw with.
+///
+/// `override_` is `HAKONIWA_GRAPHICS` (kitty, sixel, iterm2 or halfblocks); anything else
+/// keeps the automatic choice. iTerm2 asks "Allow Terminal-Initiated Display?" for every
+/// OSC 1337 inline image, which is every animation frame, so in iTerm2 the office is drawn
+/// with Sixel, which iTerm2 shows without asking. WezTerm shows OSC 1337 images silently.
+pub fn choose_protocol(
+    detected: ProtocolType,
+    term_program: &str,
+    lc_terminal: &str,
+    override_: &str,
+) -> ProtocolType {
+    match override_.trim().to_ascii_lowercase().as_str() {
+        "kitty" => return ProtocolType::Kitty,
+        "sixel" => return ProtocolType::Sixel,
+        "iterm2" | "iterm" => return ProtocolType::Iterm2,
+        "halfblocks" | "halfblock" | "blocks" => return ProtocolType::Halfblocks,
+        _ => {}
+    }
+    let in_iterm = term_program.contains("iTerm") || lc_terminal.contains("iTerm");
+    if in_iterm && detected == ProtocolType::Iterm2 {
+        ProtocolType::Sixel
+    } else {
+        detected
+    }
+}
+
 /// Renders the office diorama into a terminal area at the largest crisp integer scale.
 pub struct IsometricStudioRenderer {
     picker: Picker,
@@ -133,7 +160,15 @@ pub struct IsometricStudioRenderer {
 
 impl IsometricStudioRenderer {
     pub fn new() -> Self {
-        let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)));
+        let mut picker =
+            Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)));
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        picker.set_protocol_type(choose_protocol(
+            picker.protocol_type(),
+            &env("TERM_PROGRAM"),
+            &env("LC_TERMINAL"),
+            &env("HAKONIWA_GRAPHICS"),
+        ));
         Self::with_picker(picker)
     }
 
@@ -291,5 +326,40 @@ impl IsometricStudioRenderer {
         let y = (th.saturating_sub(scaled.height())) / 2;
         imageops::overlay(&mut canvas, &scaled, x as i64, y as i64);
         canvas
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iterm2_avoids_the_inline_file_prompt() {
+        let p = choose_protocol(ProtocolType::Iterm2, "iTerm.app", "iTerm2", "");
+        assert_eq!(p, ProtocolType::Sixel);
+        let p = choose_protocol(ProtocolType::Iterm2, "tmux", "iTerm2", "");
+        assert_eq!(p, ProtocolType::Sixel);
+    }
+
+    #[test]
+    fn other_terminals_keep_detection_and_env_overrides() {
+        let p = choose_protocol(ProtocolType::Iterm2, "WezTerm", "", "");
+        assert_eq!(p, ProtocolType::Iterm2);
+        let p = choose_protocol(ProtocolType::Kitty, "", "", "");
+        assert_eq!(p, ProtocolType::Kitty);
+        let p = choose_protocol(ProtocolType::Iterm2, "iTerm.app", "", "Kitty");
+        assert_eq!(p, ProtocolType::Kitty);
+        let p = choose_protocol(ProtocolType::Sixel, "", "", "halfblocks");
+        assert_eq!(p, ProtocolType::Halfblocks);
+    }
+
+    #[test]
+    fn sixel_frames_encode() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut picker = Picker::from_fontsize((8, 16));
+        picker.set_protocol_type(ProtocolType::Sixel);
+        let mut r = IsometricStudioRenderer::with_picker(picker);
+        let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        term.draw(|f| r.render(f, f.area(), &[], 0, None)).unwrap();
     }
 }

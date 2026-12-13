@@ -42,6 +42,11 @@ The office is described on a 96x64 grid and drawn at one of two detail levels:
 
 Press `p` to cycle auto → native → HD, or start with `HAKONIWA_DETAIL=native` / `HAKONIWA_DETAIL=hd`.
 
+**Image protocol.** Hakoniwa picks the terminal's graphics protocol itself. In iTerm2 it draws
+with Sixel, because iTerm2 asks "Allow Terminal-Initiated Display?" for every iTerm2-protocol
+(OSC 1337) image, which would be every frame. To force one, set
+`HAKONIWA_GRAPHICS=sixel|kitty|iterm2|halfblocks`.
+
 ## Responsive layout
 
 The scene is scaled to fit:
