@@ -334,6 +334,7 @@ HOOK OPTIONS (register as a Claude Code / Gemini CLI / Antigravity hook command)
 CONNECT / DISCONNECT OPTIONS (install or remove the hook in .claude/ or .gemini/settings.json):
   --agent <id>          Agent id for the hook and hakoniwa.toml (default: claude / gemini)
   --global              Edit ~/.claude or ~/.gemini settings instead of the project's
+  --local               Claude only: edit .claude/settings.local.json (not committed)
   --dry-run             Show what would change without writing anything
   --config <path>       hakoniwa.toml to add the agent to (default: ./hakoniwa.toml)
 "
@@ -633,6 +634,7 @@ mod tests {
                 targets: vec![Target::Claude],
                 agent: Some("mina".to_string()),
                 global: false,
+                local: false,
                 dry_run: true,
                 config_path: None,
             })
@@ -644,6 +646,19 @@ mod tests {
                 targets: vec![Target::Claude, Target::Gemini],
                 agent: None,
                 global: true,
+                local: false,
+                dry_run: false,
+                config_path: None,
+            })
+        );
+        assert_eq!(
+            parse(&["hakoniwa", "connect", "claude", "--local"]).unwrap(),
+            CliCommand::Connect(ConnectOptions {
+                remove: false,
+                targets: vec![Target::Claude],
+                agent: None,
+                global: false,
+                local: true,
                 dry_run: false,
                 config_path: None,
             })
@@ -654,6 +669,9 @@ mod tests {
         assert!(err(&["hakoniwa", "connect", "antigravity"]).contains("not supported yet"));
         assert!(err(&["hakoniwa", "connect", "all", "--agent", "x"]).contains("one target"));
         assert!(err(&["hakoniwa", "connect", "gemini", "--bogus"]).contains("--bogus"));
+        assert!(err(&["hakoniwa", "connect", "gemini", "--local"]).contains("only for claude"));
+        assert!(err(&["hakoniwa", "connect", "all", "-l"]).contains("only for claude"));
+        assert!(err(&["hakoniwa", "connect", "claude", "-l", "-g"]).contains("--global"));
     }
 
     #[test]
