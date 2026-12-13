@@ -287,6 +287,8 @@ pub enum CliCommand {
         events_path: Option<PathBuf>,
         wire: WireEvent,
     },
+    /// `hakoniwa hook`: read one coding-agent hook payload from stdin.
+    Hook(crate::hook::HookOptions),
     Help,
 }
 
@@ -297,6 +299,7 @@ hakoniwa — isometric pixel-art virtual office TUI for AI agents
 USAGE:
   hakoniwa [--config <hakoniwa.toml>] [--events <events.jsonl>] [--replay]
   hakoniwa emit [OPTIONS]
+  hakoniwa hook [OPTIONS] < payload.json
 
 TUI OPTIONS:
   --config <path>       Path to TOML config (defaults to ./hakoniwa.toml if present)
@@ -316,6 +319,13 @@ EMIT OPTIONS (drive live agents from hooks, scripts, or Claude Code / Codex):
   --resolve <decision>  Resolve pending approval: approve | reject
   --events <path>       Override JSONL events file (default: from hakoniwa.toml or .hakoniwa/events.jsonl)
   --config <path>       Read events_file path from specified hakoniwa.toml
+
+HOOK OPTIONS (register as a Claude Code / Gemini CLI / Antigravity hook command):
+  --agent <id>          Agent id in hakoniwa.toml (HAKONIWA_AGENT_ID wins; default: harness name)
+  --harness <name>      auto | claude | gemini | antigravity (default: auto-detect)
+  --events <path>       Override JSONL events file
+  --config <path>       Read events_file path from specified hakoniwa.toml
+  --verbose             Explain skipped payloads on stderr (stdout is always valid JSON)
 "
 }
 
@@ -336,6 +346,13 @@ where
             return Ok(CliCommand::Help);
         }
         return parse_emit_args(&rest[1..]);
+    }
+
+    if rest.first().is_some_and(|a| a == "hook") {
+        if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        return parse_hook_args(&rest[1..]);
     }
 
     let mut config_path = None;
@@ -464,6 +481,52 @@ fn parse_emit_args(args: &[String]) -> Result<CliCommand, ConfigError> {
     })
 }
 
+fn parse_hook_args(args: &[String]) -> Result<CliCommand, ConfigError> {
+    let mut opts = crate::hook::HookOptions {
+        agent: None,
+        env_agent: None,
+        harness: crate::hook::Harness::Auto,
+        events_path: None,
+        config_path: None,
+        verbose: false,
+    };
+    let need_val = |idx: usize, flag: &str| -> Result<String, ConfigError> {
+        args.get(idx)
+            .cloned()
+            .ok_or_else(|| ConfigError::new(format!("missing value after {flag}")))
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        match flag {
+            "--agent" | "-a" => {
+                i += 1;
+                opts.agent = Some(need_val(i, flag)?);
+            }
+            "--harness" => {
+                i += 1;
+                opts.harness = crate::hook::Harness::parse(&need_val(i, flag)?)?;
+            }
+            "--events" | "-e" => {
+                i += 1;
+                opts.events_path = Some(PathBuf::from(need_val(i, flag)?));
+            }
+            "--config" | "-c" => {
+                i += 1;
+                opts.config_path = Some(PathBuf::from(need_val(i, flag)?));
+            }
+            "--verbose" | "-v" => opts.verbose = true,
+            unknown => {
+                return Err(ConfigError::new(format!(
+                    "unknown hook flag '{unknown}' (run 'hakoniwa --help' for usage)"
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(CliCommand::Hook(opts))
+}
+
 fn parse_bool_flag(flag: &str, raw: &str) -> Result<bool, ConfigError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
@@ -539,6 +602,41 @@ mod tests {
         assert_eq!(after_trunc[0].as_ref().unwrap().station, Some(Station::Lounge));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_hook_flags_parse() {
+        use crate::hook::{Harness, HookOptions};
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let cmd = parse_cli_args(args(&[
+            "hakoniwa", "hook", "--agent", "sora", "--harness", "gemini", "--events", "ev.jsonl",
+            "--config", "h.toml", "--verbose",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cmd,
+            CliCommand::Hook(HookOptions {
+                agent: Some("sora".to_string()),
+                env_agent: None,
+                harness: Harness::Gemini,
+                events_path: Some(PathBuf::from("ev.jsonl")),
+                config_path: Some(PathBuf::from("h.toml")),
+                verbose: true,
+            })
+        );
+
+        // Bare `hakoniwa hook` is valid: the agent comes from the env or the harness name.
+        match parse_cli_args(args(&["hakoniwa", "hook"])).unwrap() {
+            CliCommand::Hook(o) => {
+                assert_eq!(o.harness, Harness::Auto);
+                assert_eq!(o.agent, None);
+            }
+            other => panic!("expected Hook, got {other:?}"),
+        }
+
+        assert!(parse_cli_args(args(&["hakoniwa", "hook", "--harness", "codex"])).is_err());
+        assert!(parse_cli_args(args(&["hakoniwa", "hook", "--bogus"])).is_err());
     }
 
     #[test]
