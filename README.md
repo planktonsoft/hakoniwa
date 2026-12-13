@@ -64,6 +64,55 @@ When you press `Y` or `N` on a pending approval in the TUI, Hakoniwa appends the
 {"v":1,"accepted":true,"summary":"Apply patch to src/auth.rs (+12/-3)","branch":"feat/auth"}
 ```
 
+## Connect Claude Code and Gemini CLI (`hakoniwa hook`)
+
+`hakoniwa hook` is a hook command for coding agents. It reads the agent's hook payload from stdin, moves the agent to the matching station and logs what it is doing:
+
+| Agent does | Station | Log example |
+| --- | --- | --- |
+| Reads or searches (`Read`, `Grep`, `read_file`, …) | Whiteboard | `Read Cargo.toml` |
+| Edits files (`Edit`, `Write`, `write_file`, `replace`, …) | DevDesk | `Edited auth.rs` |
+| Runs commands (`Bash`, `run_shell_command`, …) | ServerRack | `Ran cargo test` |
+| Asks for permission (`PermissionRequest`, permission `Notification`) | ApprovalGate (alert) | `Wants to run rm -rf target` |
+| Finishes a turn or waits for input (`Stop`, `AfterAgent`, idle `Notification`) | Lounge | `Turn complete` |
+
+It always prints valid JSON (`{}`) and exits 0, even on a payload it can't read, so it never stalls the agent. Put `hakoniwa` on your `PATH` first:
+
+```bash
+cargo install --path .
+```
+
+The agent id must match an `id` in `hakoniwa.toml`. `HAKONIWA_AGENT_ID` overrides `--agent`; with neither, the id is `claude`, `gemini` or `antigravity`.
+
+Claude Code (`.claude/settings.json` in your project):
+
+```json
+{
+  "hooks": {
+    "PreToolUse":       [{ "matcher": "*", "hooks": [{ "type": "command", "command": "hakoniwa hook --agent mina" }] }],
+    "PermissionRequest": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "hakoniwa hook --agent mina" }] }],
+    "Notification":     [{ "hooks": [{ "type": "command", "command": "hakoniwa hook --agent mina" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "hakoniwa hook --agent mina" }] }],
+    "Stop":             [{ "hooks": [{ "type": "command", "command": "hakoniwa hook --agent mina" }] }]
+  }
+}
+```
+
+Gemini CLI (`.gemini/settings.json`):
+
+```json
+{
+  "hooks": {
+    "BeforeTool":   [{ "matcher": ".*", "hooks": [{ "type": "command", "command": "hakoniwa hook --agent ren" }] }],
+    "Notification": [{ "hooks": [{ "type": "command", "command": "hakoniwa hook --agent ren" }] }],
+    "BeforeAgent":  [{ "hooks": [{ "type": "command", "command": "hakoniwa hook --agent ren" }] }],
+    "AfterAgent":   [{ "hooks": [{ "type": "command", "command": "hakoniwa hook --agent ren" }] }]
+  }
+}
+```
+
+After-tool events (`PostToolUse`, `AfterTool`) are ignored, so registering them only costs time. Add `--verbose` to see on stderr why a payload was skipped.
+
 ## Controls
 
 - `1` / `2` / `3` (or custom `hotkey`): Toggle each agent between `station` and `hotkey_station`

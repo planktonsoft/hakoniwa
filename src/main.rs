@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod events;
+mod hook;
 mod micro_studio;
 mod scene;
 mod studio_renderer;
@@ -31,7 +32,18 @@ async fn main() {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    match parse_cli_args(std::env::args())? {
+    let args: Vec<String> = std::env::args().collect();
+    let command = match parse_cli_args(args.clone()) {
+        Ok(c) => c,
+        // A hook must never fail the agent, even when its own flags are wrong.
+        Err(e) if args.get(1).is_some_and(|a| a == "hook") => {
+            eprintln!("hakoniwa hook: {e}");
+            println!("{{}}");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    match command {
         CliCommand::Help => {
             print!("{}", cli_usage());
             Ok(())
@@ -43,6 +55,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let target = resolve_events_path(events_path, config_path.as_deref())?;
             append_wire_event(&target, &wire)?;
+            Ok(())
+        }
+        CliCommand::Hook(mut opts) => {
+            // Never fail the agent: read what we can, always answer with valid JSON.
+            opts.env_agent = std::env::var("HAKONIWA_AGENT_ID").ok();
+            let mut payload = String::new();
+            let _ = io::Read::read_to_string(&mut io::stdin(), &mut payload);
+            println!("{}", hook::run_hook(&payload, &opts));
             Ok(())
         }
         CliCommand::RunTui {
