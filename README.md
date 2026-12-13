@@ -82,9 +82,19 @@ It always prints valid JSON (`{}`) and exits 0, even on a payload it can't read,
 cargo install --path .
 ```
 
+Then connect your agents from the project folder:
+
+```bash
+hakoniwa connect claude          # or: gemini, all
+hakoniwa connect gemini --agent ren --dry-run   # show the changes first
+hakoniwa disconnect all          # remove only Hakoniwa's hooks
+```
+
+`connect` adds the hook entries to `.claude/settings.json` or `.gemini/settings.json` (`--global` uses the ones in your home folder) and keeps everything else in those files. Running it again changes nothing. It also adds the agent to `hakoniwa.toml` with its own colour and hotkey if it isn't there yet. A new `hakoniwa.toml` holds only the connected agents, not the demo team. `disconnect` removes only Hakoniwa's hooks (commands starting with `hakoniwa hook`) and leaves the roster as it is. Antigravity isn't supported by `connect` yet.
+
 The agent id must match an `id` in `hakoniwa.toml`. `HAKONIWA_AGENT_ID` overrides `--agent`; with neither, the id is `claude`, `gemini` or `antigravity`.
 
-Claude Code (`.claude/settings.json` in your project):
+To set the hooks up by hand instead, this is what `connect` writes. Claude Code (`.claude/settings.json` in your project):
 
 ```json
 {
