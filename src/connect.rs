@@ -111,6 +111,8 @@ pub struct ConnectOptions {
     pub agent: Option<String>,
     /// Edit the user-level settings file instead of the project's.
     pub global: bool,
+    /// Claude only: edit `.claude/settings.local.json`, the personal file git ignores.
+    pub local: bool,
     /// Print what would change without writing anything.
     pub dry_run: bool,
     pub config_path: Option<std::path::PathBuf>,
@@ -132,7 +134,11 @@ pub fn run(
 
     let mut report = String::new();
     for target in &opts.targets {
-        let rel = target.settings_file();
+        let rel = if opts.local {
+            ".claude/settings.local.json"
+        } else {
+            target.settings_file()
+        };
         let path = base.join(rel);
         let current = read_optional(&path)?;
         let next = match (opts.remove, &current) {
@@ -232,6 +238,7 @@ pub fn parse_args(remove: bool, args: &[String]) -> Result<ConnectOptions, Confi
         targets: Vec::new(),
         agent: None,
         global: false,
+        local: false,
         dry_run: false,
         config_path: None,
     };
@@ -248,6 +255,7 @@ pub fn parse_args(remove: bool, args: &[String]) -> Result<ConnectOptions, Confi
             "--agent" | "-a" => opts.agent = Some(value()?),
             "--config" | "-c" => opts.config_path = Some(value()?.into()),
             "--global" | "-g" => opts.global = true,
+            "--local" | "-l" => opts.local = true,
             "--dry-run" | "-n" => opts.dry_run = true,
             flag if flag.starts_with('-') => {
                 return Err(ConfigError::new(format!(
@@ -283,6 +291,14 @@ pub fn parse_args(remove: bool, args: &[String]) -> Result<ConnectOptions, Confi
         return Err(ConfigError::new(
             "--agent needs one target; connect claude and gemini separately",
         ));
+    }
+    if opts.local && opts.targets != [Target::Claude] {
+        return Err(ConfigError::new(
+            "--local is only for claude (.claude/settings.local.json)",
+        ));
+    }
+    if opts.local && opts.global {
+        return Err(ConfigError::new("use --local or --global, not both"));
     }
     Ok(opts)
 }
@@ -578,6 +594,7 @@ outfit = "#FF86B4"
             targets: vec![Target::Claude, Target::Gemini],
             agent: None,
             global: false,
+            local: false,
             dry_run,
             config_path: None,
         }
@@ -639,6 +656,36 @@ outfit = "#FF86B4"
         assert_eq!(parse(&read(&claude_file)), parse(USER_SETTINGS));
         assert_eq!(parse(&read(&gemini_file)), json!({}));
         assert_eq!(read(&roster_file), snapshot.2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_connect_uses_the_personal_claude_settings() {
+        use std::fs;
+        let dir = temp_dir("connect_local");
+        let shared = dir.join(".claude/settings.json");
+        let local = dir.join(".claude/settings.local.json");
+        let mut o = opts(false, false);
+        o.targets = vec![Target::Claude];
+        o.local = true;
+
+        let report = run(&o, &dir, None).unwrap();
+        assert!(
+            report.contains("created .claude/settings.local.json"),
+            "{report}"
+        );
+        assert!(!shared.exists(), "the shared settings file is left alone");
+        assert!(fs::read_to_string(&local)
+            .unwrap()
+            .contains("hakoniwa hook"));
+
+        o.remove = true;
+        let report = run(&o, &dir, None).unwrap();
+        assert!(report.contains(".claude/settings.local.json"), "{report}");
+        assert!(!fs::read_to_string(&local)
+            .unwrap()
+            .contains("hakoniwa hook"));
 
         let _ = fs::remove_dir_all(&dir);
     }
