@@ -2,7 +2,9 @@
 name = "hakoniwa"
 version = "0.1.0"
 edition = "2021"
-description = "Hakoniwa — isometric pixel-art virtual office TUI powered by ratatui and ratatui-image"
+repository = "https://github.com/planktonsoft/hakoniwa"
+homepage = "https://github.com/planktonsoft/hakoniwa"
+description = "Isometric pixel-art virtual office TUI that shows your Claude and Gemini agents at work"
 
 [dependencies]
 crossterm = "0.28"
@@ -13,3 +15,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+
+# The build `dist` uses for release binaries.
+[profile.dist]
+inherits = "release"
+lto = "thin"
