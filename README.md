@@ -57,7 +57,13 @@ open_cardigan = true
 style = "glasses"            # plain | glasses | ponytail | cap
 prop = "notebook"            # none | notebook | headphones | tablet | mug
 sprite = "assets/chars/sora.png"
+harness = "claude"           # optional: claude | gemini | antigravity (shown in the TEAM panel)
+model = "opus"               # optional: model to use when Hakoniwa starts the agent
+worktree = ".worktrees/sora" # optional: folder the agent works in
+skills = ["tdd"]             # optional: skills the agent should have
 ```
+
+`home_station` works as another name for `station`. Roles are free text (`dev`, `qa`, `reviewer`, `/to-spec`, …), so you can add any kind of team member without changing code. Commands can name an agent by id, name or role: `/move @qa Lounge`, `/gate @reviewer`. If two agents share a role, Hakoniwa lists them and asks you to name one instead of guessing.
 
 Agents start out **resting** at their station and only show **working** once an event or command sends them somewhere. An agent that hears nothing for `idle_lounge_secs` walks to the Lounge, unless it is waiting at the Approval Gate. Its next event brings it back: to the station the event names or, if none, to its own station. An event from an id that isn't in `[[agents]]` (say `claude-review`) adds a character to the office. Its colours, hair, style and prop come from a hash of the id, so it looks the same every time. Set `auto_spawn_agents = false` to log `[warn] Unknown agent` instead.
 

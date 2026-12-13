@@ -8,7 +8,7 @@ use ratatui_image::{
     Image, Resize, StatefulImage,
 };
 
-use crate::config::{AgentConfig, AgentStyle, HexColor, Station, StudioConfig, WorkProp};
+use crate::config::{AgentConfig, AgentStyle, Harness, HexColor, Station, StudioConfig, WorkProp};
 use crate::scene::{self, AgentLook, AgentSprite, Pose, Scene, Theme, BASE_H, BASE_W, MAX_DETAIL};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,6 +55,7 @@ pub struct IsometricAgent {
     /// Set once the agent is sent somewhere; until then it rests at its home station
     /// rather than looking busy.
     pub active: bool,
+    pub harness: Option<Harness>,
 }
 
 /// Walking speed in tiles per tick.
@@ -93,6 +94,7 @@ impl IsometricAgent {
             anim: AnimState::Idle,
             is_alert: cfg.alert,
             active: false,
+            harness: cfg.harness,
         }
     }
 
@@ -120,6 +122,10 @@ impl IsometricAgent {
                 prop: WorkProp::None,
                 sprite: None,
                 alert: false,
+                harness: None,
+                model: None,
+                worktree: None,
+                skills: Vec::new(),
             });
         let mut agent = Self::from_config(&template, idx);
         agent.name = name.to_string();

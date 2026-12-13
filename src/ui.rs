@@ -341,6 +341,12 @@ fn roster_line<'a>(a: &'a IsometricAgent, p: &Palette, wide: bool, width: u16) -
             Style::default().fg(p.dim),
         ));
     }
+    if let Some(h) = a.harness {
+        spans.push(Span::styled(
+            format!(" {}", h.as_str()),
+            Style::default().fg(p.dim).add_modifier(Modifier::ITALIC),
+        ));
+    }
     if wide {
         spans.push(Span::styled(
             format!("  {}", a.role),
@@ -560,6 +566,33 @@ mod tests {
             }
             r.cycle_protocol_offline();
         }
+    }
+
+    #[test]
+    fn the_team_panel_shows_each_agents_harness() {
+        let cfg = crate::config::StudioConfig::parse_toml(
+            "[[agents]]\nid = \"sora\"\nharness = \"claude\"\n\n[[agents]]\nid = \"ren\"\nharness = \"gemini\"\n",
+        )
+        .unwrap();
+        let app = App::from_config(&cfg);
+        let mut r = renderer();
+        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        term.draw(|f| draw(f, &app, &mut r)).unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            screen.contains("claude"),
+            "harness missing from the TEAM panel"
+        );
+        assert!(
+            screen.contains("gemini"),
+            "harness missing from the TEAM panel"
+        );
     }
 
     #[test]
