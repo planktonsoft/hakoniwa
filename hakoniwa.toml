@@ -13,6 +13,7 @@ idle_lounge_secs = 120     # seconds without events before an agent rests in the
 # Valid stations: "Whiteboard", "DevDesk", "ServerRack", "ApprovalGate", "Lounge"
 # Valid styles:   "plain", "glasses", "ponytail", "cap"
 # Valid props:    "none", "notebook", "headphones", "tablet", "mug"
+# Valid harness:  "claude", "gemini", "antigravity" (optional)
 
 [[agents]]
 id = "sora"
@@ -28,6 +29,7 @@ open_cardigan = true
 style = "glasses"
 prop = "notebook"
 sprite = "assets/chars/sora.png"
+harness = "claude"
 
 [[agents]]
 id = "mina"
@@ -42,6 +44,7 @@ hair = "#5C382C"
 style = "ponytail"
 prop = "headphones"
 sprite = "assets/chars/mina.png"
+harness = "claude"
 
 [[agents]]
 id = "ren"
@@ -56,6 +59,7 @@ hair = "#242830"
 style = "plain"
 prop = "tablet"
 sprite = "assets/chars/ren.png"
+harness = "gemini"
 
 [[pipeline]]
 name = "/to-spec"

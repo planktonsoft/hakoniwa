@@ -133,6 +133,33 @@ impl App {
         })
     }
 
+    /// Finds the agent a command names: `@id`, `id`, a display name, or a role such as
+    /// `@qa`. An id or name wins over a role. A role shared by several agents is an error,
+    /// so a command never picks one of them by guesswork.
+    pub fn resolve_agent(&self, query: &str) -> Result<usize, String> {
+        let q = query.trim().trim_start_matches('@');
+        if let Some(idx) = self.find_agent_index(q) {
+            return Ok(idx);
+        }
+        let by_role: Vec<usize> = (0..self.agents.len())
+            .filter(|&i| self.agents[i].role.eq_ignore_ascii_case(q))
+            .collect();
+        match by_role[..] {
+            [idx] => Ok(idx),
+            [] => Err(format!("[warn] Unknown agent '{query}'")),
+            _ => {
+                let names: Vec<&str> = by_role
+                    .iter()
+                    .map(|&i| self.agents[i].name.as_str())
+                    .collect();
+                Err(format!(
+                    "[warn] '{query}' matches {}; name one of them",
+                    names.join(", ")
+                ))
+            }
+        }
+    }
+
     pub fn push_log(&mut self, msg: String) {
         self.logs.push(msg);
         while self.logs.len() > 8 {
@@ -275,18 +302,18 @@ impl App {
         // Built-in commands: /move <agent> <station>, /gate [agent], /coffee, /quit
         let parts: Vec<&str> = cmd.split_whitespace().collect();
         match parts.as_slice() {
-            ["/move", agent_q, station_q] => match (self.find_agent_index(agent_q), Station::parse(station_q)) {
-                (Some(idx), Ok(st)) => self.send_agent_to(idx, st),
-                (None, _) => self.push_log(format!("[warn] Unknown agent '{agent_q}'")),
+            ["/move", agent_q, station_q] => match (self.resolve_agent(agent_q), Station::parse(station_q)) {
+                (Ok(idx), Ok(st)) => self.send_agent_to(idx, st),
+                (Err(msg), _) => self.push_log(msg),
                 (_, Err(e)) => self.push_log(format!("[warn] {e}")),
             },
             ["/gate"] => {
                 let idx = if self.agents.len() > 1 { 1 } else { 0 };
                 self.send_agent_to(idx, Station::ApprovalGate);
             }
-            ["/gate", agent_q] => match self.find_agent_index(agent_q) {
-                Some(idx) => self.send_agent_to(idx, Station::ApprovalGate),
-                None => self.push_log(format!("[warn] Unknown agent '{agent_q}'")),
+            ["/gate", agent_q] => match self.resolve_agent(agent_q) {
+                Ok(idx) => self.send_agent_to(idx, Station::ApprovalGate),
+                Err(msg) => self.push_log(msg),
             },
             ["/coffee"] => {
                 for idx in 0..self.agents.len() {
@@ -346,6 +373,67 @@ mod tests {
 
     fn secs(t0: Instant, s: u64) -> Instant {
         t0 + Duration::from_secs(s)
+    }
+
+    fn team() -> App {
+        let cfg = StudioConfig::parse_toml(
+            r#"
+[[agents]]
+id = "dev-claude"
+name = "Mina"
+role = "dev"
+harness = "claude"
+
+[[agents]]
+id = "qa-gemini"
+name = "Ren"
+role = "qa"
+harness = "gemini"
+
+[[agents]]
+id = "sec-claude"
+name = "Kai"
+role = "reviewer"
+
+[[agents]]
+id = "review-gemini"
+name = "Aki"
+role = "reviewer"
+"#,
+        )
+        .unwrap();
+        App::from_config(&cfg)
+    }
+
+    fn command(app: &mut App, text: &str) {
+        app.input = text.to_string();
+        app.submit_command();
+    }
+
+    #[test]
+    fn commands_find_agents_by_id_name_or_role() {
+        let mut app = team();
+        command(&mut app, "/move @qa Lounge");
+        assert_eq!(app.agents[1].station, Station::Lounge);
+        command(&mut app, "/move @dev-claude Whiteboard");
+        assert_eq!(app.agents[0].station, Station::Whiteboard);
+        command(&mut app, "/move Ren ServerRack");
+        assert_eq!(app.agents[1].station, Station::ServerRack);
+        command(&mut app, "/gate @qa");
+        assert_eq!(app.agents[1].station, Station::ApprovalGate);
+        assert_eq!(app.agents[1].harness, Some(crate::config::Harness::Gemini));
+    }
+
+    #[test]
+    fn an_ambiguous_role_is_reported_not_guessed() {
+        let mut app = team();
+        command(&mut app, "/move @reviewer Lounge");
+        let last = app.logs.last().unwrap();
+        assert!(last.contains("@reviewer") && last.contains("Kai") && last.contains("Aki"), "{last}");
+        assert!(app.agents.iter().all(|a| a.station != Station::Lounge));
+
+        command(&mut app, "/gate @nobody");
+        assert!(app.logs.last().unwrap().contains("Unknown agent '@nobody'"));
     }
 
     #[test]
