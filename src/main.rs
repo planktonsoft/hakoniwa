@@ -4,6 +4,7 @@ mod connect;
 mod events;
 mod hook;
 mod micro_studio;
+mod scene;
 mod studio_renderer;
 mod ui;
 
@@ -155,7 +156,7 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
                                 }
                             }
                         }
-                        KeyCode::Char('b') => app.hide_sidebar = !app.hide_sidebar,
+                        KeyCode::Char('b') | KeyCode::Char('z') => app.hide_sidebar = !app.hide_sidebar,
                         KeyCode::Char('p') => renderer.cycle_protocol(),
                         KeyCode::Char('t') => app.midnight_mode = !app.midnight_mode,
                         KeyCode::Char('q') => app.should_quit = true,
