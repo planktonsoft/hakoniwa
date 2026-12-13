@@ -344,13 +344,7 @@ impl IsometricStudioRenderer {
             }
         });
 
-        let load_rgba = |p: &Path| -> Option<RgbaImage> {
-            if p.is_file() {
-                image::open(p).ok().map(|img| img.to_rgba8())
-            } else {
-                None
-            }
-        };
+        let load_rgba = |p: &Path| crate::assets::load_rgba(Path::new("."), p);
 
         let bg_layer = load_rgba(&cfg.office_bg).unwrap_or_else(Self::procedural_office_bg);
 

@@ -2,6 +2,26 @@
 
 Isometric pixel-art virtual office TUI for AI coding agents. By default it draws a detailed pixel-art room (the `Diorama` mode) with the best image protocol your terminal has; `[p]` switches to the native text-cell renderer or the painted HD art.
 
+## Install
+
+With Homebrew (macOS on Apple Silicon, Linux on ARM or Intel/AMD):
+
+```bash
+brew install planktonsoft/tap/hakoniwa
+```
+
+Or from source:
+
+```bash
+cargo install --path .
+```
+
+The painted HD art (`assets/`) is built into the binary, so an installed `hakoniwa` shows it from any folder. A file at the same path in the folder you run it from replaces the built-in one.
+
+### Releasing
+
+Releases are built by [`dist`](https://github.com/axodotdev/cargo-dist) (config in `dist-workspace.toml`, workflow in `.github/workflows/release.yml`). To publish one, bump `version` in `Cargo.toml`, then on GitHub open **Actions → Release → Run workflow** and enter the tag (e.g. `v0.1.0`; `dry-run` only plans). The run builds the binaries, creates the GitHub release and pushes the updated formula to [`planktonsoft/homebrew-tap`](https://github.com/planktonsoft/homebrew-tap). It needs a `HOMEBREW_TAP_TOKEN` repository secret that can push to the tap, and the repository must be public for `brew install` to download the release.
+
 ## Run
 
 ```bash
