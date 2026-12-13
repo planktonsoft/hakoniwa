@@ -289,6 +289,8 @@ pub enum CliCommand {
     },
     /// `hakoniwa hook`: read one coding-agent hook payload from stdin.
     Hook(crate::hook::HookOptions),
+    /// `hakoniwa connect` / `hakoniwa disconnect`.
+    Connect(crate::connect::ConnectOptions),
     Help,
 }
 
@@ -300,6 +302,8 @@ USAGE:
   hakoniwa [--config <hakoniwa.toml>] [--events <events.jsonl>] [--replay]
   hakoniwa emit [OPTIONS]
   hakoniwa hook [OPTIONS] < payload.json
+  hakoniwa connect <claude|gemini|all> [OPTIONS]
+  hakoniwa disconnect <claude|gemini|all> [OPTIONS]
 
 TUI OPTIONS:
   --config <path>       Path to TOML config (defaults to ./hakoniwa.toml if present)
@@ -326,6 +330,12 @@ HOOK OPTIONS (register as a Claude Code / Gemini CLI / Antigravity hook command)
   --events <path>       Override JSONL events file
   --config <path>       Read events_file path from specified hakoniwa.toml
   --verbose             Explain skipped payloads on stderr (stdout is always valid JSON)
+
+CONNECT / DISCONNECT OPTIONS (install or remove the hook in .claude/ or .gemini/settings.json):
+  --agent <id>          Agent id for the hook and hakoniwa.toml (default: claude / gemini)
+  --global              Edit ~/.claude or ~/.gemini settings instead of the project's
+  --dry-run             Show what would change without writing anything
+  --config <path>       hakoniwa.toml to add the agent to (default: ./hakoniwa.toml)
 "
 }
 
@@ -346,6 +356,13 @@ where
             return Ok(CliCommand::Help);
         }
         return parse_emit_args(&rest[1..]);
+    }
+
+    if let Some(cmd @ ("connect" | "disconnect")) = rest.first().map(String::as_str) {
+        if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        return crate::connect::parse_args(cmd == "disconnect", &rest[1..]).map(CliCommand::Connect);
     }
 
     if rest.first().is_some_and(|a| a == "hook") {
@@ -602,6 +619,41 @@ mod tests {
         assert_eq!(after_trunc[0].as_ref().unwrap().station, Some(Station::Lounge));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_connect_and_disconnect_parse() {
+        use crate::connect::{ConnectOptions, Target};
+        let parse = |v: &[&str]| parse_cli_args(v.iter().map(|s| s.to_string()));
+
+        assert_eq!(
+            parse(&["hakoniwa", "connect", "claude", "--agent", "mina", "--dry-run"]).unwrap(),
+            CliCommand::Connect(ConnectOptions {
+                remove: false,
+                targets: vec![Target::Claude],
+                agent: Some("mina".to_string()),
+                global: false,
+                dry_run: true,
+                config_path: None,
+            })
+        );
+        assert_eq!(
+            parse(&["hakoniwa", "disconnect", "all", "--global"]).unwrap(),
+            CliCommand::Connect(ConnectOptions {
+                remove: true,
+                targets: vec![Target::Claude, Target::Gemini],
+                agent: None,
+                global: true,
+                dry_run: false,
+                config_path: None,
+            })
+        );
+
+        let err = |v: &[&str]| parse(v).unwrap_err().to_string();
+        assert!(err(&["hakoniwa", "connect"]).contains("claude, gemini, or all"));
+        assert!(err(&["hakoniwa", "connect", "antigravity"]).contains("not supported yet"));
+        assert!(err(&["hakoniwa", "connect", "all", "--agent", "x"]).contains("one target"));
+        assert!(err(&["hakoniwa", "connect", "gemini", "--bogus"]).contains("--bogus"));
     }
 
     #[test]
