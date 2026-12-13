@@ -13,6 +13,8 @@ installers = ["homebrew"]
 targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
 # A GitHub repo to push Homebrew formulas to
 tap = "planktonsoft/homebrew-tap"
+# Run the CI checks (.github/workflows/ci.yml) before building a release
+plan-jobs = ["./ci"]
 # Publish jobs to run in CI
 publish-jobs = ["homebrew"]
 # Release from a "Run workflow" button on the Actions tab instead of a tag push: the run

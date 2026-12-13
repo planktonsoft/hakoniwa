@@ -18,9 +18,19 @@ cargo install --path .
 
 The painted HD art (`assets/`) is built into the binary, so an installed `hakoniwa` shows it from any folder. A file at the same path in the folder you run it from replaces the built-in one.
 
+### Checks (CI)
+
+Every pull request and every push to `main` runs `.github/workflows/ci.yml`: `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test` on Linux and macOS, plus a smoke test of the release binary (`--help`, and `hakoniwa hook` always printing `{}`). Run the same checks before you push:
+
+```bash
+cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
+```
+
+`Cargo.lock` is committed, so CI and releases build with exactly the tested dependency versions.
+
 ### Releasing
 
-Releases are built by [`dist`](https://github.com/axodotdev/cargo-dist) (config in `dist-workspace.toml`, workflow in `.github/workflows/release.yml`). To publish one, bump `version` in `Cargo.toml`, then on GitHub open **Actions → Release → Run workflow** and enter the tag (e.g. `v0.1.0`; `dry-run` only plans). The run builds the binaries, creates the GitHub release and pushes the updated formula to [`planktonsoft/homebrew-tap`](https://github.com/planktonsoft/homebrew-tap). It needs a `HOMEBREW_TAP_TOKEN` repository secret that can push to the tap, and the repository must be public for `brew install` to download the release.
+Releases are built by [`dist`](https://github.com/axodotdev/cargo-dist) (config in `dist-workspace.toml`, workflow in `.github/workflows/release.yml`). To publish one, bump `version` in `Cargo.toml`, then on GitHub open **Actions → Release → Run workflow** and enter the tag (e.g. `v0.1.0`; `dry-run` only plans). The run first repeats the CI checks and stops if any fail; then it builds the binaries, creates the GitHub release and pushes the updated formula to [`planktonsoft/homebrew-tap`](https://github.com/planktonsoft/homebrew-tap). It needs a `HOMEBREW_TAP_TOKEN` repository secret that can push to the tap, and the repository must be public for `brew install` to download the release.
 
 ## Run
 
