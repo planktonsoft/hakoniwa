@@ -306,7 +306,7 @@ impl App {
 
         let idx = req
             .agent_idx
-            .unwrap_or_else(|| if self.agents.len() > 1 { 1 } else { 0 });
+            .unwrap_or(if self.agents.len() > 1 { 1 } else { 0 });
         if idx < self.agents.len() {
             let next_station = if accepted {
                 Station::ServerRack

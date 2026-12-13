@@ -127,6 +127,7 @@ impl PixelGrid {
 
     /// Draws an integer-scaled sprite block `(dx, dy, w, h) * s` anchored at `(ax, ay)`.
     #[inline]
+    #[allow(clippy::too_many_arguments)] // anchor, offset, size, scale and colour all vary per call
     pub fn sprite_rect(
         &mut self,
         ax: i32,
@@ -521,8 +522,7 @@ fn draw_walls_and_window(grid: &mut PixelGrid, room: &IsoRoom, tick: usize) {
                 continue;
             }
             let (bx, by) = room.project(0.0, v, 0.0);
-            let is_mullion_v = v < 0.175
-                || v > 0.525
+            let is_mullion_v = !(0.175..=0.525).contains(&v)
                 || (v - 0.35).abs() < 0.010
                 || (s >= 3 && ((v - 0.26).abs() < 0.007 || (v - 0.44).abs() < 0.007));
             let mid_z = (win_z0 + win_z1) / 2;
@@ -564,7 +564,7 @@ fn draw_walls_and_window(grid: &mut PixelGrid, room: &IsoRoom, tick: usize) {
                     } else {
                         [30, 39, 64]
                     };
-                } else if (i + z) % (11 * s) == 0 && (tick / 8 + i as usize) % 4 != 0 {
+                } else if (i + z) % (11 * s) == 0 && !(tick / 8 + i as usize).is_multiple_of(4) {
                     col = [235, 242, 255];
                 }
                 grid.set(bx, by - z, col);
@@ -577,7 +577,7 @@ fn draw_walls_and_window(grid: &mut PixelGrid, room: &IsoRoom, tick: usize) {
     for b in 1..bulbs {
         let t = b as f32 / bulbs as f32;
         let sag = ((t * std::f32::consts::PI * 3.0).sin().abs() * (1.4 * s as f32)) as i32;
-        let pulse = ((tick / 5 + b as usize) % 4 == 0) as u8 * 25;
+        let pulse = (tick / 5 + b as usize).is_multiple_of(4) as u8 * 25;
         let bulb_col = [255, 218 + pulse.min(35), 135];
         let bulb_sz = (s - 1).clamp(1, 2);
 
@@ -632,7 +632,7 @@ fn draw_wood_floor_and_rug(grid: &mut PixelGrid, room: &IsoRoom, tick: usize, ha
 
             // Woven rug in the Coffee Lounge
             if (0.16..=0.46).contains(&u) && (0.62..=0.92).contains(&v) {
-                let border = u < 0.185 || u > 0.435 || v < 0.645 || v > 0.895;
+                let border = !(0.185..=0.435).contains(&u) || !(0.645..=0.895).contains(&v);
                 let motif = ((u * (18.0 + s as f32 * 6.0)) as i32
                     + (v * (18.0 + s as f32 * 6.0)) as i32)
                     % 2
@@ -864,7 +864,7 @@ fn draw_furniture(
             grid.sprite_rect(gx, gy, -6, -11, 13, 2, s, [58, 44, 42]);
             grid.sprite_rect(gx, gy, -5, -8, 11, 1, s, [158, 98, 60]);
             grid.sprite_rect(gx, gy, 6, -4, 4, 4, s, [126, 82, 52]);
-            let glow = if has_approval && (tick / 4) % 2 == 0 {
+            let glow = if has_approval && (tick / 4).is_multiple_of(2) {
                 [255, 236, 162]
             } else {
                 [255, 204, 122]
@@ -981,7 +981,7 @@ fn draw_agent(
     if facing_back {
         grid.sprite_rect(fx, oy, -2, -12, 5, 4, s, hair);
     } else {
-        let blink = (tick + agent.x as usize) % 37 == 0;
+        let blink = (tick + agent.x as usize).is_multiple_of(37);
         let eye_c = if blink { skin } else { [28, 30, 42] };
         let ex1 = if dir > 0 { 0 } else { -1 };
         let ex2 = (ex1 + 2 * dir).clamp(-2, 2);
@@ -1007,7 +1007,7 @@ fn draw_agent(
         grid.sprite_rect(fx, oy, 2 * dir, hand_dy, 2, 2, s, prop_col);
     }
 
-    let icon = if agent.is_alert && (tick / 5) % 2 == 0 {
+    let icon = if agent.is_alert && (tick / 5).is_multiple_of(2) {
         "!"
     } else {
         match (agent.anim, agent.station) {
@@ -1020,7 +1020,7 @@ fn draw_agent(
         }
     };
 
-    let (fg, bg) = if agent.is_alert && (tick / 5) % 2 == 0 {
+    let (fg, bg) = if agent.is_alert && (tick / 5).is_multiple_of(2) {
         (Color::Black, Color::LightRed)
     } else {
         (badge_fg, Color::Rgb(22, 26, 40))
