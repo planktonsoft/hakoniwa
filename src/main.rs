@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod connect;
 mod events;
 mod hook;
 mod micro_studio;
@@ -55,6 +56,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let target = resolve_events_path(events_path, config_path.as_deref())?;
             append_wire_event(&target, &wire)?;
+            Ok(())
+        }
+        CliCommand::Connect(opts) => {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            print!(
+                "{}",
+                connect::run(&opts, std::path::Path::new("."), home.as_deref())?
+            );
             Ok(())
         }
         CliCommand::Hook(mut opts) => {

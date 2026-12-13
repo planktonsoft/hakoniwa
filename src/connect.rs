@@ -1,0 +1,666 @@
+//! `hakoniwa connect` / `disconnect`: install or remove `hakoniwa hook` entries in a coding
+//! agent's settings file, and make sure the agent has a profile in `hakoniwa.toml`.
+
+use std::{fs, path::Path};
+
+use serde_json::{json, Map, Value};
+
+use crate::config::{ConfigError, HexColor, StudioConfig};
+
+/// A coding agent whose settings file `connect` can edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Claude,
+    Gemini,
+}
+
+impl Target {
+    /// The settings file, relative to the project (or home, with `--global`).
+    fn settings_file(self) -> &'static str {
+        match self {
+            Self::Claude => ".claude/settings.json",
+            Self::Gemini => ".gemini/settings.json",
+        }
+    }
+
+    /// Agent id used when `--agent` is not given.
+    fn default_agent(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    /// Hook events to register, with the tool matcher for tool events.
+    fn events(self) -> &'static [(&'static str, Option<&'static str>)] {
+        match self {
+            Self::Claude => &[
+                ("PreToolUse", Some("*")),
+                ("PermissionRequest", Some("*")),
+                ("Notification", None),
+                ("UserPromptSubmit", None),
+                ("Stop", None),
+            ],
+            Self::Gemini => &[
+                ("BeforeTool", Some(".*")),
+                ("Notification", None),
+                ("BeforeAgent", None),
+                ("AfterAgent", None),
+            ],
+        }
+    }
+}
+
+/// Returns `existing` settings JSON with Hakoniwa's hook entries for `agent` added.
+/// Everything already in the file is kept, in its order; our entries go last.
+pub fn install_hooks(target: Target, existing: &str, agent: &str) -> Result<String, ConfigError> {
+    let mut root = parse_settings(existing)?;
+    let hooks = root
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| ConfigError::new("settings 'hooks' is not a JSON object"))?;
+    for (event, matcher) in target.events() {
+        let groups = hooks
+            .entry(event.to_string())
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| ConfigError::new(format!("settings hook '{event}' is not a list")))?;
+        strip_managed(groups);
+        let mut group = Map::new();
+        if let Some(m) = matcher {
+            group.insert("matcher".into(), json!(m));
+        }
+        group.insert(
+            "hooks".into(),
+            json!([{ "type": "command", "command": format!("hakoniwa hook --agent {agent}") }]),
+        );
+        groups.push(Value::Object(group));
+    }
+    write_settings(&root)
+}
+
+/// Returns `existing` settings JSON with every Hakoniwa hook entry removed. Events and the
+/// `hooks` object are dropped only when our entries were all they held.
+pub fn remove_hooks(existing: &str) -> Result<String, ConfigError> {
+    let mut root = parse_settings(existing)?;
+    if let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) {
+        let had_events = !hooks.is_empty();
+        hooks.retain(|_, groups| match groups.as_array_mut() {
+            Some(list) => {
+                let before = list.len();
+                strip_managed(list);
+                !(list.is_empty() && before > 0)
+            }
+            None => true,
+        });
+        if had_events && hooks.is_empty() {
+            root.remove("hooks");
+        }
+    }
+    write_settings(&root)
+}
+
+/// Options for one `hakoniwa connect` or `hakoniwa disconnect` call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectOptions {
+    /// `disconnect`: remove our hooks instead of adding them.
+    pub remove: bool,
+    pub targets: Vec<Target>,
+    /// Agent id for the hooks; defaults to the target's name (`claude`, `gemini`).
+    pub agent: Option<String>,
+    /// Edit the user-level settings file instead of the project's.
+    pub global: bool,
+    /// Print what would change without writing anything.
+    pub dry_run: bool,
+    pub config_path: Option<std::path::PathBuf>,
+}
+
+/// Applies `opts` in `project` (or under `home` with `--global`) and returns a report of
+/// what changed, file by file. With `dry_run` it writes nothing and shows each new file.
+pub fn run(
+    opts: &ConnectOptions,
+    project: &Path,
+    home: Option<&Path>,
+) -> Result<String, ConfigError> {
+    let (base, prefix) = if opts.global {
+        let home = home.ok_or_else(|| ConfigError::new("--global needs $HOME to be set"))?;
+        (home, "~/")
+    } else {
+        (project, "")
+    };
+
+    let mut report = String::new();
+    for target in &opts.targets {
+        let rel = target.settings_file();
+        let path = base.join(rel);
+        let current = read_optional(&path)?;
+        let next = match (opts.remove, &current) {
+            (true, None) => {
+                report.push_str(&format!("unchanged {prefix}{rel} (no file)\n"));
+                continue;
+            }
+            (true, Some(text)) => remove_hooks(text)?,
+            (false, text) => {
+                let agent = opts.agent.as_deref().unwrap_or(target.default_agent());
+                install_hooks(*target, text.as_deref().unwrap_or(""), agent)?
+            }
+        };
+        apply(
+            &mut report,
+            &path,
+            &format!("{prefix}{rel}"),
+            current,
+            next,
+            opts.dry_run,
+        )?;
+    }
+
+    if !opts.remove {
+        let path = opts
+            .config_path
+            .clone()
+            .unwrap_or_else(|| project.join("hakoniwa.toml"));
+        let current = read_optional(&path)?;
+        let mut next = current.clone().unwrap_or_default();
+        for target in &opts.targets {
+            next = ensure_agent(
+                &next,
+                opts.agent.as_deref().unwrap_or(target.default_agent()),
+            )?;
+        }
+        let label = match &opts.config_path {
+            Some(p) => p.display().to_string(),
+            None => "hakoniwa.toml".to_string(),
+        };
+        apply(&mut report, &path, &label, current, next, opts.dry_run)?;
+    }
+    Ok(report)
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(ConfigError::with_cause(
+            format!("failed to read '{}'", path.display()),
+            e,
+        )),
+    }
+}
+
+/// Writes `next` to `path` when it differs from `current`, and says what happened.
+fn apply(
+    report: &mut String,
+    path: &Path,
+    label: &str,
+    current: Option<String>,
+    next: String,
+    dry_run: bool,
+) -> Result<(), ConfigError> {
+    let verb = match &current {
+        Some(text) if *text == next => {
+            report.push_str(&format!("unchanged {label}\n"));
+            return Ok(());
+        }
+        Some(_) => "update",
+        None => "create",
+    };
+    if dry_run {
+        report.push_str(&format!("would {verb} {label}:\n"));
+        for line in next.lines() {
+            report.push_str(&format!("    {line}\n"));
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| {
+            ConfigError::with_cause(format!("failed to create '{}'", parent.display()), e)
+        })?;
+    }
+    fs::write(path, &next)
+        .map_err(|e| ConfigError::with_cause(format!("failed to write '{}'", path.display()), e))?;
+    report.push_str(&format!("{verb}d {label}\n"));
+    Ok(())
+}
+
+/// Parses the arguments after `connect` / `disconnect`.
+pub fn parse_args(remove: bool, args: &[String]) -> Result<ConnectOptions, ConfigError> {
+    let mut targets = None;
+    let mut opts = ConnectOptions {
+        remove,
+        targets: Vec::new(),
+        agent: None,
+        global: false,
+        dry_run: false,
+        config_path: None,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let mut value = || {
+            i += 1;
+            args.get(i)
+                .cloned()
+                .ok_or_else(|| ConfigError::new(format!("missing value after {arg}")))
+        };
+        match arg {
+            "--agent" | "-a" => opts.agent = Some(value()?),
+            "--config" | "-c" => opts.config_path = Some(value()?.into()),
+            "--global" | "-g" => opts.global = true,
+            "--dry-run" | "-n" => opts.dry_run = true,
+            flag if flag.starts_with('-') => {
+                return Err(ConfigError::new(format!(
+                    "unknown flag '{flag}' (run 'hakoniwa --help' for usage)"
+                )));
+            }
+            name if targets.is_none() => {
+                targets = Some(match name.to_ascii_lowercase().as_str() {
+                    "claude" | "claude-code" => vec![Target::Claude],
+                    "gemini" | "gemini-cli" => vec![Target::Gemini],
+                    "all" => vec![Target::Claude, Target::Gemini],
+                    "antigravity" => {
+                        return Err(ConfigError::new(
+                            "antigravity is not supported yet: its hook file format is unconfirmed",
+                        ));
+                    }
+                    other => {
+                        return Err(ConfigError::new(format!(
+                            "unknown agent '{other}' (expected claude, gemini, or all)"
+                        )));
+                    }
+                });
+            }
+            extra => {
+                return Err(ConfigError::new(format!("unexpected argument '{extra}'")));
+            }
+        }
+        i += 1;
+    }
+    opts.targets = targets
+        .ok_or_else(|| ConfigError::new("name the agent to connect: claude, gemini, or all"))?;
+    if opts.agent.is_some() && opts.targets.len() > 1 {
+        return Err(ConfigError::new(
+            "--agent needs one target; connect claude and gemini separately",
+        ));
+    }
+    Ok(opts)
+}
+
+/// Outfit colours for agents added by `connect`, tried in order until one is unused.
+const OUTFITS: [HexColor; 8] = [
+    HexColor::from_rgb(112, 198, 255),
+    HexColor::from_rgb(255, 134, 180),
+    HexColor::from_rgb(138, 232, 168),
+    HexColor::from_rgb(255, 202, 112),
+    HexColor::from_rgb(186, 152, 255),
+    HexColor::from_rgb(255, 120, 96),
+    HexColor::from_rgb(96, 220, 220),
+    HexColor::from_rgb(230, 230, 120),
+];
+
+/// Returns `hakoniwa.toml` text with an `[[agents]]` entry for `id` appended, unless the
+/// roster already has that id (compared without case). Existing text is kept byte for byte.
+/// An empty `existing` gives a new roster holding just this agent.
+pub fn ensure_agent(existing: &str, id: &str) -> Result<String, ConfigError> {
+    let roster = if existing.trim().is_empty() {
+        Vec::new()
+    } else {
+        let doc: toml_edit::DocumentMut = existing
+            .parse()
+            .map_err(|e| ConfigError::with_cause("hakoniwa.toml is not valid TOML", e))?;
+        let cfg = StudioConfig::parse_toml(existing)?;
+        // Without [[agents]] the loader falls back to the demo roster; that isn't the file's.
+        if doc.contains_key("agents") {
+            cfg.agents
+        } else {
+            Vec::new()
+        }
+    };
+    if roster.iter().any(|a| a.id.eq_ignore_ascii_case(id)) {
+        return Ok(existing.to_string());
+    }
+
+    let hotkey = ('1'..='9').find(|k| roster.iter().all(|a| a.hotkey != Some(*k)));
+    let outfit = OUTFITS
+        .iter()
+        .find(|c| roster.iter().all(|a| a.outfit != **c))
+        .copied()
+        .unwrap_or(OUTFITS[roster.len() % OUTFITS.len()]);
+    let [r, g, b] = outfit.0;
+    let mut name: String = id.chars().take(1).flat_map(char::to_uppercase).collect();
+    name.extend(id.chars().skip(1));
+
+    let mut text = existing.to_string();
+    if !text.is_empty() {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push('\n');
+    }
+    text.push_str("[[agents]]\n");
+    text.push_str(&format!("id = {}\n", toml_string(id)));
+    text.push_str(&format!("name = {}\n", toml_string(&name)));
+    text.push_str("station = \"Lounge\"\n");
+    if let Some(k) = hotkey {
+        text.push_str(&format!("hotkey = \"{k}\"\n"));
+    }
+    text.push_str(&format!("outfit = \"#{r:02X}{g:02X}{b:02X}\"\n"));
+    Ok(text)
+}
+
+/// A TOML basic string literal.
+fn toml_string(s: &str) -> String {
+    let escaped: String = s
+        .chars()
+        .flat_map(|c| match c {
+            '"' => vec!['\\', '"'],
+            '\\' => vec!['\\', '\\'],
+            c if c.is_control() => vec![],
+            c => vec![c],
+        })
+        .collect();
+    format!("\"{escaped}\"")
+}
+
+/// Prefix of every hook command Hakoniwa installs; how `connect` recognises its own entries.
+const MANAGED_PREFIX: &str = "hakoniwa hook";
+
+fn is_managed(hook: &Value) -> bool {
+    hook.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|c| c.trim_start().starts_with(MANAGED_PREFIX))
+}
+
+/// Removes Hakoniwa's hook commands from an event's groups, and any group left empty by that.
+/// Groups and hooks that are not Hakoniwa's are left exactly as they were.
+fn strip_managed(groups: &mut Vec<Value>) {
+    groups.retain_mut(|group| {
+        let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let before = hooks.len();
+        hooks.retain(|h| !is_managed(h));
+        !(hooks.is_empty() && before > 0)
+    });
+}
+
+/// Parses a settings file; an empty or missing file is an empty object.
+fn parse_settings(text: &str) -> Result<Map<String, Value>, ConfigError> {
+    if text.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    match serde_json::from_str(text) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(ConfigError::new("settings file is not a JSON object")),
+        Err(e) => Err(ConfigError::with_cause(
+            "settings file is not valid JSON",
+            e,
+        )),
+    }
+}
+
+fn write_settings(root: &Map<String, Value>) -> Result<String, ConfigError> {
+    let mut text = serde_json::to_string_pretty(root)
+        .map_err(|e| ConfigError::with_cause("failed to write settings JSON", e))?;
+    text.push('\n');
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(s: &str) -> Value {
+        serde_json::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn connecting_claude_to_a_project_without_settings() {
+        let out = parse(&install_hooks(Target::Claude, "", "mina").unwrap());
+        let cmd = json!([{ "type": "command", "command": "hakoniwa hook --agent mina" }]);
+        assert_eq!(
+            out,
+            json!({ "hooks": {
+                "PreToolUse":        [{ "matcher": "*", "hooks": cmd }],
+                "PermissionRequest": [{ "matcher": "*", "hooks": cmd }],
+                "Notification":      [{ "hooks": cmd }],
+                "UserPromptSubmit":  [{ "hooks": cmd }],
+                "Stop":              [{ "hooks": cmd }],
+            }})
+        );
+    }
+
+    const USER_SETTINGS: &str = r#"{
+  "permissions": { "allow": ["Bash(cargo test:*)"] },
+  "model": "opus",
+  "hooks": {
+    "Stop": [{ "hooks": [{ "type": "command", "command": "./notify.sh" }] }],
+    "PostToolUse": [{ "matcher": "Edit", "hooks": [{ "type": "command", "command": "cargo fmt" }] }]
+  }
+}"#;
+
+    #[test]
+    fn connecting_keeps_existing_settings_and_hooks_in_order() {
+        let text = install_hooks(Target::Claude, USER_SETTINGS, "mina").unwrap();
+        let out = parse(&text);
+        assert_eq!(out["permissions"], parse(USER_SETTINGS)["permissions"]);
+        assert_eq!(out["model"], "opus");
+        assert_eq!(
+            out["hooks"]["PostToolUse"],
+            parse(USER_SETTINGS)["hooks"]["PostToolUse"]
+        );
+        // The user's own Stop hook stays first; ours is added after it.
+        let stop = out["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 2);
+        assert_eq!(stop[0]["hooks"][0]["command"], "./notify.sh");
+        assert_eq!(stop[1]["hooks"][0]["command"], "hakoniwa hook --agent mina");
+        // Keys keep the file's order, so a diff of the file stays small.
+        let keys: Vec<&str> = out
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["permissions", "model", "hooks"]);
+    }
+
+    #[test]
+    fn connecting_twice_changes_nothing_and_a_new_agent_replaces_ours() {
+        let once = install_hooks(Target::Claude, USER_SETTINGS, "mina").unwrap();
+        let twice = install_hooks(Target::Claude, &once, "mina").unwrap();
+        assert_eq!(once, twice);
+
+        let other = parse(&install_hooks(Target::Claude, &once, "ren").unwrap());
+        let stop = other["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 2);
+        assert_eq!(stop[0]["hooks"][0]["command"], "./notify.sh");
+        assert_eq!(stop[1]["hooks"][0]["command"], "hakoniwa hook --agent ren");
+    }
+
+    #[test]
+    fn disconnecting_removes_only_our_entries() {
+        let connected = install_hooks(Target::Claude, USER_SETTINGS, "mina").unwrap();
+        let back = parse(&remove_hooks(&connected).unwrap());
+        assert_eq!(back, parse(USER_SETTINGS));
+
+        // A hook group that mixes ours with the user's keeps the user's command.
+        let mixed = r#"{"hooks":{"Stop":[{"hooks":[
+            {"type":"command","command":"hakoniwa hook --agent mina"},
+            {"type":"command","command":"./notify.sh"}]}]}}"#;
+        let out = parse(&remove_hooks(mixed).unwrap());
+        assert_eq!(
+            out,
+            json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"./notify.sh"}]}]}})
+        );
+
+        // Nothing of ours left: no empty "hooks" object is left behind either.
+        let only_ours = install_hooks(Target::Claude, "", "mina").unwrap();
+        assert_eq!(parse(&remove_hooks(&only_ours).unwrap()), json!({}));
+    }
+
+    #[test]
+    fn connecting_gemini_registers_its_own_events() {
+        let out = parse(&install_hooks(Target::Gemini, "", "ren").unwrap());
+        let cmd = json!([{ "type": "command", "command": "hakoniwa hook --agent ren" }]);
+        assert_eq!(
+            out,
+            json!({ "hooks": {
+                "BeforeTool":   [{ "matcher": ".*", "hooks": cmd }],
+                "Notification": [{ "hooks": cmd }],
+                "BeforeAgent":  [{ "hooks": cmd }],
+                "AfterAgent":   [{ "hooks": cmd }],
+            }})
+        );
+    }
+
+    use crate::config::StudioConfig;
+
+    const ROSTER: &str = r##"# my studio
+[studio]
+title = "MY TEAM"
+
+[[agents]]
+id = "sora"
+name = "Sora"
+hotkey = "1"
+outfit = "#70C6FF"
+
+[[agents]]
+id = "mina"
+hotkey = "2"
+outfit = "#FF86B4"
+"##;
+
+    #[test]
+    fn a_new_agent_is_appended_with_its_own_colour_and_hotkey() {
+        let text = ensure_agent(ROSTER, "claude").unwrap();
+        assert!(
+            text.starts_with(ROSTER),
+            "existing roster text must stay as it was"
+        );
+
+        let cfg = StudioConfig::parse_toml(&text).unwrap();
+        assert_eq!(cfg.title, "MY TEAM");
+        let ids: Vec<&str> = cfg.agents.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["sora", "mina", "claude"]);
+        let claude = &cfg.agents[2];
+        assert_eq!(claude.name, "Claude");
+        assert_eq!(claude.hotkey, Some('3'));
+        assert!(cfg.agents[..2].iter().all(|a| a.outfit != claude.outfit));
+    }
+
+    #[test]
+    fn an_agent_already_in_the_roster_is_left_alone() {
+        assert_eq!(ensure_agent(ROSTER, "mina").unwrap(), ROSTER);
+        assert_eq!(ensure_agent(ROSTER, "SORA").unwrap(), ROSTER);
+    }
+
+    #[test]
+    fn a_missing_roster_is_created_with_just_that_agent() {
+        let text = ensure_agent("", "gemini").unwrap();
+        let cfg = StudioConfig::parse_toml(&text).unwrap();
+        let ids: Vec<&str> = cfg.agents.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["gemini"]);
+        assert_eq!(cfg.agents[0].hotkey, Some('1'));
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hakoniwa_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn opts(remove: bool, dry_run: bool) -> ConnectOptions {
+        ConnectOptions {
+            remove,
+            targets: vec![Target::Claude, Target::Gemini],
+            agent: None,
+            global: false,
+            dry_run,
+            config_path: None,
+        }
+    }
+
+    #[test]
+    fn connect_twice_then_disconnect_in_a_real_project() {
+        use std::fs;
+        let dir = temp_dir("connect_e2e");
+        let claude_file = dir.join(".claude/settings.json");
+        let gemini_file = dir.join(".gemini/settings.json");
+        let roster_file = dir.join("hakoniwa.toml");
+        fs::create_dir_all(claude_file.parent().unwrap()).unwrap();
+        fs::write(&claude_file, USER_SETTINGS).unwrap();
+        fs::write(&roster_file, ROSTER).unwrap();
+        let read = |p: &std::path::Path| fs::read_to_string(p).unwrap();
+
+        // Connect: both settings files get our hooks, the roster gets both agents.
+        let report = run(&opts(false, false), &dir, None).unwrap();
+        assert!(report.contains("updated .claude/settings.json"), "{report}");
+        assert!(report.contains("created .gemini/settings.json"), "{report}");
+        assert!(report.contains("updated hakoniwa.toml"), "{report}");
+        let claude = parse(&read(&claude_file));
+        assert_eq!(claude["model"], "opus");
+        assert_eq!(
+            claude["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "hakoniwa hook --agent claude"
+        );
+        assert_eq!(
+            parse(&read(&gemini_file))["hooks"]["BeforeTool"][0]["hooks"][0]["command"],
+            "hakoniwa hook --agent gemini"
+        );
+        let cfg = StudioConfig::load_file(&roster_file).unwrap();
+        let ids: Vec<&str> = cfg.agents.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["sora", "mina", "claude", "gemini"]);
+
+        // Connect again: nothing changes on disk.
+        let snapshot = (read(&claude_file), read(&gemini_file), read(&roster_file));
+        let again = run(&opts(false, false), &dir, None).unwrap();
+        assert!(again.contains("unchanged .claude/settings.json"), "{again}");
+        assert_eq!(
+            snapshot,
+            (read(&claude_file), read(&gemini_file), read(&roster_file))
+        );
+
+        // A dry run reports the plan and writes nothing.
+        let plan = run(&opts(true, true), &dir, None).unwrap();
+        assert!(
+            plan.contains("would update .claude/settings.json"),
+            "{plan}"
+        );
+        assert_eq!(
+            snapshot,
+            (read(&claude_file), read(&gemini_file), read(&roster_file))
+        );
+
+        // Disconnect: the user's settings are back; the roster keeps its agents.
+        run(&opts(true, false), &dir, None).unwrap();
+        assert_eq!(parse(&read(&claude_file)), parse(USER_SETTINGS));
+        assert_eq!(parse(&read(&gemini_file)), json!({}));
+        assert_eq!(read(&roster_file), snapshot.2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_connect_edits_the_home_settings() {
+        let dir = temp_dir("connect_global");
+        let (project, home) = (dir.join("project"), dir.join("home"));
+        std::fs::create_dir_all(&project).unwrap();
+        let mut o = opts(false, false);
+        o.targets = vec![Target::Claude];
+        o.agent = Some("mina".to_string());
+        o.global = true;
+        run(&o, &project, Some(&home)).unwrap();
+        assert!(home.join(".claude/settings.json").is_file());
+        assert!(!project.join(".claude").exists());
+        // The roster stays per project.
+        assert!(project.join("hakoniwa.toml").is_file());
+        assert!(
+            run(&o, &project, None).is_err(),
+            "--global needs a home directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
