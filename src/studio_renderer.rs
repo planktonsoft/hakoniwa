@@ -8,7 +8,7 @@ use ratatui_image::{
     Image, Resize,
 };
 
-use crate::scene::{self, AgentSprite, Pose, Scene, Theme, BASE_H, BASE_W};
+use crate::scene::{self, AgentSprite, Pose, Scene, Theme, BASE_H, BASE_W, MAX_DETAIL};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Facing {
@@ -189,9 +189,14 @@ impl IsometricStudioRenderer {
     /// close to the largest fit; otherwise the scene fills the space with a nearest-neighbour
     /// fractional scale (still sharp, a few pixels slightly wider). Below 1x it shrinks smoothly.
     pub fn display_scale(&self, cols: u16, rows: u16) -> f32 {
+        BASE_W as f32 * self.unit_scale(cols, rows, BASE_W, BASE_H) / BASE_W as f32
+    }
+
+    /// Like [`Self::display_scale`], but for an image of `w` x `h` (e.g. the HD scene), so
+    /// the whole-number preference applies to that image's own pixels.
+    fn unit_scale(&self, cols: u16, rows: u16, w: u32, h: u32) -> f32 {
         let (cw, ch) = self.cell_px();
-        let k =
-            (cols as f32 * cw as f32 / BASE_W as f32).min(rows as f32 * ch as f32 / BASE_H as f32);
+        let k = (cols as f32 * cw as f32 / w as f32).min(rows as f32 * ch as f32 / h as f32);
         if k < 1.0 {
             return k;
         }
@@ -203,12 +208,37 @@ impl IsometricStudioRenderer {
         }
     }
 
-    pub fn render(&mut self, f: &mut Frame, area: Rect, agents: &[IsometricAgent], tick: usize) {
+    /// Detail level for an area: HD on graphics terminals with room for at least 2x,
+    /// native pixel art otherwise. `preference` forces a level (1 = native, 2 = HD).
+    pub fn detail_for(&self, cols: u16, rows: u16, preference: Option<u32>) -> u32 {
+        if let Some(d) = preference {
+            return d.clamp(1, MAX_DETAIL);
+        }
+        if self.picker.protocol_type() == ProtocolType::Halfblocks {
+            return 1;
+        }
+        let (cw, ch) = self.cell_px();
+        let k =
+            (cols as f32 * cw as f32 / BASE_W as f32).min(rows as f32 * ch as f32 / BASE_H as f32);
+        if k >= 2.0 {
+            MAX_DETAIL
+        } else {
+            1
+        }
+    }
+
+    pub fn render(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        agents: &[IsometricAgent],
+        tick: usize,
+        detail: Option<u32>,
+    ) {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let sprites: Vec<AgentSprite> = agents.iter().map(IsometricAgent::sprite).collect();
-        let base = self.scene.compose(&sprites, tick);
+        let base = self.compose(area, agents, tick, detail);
 
         let reuse = matches!(&self.cache, Some((a, b, _)) if *a == area && *b == base);
         if !reuse {
@@ -226,15 +256,29 @@ impl IsometricStudioRenderer {
         }
     }
 
+    /// The scene frame for an area, at the detail level chosen for it.
+    pub fn compose(
+        &mut self,
+        area: Rect,
+        agents: &[IsometricAgent],
+        tick: usize,
+        detail: Option<u32>,
+    ) -> RgbaImage {
+        self.scene
+            .set_detail(self.detail_for(area.width, area.height, detail));
+        let sprites: Vec<AgentSprite> = agents.iter().map(IsometricAgent::sprite).collect();
+        self.scene.compose(&sprites, tick)
+    }
+
     /// Scales the base frame to the area: integer nearest-neighbour when it fits, smooth
     /// downscale otherwise, centred on a backdrop-coloured canvas that fills the area.
-    fn fit(&self, base: &RgbaImage, area: Rect) -> RgbaImage {
+    pub fn fit(&self, base: &RgbaImage, area: Rect) -> RgbaImage {
         let (cw, ch) = self.cell_px();
         let (tw, th) = (area.width as u32 * cw, area.height as u32 * ch);
-        let k = self.display_scale(area.width, area.height);
+        let k = self.unit_scale(area.width, area.height, base.width(), base.height());
         let (w, h) = (
-            ((BASE_W as f32 * k) as u32).clamp(1, tw.max(1)),
-            ((BASE_H as f32 * k) as u32).clamp(1, th.max(1)),
+            ((base.width() as f32 * k) as u32).clamp(1, tw.max(1)),
+            ((base.height() as f32 * k) as u32).clamp(1, th.max(1)),
         );
         let filter = if k >= 0.75 {
             imageops::FilterType::Nearest

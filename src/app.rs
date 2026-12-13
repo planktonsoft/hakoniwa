@@ -28,6 +28,8 @@ pub struct App {
     pub logs: Vec<String>,
     pub input: String,
     pub midnight_mode: bool,
+    /// Forced pixel detail: `None` = auto, `Some(1)` = native, `Some(2)` = HD.
+    pub detail: Option<u32>,
 }
 
 impl App {
@@ -70,6 +72,13 @@ impl App {
             ],
             input: String::new(),
             midnight_mode: false,
+            detail: std::env::var("HAKONIWA_DETAIL")
+                .ok()
+                .and_then(|v| match v.as_str() {
+                    "native" | "1" => Some(1),
+                    "hd" | "2" => Some(2),
+                    _ => None,
+                }),
         }
     }
 
@@ -78,6 +87,21 @@ impl App {
         for agent in &mut self.agents {
             agent.tick_walk(WALK_SPEED);
         }
+    }
+
+    /// Cycles the pixel detail: auto -> native -> HD -> auto.
+    pub fn cycle_detail(&mut self) {
+        self.detail = match self.detail {
+            None => Some(1),
+            Some(1) => Some(2),
+            _ => None,
+        };
+        let label = match self.detail {
+            None => "auto",
+            Some(1) => "native pixels",
+            _ => "HD pixels",
+        };
+        self.log(format!("[Studio] Pixel detail: {label}"));
     }
 
     /// Appends to the activity log, keeping a bounded history.

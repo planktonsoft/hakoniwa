@@ -224,8 +224,9 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, p: &Palette, mode: LayoutMo
     let used: usize = 14 + 10 + if waiting > 0 { 12 } else { 0 };
     let room = (area.width as usize).saturating_sub(used + 1);
     let hints = [
+        "[1-3] move  [g] gate  [c] coffee  [t] theme  [p] pixels  [q] quit ",
         "[1-3] move  [g] gate  [c] coffee  [t] theme  [q] quit ",
-        "[1-3] [g] [c] [t] theme [q] quit ",
+        "[1-3] [g] [c] [t] theme [p] [q] quit ",
         "[t] theme [q] quit ",
         "[q] ",
     ];
@@ -256,7 +257,7 @@ fn draw_office(
     let block = panel("OFFICE", p);
     let inner = block.inner(area);
     f.render_widget(block, area);
-    renderer.render(f, inner, &app.agents, app.tick);
+    renderer.render(f, inner, &app.agents, app.tick, app.detail);
 }
 
 fn agent_status(a: &IsometricAgent) -> (&'static str, Color) {
@@ -587,7 +588,7 @@ mod snapshots {
 
         // Native art at 6x, both themes, with agents in every pose.
         for (theme, name) in [(Theme::Day, "day"), (Theme::Night, "night")] {
-            let scene = Scene::new(theme, None);
+            let mut scene = Scene::new(theme, None);
             let agents = [
                 AgentSprite {
                     id: "sora",
@@ -638,7 +639,18 @@ mod snapshots {
                     alert: false,
                 },
             ];
-            let img = scene.compose(&agents, 3);
+            let img = scene.compose(&agents, 10);
+            scene.set_detail(2);
+            let hd = scene.compose(&agents, 10);
+            let big_hd = image::imageops::resize(
+                &hd,
+                BASE_W * 6,
+                BASE_H * 6,
+                image::imageops::FilterType::Nearest,
+            );
+            big_hd
+                .save(dir.join(format!("scene-{name}-hd.png")))
+                .unwrap();
             let big = image::imageops::resize(
                 &img,
                 BASE_W * 6,
@@ -646,6 +658,25 @@ mod snapshots {
                 image::imageops::FilterType::Nearest,
             );
             big.save(dir.join(format!("scene-{name}.png"))).unwrap();
+        }
+
+        // What a graphics terminal (8x16 px cells) receives for the office panel at 130x40.
+        {
+            let mut app = App::new();
+            for _ in 0..40 {
+                app.on_tick();
+            }
+            let mut picker = Picker::from_fontsize((8, 16));
+            picker.set_protocol_type(ratatui_image::picker::ProtocolType::Iterm2);
+            for (night, name) in [(false, "day"), (true, "night")] {
+                let mut r = IsometricStudioRenderer::with_picker(picker);
+                r.set_theme(if night { Theme::Night } else { Theme::Day });
+                let area = Rect::new(0, 0, 96, 33);
+                let base = r.compose(area, &app.agents, app.tick, None);
+                r.fit(&base, area)
+                    .save(dir.join(format!("graphics-office-{name}.png")))
+                    .unwrap();
+            }
         }
 
         // Whole TUI in half-block mode at several terminal sizes.
