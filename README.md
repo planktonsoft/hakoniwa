@@ -1,85 +1,87 @@
 # Hakoniwa
 
-Isometric pixel-art virtual office TUI rendered inside your terminal using `ratatui` and `ratatui-image` (Kitty / Ghostty / WezTerm / iTerm2 / Sixel, with automatic half-block fallback).
-
-In graphics terminals (Kitty, Ghostty, WezTerm, iTerm2, Sixel) the office is drawn in **HD**:
-
-| Day | Night (`t`) |
-|---|---|
-| ![HD office by day](docs/images/office-hd-day.png) | ![HD office at night](docs/images/office-hd-night.png) |
-
-Other terminals get the **native** pixel-art version through half-blocks:
-
-| Day | Night |
-|---|---|
-| ![Native office by day](docs/images/office-day.png) | ![Native office at night](docs/images/office-night.png) |
-
-![Hakoniwa in a 130x40 terminal](docs/images/tui-130x40.png)
+Isometric pixel-art virtual office TUI for AI coding agents, rendered natively inside your terminal (zero image-protocol popups by default, with optional HD Kitty / Sixel / iTerm2 toggle via `[p]`).
 
 ## Run
 
 ```bash
 cargo run
+# or specify a custom config / replay existing events:
+cargo run -- --config hakoniwa.toml --replay
+```
+
+## Configure Agents (`hakoniwa.toml`)
+
+Edit [`hakoniwa.toml`](hakoniwa.toml) to customize studio settings, pipeline stages, and any number of agents — no recompilation needed:
+
+```toml
+[studio]
+title = "HAKONIWA"
+midnight_mode = false
+events_file = ".hakoniwa/events.jsonl"
+decisions_file = ".hakoniwa/decisions.jsonl"
+
+[[agents]]
+id = "sora"
+name = "Sora"
+role = "/to-spec"
+station = "Whiteboard"       # Whiteboard | DevDesk | ServerRack | ApprovalGate | Lounge
+command = "/to-spec"
+hotkey = "1"
+hotkey_station = "DevDesk"
+outfit = "#70C6FF"
+hair = "#2A2E3E"
+open_cardigan = true
+style = "glasses"            # plain | glasses | ponytail | cap
+prop = "notebook"            # none | notebook | headphones | tablet | mug
+sprite = "assets/chars/sora.png"
+```
+
+## Drive Agents Live (`hakoniwa emit` / JSONL Bridge)
+
+Any script, CLI wrapper, or coding-agent hook (Claude Code, Codex, Gemini, Git hooks) can control characters in real time while the TUI is running:
+
+```bash
+# Move an agent and log what they're doing
+cargo run -- emit --agent mina --station DevDesk --log "Running cargo test"
+
+# Update pipeline stage status (done | active | pending)
+cargo run -- emit --stage "/tdd" --status active
+
+# Request human sign-off (walks agent to the Torii Approval Gate & lights lantern)
+cargo run -- emit --agent mina --approval "Apply patch to src/auth.rs (+12/-3)" --branch "feat/auth"
+```
+
+Or append one JSON line directly to `.hakoniwa/events.jsonl`:
+
+```bash
+echo '{"v":1,"agent":"ren","station":"ServerRack","log":"CI green on main"}' >> .hakoniwa/events.jsonl
+```
+
+When you press `Y` or `N` on a pending approval in the TUI, Hakoniwa appends the decision to `.hakoniwa/decisions.jsonl`:
+
+```json
+{"v":1,"accepted":true,"summary":"Apply patch to src/auth.rs (+12/-3)","branch":"feat/auth"}
 ```
 
 ## Controls
 
-- `1` / `2` / `3`: Walk Sora, Mina, or Ren to a new station
-- `g`: Walk Mina to the Sign-Off Gate
-- `c`: Send all agents to the Coffee Lounge
-- `Y` / `N`: Approve or reject the pending action
-- `/to-spec`, `/tdd`, `/qa`, `/gate`, `/coffee`, `/quit`: Slash commands
-- `t`: Day / night theme · `p`: Pixel detail (auto → native → HD) · `z`: Zoom the office to the whole window · `q`: Quit
+- `1` / `2` / `3` (or custom `hotkey`): Toggle each agent between `station` and `hotkey_station`
+- `g`: Walk agent to the Sign-Off Gate · `c`: Send all agents to the Coffee Lounge
+- `Y` / `N`: Approve or reject the pending gate request
+- `/move <agent> <station>`, `/gate [agent]`, `/coffee`, `/quit` (plus custom agent `command`s)
+- `b`: Toggle Zen mode (hide/show side panels to expand `VIRTUAL OFFICE` to 100% viewport)
+- `p`: Cycle render mode (`Native Pixel` → `HD Halfblocks` → `HD Kitty` → `HD Sixel` → `HD iTerm2`)
+- `t`: Toggle midnight theme · `q`: Quit
 
-## Pixel detail
+## Responsive Viewport & Pixel Tiers
 
-The office is described on a 96x64 grid and drawn at one of two detail levels:
+`Native Pixel` adapts automatically as you resize your terminal or run inside a narrow IDE split pane alongside Claude Code / Gemini CLI:
+- **Adaptive TUI Layout**: `Wide` (`105+` cols, clamped sidebar), `Standard` (`90–104` cols, non-truncating sidebar), `Stacked` (`60–89` cols, 100%-width office with bottom split strip), and `Mini` (`< 60` cols or `[b]` Zen toggle).
+- **Crisp Integer Pixel Tiers**: Uncapped room sizing automatically switches sprites and furniture across `1×`, `2×`, and `3×` integer pixel scales (unlocking progressive detail like window mullions, glasses bridges, keyboard keycaps, and wood-grain highlights) with automatic badge density (`Full` → `Initial+Icon` → `Icon`) and collision de-overlapping.
 
-- **Native** (96x64): classic chunky pixel art, used for half-block terminals.
-- **HD** (192x128): the same room with one-pixel outlines, wood grain, a wall clock, keyboard
-  keys, more server lights, and hand-drawn 20x28 characters (faces, blinking, long or short
-  hair). Used automatically in graphics terminals when the panel has room for it.
+## Custom HD Art Assets (Optional)
 
-Press `p` to cycle auto → native → HD, or start with `HAKONIWA_DETAIL=native` / `HAKONIWA_DETAIL=hd`.
-
-**Image protocol.** Hakoniwa picks the terminal's graphics protocol itself. In iTerm2 it draws
-with Sixel, because iTerm2 asks "Allow Terminal-Initiated Display?" for every iTerm2-protocol
-(OSC 1337) image, which would be every frame. To force one, set
-`HAKONIWA_GRAPHICS=sixel|kitty|iterm2|halfblocks`.
-
-**Small windows.** The art is never smoothed, which would blur it. When the office has less
-room than one pixel per art pixel, Hakoniwa shows a sharp, cropped view of the floor if at
-least half the room fits, and otherwise shrinks it with hard-edged pixels. Press `z` to give
-the office the whole window. Half-block mode needs about 98×34 cells for the full room at 1x;
-graphics mode (Sixel, Kitty, iTerm2) draws real pixels and needs far fewer cells.
-
-## Responsive layout
-
-The scene is scaled to fit:
-whole-number scales when they are close to the best fit (every art pixel the same size),
-otherwise a sharp fractional scale that fills the panel. The layout adapts to the terminal:
-
-| Mode | When | Layout |
-|---|---|---|
-| Wide / Standard | the office fits at 1x beside a 28-44 column sidebar | office + Team / Pipeline / Activity sidebar |
-| Stacked | narrower or portrait terminals | office on top, pipeline chips, Team and Activity below |
-| Mini | very small terminals | text only: team, pipeline, activity |
-
-In half-block mode (no graphics protocol) one cell is 1x2 pixels, so the side-by-side
-layout needs roughly 126x39 cells; graphics terminals fit it almost anywhere.
-
-## Art snapshots
-
-```bash
-cargo test snapshots -- --ignored
-```
-
-writes the scene (both themes, native and HD), the exact image a graphics terminal receives,
-and the whole TUI at several terminal sizes in half-block mode to
-`target/snapshots/` (PNG and HTML), handy when changing art or layout.
-
-## Custom Art Assets (Optional)
-
-Drop `assets/office_bg.png` to replace the procedural room and furniture. It is resized to the
-canvas (`96x64` native, `192x128` HD), so author it at `192x128` for crisp pixels in both.
-Characters are drawn procedurally; each agent ID gets a stable outfit.
+Used when toggled into an `HD` render mode via `[p]`:
+- `assets/office_bg.png` — `960×540` isometric office room
+- `assets/chars/<id>.png` — `256×384` sprite sheets (`4×4` grid of `64×96` frames: Idle, Walk Front, Walk Back, Work)
