@@ -29,7 +29,7 @@ cargo run
 - `c`: Send all agents to the Coffee Lounge
 - `Y` / `N`: Approve or reject the pending action
 - `/to-spec`, `/tdd`, `/qa`, `/gate`, `/coffee`, `/quit`: Slash commands
-- `t`: Day / night theme · `p`: Pixel detail (auto → native → HD) · `q`: Quit
+- `t`: Day / night theme · `p`: Pixel detail (auto → native → HD) · `z`: Zoom the office to the whole window · `q`: Quit
 
 ## Pixel detail
 
@@ -46,6 +46,12 @@ Press `p` to cycle auto → native → HD, or start with `HAKONIWA_DETAIL=native
 with Sixel, because iTerm2 asks "Allow Terminal-Initiated Display?" for every iTerm2-protocol
 (OSC 1337) image, which would be every frame. To force one, set
 `HAKONIWA_GRAPHICS=sixel|kitty|iterm2|halfblocks`.
+
+**Small windows.** The art is never smoothed, which would blur it. When the office has less
+room than one pixel per art pixel, Hakoniwa shows a sharp, cropped view of the floor if at
+least half the room fits, and otherwise shrinks it with hard-edged pixels. Press `z` to give
+the office the whole window. Half-block mode needs about 98×34 cells for the full room at 1x;
+graphics mode (Sixel, Kitty, iTerm2) draws real pixels and needs far fewer cells.
 
 ## Responsive layout
 

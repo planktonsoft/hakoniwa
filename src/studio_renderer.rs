@@ -151,6 +151,14 @@ pub fn choose_protocol(
     }
 }
 
+/// Below this scale the office is cropped rather than shrunk, when enough of it shows.
+const CROP_BELOW: f32 = 0.75;
+
+/// Whether a 1:1 crop of `base` into a `tw`×`th` canvas keeps at least half of each side.
+fn crop_shows_enough(base: &RgbaImage, tw: u32, th: u32) -> bool {
+    tw * 2 >= base.width() && th * 2 >= base.height()
+}
+
 /// Renders the office diorama into a terminal area at the largest crisp integer scale.
 pub struct IsometricStudioRenderer {
     picker: Picker,
@@ -305,22 +313,30 @@ impl IsometricStudioRenderer {
         self.scene.compose(&sprites, tick)
     }
 
-    /// Scales the base frame to the area: integer nearest-neighbour when it fits, smooth
-    /// downscale otherwise, centred on a backdrop-coloured canvas that fills the area.
+    /// Scales the base frame to the area, centred on a backdrop-coloured canvas that fills it.
+    ///
+    /// Pixel art never goes through a smoothing filter, which blurs it. When it fits, it is
+    /// scaled up by nearest neighbour. When it does not, a crisp 1:1 view is cropped around
+    /// the floor if at least half the room still shows; otherwise it is shrunk, again by
+    /// nearest neighbour, so pixels stay hard-edged.
     pub fn fit(&self, base: &RgbaImage, area: Rect) -> RgbaImage {
         let (cw, ch) = self.cell_px();
         let (tw, th) = (area.width as u32 * cw, area.height as u32 * ch);
         let k = self.unit_scale(area.width, area.height, base.width(), base.height());
-        let (w, h) = (
-            ((base.width() as f32 * k) as u32).clamp(1, tw.max(1)),
-            ((base.height() as f32 * k) as u32).clamp(1, th.max(1)),
-        );
-        let filter = if k >= 0.75 {
-            imageops::FilterType::Nearest
+        let scaled = if k < CROP_BELOW && crop_shows_enough(base, tw, th) {
+            let (w, h) = (base.width().min(tw), base.height().min(th));
+            let x = (base.width() - w) / 2;
+            // Centre a little above the middle, so the agents at the back keep their heads.
+            let cy = (base.height() as f32 * 0.47) as u32;
+            let y = cy.saturating_sub(h / 2).min(base.height() - h);
+            imageops::crop_imm(base, x, y, w, h).to_image()
         } else {
-            imageops::FilterType::Triangle
+            let (w, h) = (
+                ((base.width() as f32 * k) as u32).clamp(1, tw.max(1)),
+                ((base.height() as f32 * k) as u32).clamp(1, th.max(1)),
+            );
+            imageops::resize(base, w, h, imageops::FilterType::Nearest)
         };
-        let scaled = imageops::resize(base, w, h, filter);
         let mut canvas = RgbaImage::from_pixel(tw, th, self.scene.theme().backdrop());
         let x = (tw.saturating_sub(scaled.width())) / 2;
         let y = (th.saturating_sub(scaled.height())) / 2;

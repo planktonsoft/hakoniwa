@@ -54,6 +54,7 @@ async fn main() -> io::Result<()> {
                     KeyCode::Char('n') | KeyCode::Char('N') => app.approve(false),
                     KeyCode::Char('t') => app.midnight_mode = !app.midnight_mode,
                     KeyCode::Char('p') => app.cycle_detail(),
+                    KeyCode::Char('z') => app.zoom = !app.zoom,
                     KeyCode::Char('q') => app.should_quit = true,
                     KeyCode::Char(c) => app.input.push(c),
                     _ => {}

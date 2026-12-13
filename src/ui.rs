@@ -118,6 +118,16 @@ pub fn draw(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer) {
     draw_approval(f, approval, app, &p);
     draw_prompt(f, prompt, app, &p);
 
+    if app.zoom && body.height >= 6 && body.width >= 20 {
+        let [office, chips] = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(1)])
+            .areas(body);
+        draw_office(f, office, app, renderer, &p);
+        draw_pipeline_chips(f, chips, app, &p);
+        return;
+    }
+
     match mode {
         LayoutMode::Wide | LayoutMode::Standard => {
             let sidebar = sidebar_width(area, renderer).unwrap_or(MIN_SIDEBAR);
@@ -224,9 +234,10 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, p: &Palette, mode: LayoutMo
     let used: usize = 14 + 10 + if waiting > 0 { 12 } else { 0 };
     let room = (area.width as usize).saturating_sub(used + 1);
     let hints = [
-        "[1-3] move  [g] gate  [c] coffee  [t] theme  [p] pixels  [q] quit ",
-        "[1-3] move  [g] gate  [c] coffee  [t] theme  [q] quit ",
-        "[1-3] [g] [c] [t] theme [p] [q] quit ",
+        "[1-3] move  [g] gate  [c] coffee  [t] theme  [p] pixels  [z] zoom  [q] quit ",
+        "[1-3] move  [g] gate  [c] coffee  [t] theme  [z] zoom  [q] quit ",
+        "[1-3] move  [g] gate  [t] theme  [z] zoom  [q] quit ",
+        "[1-3] [g] [c] [t] theme [p] [z] [q] quit ",
         "[t] theme [q] quit ",
         "[q] ",
     ];
@@ -684,7 +695,15 @@ mod snapshots {
         for _ in 0..40 {
             app.on_tick();
         }
-        for (w, h) in [(200, 56), (130, 40), (90, 48), (70, 20)] {
+        for (w, h, zoom) in [
+            (200, 56, false),
+            (130, 40, false),
+            (90, 48, false),
+            (70, 20, false),
+            (100, 26, false),
+            (100, 26, true),
+        ] {
+            app.zoom = zoom;
             for night in [false, true] {
                 app.midnight_mode = night;
                 let mut r = IsometricStudioRenderer::with_picker(Picker::from_fontsize((1, 2)));
@@ -692,7 +711,10 @@ mod snapshots {
                 term.draw(|f| draw(f, &app, &mut r)).unwrap();
                 let theme = if night { "night" } else { "day" };
                 std::fs::write(
-                    dir.join(format!("tui-{w}x{h}-{theme}.html")),
+                    dir.join(format!(
+                        "tui-{w}x{h}{}-{theme}.html",
+                        if zoom { "-zoom" } else { "" }
+                    )),
                     buffer_html(term.backend().buffer()),
                 )
                 .unwrap();

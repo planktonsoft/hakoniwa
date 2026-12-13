@@ -28,6 +28,8 @@ pub struct App {
     pub logs: Vec<String>,
     pub input: String,
     pub midnight_mode: bool,
+    /// Office zoom: the office takes the whole body and the panels hide.
+    pub zoom: bool,
     /// Forced pixel detail: `None` = auto, `Some(1)` = native, `Some(2)` = HD.
     pub detail: Option<u32>,
 }
@@ -72,6 +74,7 @@ impl App {
             ],
             input: String::new(),
             midnight_mode: false,
+            zoom: false,
             detail: std::env::var("HAKONIWA_DETAIL")
                 .ok()
                 .and_then(|v| match v.as_str() {
