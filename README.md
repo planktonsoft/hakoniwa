@@ -40,6 +40,8 @@ title = "HAKONIWA"
 midnight_mode = false
 events_file = ".hakoniwa/events.jsonl"
 decisions_file = ".hakoniwa/decisions.jsonl"
+auto_spawn_agents = true     # an unknown agent id in an event gets its own character
+idle_lounge_secs = 120       # quiet this long -> walk to the Lounge (0 = never)
 
 [[agents]]
 id = "sora"
@@ -56,6 +58,8 @@ style = "glasses"            # plain | glasses | ponytail | cap
 prop = "notebook"            # none | notebook | headphones | tablet | mug
 sprite = "assets/chars/sora.png"
 ```
+
+Agents start out **resting** at their station and only show **working** once an event or command sends them somewhere. An agent that hears nothing for `idle_lounge_secs` walks to the Lounge, unless it is waiting at the Approval Gate. Its next event brings it back: to the station the event names or, if none, to its own station. An event from an id that isn't in `[[agents]]` (say `claude-review`) adds a character to the office. Its colours, hair, style and prop come from a hash of the id, so it looks the same every time. Set `auto_spawn_agents = false` to log `[warn] Unknown agent` instead.
 
 ## Drive Agents Live (`hakoniwa emit` / JSONL Bridge)
 

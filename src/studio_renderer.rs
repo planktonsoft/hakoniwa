@@ -52,6 +52,9 @@ pub struct IsometricAgent {
     pub arrive_facing: Facing,
     pub anim: AnimState,
     pub is_alert: bool,
+    /// Set once the agent is sent somewhere; until then it rests at its home station
+    /// rather than looking busy.
+    pub active: bool,
 }
 
 /// Walking speed in tiles per tick.
@@ -87,12 +90,9 @@ impl IsometricAgent {
             waypoints: VecDeque::new(),
             facing,
             arrive_facing: facing,
-            anim: if cfg.alert {
-                AnimState::Idle
-            } else {
-                AnimState::Work
-            },
+            anim: AnimState::Idle,
             is_alert: cfg.alert,
+            active: false,
         }
     }
 
@@ -140,6 +140,7 @@ impl IsometricAgent {
     /// Plans a route around the furniture to the station's slot.
     pub fn walk_to_station(&mut self, station: Station, idx: usize) {
         self.station = station;
+        self.active = true;
         let (dest, facing) = scene::station_spot(station.as_str(), idx);
         self.arrive_facing = facing;
         self.waypoints = scene::find_path(self.pos, dest).into();
@@ -147,10 +148,10 @@ impl IsometricAgent {
 
     pub fn tick_walk(&mut self, speed: f32) {
         let Some(&(ti, tj)) = self.waypoints.front() else {
-            self.anim = if self.is_alert || self.station == Station::Lounge {
-                AnimState::Idle
-            } else {
+            self.anim = if self.active && !self.is_alert && self.station != Station::Lounge {
                 AnimState::Work
+            } else {
+                AnimState::Idle
             };
             return;
         };
