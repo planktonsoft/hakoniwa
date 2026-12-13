@@ -3,7 +3,7 @@
 use crate::{
     config::{StageStatus, Station, StudioConfig},
     events::{StudioEvent, WireDecision, WIRE_VERSION},
-    studio_renderer::IsometricAgent,
+    studio_renderer::{IsometricAgent, WALK_SPEED},
 };
 
 pub struct PipelineStage {
@@ -70,7 +70,7 @@ impl App {
     pub fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
         for agent in &mut self.agents {
-            agent.tick_walk(4.5);
+            agent.tick_walk(WALK_SPEED);
         }
     }
 

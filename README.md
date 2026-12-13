@@ -1,6 +1,6 @@
 # Hakoniwa
 
-Isometric pixel-art virtual office TUI for AI coding agents, rendered natively inside your terminal (zero image-protocol popups by default, with optional HD Kitty / Sixel / iTerm2 toggle via `[p]`).
+Isometric pixel-art virtual office TUI for AI coding agents. By default it draws a detailed pixel-art room (the `Diorama` mode) with the best image protocol your terminal has; `[p]` switches to the native text-cell renderer or the painted HD art.
 
 ## Run
 
@@ -70,14 +70,23 @@ When you press `Y` or `N` on a pending approval in the TUI, Hakoniwa appends the
 - `g`: Walk agent to the Sign-Off Gate · `c`: Send all agents to the Coffee Lounge
 - `Y` / `N`: Approve or reject the pending gate request
 - `/move <agent> <station>`, `/gate [agent]`, `/coffee`, `/quit` (plus custom agent `command`s)
-- `b`: Toggle Zen mode (hide/show side panels to expand `VIRTUAL OFFICE` to 100% viewport)
-- `p`: Cycle render mode (`Native Pixel` → `HD Halfblocks` → `HD Kitty` → `HD Sixel` → `HD iTerm2`)
+- `z` or `b`: Zoom: hide the side panels so the office fills the window
+- `p`: Cycle render mode (`Diorama` → `Native Pixel` → `HD Halfblocks` → `HD Kitty` → `HD Sixel` → `HD iTerm2`)
 - `t`: Toggle midnight theme · `q`: Quit
+
+## Diorama Mode (Default)
+
+A hand-built isometric room: whiteboard, desk with monitors, server racks, torii approval gate, sofa lounge, day and night lighting. Agents take their hair and outfit colours from `hakoniwa.toml` (`style = "ponytail"` gives long hair) and walk around the furniture to their station.
+
+- **Image protocol**: Hakoniwa asks the terminal what it supports. Kitty, WezTerm and other graphics terminals get real pixels; others get half-block characters. In iTerm2 it uses Sixel, because iTerm2 asks "Allow Terminal-Initiated Display?" for every iTerm2-protocol image. Force one with `HAKONIWA_GRAPHICS=sixel|kitty|iterm2|halfblocks`.
+- **Detail**: with room for 2× or more on a graphics terminal, the room is drawn at HD detail (faces, wood grain, monitor code). Force it with `HAKONIWA_DETAIL=native|hd`.
+- **Sharp pixels**: the art is never smoothed. When the office is smaller than the room, you see a sharp crop of the floor if at least half of it fits, otherwise hard-edged shrinking. Press `z` for more room.
+- **Layout**: `Wide` and `Standard` put the office beside a sidebar sized so the room fits at 1× or more, `Stacked` puts it above the panels, and `Mini` is text only.
 
 ## Responsive Viewport & Pixel Tiers
 
 `Native Pixel` adapts automatically as you resize your terminal or run inside a narrow IDE split pane alongside Claude Code / Gemini CLI:
-- **Adaptive TUI Layout**: `Wide` (`105+` cols, clamped sidebar), `Standard` (`90–104` cols, non-truncating sidebar), `Stacked` (`60–89` cols, 100%-width office with bottom split strip), and `Mini` (`< 60` cols or `[b]` Zen toggle).
+- **Adaptive TUI Layout**: `Wide` (`105+` cols, clamped sidebar), `Standard` (`90–104` cols, non-truncating sidebar), `Stacked` (`60–89` cols, 100%-width office with bottom split strip), and `Mini` (`< 60` cols).
 - **Crisp Integer Pixel Tiers**: Uncapped room sizing automatically switches sprites and furniture across `1×`, `2×`, and `3×` integer pixel scales (unlocking progressive detail like window mullions, glasses bridges, keyboard keycaps, and wood-grain highlights) with automatic badge density (`Full` → `Initial+Icon` → `Icon`) and collision de-overlapping.
 
 ## Custom HD Art Assets (Optional)
