@@ -7,6 +7,8 @@ midnight_mode = false
 events_file = ".hakoniwa/events.jsonl"
 decisions_file = ".hakoniwa/decisions.jsonl"
 office_bg = "assets/office_bg.png"
+auto_spawn_agents = true   # unknown agent ids in events get their own character
+idle_lounge_secs = 120     # seconds without events before an agent rests in the Lounge (0 = never)
 
 # Valid stations: "Whiteboard", "DevDesk", "ServerRack", "ApprovalGate", "Lounge"
 # Valid styles:   "plain", "glasses", "ponytail", "cap"

@@ -95,7 +95,7 @@ impl Station {
 }
 
 /// Constrained 24-bit RGB color parsed only from `#RRGGBB`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct HexColor(pub [u8; 3]);
 
 impl HexColor {
@@ -233,6 +233,75 @@ pub struct AgentConfig {
     pub alert: bool,
 }
 
+/// Outfit and hair colours for agents that join without an `[[agents]]` entry.
+const SPAWN_OUTFITS: [HexColor; 8] = [
+    HexColor::from_rgb(112, 198, 255),
+    HexColor::from_rgb(255, 134, 180),
+    HexColor::from_rgb(138, 232, 168),
+    HexColor::from_rgb(255, 202, 112),
+    HexColor::from_rgb(186, 152, 255),
+    HexColor::from_rgb(255, 120, 96),
+    HexColor::from_rgb(96, 220, 220),
+    HexColor::from_rgb(230, 230, 120),
+];
+const SPAWN_HAIR: [HexColor; 5] = [
+    HexColor::from_rgb(42, 46, 62),
+    HexColor::from_rgb(92, 56, 44),
+    HexColor::from_rgb(36, 40, 48),
+    HexColor::from_rgb(160, 110, 60),
+    HexColor::from_rgb(200, 200, 210),
+];
+const SPAWN_STYLES: [AgentStyle; 4] = [
+    AgentStyle::Plain,
+    AgentStyle::Glasses,
+    AgentStyle::Ponytail,
+    AgentStyle::Cap,
+];
+const SPAWN_PROPS: [WorkProp; 5] = [
+    WorkProp::None,
+    WorkProp::Notebook,
+    WorkProp::Headphones,
+    WorkProp::Tablet,
+    WorkProp::Mug,
+];
+
+/// FNV-1a: a fixed hash, so an id gets the same look in every build and on every run.
+fn stable_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+impl AgentConfig {
+    /// An agent for an id that sent an event but isn't in `[[agents]]`. Its look comes
+    /// from a hash of the id; it starts in the Lounge with no hotkey or command.
+    pub fn spawned(id: &str) -> Self {
+        let h = stable_hash(&id.to_lowercase());
+        let pick = |shift: u32, len: usize| ((h >> shift) % len as u64) as usize;
+        let mut chars = id.chars();
+        let name = match chars.next() {
+            Some(c) => c.to_uppercase().chain(chars).collect(),
+            None => String::new(),
+        };
+        Self {
+            id: id.to_string(),
+            name,
+            role: "agent".to_string(),
+            station: Station::Lounge,
+            command: None,
+            hotkey: None,
+            hotkey_station: Station::Lounge,
+            outfit: SPAWN_OUTFITS[pick(0, SPAWN_OUTFITS.len())],
+            hair: SPAWN_HAIR[pick(16, SPAWN_HAIR.len())],
+            open_cardigan: pick(24, 2) == 1,
+            style: SPAWN_STYLES[pick(32, SPAWN_STYLES.len())],
+            prop: SPAWN_PROPS[pick(40, SPAWN_PROPS.len())],
+            sprite: None,
+            alert: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StudioConfig {
     pub title: String,
@@ -240,6 +309,10 @@ pub struct StudioConfig {
     pub events_file: PathBuf,
     pub decisions_file: PathBuf,
     pub office_bg: PathBuf,
+    /// Give an agent id that isn't in `[[agents]]` its own character when it sends an event.
+    pub auto_spawn_agents: bool,
+    /// Seconds without events before an agent walks to the Lounge (0 turns this off).
+    pub idle_lounge_secs: u64,
     pub agents: Vec<AgentConfig>,
     pub pipeline: Vec<PipelineStageConfig>,
 }
@@ -252,6 +325,8 @@ impl Default for StudioConfig {
             events_file: PathBuf::from(DEFAULT_EVENTS_PATH),
             decisions_file: PathBuf::from(DEFAULT_DECISIONS_PATH),
             office_bg: PathBuf::from("assets/office_bg.png"),
+            auto_spawn_agents: true,
+            idle_lounge_secs: 120,
             agents: vec![
                 AgentConfig {
                     id: "sora".to_string(),
@@ -374,6 +449,19 @@ impl StudioConfig {
             }
             if let Some(bg) = opt_str(studio, "office_bg")? {
                 cfg.office_bg = PathBuf::from(bg);
+            }
+            if let Some(spawn) = opt_bool(studio, "auto_spawn_agents")? {
+                cfg.auto_spawn_agents = spawn;
+            }
+            if let Some(item) = studio.get("idle_lounge_secs") {
+                cfg.idle_lounge_secs = item
+                    .as_integer()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or_else(|| {
+                        ConfigError::new(
+                            "expected 'idle_lounge_secs' to be a whole number of seconds (0 or more)",
+                        )
+                    })?;
             }
         }
 
@@ -524,6 +612,22 @@ fn opt_bool(tbl: &Table, key: &str) -> Result<Option<bool>, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_idle_and_spawn_settings() {
+        let d = StudioConfig::default();
+        assert!(d.auto_spawn_agents);
+        assert_eq!(d.idle_lounge_secs, 120);
+
+        let cfg =
+            StudioConfig::parse_toml("[studio]\nauto_spawn_agents = false\nidle_lounge_secs = 30\n")
+                .unwrap();
+        assert!(!cfg.auto_spawn_agents);
+        assert_eq!(cfg.idle_lounge_secs, 30);
+
+        let err = StudioConfig::parse_toml("[studio]\nidle_lounge_secs = -1\n").unwrap_err();
+        assert!(err.to_string().contains("idle_lounge_secs"), "{err}");
+    }
 
     #[test]
     fn repo_hakoniwa_toml_parses_cleanly() {

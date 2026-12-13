@@ -1,7 +1,9 @@
 //! Pure studio state machine driven by keyboard commands and external `StudioEvent`s.
 
+use std::time::{Duration, Instant};
+
 use crate::{
-    config::{StageStatus, Station, StudioConfig},
+    config::{AgentConfig, StageStatus, Station, StudioConfig},
     events::{StudioEvent, WireDecision, WIRE_VERSION},
     studio_renderer::{IsometricAgent, WALK_SPEED},
 };
@@ -28,6 +30,13 @@ pub struct App {
     pub input: String,
     pub midnight_mode: bool,
     pub hide_sidebar: bool,
+    auto_spawn_agents: bool,
+    /// `None` when `idle_lounge_secs = 0`.
+    idle_timeout: Option<Duration>,
+    /// The time of the latest tick.
+    clock: Instant,
+    /// When each agent (same order as `agents`) last had an event or command.
+    last_active: Vec<Instant>,
 }
 
 impl App {
@@ -53,6 +62,8 @@ impl App {
             })
             .collect();
 
+        let clock = Instant::now();
+        let last_active = vec![clock; agents.len()];
         Self {
             title: cfg.title.clone(),
             tick: 0,
@@ -64,14 +75,55 @@ impl App {
             input: String::new(),
             midnight_mode: cfg.midnight_mode,
             hide_sidebar: false,
+            auto_spawn_agents: cfg.auto_spawn_agents,
+            idle_timeout: (cfg.idle_lounge_secs > 0)
+                .then(|| Duration::from_secs(cfg.idle_lounge_secs)),
+            clock,
+            last_active,
         }
     }
 
     pub fn on_tick(&mut self) {
+        self.on_tick_at(Instant::now());
+    }
+
+    /// Advances one frame at time `now`: moves walking agents and sends agents that have
+    /// been quiet for `idle_lounge_secs` to the Lounge.
+    pub fn on_tick_at(&mut self, now: Instant) {
+        self.clock = now;
         self.tick = self.tick.wrapping_add(1);
         for agent in &mut self.agents {
             agent.tick_walk(WALK_SPEED);
         }
+        let Some(timeout) = self.idle_timeout else {
+            return;
+        };
+        for idx in 0..self.agents.len() {
+            let agent = &self.agents[idx];
+            let quiet = now.saturating_duration_since(self.last_active[idx]) >= timeout;
+            if quiet && !agent.is_alert && agent.station != Station::Lounge {
+                let name = agent.name.clone();
+                self.agents[idx].walk_to_station(Station::Lounge, idx);
+                self.push_log(format!("[{name}] Idle, resting in the Lounge"));
+            }
+        }
+    }
+
+    /// Records activity for an agent so the idle timer starts again.
+    fn touch(&mut self, idx: usize) {
+        if let Some(t) = self.last_active.get_mut(idx) {
+            *t = self.clock;
+        }
+    }
+
+    /// Adds a character for an id that isn't in the roster, and returns its index.
+    fn spawn_agent(&mut self, id: &str) -> usize {
+        let idx = self.agents.len();
+        let agent = IsometricAgent::from_config(&AgentConfig::spawned(id), idx);
+        self.push_log(format!("[{}] joined the office", agent.name));
+        self.agents.push(agent);
+        self.last_active.push(self.clock);
+        idx
     }
 
     pub fn find_agent_index(&self, query: &str) -> Option<usize> {
@@ -89,6 +141,7 @@ impl App {
     }
 
     pub fn send_agent_to(&mut self, agent_idx: usize, station: Station) {
+        self.touch(agent_idx);
         if let Some(agent) = self.agents.get_mut(agent_idx) {
             agent.is_alert = station == Station::ApprovalGate;
             agent.walk_to_station(station, agent_idx);
@@ -114,11 +167,30 @@ impl App {
     /// Pure transition applying a validated external `StudioEvent`.
     /// Returns a `WireDecision` when the event resolves a pending approval request.
     pub fn apply_event(&mut self, ev: StudioEvent) -> Option<WireDecision> {
-        let agent_idx = ev.agent.as_deref().and_then(|q| self.find_agent_index(q));
+        let mut agent_idx = ev.agent.as_deref().and_then(|q| self.find_agent_index(q));
 
         if let Some(ref query) = ev.agent {
             if agent_idx.is_none() {
-                self.push_log(format!("[warn] Unknown agent '{query}' in event"));
+                if self.auto_spawn_agents && !query.trim().is_empty() {
+                    agent_idx = Some(self.spawn_agent(query.trim()));
+                } else {
+                    self.push_log(format!("[warn] Unknown agent '{query}' in event"));
+                }
+            }
+        }
+
+        if let Some(idx) = agent_idx {
+            self.touch(idx);
+            // Back to work: an agent resting in the Lounge returns to its own station
+            // when an event arrives that doesn't say where to go.
+            let agent = &self.agents[idx];
+            if agent.station == Station::Lounge
+                && agent.home_station != Station::Lounge
+                && ev.station.is_none()
+                && ev.approval.is_none()
+            {
+                let home = agent.home_station;
+                self.agents[idx].walk_to_station(home, idx);
             }
         }
 
@@ -257,6 +329,125 @@ impl App {
 mod tests {
     use super::*;
     use crate::events::parse_jsonl_line;
+    use crate::config::AgentConfig;
+    use crate::studio_renderer::AnimState;
+    use std::time::{Duration, Instant};
+
+    fn event(json: &str) -> StudioEvent {
+        parse_jsonl_line(json).unwrap().unwrap()
+    }
+
+    /// Ticks long enough for any walk to finish, all at the moment `at`.
+    fn settle(app: &mut App, at: Instant) {
+        for _ in 0..600 {
+            app.on_tick_at(at);
+        }
+    }
+
+    fn secs(t0: Instant, s: u64) -> Instant {
+        t0 + Duration::from_secs(s)
+    }
+
+    #[test]
+    fn agents_rest_until_something_happens() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let t0 = Instant::now();
+        settle(&mut app, t0);
+        assert!(app.agents.iter().all(|a| a.anim == AnimState::Idle));
+
+        app.apply_event(event(r#"{"agent":"mina","station":"DevDesk","log":"Edited app.rs"}"#));
+        settle(&mut app, secs(t0, 1));
+        assert_eq!(app.agents[1].anim, AnimState::Work);
+        assert_eq!(app.agents[0].anim, AnimState::Idle);
+    }
+
+    #[test]
+    fn quiet_agents_walk_to_the_lounge_and_come_back_on_the_next_event() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let t0 = Instant::now();
+        app.on_tick_at(t0);
+        app.apply_event(event(r#"{"agent":"mina","station":"DevDesk"}"#));
+
+        settle(&mut app, secs(t0, 119));
+        assert_eq!(app.agents[1].station, Station::DevDesk);
+
+        settle(&mut app, secs(t0, 121));
+        assert!(app.agents.iter().all(|a| a.station == Station::Lounge));
+        assert!(app.agents.iter().all(|a| a.anim == AnimState::Idle));
+
+        // An event without a station sends her back to her own desk.
+        app.apply_event(event(r#"{"agent":"mina","log":"Back at it"}"#));
+        settle(&mut app, secs(t0, 122));
+        assert_eq!(app.agents[1].station, Station::DevDesk);
+        assert_eq!(app.agents[1].anim, AnimState::Work);
+        assert_eq!(app.agents[0].station, Station::Lounge);
+    }
+
+    #[test]
+    fn an_agent_waiting_at_the_gate_is_not_sent_away() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let t0 = Instant::now();
+        app.on_tick_at(t0);
+        app.apply_event(event(r#"{"agent":"ren","approval":"Run rm -rf target","branch":"main"}"#));
+        settle(&mut app, secs(t0, 600));
+        assert_eq!(app.agents[2].station, Station::ApprovalGate);
+    }
+
+    #[test]
+    fn idle_lounge_secs_zero_turns_the_walk_off() {
+        let cfg = StudioConfig::parse_toml("[studio]\nidle_lounge_secs = 0\n").unwrap();
+        let mut app = App::from_config(&cfg);
+        let t0 = Instant::now();
+        app.on_tick_at(t0);
+        settle(&mut app, secs(t0, 10_000));
+        assert_eq!(app.agents[0].station, Station::Whiteboard);
+    }
+
+    #[test]
+    fn an_unknown_agent_joins_the_office() {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.apply_event(event(r#"{"agent":"claude-review","station":"DevDesk","log":"Read lib.rs"}"#));
+        assert_eq!(app.agents.len(), 4);
+        let new = &app.agents[3];
+        assert_eq!(new.id, "claude-review");
+        assert_eq!(new.name, "Claude-review");
+        assert_eq!(new.station, Station::DevDesk);
+        assert!(app.logs.iter().any(|l| l.contains("[Claude-review] joined the office")));
+        assert!(app.logs.last().unwrap().contains("[Claude-review] Read lib.rs"));
+        assert!(!app.logs.iter().any(|l| l.contains("[warn]")));
+
+        // Later events find the same agent instead of adding another.
+        app.apply_event(event(r#"{"agent":"claude-review","station":"Lounge"}"#));
+        assert_eq!(app.agents.len(), 4);
+    }
+
+    #[test]
+    fn auto_spawn_can_be_turned_off() {
+        let cfg = StudioConfig::parse_toml("[studio]\nauto_spawn_agents = false\n").unwrap();
+        let mut app = App::from_config(&cfg);
+        app.apply_event(event(r#"{"agent":"stranger","station":"DevDesk"}"#));
+        assert_eq!(app.agents.len(), 3);
+        assert!(app.logs.iter().any(|l| l.contains("[warn] Unknown agent 'stranger'")));
+    }
+
+    #[test]
+    fn a_spawned_agent_looks_the_same_every_time() {
+        let ids = ["claude", "gemini", "claude-review", "x", "subagent-42", "Ünïcødé"];
+        for id in ids {
+            let a = AgentConfig::spawned(id);
+            let b = AgentConfig::spawned(id);
+            assert_eq!(
+                (a.outfit, a.hair, a.style, a.prop),
+                (b.outfit, b.hair, b.style, b.prop),
+                "{id}"
+            );
+            assert_eq!(a.id, id);
+            assert_eq!(a.station, Station::Lounge);
+        }
+        let outfits: std::collections::HashSet<_> =
+            ids.iter().map(|id| AgentConfig::spawned(id).outfit).collect();
+        assert!(outfits.len() > 2, "ids should not all share one colour");
+    }
 
     #[test]
     fn folding_event_sequence_drives_agent_lifecycle_and_gate() {
