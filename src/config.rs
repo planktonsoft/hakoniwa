@@ -131,6 +131,35 @@ impl HexColor {
     }
 }
 
+/// A coding agent program that can drive a character.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Harness {
+    Claude,
+    Gemini,
+    Antigravity,
+}
+
+impl Harness {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" => Ok(Self::Claude),
+            "gemini" | "gemini-cli" => Ok(Self::Gemini),
+            "antigravity" | "agy" => Ok(Self::Antigravity),
+            _ => Err(ConfigError::new(format!(
+                "unknown harness '{raw}' (expected claude, gemini, antigravity)"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Gemini => "gemini",
+            Self::Antigravity => "antigravity",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AgentStyle {
     Plain,
@@ -230,6 +259,18 @@ pub struct AgentConfig {
     pub prop: WorkProp,
     pub sprite: Option<PathBuf>,
     pub alert: bool,
+    /// The coding agent behind this character, if it's tied to one.
+    pub harness: Option<Harness>,
+    /// Model name passed to the harness when Hakoniwa starts the agent.
+    // `model`, `worktree` and `skills` are read once Hakoniwa can start agents (#9).
+    #[allow(dead_code)]
+    pub model: Option<String>,
+    /// Folder the agent works in, usually a git worktree.
+    #[allow(dead_code)]
+    pub worktree: Option<PathBuf>,
+    /// Skills the agent should have installed.
+    #[allow(dead_code)]
+    pub skills: Vec<String>,
 }
 
 /// Outfit and hair colours for agents that join without an `[[agents]]` entry.
@@ -297,6 +338,10 @@ impl AgentConfig {
             prop: SPAWN_PROPS[pick(40, SPAWN_PROPS.len())],
             sprite: None,
             alert: false,
+            harness: None,
+            model: None,
+            worktree: None,
+            skills: Vec::new(),
         }
     }
 }
@@ -342,6 +387,10 @@ impl Default for StudioConfig {
                     prop: WorkProp::Notebook,
                     sprite: Some(PathBuf::from("assets/chars/sora.png")),
                     alert: false,
+                    harness: None,
+                    model: None,
+                    worktree: None,
+                    skills: Vec::new(),
                 },
                 AgentConfig {
                     id: "mina".to_string(),
@@ -358,6 +407,10 @@ impl Default for StudioConfig {
                     prop: WorkProp::Headphones,
                     sprite: Some(PathBuf::from("assets/chars/mina.png")),
                     alert: false,
+                    harness: None,
+                    model: None,
+                    worktree: None,
+                    skills: Vec::new(),
                 },
                 AgentConfig {
                     id: "ren".to_string(),
@@ -374,6 +427,10 @@ impl Default for StudioConfig {
                     prop: WorkProp::Tablet,
                     sprite: Some(PathBuf::from("assets/chars/ren.png")),
                     alert: false,
+                    harness: None,
+                    model: None,
+                    worktree: None,
+                    skills: Vec::new(),
                 },
             ],
             pipeline: vec![
@@ -514,9 +571,14 @@ fn parse_agent_table(idx: usize, tbl: &Table) -> Result<AgentConfig, ConfigError
     let id = req_str(tbl, "id", &scope)?;
     let name = opt_str(tbl, "name")?.unwrap_or_else(|| id.clone());
     let role = opt_str(tbl, "role")?.unwrap_or_else(|| "/work".to_string());
-    let station = match opt_str(tbl, "station")? {
-        Some(s) => Station::parse(&s)?,
-        None => Station::DevDesk,
+    let station = match (opt_str(tbl, "station")?, opt_str(tbl, "home_station")?) {
+        (Some(_), Some(_)) => {
+            return Err(ConfigError::new(format!(
+                "{scope} sets both 'station' and 'home_station'; use one"
+            )));
+        }
+        (Some(s), None) | (None, Some(s)) => Station::parse(&s)?,
+        (None, None) => Station::DevDesk,
     };
     let command = opt_str(tbl, "command")?;
     let hotkey = match opt_str(tbl, "hotkey")? {
@@ -551,6 +613,34 @@ fn parse_agent_table(idx: usize, tbl: &Table) -> Result<AgentConfig, ConfigError
     };
     let sprite = opt_str(tbl, "sprite")?.map(PathBuf::from);
     let alert = opt_bool(tbl, "alert")?.unwrap_or(false);
+    let harness = opt_str(tbl, "harness")?
+        .map(|h| Harness::parse(&h))
+        .transpose()
+        .map_err(|e| ConfigError::new(format!("{scope}.harness: {}", e.context)))?;
+    let model = opt_str(tbl, "model")?;
+    let worktree = match opt_str(tbl, "worktree")? {
+        Some(w) if w.trim().is_empty() => {
+            return Err(ConfigError::new(format!(
+                "{scope}.worktree is empty; give a folder path or leave it out"
+            )));
+        }
+        w => w.map(PathBuf::from),
+    };
+    let skills = match tbl.get("skills") {
+        None => Vec::new(),
+        Some(item) => item
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .map(|v| v.as_str().map(str::to_string))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| {
+                ConfigError::new(format!(
+                    "{scope}.skills must be a list of names, like [\"tdd\"]"
+                ))
+            })?,
+    };
 
     Ok(AgentConfig {
         id,
@@ -567,6 +657,10 @@ fn parse_agent_table(idx: usize, tbl: &Table) -> Result<AgentConfig, ConfigError
         prop,
         sprite,
         alert,
+        harness,
+        model,
+        worktree,
+        skills,
     })
 }
 
@@ -615,6 +709,64 @@ fn opt_bool(tbl: &Table, key: &str) -> Result<Option<bool>, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agents_declare_a_harness_model_worktree_and_skills() {
+        let cfg = StudioConfig::parse_toml(
+            r#"
+[[agents]]
+id = "dev-claude"
+harness = "claude"
+role = "dev"
+model = "opus"
+worktree = ".worktrees/dev"
+skills = ["tdd", "diagnosing-bugs"]
+home_station = "DevDesk"
+
+[[agents]]
+id = "qa-gemini"
+harness = "Gemini"
+role = "qa"
+
+[[agents]]
+id = "plain"
+"#,
+        )
+        .unwrap();
+        let [dev, qa, plain] = &cfg.agents[..] else {
+            panic!("expected three agents");
+        };
+        assert_eq!(dev.harness, Some(Harness::Claude));
+        assert_eq!(dev.role, "dev");
+        assert_eq!(dev.model.as_deref(), Some("opus"));
+        assert_eq!(dev.worktree, Some(PathBuf::from(".worktrees/dev")));
+        assert_eq!(dev.skills, ["tdd", "diagnosing-bugs"]);
+        assert_eq!(dev.station, Station::DevDesk);
+        assert_eq!(qa.harness, Some(Harness::Gemini));
+        assert_eq!(qa.role, "qa");
+        assert_eq!(plain.harness, None);
+        assert!(plain.skills.is_empty());
+        assert_eq!(Harness::Antigravity.as_str(), "antigravity");
+    }
+
+    #[test]
+    fn bad_agent_harness_settings_are_reported() {
+        let err = |extra: &str| {
+            StudioConfig::parse_toml(&format!("[[agents]]\nid = \"a\"\n{extra}\n"))
+                .unwrap_err()
+                .to_string()
+        };
+        let e = err(r#"harness = "codex""#);
+        assert!(
+            e.contains("codex") && e.contains("claude, gemini, antigravity"),
+            "{e}"
+        );
+        assert!(err(r#"worktree = """#).contains("agents[0].worktree"));
+        assert!(err(r#"skills = "tdd""#).contains("skills"));
+        assert!(err(r#"skills = ["tdd", 3]"#).contains("skills"));
+        let e = err("station = \"Lounge\"\nhome_station = \"DevDesk\"");
+        assert!(e.contains("station") && e.contains("home_station"), "{e}");
+    }
 
     #[test]
     fn studio_idle_and_spawn_settings() {
