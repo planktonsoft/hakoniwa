@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 repository = "https://github.com/planktonsoft/hakoniwa"
 homepage = "https://github.com/planktonsoft/hakoniwa"
+license = "MIT"
 description = "Isometric pixel-art virtual office TUI that shows your Claude and Gemini agents at work"
 
 [dependencies]
