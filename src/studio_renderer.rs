@@ -4,11 +4,12 @@ use image::{imageops, DynamicImage, Rgba, RgbaImage};
 use ratatui::{layout::Rect, Frame};
 use ratatui_image::{
     picker::{Picker, ProtocolType},
-    protocol::StatefulProtocol,
-    StatefulImage,
+    protocol::{Protocol, StatefulProtocol},
+    Image, Resize, StatefulImage,
 };
 
 use crate::config::{AgentConfig, AgentStyle, HexColor, Station, StudioConfig, WorkProp};
+use crate::scene::{self, AgentLook, AgentSprite, Pose, Scene, Theme, BASE_H, BASE_W, MAX_DETAIL};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Facing {
@@ -39,17 +40,33 @@ pub struct IsometricAgent {
     pub open_cardigan: bool,
     pub style: AgentStyle,
     pub prop: WorkProp,
+    /// Position in room tile coordinates (see [`scene`]). This drives movement.
+    pub pos: (f32, f32),
+    /// The same position on the 960x540 office background, for the native and HD modes.
     pub x: f32,
     pub y: f32,
+    /// Remaining route, in tile coordinates.
     pub waypoints: VecDeque<(f32, f32)>,
     pub facing: Facing,
+    /// Facing to adopt once the agent arrives at its station.
+    pub arrive_facing: Facing,
     pub anim: AnimState,
     pub is_alert: bool,
 }
 
+/// Walking speed in tiles per tick.
+pub const WALK_SPEED: f32 = 0.055;
+
+/// Maps room tile coordinates onto the 960x540 office background that the native and HD
+/// modes draw on (a least-squares fit through the five stations of both layouts).
+pub fn tile_to_px((i, j): (f32, f32)) -> (f32, f32) {
+    (274.4 + 60.4 * i - 9.6 * j, 119.0 + 2.55 * i + 36.8 * j)
+}
+
 impl IsometricAgent {
     pub fn from_config(cfg: &AgentConfig, idx: usize) -> Self {
-        let (x, y) = IsometricStudioRenderer::station_coords(cfg.station, idx);
+        let (pos, facing) = scene::station_spot(cfg.station.as_str(), idx);
+        let (x, y) = tile_to_px(pos);
         Self {
             id: cfg.id.clone(),
             name: cfg.name.clone(),
@@ -64,10 +81,12 @@ impl IsometricAgent {
             open_cardigan: cfg.open_cardigan,
             style: cfg.style,
             prop: cfg.prop,
+            pos,
             x,
             y,
             waypoints: VecDeque::new(),
-            facing: Facing::DownRight,
+            facing,
+            arrive_facing: facing,
             anim: if cfg.alert {
                 AnimState::Idle
             } else {
@@ -106,28 +125,29 @@ impl IsometricAgent {
         agent.name = name.to_string();
         agent.role = role.to_string();
         agent.station = st;
-        let (x, y) = IsometricStudioRenderer::station_coords(st, idx);
-        agent.x = x;
-        agent.y = y;
+        let (pos, facing) = scene::station_spot(st.as_str(), idx);
+        agent.set_pos(pos);
+        agent.facing = facing;
+        agent.arrive_facing = facing;
         agent
     }
 
-    /// Routes through a central hallway waypoint so agents walk around desks cleanly.
+    fn set_pos(&mut self, pos: (f32, f32)) {
+        self.pos = pos;
+        (self.x, self.y) = tile_to_px(pos);
+    }
+
+    /// Plans a route around the furniture to the station's slot.
     pub fn walk_to_station(&mut self, station: Station, idx: usize) {
         self.station = station;
-        let dest = IsometricStudioRenderer::station_coords(station, idx);
-        let hallway = (435.0, 305.0);
-        self.waypoints.clear();
-
-        if (self.x - dest.0).abs() > 90.0 || (self.y - dest.1).abs() > 70.0 {
-            self.waypoints.push_back(hallway);
-        }
-        self.waypoints.push_back(dest);
+        let (dest, facing) = scene::station_spot(station.as_str(), idx);
+        self.arrive_facing = facing;
+        self.waypoints = scene::find_path(self.pos, dest).into();
     }
 
     pub fn tick_walk(&mut self, speed: f32) {
-        let Some(&(tx, ty)) = self.waypoints.front() else {
-            self.anim = if self.is_alert {
+        let Some(&(ti, tj)) = self.waypoints.front() else {
+            self.anim = if self.is_alert || self.station == Station::Lounge {
                 AnimState::Idle
             } else {
                 AnimState::Work
@@ -135,40 +155,98 @@ impl IsometricAgent {
             return;
         };
 
-        let dx = tx - self.x;
-        let dy = ty - self.y;
-        let dist = (dx * dx + dy * dy).sqrt();
+        let (di, dj) = (ti - self.pos.0, tj - self.pos.1);
+        let dist = (di * di + dj * dj).sqrt();
 
         if dist <= speed {
-            self.x = tx;
-            self.y = ty;
+            self.set_pos((ti, tj));
             self.waypoints.pop_front();
             if self.waypoints.is_empty() {
-                self.anim = AnimState::Work;
-                self.facing = if self.x < 420.0 {
-                    Facing::UpLeft
-                } else {
-                    Facing::UpRight
-                };
+                self.facing = self.arrive_facing;
             }
             return;
         }
 
         self.anim = AnimState::Walk;
-        self.x += (dx / dist) * speed;
-        self.y += (dy / dist) * speed;
+        self.set_pos((
+            self.pos.0 + di / dist * speed,
+            self.pos.1 + dj / dist * speed,
+        ));
 
-        self.facing = match (dx >= 0.0, dy >= 0.0) {
+        // Screen-space direction: x grows with (i - j), y grows with (i + j).
+        let (sx, sy) = (di - dj, di + dj);
+        self.facing = match (sx >= 0.0, sy >= 0.0) {
             (true, true) => Facing::DownRight,
             (false, true) => Facing::DownLeft,
             (true, false) => Facing::UpRight,
             (false, false) => Facing::UpLeft,
         };
     }
+
+    fn sprite(&self) -> AgentSprite {
+        let pose = match self.anim {
+            AnimState::Walk => Pose::Walk,
+            AnimState::Idle if self.station == Station::Lounge => Pose::Sit,
+            AnimState::Idle => Pose::Idle,
+            AnimState::Work => Pose::Work,
+        };
+        let front = matches!(self.facing, Facing::DownRight | Facing::DownLeft);
+        let flip = matches!(self.facing, Facing::DownLeft | Facing::UpLeft);
+        AgentSprite {
+            look: AgentLook::from_colors(
+                &self.id,
+                self.hair.0,
+                self.outfit.0,
+                self.style == AgentStyle::Ponytail,
+            ),
+            pos: self.pos,
+            pose,
+            front,
+            flip,
+            alert: self.is_alert,
+        }
+    }
+}
+
+/// Picks the image protocol to draw with.
+///
+/// `override_` is `HAKONIWA_GRAPHICS` (kitty, sixel, iterm2 or halfblocks); anything else
+/// keeps the automatic choice. iTerm2 asks "Allow Terminal-Initiated Display?" for every
+/// OSC 1337 inline image, which is every animation frame, so in iTerm2 the office is drawn
+/// with Sixel, which iTerm2 shows without asking. WezTerm shows OSC 1337 images silently.
+pub fn choose_protocol(
+    detected: ProtocolType,
+    term_program: &str,
+    lc_terminal: &str,
+    override_: &str,
+) -> ProtocolType {
+    match override_.trim().to_ascii_lowercase().as_str() {
+        "kitty" => return ProtocolType::Kitty,
+        "sixel" => return ProtocolType::Sixel,
+        "iterm2" | "iterm" => return ProtocolType::Iterm2,
+        "halfblocks" | "halfblock" | "blocks" => return ProtocolType::Halfblocks,
+        _ => {}
+    }
+    let in_iterm = term_program.contains("iTerm") || lc_terminal.contains("iTerm");
+    if in_iterm && detected == ProtocolType::Iterm2 {
+        ProtocolType::Sixel
+    } else {
+        detected
+    }
+}
+
+/// Below this scale the office is cropped rather than shrunk, when enough of it shows.
+const CROP_BELOW: f32 = 0.75;
+
+/// Whether a 1:1 crop of `base` into a `tw`×`th` canvas keeps at least half of each side.
+fn crop_shows_enough(base: &RgbaImage, tw: u32, th: u32) -> bool {
+    tw * 2 >= base.width() && th * 2 >= base.height()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RenderMode {
+    /// The detailed pixel-art room, drawn with the terminal's best image protocol.
+    Diorama,
     NativePixel,
     HdHalfblocks,
     HdKitty,
@@ -179,16 +257,18 @@ pub enum RenderMode {
 impl RenderMode {
     pub fn next(self) -> Self {
         match self {
+            Self::Diorama => Self::NativePixel,
             Self::NativePixel => Self::HdHalfblocks,
             Self::HdHalfblocks => Self::HdKitty,
             Self::HdKitty => Self::HdSixel,
             Self::HdSixel => Self::HdIterm2,
-            Self::HdIterm2 => Self::NativePixel,
+            Self::HdIterm2 => Self::Diorama,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Diorama => "Diorama",
             Self::NativePixel => "Native Pixel",
             Self::HdHalfblocks => "HD Halfblocks",
             Self::HdKitty => "HD Kitty",
@@ -200,6 +280,12 @@ impl RenderMode {
 
 pub struct IsometricStudioRenderer {
     mode: RenderMode,
+    /// Picker for the diorama: the queried protocol, with iTerm2 moved to Sixel.
+    diorama_picker: Picker,
+    scene: Scene,
+    cache: Option<(Rect, RgbaImage, Protocol)>,
+    /// Forced diorama detail from `HAKONIWA_DETAIL`: 1 = native, 2 = HD.
+    detail: Option<u32>,
     picker: Picker,
     picker_queried: bool,
     image_state: Option<StatefulProtocol>,
@@ -211,11 +297,52 @@ pub struct IsometricStudioRenderer {
 }
 
 impl IsometricStudioRenderer {
+    /// Asks the terminal which image protocol and font size it has, then starts in the
+    /// diorama. The query itself shows nothing; the protocol choice keeps iTerm2 off its
+    /// per-image "Allow Terminal-Initiated Display?" prompt (see [`choose_protocol`]).
     pub fn from_config(cfg: &StudioConfig) -> Self {
-        // Start in pure NativePixel mode without querying terminal graphics protocols,
-        // avoiding any terminal-initiated display prompts at startup.
+        let queried = Picker::from_query_stdio().ok();
+        let mut diorama_picker = queried.unwrap_or_else(|| Picker::from_fontsize((8, 16)));
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        diorama_picker.set_protocol_type(choose_protocol(
+            diorama_picker.protocol_type(),
+            &env("TERM_PROGRAM"),
+            &env("LC_TERMINAL"),
+            &env("HAKONIWA_GRAPHICS"),
+        ));
+        let mut renderer = Self::with_picker(cfg, diorama_picker);
+        if let Some(q) = queried {
+            renderer.picker = q;
+            renderer.picker_queried = true;
+        }
+        renderer
+    }
+
+    /// Builds the renderer without asking the terminal anything (used by tests).
+    pub fn with_picker(cfg: &StudioConfig, diorama_picker: Picker) -> Self {
+        // The native and HD asset modes pick their protocol when `p` selects them.
         let mut picker = Picker::from_fontsize((8, 16));
         picker.set_protocol_type(ProtocolType::Halfblocks);
+        // Half-blocks always map one cell to 1x2 pixels, whatever the real font size.
+        let diorama_picker = if diorama_picker.protocol_type() == ProtocolType::Halfblocks {
+            let mut p = Picker::from_fontsize((1, 2));
+            p.set_protocol_type(ProtocolType::Halfblocks);
+            p
+        } else {
+            diorama_picker
+        };
+        let theme = if cfg.midnight_mode {
+            Theme::Night
+        } else {
+            Theme::Day
+        };
+        let detail = std::env::var("HAKONIWA_DETAIL").ok().and_then(|v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "native" | "1" => Some(1),
+                "hd" | "2" => Some(2),
+                _ => None,
+            }
+        });
 
         let load_rgba = |p: &Path| -> Option<RgbaImage> {
             if p.is_file() {
@@ -238,7 +365,11 @@ impl IsometricStudioRenderer {
         }
 
         Self {
-            mode: RenderMode::NativePixel,
+            mode: RenderMode::Diorama,
+            diorama_picker,
+            scene: Scene::new(theme, None),
+            cache: None,
+            detail,
             picker,
             picker_queried: false,
             image_state: None,
@@ -254,13 +385,20 @@ impl IsometricStudioRenderer {
         self.mode.label()
     }
 
+    /// Like [`Self::cycle_protocol`], without asking the terminal (for tests).
+    #[cfg(test)]
+    pub fn cycle_protocol_offline(&mut self) {
+        self.picker_queried = true;
+        self.cycle_protocol();
+    }
+
     pub fn cycle_protocol(&mut self) {
         self.mode = self.mode.next();
         self.image_state = None;
         self.last_hd_key = None;
 
         if let Some(proto) = match self.mode {
-            RenderMode::NativePixel => None,
+            RenderMode::Diorama | RenderMode::NativePixel => None,
             RenderMode::HdHalfblocks => Some(ProtocolType::Halfblocks),
             RenderMode::HdKitty => Some(ProtocolType::Kitty),
             RenderMode::HdSixel => Some(ProtocolType::Sixel),
@@ -273,17 +411,6 @@ impl IsometricStudioRenderer {
                 self.picker_queried = true;
             }
             self.picker.set_protocol_type(proto);
-        }
-    }
-
-    pub fn station_coords(station: Station, idx: usize) -> (f32, f32) {
-        let jitter = ((idx / 3) as f32) * 26.0;
-        match station {
-            Station::Whiteboard => (265.0 + jitter, 200.0),
-            Station::DevDesk => (455.0 - jitter, 185.0),
-            Station::ServerRack => (565.0 + jitter, 205.0),
-            Station::ApprovalGate => (585.0 - jitter, 305.0),
-            Station::Lounge => (310.0 + ((idx % 4) as f32) * 44.0, 315.0 + ((idx % 3) as f32) * 14.0),
         }
     }
 
@@ -315,6 +442,15 @@ impl IsometricStudioRenderer {
         midnight_mode: bool,
         has_approval: bool,
     ) {
+        if self.mode == RenderMode::Diorama {
+            self.set_theme(if midnight_mode {
+                Theme::Night
+            } else {
+                Theme::Day
+            });
+            self.render_diorama(f, area, agents, tick);
+            return;
+        }
         if self.mode == RenderMode::NativePixel {
             crate::micro_studio::render_micro_studio(
                 f.buffer_mut(),
@@ -341,7 +477,12 @@ impl IsometricStudioRenderer {
             let mut canvas = self.bg_layer.clone();
 
             let mut order: Vec<usize> = (0..agents.len()).collect();
-            order.sort_by(|&a, &b| agents[a].y.partial_cmp(&agents[b].y).unwrap_or(Ordering::Equal));
+            order.sort_by(|&a, &b| {
+                agents[a]
+                    .y
+                    .partial_cmp(&agents[b].y)
+                    .unwrap_or(Ordering::Equal)
+            });
 
             for idx in order {
                 let agent = &agents[idx];
@@ -349,7 +490,12 @@ impl IsometricStudioRenderer {
                 let py = agent.y.round() as i64;
 
                 let shadow = RgbaImage::from_pixel(34, 8, Rgba([12, 12, 20, 115]));
-                imageops::overlay(&mut canvas, &shadow, px + 15, py + (self.frame_h as i64) - 8);
+                imageops::overlay(
+                    &mut canvas,
+                    &shadow,
+                    px + 15,
+                    py + (self.frame_h as i64) - 8,
+                );
 
                 if let Some((_, sheet)) = self.sheets.iter().find(|(id, _)| id == &agent.id) {
                     let frame = self.extract_frame(sheet, agent, tick);
@@ -370,6 +516,146 @@ impl IsometricStudioRenderer {
         if let Some(ref mut proto) = self.image_state {
             f.render_stateful_widget(StatefulImage::default(), area, proto);
         }
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.scene.set_theme(theme);
+    }
+
+    /// Pixels per terminal cell.
+    fn cell_px(&self) -> (u32, u32) {
+        let (w, h) = self.diorama_picker.font_size();
+        (w.max(1) as u32, h.max(1) as u32)
+    }
+
+    /// Terminal rows needed to show the scene at `scale`.
+    pub fn rows_for_scale(&self, scale: f32) -> u16 {
+        let (_, ch) = self.cell_px();
+        (BASE_H as f32 * scale / ch as f32).ceil() as u16
+    }
+
+    /// Terminal columns needed to show the scene at `scale`.
+    pub fn cols_for_scale(&self, scale: f32) -> u16 {
+        let (cw, _) = self.cell_px();
+        (BASE_W as f32 * scale / cw as f32).ceil() as u16
+    }
+
+    /// The scale the scene is actually drawn at in a `cols` x `rows` area.
+    ///
+    /// Whole-number scales keep every art pixel the same size, so they win when they are
+    /// close to the largest fit; otherwise the scene fills the space with a nearest-neighbour
+    /// fractional scale (still sharp, a few pixels slightly wider). Below 1x it shrinks smoothly.
+    pub fn display_scale(&self, cols: u16, rows: u16) -> f32 {
+        BASE_W as f32 * self.unit_scale(cols, rows, BASE_W, BASE_H) / BASE_W as f32
+    }
+
+    /// Like [`Self::display_scale`], but for an image of `w` x `h` (e.g. the HD scene), so
+    /// the whole-number preference applies to that image's own pixels.
+    fn unit_scale(&self, cols: u16, rows: u16, w: u32, h: u32) -> f32 {
+        let (cw, ch) = self.cell_px();
+        let k = (cols as f32 * cw as f32 / w as f32).min(rows as f32 * ch as f32 / h as f32);
+        if k < 1.0 {
+            return k;
+        }
+        let whole = k.floor();
+        if (k - whole) / k < 0.2 {
+            whole
+        } else {
+            k
+        }
+    }
+
+    /// Detail level for an area: HD on graphics terminals with room for at least 2x,
+    /// native pixel art otherwise. `preference` forces a level (1 = native, 2 = HD).
+    pub fn detail_for(&self, cols: u16, rows: u16, preference: Option<u32>) -> u32 {
+        if let Some(d) = preference {
+            return d.clamp(1, MAX_DETAIL);
+        }
+        if self.diorama_picker.protocol_type() == ProtocolType::Halfblocks {
+            return 1;
+        }
+        let (cw, ch) = self.cell_px();
+        let k =
+            (cols as f32 * cw as f32 / BASE_W as f32).min(rows as f32 * ch as f32 / BASE_H as f32);
+        if k >= 2.0 {
+            MAX_DETAIL
+        } else {
+            1
+        }
+    }
+
+    fn render_diorama(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        agents: &[IsometricAgent],
+        tick: usize,
+    ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let base = self.compose(area, agents, tick, self.detail);
+
+        let reuse = matches!(&self.cache, Some((a, b, _)) if *a == area && *b == base);
+        if !reuse {
+            let img = self.fit(&base, area);
+            match self.diorama_picker.new_protocol(
+                DynamicImage::ImageRgba8(img),
+                area,
+                Resize::Fit(None),
+            ) {
+                Ok(proto) => self.cache = Some((area, base, proto)),
+                Err(_) => self.cache = None,
+            }
+        }
+        if let Some((_, _, proto)) = &mut self.cache {
+            f.render_widget(Image::new(proto), area);
+        }
+    }
+
+    /// The scene frame for an area, at the detail level chosen for it.
+    pub fn compose(
+        &mut self,
+        area: Rect,
+        agents: &[IsometricAgent],
+        tick: usize,
+        detail: Option<u32>,
+    ) -> RgbaImage {
+        self.scene
+            .set_detail(self.detail_for(area.width, area.height, detail));
+        let sprites: Vec<AgentSprite> = agents.iter().map(IsometricAgent::sprite).collect();
+        self.scene.compose(&sprites, tick)
+    }
+
+    /// Scales the base frame to the area, centred on a backdrop-coloured canvas that fills it.
+    ///
+    /// Pixel art never goes through a smoothing filter, which blurs it. When it fits, it is
+    /// scaled up by nearest neighbour. When it does not, a crisp 1:1 view is cropped around
+    /// the floor if at least half the room still shows; otherwise it is shrunk, again by
+    /// nearest neighbour, so pixels stay hard-edged.
+    pub fn fit(&self, base: &RgbaImage, area: Rect) -> RgbaImage {
+        let (cw, ch) = self.cell_px();
+        let (tw, th) = (area.width as u32 * cw, area.height as u32 * ch);
+        let k = self.unit_scale(area.width, area.height, base.width(), base.height());
+        let scaled = if k < CROP_BELOW && crop_shows_enough(base, tw, th) {
+            let (w, h) = (base.width().min(tw), base.height().min(th));
+            let x = (base.width() - w) / 2;
+            // Centre a little above the middle, so the agents at the back keep their heads.
+            let cy = (base.height() as f32 * 0.47) as u32;
+            let y = cy.saturating_sub(h / 2).min(base.height() - h);
+            imageops::crop_imm(base, x, y, w, h).to_image()
+        } else {
+            let (w, h) = (
+                ((base.width() as f32 * k) as u32).clamp(1, tw.max(1)),
+                ((base.height() as f32 * k) as u32).clamp(1, th.max(1)),
+            );
+            imageops::resize(base, w, h, imageops::FilterType::Nearest)
+        };
+        let mut canvas = RgbaImage::from_pixel(tw, th, self.scene.theme().backdrop());
+        let x = (tw.saturating_sub(scaled.width())) / 2;
+        let y = (th.saturating_sub(scaled.height())) / 2;
+        imageops::overlay(&mut canvas, &scaled, x as i64, y as i64);
+        canvas
     }
 
     /// Built-in 960x540 isometric floor & workstation fallback when assets/office_bg.png is absent.
@@ -418,7 +704,11 @@ impl IsometricStudioRenderer {
                 let ox = col * 64;
                 let oy = row * 96;
                 let bob = if row == 1 || row == 2 {
-                    if col % 2 == 0 { 0 } else { 3 }
+                    if col % 2 == 0 {
+                        0
+                    } else {
+                        3
+                    }
                 } else if col == 2 {
                     1
                 } else {
@@ -444,8 +734,18 @@ impl IsometricStudioRenderer {
                     0
                 };
                 let foot = RgbaImage::from_pixel(10, 12, Rgba([34, 38, 52, 255]));
-                imageops::overlay(&mut sheet, &foot, (ox + 19) as i64 + stride, (oy + 72) as i64);
-                imageops::overlay(&mut sheet, &foot, (ox + 35) as i64 - stride, (oy + 72) as i64);
+                imageops::overlay(
+                    &mut sheet,
+                    &foot,
+                    (ox + 19) as i64 + stride,
+                    (oy + 72) as i64,
+                );
+                imageops::overlay(
+                    &mut sheet,
+                    &foot,
+                    (ox + 35) as i64 - stride,
+                    (oy + 72) as i64,
+                );
             }
         }
         sheet
@@ -460,8 +760,14 @@ mod tests {
     fn test_renderer(mode: RenderMode) -> IsometricStudioRenderer {
         let mut picker = Picker::from_fontsize((8, 16));
         picker.set_protocol_type(ProtocolType::Halfblocks);
+        let mut diorama_picker = Picker::from_fontsize((1, 2));
+        diorama_picker.set_protocol_type(ProtocolType::Halfblocks);
         IsometricStudioRenderer {
             mode,
+            diorama_picker,
+            scene: Scene::new(Theme::Day, None),
+            cache: None,
+            detail: None,
             picker,
             picker_queried: true,
             image_state: None,
@@ -522,7 +828,13 @@ mod tests {
     #[test]
     fn hd_halfblocks_renders_visible_cells() {
         let mut renderer = test_renderer(RenderMode::HdHalfblocks);
-        let agents = vec![IsometricAgent::new("sora", "Sora", "/to-spec", "Whiteboard", 0)];
+        let agents = vec![IsometricAgent::new(
+            "sora",
+            "Sora",
+            "/to-spec",
+            "Whiteboard",
+            0,
+        )];
 
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -535,15 +847,72 @@ mod tests {
             .flat_map(|y| (0..60).map(move |x| buf[(x, y)].symbol()))
             .filter(|s| !s.trim().is_empty())
             .count();
-        assert!(non_blank > 100, "expected rendered halfblock cells, got {non_blank}");
+        assert!(
+            non_blank > 100,
+            "expected rendered halfblock cells, got {non_blank}"
+        );
     }
 
     #[test]
     fn render_mode_cycle_forms_closed_loop() {
-        let mut m = RenderMode::NativePixel;
-        for _ in 0..5 {
+        let mut m = RenderMode::Diorama;
+        for _ in 0..6 {
             m = m.next();
         }
-        assert_eq!(m, RenderMode::NativePixel);
+        assert_eq!(m, RenderMode::Diorama);
+    }
+
+    #[test]
+    fn iterm2_avoids_the_inline_file_prompt() {
+        let p = choose_protocol(ProtocolType::Iterm2, "iTerm.app", "iTerm2", "");
+        assert_eq!(p, ProtocolType::Sixel);
+        let p = choose_protocol(ProtocolType::Iterm2, "tmux", "iTerm2", "");
+        assert_eq!(p, ProtocolType::Sixel);
+    }
+
+    #[test]
+    fn other_terminals_keep_detection_and_env_overrides() {
+        let p = choose_protocol(ProtocolType::Iterm2, "WezTerm", "", "");
+        assert_eq!(p, ProtocolType::Iterm2);
+        let p = choose_protocol(ProtocolType::Kitty, "", "", "");
+        assert_eq!(p, ProtocolType::Kitty);
+        let p = choose_protocol(ProtocolType::Iterm2, "iTerm.app", "", "Kitty");
+        assert_eq!(p, ProtocolType::Kitty);
+        let p = choose_protocol(ProtocolType::Sixel, "", "", "halfblocks");
+        assert_eq!(p, ProtocolType::Halfblocks);
+    }
+
+    #[test]
+    fn diorama_draws_with_halfblocks_and_sixel() {
+        let cfg = StudioConfig::default();
+        let agents: Vec<IsometricAgent> = cfg
+            .agents
+            .iter()
+            .enumerate()
+            .map(|(i, a)| IsometricAgent::from_config(a, i))
+            .collect();
+        for proto in [ProtocolType::Halfblocks, ProtocolType::Sixel] {
+            let mut picker = Picker::from_fontsize((8, 16));
+            picker.set_protocol_type(proto);
+            let mut r = IsometricStudioRenderer::with_picker(&cfg, picker);
+            let mut term = Terminal::new(TestBackend::new(110, 40)).unwrap();
+            term.draw(|f| r.render(f, f.area(), &agents, 3, false, false))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn agents_walk_around_furniture_to_their_station() {
+        let cfg = StudioConfig::default();
+        let mut agent = IsometricAgent::from_config(&cfg.agents[1], 1);
+        agent.walk_to_station(Station::Lounge, 1);
+        for _ in 0..2000 {
+            agent.tick_walk(WALK_SPEED);
+        }
+        let (dest, _) = scene::station_spot("Lounge", 1);
+        assert!(agent.waypoints.is_empty());
+        assert!((agent.pos.0 - dest.0).abs() < 1e-3 && (agent.pos.1 - dest.1).abs() < 1e-3);
+        assert_eq!((agent.x, agent.y), tile_to_px(agent.pos));
+        assert_eq!(agent.anim, AnimState::Idle);
     }
 }
