@@ -303,13 +303,23 @@ pub struct IsometricStudioRenderer {
     frame_h: u32,
 }
 
+/// A picker with a fixed cell size in pixels, without asking the terminal anything.
+///
+/// ratatui-image deprecates this in favour of querying the terminal, but half-blocks need
+/// exactly 1x2 pixels per cell (each cell shows two stacked pixels), whatever the real
+/// font size, and the fallback and the tests need a picker that never touches stdio.
+#[allow(deprecated)]
+pub fn fixed_picker(width: u16, height: u16) -> Picker {
+    Picker::from_fontsize(ratatui_image::FontSize::new(width, height))
+}
+
 impl IsometricStudioRenderer {
     /// Asks the terminal which image protocol and font size it has, then starts in the
     /// diorama. The query itself shows nothing; the protocol choice keeps iTerm2 off its
     /// per-image "Allow Terminal-Initiated Display?" prompt (see [`choose_protocol`]).
     pub fn from_config(cfg: &StudioConfig) -> Self {
         let queried = Picker::from_query_stdio().ok();
-        let mut diorama_picker = queried.unwrap_or_else(|| Picker::from_fontsize((8, 16)));
+        let mut diorama_picker = queried.clone().unwrap_or_else(|| fixed_picker(8, 16));
         let env = |k: &str| std::env::var(k).unwrap_or_default();
         diorama_picker.set_protocol_type(choose_protocol(
             diorama_picker.protocol_type(),
@@ -328,11 +338,11 @@ impl IsometricStudioRenderer {
     /// Builds the renderer without asking the terminal anything (used by tests).
     pub fn with_picker(cfg: &StudioConfig, diorama_picker: Picker) -> Self {
         // The native and HD asset modes pick their protocol when `p` selects them.
-        let mut picker = Picker::from_fontsize((8, 16));
+        let mut picker = fixed_picker(8, 16);
         picker.set_protocol_type(ProtocolType::Halfblocks);
         // Half-blocks always map one cell to 1x2 pixels, whatever the real font size.
         let diorama_picker = if diorama_picker.protocol_type() == ProtocolType::Halfblocks {
-            let mut p = Picker::from_fontsize((1, 2));
+            let mut p = fixed_picker(1, 2);
             p.set_protocol_type(ProtocolType::Halfblocks);
             p
         } else {
@@ -525,8 +535,8 @@ impl IsometricStudioRenderer {
 
     /// Pixels per terminal cell.
     fn cell_px(&self) -> (u32, u32) {
-        let (w, h) = self.diorama_picker.font_size();
-        (w.max(1) as u32, h.max(1) as u32)
+        let font = self.diorama_picker.font_size();
+        (font.width.max(1) as u32, font.height.max(1) as u32)
     }
 
     /// Terminal rows needed to show the scene at `scale`.
@@ -602,7 +612,7 @@ impl IsometricStudioRenderer {
             let img = self.fit(&base, area);
             match self.diorama_picker.new_protocol(
                 DynamicImage::ImageRgba8(img),
-                area,
+                area.into(),
                 Resize::Fit(None),
             ) {
                 Ok(proto) => self.cache = Some((area, base, proto)),
@@ -759,9 +769,9 @@ mod tests {
     use ratatui::{backend::TestBackend, Terminal};
 
     fn test_renderer(mode: RenderMode) -> IsometricStudioRenderer {
-        let mut picker = Picker::from_fontsize((8, 16));
+        let mut picker = fixed_picker(8, 16);
         picker.set_protocol_type(ProtocolType::Halfblocks);
-        let mut diorama_picker = Picker::from_fontsize((1, 2));
+        let mut diorama_picker = fixed_picker(1, 2);
         diorama_picker.set_protocol_type(ProtocolType::Halfblocks);
         IsometricStudioRenderer {
             mode,
@@ -893,7 +903,7 @@ mod tests {
             .map(|(i, a)| IsometricAgent::from_config(a, i))
             .collect();
         for proto in [ProtocolType::Halfblocks, ProtocolType::Sixel] {
-            let mut picker = Picker::from_fontsize((8, 16));
+            let mut picker = fixed_picker(8, 16);
             picker.set_protocol_type(proto);
             let mut r = IsometricStudioRenderer::with_picker(&cfg, picker);
             let mut term = Terminal::new(TestBackend::new(110, 40)).unwrap();

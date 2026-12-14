@@ -537,12 +537,11 @@ mod tests {
     use super::*;
     use crate::config::StudioConfig;
     use ratatui::{backend::TestBackend, Terminal};
-    use ratatui_image::picker::Picker;
 
     fn renderer() -> IsometricStudioRenderer {
         IsometricStudioRenderer::with_picker(
             &StudioConfig::default(),
-            Picker::from_fontsize((1, 2)),
+            crate::studio_renderer::fixed_picker(1, 2),
         )
     }
 
@@ -656,7 +655,6 @@ mod snapshots {
     use crate::config::StudioConfig;
     use crate::scene::{AgentLook, AgentSprite, Pose, Scene, BASE_H, BASE_W};
     use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
-    use ratatui_image::picker::Picker;
     use std::fmt::Write as _;
 
     fn color_css(c: Color, default: &str) -> String {
@@ -791,10 +789,11 @@ mod snapshots {
             for _ in 0..40 {
                 app.on_tick();
             }
-            let mut picker = Picker::from_fontsize((8, 16));
+            let mut picker = crate::studio_renderer::fixed_picker(8, 16);
             picker.set_protocol_type(ratatui_image::picker::ProtocolType::Iterm2);
             for (night, name) in [(false, "day"), (true, "night")] {
-                let mut r = IsometricStudioRenderer::with_picker(&StudioConfig::default(), picker);
+                let mut r =
+                    IsometricStudioRenderer::with_picker(&StudioConfig::default(), picker.clone());
                 r.set_theme(if night { Theme::Night } else { Theme::Day });
                 let area = Rect::new(0, 0, 96, 33);
                 let base = r.compose(area, &app.agents, app.tick, None);
@@ -822,7 +821,7 @@ mod snapshots {
                 app.midnight_mode = night;
                 let mut r = IsometricStudioRenderer::with_picker(
                     &StudioConfig::default(),
-                    Picker::from_fontsize((1, 2)),
+                    crate::studio_renderer::fixed_picker(1, 2),
                 );
                 let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
                 term.draw(|f| draw(f, &app, &mut r)).unwrap();
