@@ -2,6 +2,8 @@
 name = "hakoniwa"
 version = "0.2.0"
 edition = "2021"
+# is_multiple_of (used in the renderer) is stable since 1.87
+rust-version = "1.87"
 repository = "https://github.com/planktonsoft/hakoniwa"
 homepage = "https://github.com/planktonsoft/hakoniwa"
 license = "MIT"

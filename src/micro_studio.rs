@@ -127,6 +127,7 @@ impl PixelGrid {
 
     /// Draws an integer-scaled sprite block `(dx, dy, w, h) * s` anchored at `(ax, ay)`.
     #[inline]
+    #[allow(clippy::too_many_arguments)] // anchor, offset, size, scale and colour all vary per call
     pub fn sprite_rect(
         &mut self,
         ax: i32,
@@ -521,8 +522,7 @@ fn draw_walls_and_window(grid: &mut PixelGrid, room: &IsoRoom, tick: usize) {
                 continue;
             }
             let (bx, by) = room.project(0.0, v, 0.0);
-            let is_mullion_v = v < 0.175
-                || v > 0.525
+            let is_mullion_v = !(0.175..=0.525).contains(&v)
                 || (v - 0.35).abs() < 0.010
                 || (s >= 3 && ((v - 0.26).abs() < 0.007 || (v - 0.44).abs() < 0.007));
             let mid_z = (win_z0 + win_z1) / 2;
@@ -564,7 +564,7 @@ fn draw_walls_and_window(grid: &mut PixelGrid, room: &IsoRoom, tick: usize) {
                     } else {
                         [30, 39, 64]
                     };
-                } else if (i + z) % (11 * s) == 0 && (tick / 8 + i as usize) % 4 != 0 {
+                } else if (i + z) % (11 * s) == 0 && !(tick / 8 + i as usize).is_multiple_of(4) {
                     col = [235, 242, 255];
                 }
                 grid.set(bx, by - z, col);
@@ -577,7 +577,7 @@ fn draw_walls_and_window(grid: &mut PixelGrid, room: &IsoRoom, tick: usize) {
     for b in 1..bulbs {
         let t = b as f32 / bulbs as f32;
         let sag = ((t * std::f32::consts::PI * 3.0).sin().abs() * (1.4 * s as f32)) as i32;
-        let pulse = ((tick / 5 + b as usize) % 4 == 0) as u8 * 25;
+        let pulse = (tick / 5 + b as usize).is_multiple_of(4) as u8 * 25;
         let bulb_col = [255, 218 + pulse.min(35), 135];
         let bulb_sz = (s - 1).clamp(1, 2);
 
@@ -632,7 +632,7 @@ fn draw_wood_floor_and_rug(grid: &mut PixelGrid, room: &IsoRoom, tick: usize, ha
 
             // Woven rug in the Coffee Lounge
             if (0.16..=0.46).contains(&u) && (0.62..=0.92).contains(&v) {
-                let border = u < 0.185 || u > 0.435 || v < 0.645 || v > 0.895;
+                let border = !(0.185..=0.435).contains(&u) || !(0.645..=0.895).contains(&v);
                 let motif = ((u * (18.0 + s as f32 * 6.0)) as i32
                     + (v * (18.0 + s as f32 * 6.0)) as i32)
                     % 2
@@ -812,7 +812,12 @@ fn draw_furniture(
             if s >= 3 {
                 grid.rect(bx - 4 * s, by - 11 * s, 8 * s, 1, [146, 98, 64]);
             }
-            let books = [[224, 102, 102], [112, 182, 235], [238, 198, 102], [138, 212, 152]];
+            let books = [
+                [224, 102, 102],
+                [112, 182, 235],
+                [238, 198, 102],
+                [138, 212, 152],
+            ];
             for (i, c) in books.iter().enumerate() {
                 grid.sprite_rect(bx, by, -3 + (i as i32) * 2, -9, 1, 3, s, *c);
                 grid.sprite_rect(bx, by, -3 + (i as i32) * 2, -5, 1, 3, s, books[(i + 2) % 4]);
@@ -859,7 +864,7 @@ fn draw_furniture(
             grid.sprite_rect(gx, gy, -6, -11, 13, 2, s, [58, 44, 42]);
             grid.sprite_rect(gx, gy, -5, -8, 11, 1, s, [158, 98, 60]);
             grid.sprite_rect(gx, gy, 6, -4, 4, 4, s, [126, 82, 52]);
-            let glow = if has_approval && (tick / 4) % 2 == 0 {
+            let glow = if has_approval && (tick / 4).is_multiple_of(2) {
                 [255, 236, 162]
             } else {
                 [255, 204, 122]
@@ -906,8 +911,8 @@ fn draw_agent(
         AnimState::Work => ((tick / 4) % 2) as i32 * s,
         AnimState::Idle => ((tick / 10) % 2) as i32 * s,
     };
-    let facing_back = matches!(agent.facing, Facing::UpLeft | Facing::UpRight)
-        && agent.anim == AnimState::Walk;
+    let facing_back =
+        matches!(agent.facing, Facing::UpLeft | Facing::UpRight) && agent.anim == AnimState::Walk;
     let flip = matches!(agent.facing, Facing::DownLeft | Facing::UpLeft);
     let dir = if flip { -1 } else { 1 };
 
@@ -976,7 +981,7 @@ fn draw_agent(
     if facing_back {
         grid.sprite_rect(fx, oy, -2, -12, 5, 4, s, hair);
     } else {
-        let blink = (tick + agent.x as usize) % 37 == 0;
+        let blink = (tick + agent.x as usize).is_multiple_of(37);
         let eye_c = if blink { skin } else { [28, 30, 42] };
         let ex1 = if dir > 0 { 0 } else { -1 };
         let ex2 = (ex1 + 2 * dir).clamp(-2, 2);
@@ -1002,7 +1007,7 @@ fn draw_agent(
         grid.sprite_rect(fx, oy, 2 * dir, hand_dy, 2, 2, s, prop_col);
     }
 
-    let icon = if agent.is_alert && (tick / 5) % 2 == 0 {
+    let icon = if agent.is_alert && (tick / 5).is_multiple_of(2) {
         "!"
     } else {
         match (agent.anim, agent.station) {
@@ -1015,7 +1020,7 @@ fn draw_agent(
         }
     };
 
-    let (fg, bg) = if agent.is_alert && (tick / 5) % 2 == 0 {
+    let (fg, bg) = if agent.is_alert && (tick / 5).is_multiple_of(2) {
         (Color::Black, Color::LightRed)
     } else {
         (badge_fg, Color::Rgb(22, 26, 40))
@@ -1104,7 +1109,10 @@ mod tests {
         let mut prev = PixelScale::Scale1;
         for rx_int in 8..=160 {
             let cur = PixelScale::from_rx(rx_int as f32);
-            assert!(cur >= prev, "scale regressed at rx={rx_int}: {prev:?} -> {cur:?}");
+            assert!(
+                cur >= prev,
+                "scale regressed at rx={rx_int}: {prev:?} -> {cur:?}"
+            );
             prev = cur;
         }
         assert_eq!(PixelScale::from_rx(30.0), PixelScale::Scale1);
@@ -1132,8 +1140,14 @@ mod tests {
             let (_, bot_floor_y) = r.project(1.0, 1.0, 0.0);
             let bot_y = bot_floor_y + r.rim_h;
 
-            assert!(left_x >= 0 && right_x < pw, "x overflow on {pw}x{ph}: {left_x}..={right_x}");
-            assert!(top_wall_y >= 0 && bot_y < ph, "y overflow on {pw}x{ph}: {top_wall_y}..={bot_y}");
+            assert!(
+                left_x >= 0 && right_x < pw,
+                "x overflow on {pw}x{ph}: {left_x}..={right_x}"
+            );
+            assert!(
+                top_wall_y >= 0 && bot_y < ph,
+                "y overflow on {pw}x{ph}: {top_wall_y}..={bot_y}"
+            );
 
             let fill_w = (right_x - left_x) as f32 / pw as f32;
             let fill_h = (bot_y - top_wall_y) as f32 / ph as f32;
@@ -1161,7 +1175,9 @@ mod tests {
             if area_w < 32 {
                 assert!(badges.iter().all(|b| b.label.chars().count() <= 2));
             } else if area_w < 64 {
-                assert!(badges.iter().all(|b| b.label.starts_with(['S', 'M', 'R', 'K'])));
+                assert!(badges
+                    .iter()
+                    .all(|b| b.label.starts_with(['S', 'M', 'R', 'K'])));
                 assert!(badges.iter().all(|b| !b.label.contains("Sora")));
             } else {
                 assert!(badges.iter().any(|b| b.label.contains("Sora")));
@@ -1170,7 +1186,10 @@ mod tests {
             // Containment + pairwise non-overlap law
             for (i, a) in badges.iter().enumerate() {
                 let a_end = a.start_col + a.label.chars().count() as i32;
-                assert!(a.start_col >= 0 && a_end <= area_w, "badge out of x bounds: {a:?}");
+                assert!(
+                    a.start_col >= 0 && a_end <= area_w,
+                    "badge out of x bounds: {a:?}"
+                );
                 assert!(a.row >= 0 && a.row < area_h, "badge out of y bounds: {a:?}");
 
                 for b in &badges[(i + 1)..] {

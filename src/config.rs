@@ -111,9 +111,8 @@ impl HexColor {
             )));
         }
         let byte = |range: std::ops::Range<usize>| {
-            u8::from_str_radix(&hex[range], 16).map_err(|e| {
-                ConfigError::with_cause(format!("invalid hex color '{raw}'"), e)
-            })
+            u8::from_str_radix(&hex[range], 16)
+                .map_err(|e| ConfigError::with_cause(format!("invalid hex color '{raw}'"), e))
         };
         Ok(Self([byte(0..2)?, byte(2..4)?, byte(4..6)?]))
     }
@@ -484,8 +483,8 @@ impl StudioConfig {
     }
 
     pub fn parse_toml(text: &str) -> Result<Self, ConfigError> {
-        let doc = Document::parse(text)
-            .map_err(|e| ConfigError::with_cause("TOML syntax error", e))?;
+        let doc =
+            Document::parse(text).map_err(|e| ConfigError::with_cause("TOML syntax error", e))?;
         let mut cfg = Self::default();
 
         if let Some(studio) = doc.get("studio").and_then(Item::as_table) {
@@ -523,11 +522,13 @@ impl StudioConfig {
         }
 
         if let Some(agents_item) = doc.get("agents") {
-            let arr = agents_item.as_array_of_tables().ok_or_else(|| {
-                ConfigError::new("expected [[agents]] array of tables")
-            })?;
+            let arr = agents_item
+                .as_array_of_tables()
+                .ok_or_else(|| ConfigError::new("expected [[agents]] array of tables"))?;
             if arr.is_empty() {
-                return Err(ConfigError::new("[[agents]] must contain at least one agent"));
+                return Err(ConfigError::new(
+                    "[[agents]] must contain at least one agent",
+                ));
             }
 
             let mut seen_ids = HashSet::new();
@@ -546,9 +547,9 @@ impl StudioConfig {
         }
 
         if let Some(pipe_item) = doc.get("pipeline") {
-            let arr = pipe_item.as_array_of_tables().ok_or_else(|| {
-                ConfigError::new("expected [[pipeline]] array of tables")
-            })?;
+            let arr = pipe_item
+                .as_array_of_tables()
+                .ok_or_else(|| ConfigError::new("expected [[pipeline]] array of tables"))?;
             let mut stages = Vec::with_capacity(arr.len());
             for (idx, tbl) in arr.iter().enumerate() {
                 let name = req_str(tbl, "name", &format!("pipeline[{idx}]"))?;
@@ -635,7 +636,9 @@ fn parse_agent_table(idx: usize, tbl: &Table) -> Result<AgentConfig, ConfigError
                     .collect::<Option<Vec<_>>>()
             })
             .ok_or_else(|| {
-                ConfigError::new(format!("{scope}.skills must be a list of names, like [\"tdd\"]"))
+                ConfigError::new(format!(
+                    "{scope}.skills must be a list of names, like [\"tdd\"]"
+                ))
             })?,
     };
 
@@ -676,7 +679,9 @@ fn req_str(tbl: &Table, key: &str, scope: &str) -> Result<String, ConfigError> {
     let val = opt_str(tbl, key)?
         .ok_or_else(|| ConfigError::new(format!("missing required field '{scope}.{key}'")))?;
     if val.trim().is_empty() {
-        return Err(ConfigError::new(format!("field '{scope}.{key}' cannot be empty")));
+        return Err(ConfigError::new(format!(
+            "field '{scope}.{key}' cannot be empty"
+        )));
     }
     Ok(val)
 }
@@ -752,7 +757,10 @@ id = "plain"
                 .to_string()
         };
         let e = err(r#"harness = "codex""#);
-        assert!(e.contains("codex") && e.contains("claude, gemini, antigravity"), "{e}");
+        assert!(
+            e.contains("codex") && e.contains("claude, gemini, antigravity"),
+            "{e}"
+        );
         assert!(err(r#"worktree = """#).contains("agents[0].worktree"));
         assert!(err(r#"skills = "tdd""#).contains("skills"));
         assert!(err(r#"skills = ["tdd", 3]"#).contains("skills"));
@@ -766,9 +774,10 @@ id = "plain"
         assert!(d.auto_spawn_agents);
         assert_eq!(d.idle_lounge_secs, 120);
 
-        let cfg =
-            StudioConfig::parse_toml("[studio]\nauto_spawn_agents = false\nidle_lounge_secs = 30\n")
-                .unwrap();
+        let cfg = StudioConfig::parse_toml(
+            "[studio]\nauto_spawn_agents = false\nidle_lounge_secs = 30\n",
+        )
+        .unwrap();
         assert!(!cfg.auto_spawn_agents);
         assert_eq!(cfg.idle_lounge_secs, 30);
 

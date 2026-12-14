@@ -1,0 +1,28 @@
+# Weekly RustSec audit of Cargo.lock. Findings go into one GitHub issue labelled
+# `security-audit`, which is opened, updated, or closed when everything is clear.
+name: Security audit
+
+on:
+  schedule:
+    - cron: "23 3 * * 1" # Mondays 03:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit Cargo.lock
+        # Exits non-zero when it finds vulnerabilities; the report is what matters here.
+        run: cargo audit --json > audit.json || test -s audit.json
+      - name: Open, update or close the audit issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/security_audit_issue.py audit.json
