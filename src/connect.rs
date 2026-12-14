@@ -51,9 +51,19 @@ impl Target {
     }
 }
 
+/// How long Claude lets a gated `PermissionRequest` hook run, in seconds. Longer than the
+/// gate's own wait (`hook --gate`, 120 s), so the gate answers or gives up first.
+pub const GATE_HOOK_TIMEOUT_SECS: u64 = 180;
+
 /// Returns `existing` settings JSON with Hakoniwa's hook entries for `agent` added.
 /// Everything already in the file is kept, in its order; our entries go last.
-pub fn install_hooks(target: Target, existing: &str, agent: &str) -> Result<String, ConfigError> {
+/// With `gate`, Claude's `PermissionRequest` hook waits for Y/N in Hakoniwa's approval gate.
+pub fn install_hooks(
+    target: Target,
+    existing: &str,
+    agent: &str,
+    gate: bool,
+) -> Result<String, ConfigError> {
     let mut root = parse_settings(existing)?;
     let hooks = root
         .entry("hooks")
@@ -71,10 +81,16 @@ pub fn install_hooks(target: Target, existing: &str, agent: &str) -> Result<Stri
         if let Some(m) = matcher {
             group.insert("matcher".into(), json!(m));
         }
-        group.insert(
-            "hooks".into(),
-            json!([{ "type": "command", "command": format!("hakoniwa hook --agent {agent}") }]),
-        );
+        let hook = if gate && target == Target::Claude && *event == "PermissionRequest" {
+            json!({
+                "type": "command",
+                "command": format!("hakoniwa hook --agent {agent} --gate"),
+                "timeout": GATE_HOOK_TIMEOUT_SECS,
+            })
+        } else {
+            json!({ "type": "command", "command": format!("hakoniwa hook --agent {agent}") })
+        };
+        group.insert("hooks".into(), json!([hook]));
         groups.push(Value::Object(group));
     }
     write_settings(&root)
@@ -113,6 +129,8 @@ pub struct ConnectOptions {
     pub global: bool,
     /// Claude only: edit `.claude/settings.local.json`, the personal file git ignores.
     pub local: bool,
+    /// Claude only: send permission prompts to Hakoniwa's approval gate (Y/N in the TUI).
+    pub gate: bool,
     /// Print what would change without writing anything.
     pub dry_run: bool,
     pub config_path: Option<std::path::PathBuf>,
@@ -149,7 +167,7 @@ pub fn run(
             (true, Some(text)) => remove_hooks(text)?,
             (false, text) => {
                 let agent = opts.agent.as_deref().unwrap_or(target.default_agent());
-                install_hooks(*target, text.as_deref().unwrap_or(""), agent)?
+                install_hooks(*target, text.as_deref().unwrap_or(""), agent, opts.gate)?
             }
         };
         apply(
@@ -239,6 +257,7 @@ pub fn parse_args(remove: bool, args: &[String]) -> Result<ConnectOptions, Confi
         agent: None,
         global: false,
         local: false,
+        gate: false,
         dry_run: false,
         config_path: None,
     };
@@ -256,6 +275,7 @@ pub fn parse_args(remove: bool, args: &[String]) -> Result<ConnectOptions, Confi
             "--config" | "-c" => opts.config_path = Some(value()?.into()),
             "--global" | "-g" => opts.global = true,
             "--local" | "-l" => opts.local = true,
+            "--gate" => opts.gate = true,
             "--dry-run" | "-n" => opts.dry_run = true,
             flag if flag.starts_with('-') => {
                 return Err(ConfigError::new(format!(
@@ -295,6 +315,11 @@ pub fn parse_args(remove: bool, args: &[String]) -> Result<ConnectOptions, Confi
     if opts.local && opts.targets != [Target::Claude] {
         return Err(ConfigError::new(
             "--local is only for claude (.claude/settings.local.json)",
+        ));
+    }
+    if opts.gate && (opts.remove || opts.targets != [Target::Claude]) {
+        return Err(ConfigError::new(
+            "--gate is only for 'connect claude' (gemini and antigravity can't be gated yet)",
         ));
     }
     if opts.local && opts.global {
@@ -433,7 +458,7 @@ mod tests {
 
     #[test]
     fn connecting_claude_to_a_project_without_settings() {
-        let out = parse(&install_hooks(Target::Claude, "", "mina").unwrap());
+        let out = parse(&install_hooks(Target::Claude, "", "mina", false).unwrap());
         let cmd = json!([{ "type": "command", "command": "hakoniwa hook --agent mina" }]);
         assert_eq!(
             out,
@@ -458,7 +483,7 @@ mod tests {
 
     #[test]
     fn connecting_keeps_existing_settings_and_hooks_in_order() {
-        let text = install_hooks(Target::Claude, USER_SETTINGS, "mina").unwrap();
+        let text = install_hooks(Target::Claude, USER_SETTINGS, "mina", false).unwrap();
         let out = parse(&text);
         assert_eq!(out["permissions"], parse(USER_SETTINGS)["permissions"]);
         assert_eq!(out["model"], "opus");
@@ -483,11 +508,11 @@ mod tests {
 
     #[test]
     fn connecting_twice_changes_nothing_and_a_new_agent_replaces_ours() {
-        let once = install_hooks(Target::Claude, USER_SETTINGS, "mina").unwrap();
-        let twice = install_hooks(Target::Claude, &once, "mina").unwrap();
+        let once = install_hooks(Target::Claude, USER_SETTINGS, "mina", false).unwrap();
+        let twice = install_hooks(Target::Claude, &once, "mina", false).unwrap();
         assert_eq!(once, twice);
 
-        let other = parse(&install_hooks(Target::Claude, &once, "ren").unwrap());
+        let other = parse(&install_hooks(Target::Claude, &once, "ren", false).unwrap());
         let stop = other["hooks"]["Stop"].as_array().unwrap();
         assert_eq!(stop.len(), 2);
         assert_eq!(stop[0]["hooks"][0]["command"], "./notify.sh");
@@ -496,7 +521,7 @@ mod tests {
 
     #[test]
     fn disconnecting_removes_only_our_entries() {
-        let connected = install_hooks(Target::Claude, USER_SETTINGS, "mina").unwrap();
+        let connected = install_hooks(Target::Claude, USER_SETTINGS, "mina", false).unwrap();
         let back = parse(&remove_hooks(&connected).unwrap());
         assert_eq!(back, parse(USER_SETTINGS));
 
@@ -511,13 +536,41 @@ mod tests {
         );
 
         // Nothing of ours left: no empty "hooks" object is left behind either.
-        let only_ours = install_hooks(Target::Claude, "", "mina").unwrap();
+        let only_ours = install_hooks(Target::Claude, "", "mina", false).unwrap();
         assert_eq!(parse(&remove_hooks(&only_ours).unwrap()), json!({}));
     }
 
     #[test]
+    fn connecting_with_the_gate_routes_only_permission_requests_to_it() {
+        let out = parse(&install_hooks(Target::Claude, "", "mina", true).unwrap());
+        let hooks = &out["hooks"];
+        assert_eq!(
+            hooks["PermissionRequest"],
+            json!([{ "matcher": "*", "hooks": [{
+                "type": "command",
+                "command": "hakoniwa hook --agent mina --gate",
+                "timeout": GATE_HOOK_TIMEOUT_SECS,
+            }]}])
+        );
+        assert_eq!(
+            hooks["Stop"][0]["hooks"][0]["command"],
+            "hakoniwa hook --agent mina"
+        );
+
+        // Connecting again without --gate swaps the gated hook back, and disconnect removes it.
+        let plain = install_hooks(Target::Claude, &out.to_string(), "mina", false).unwrap();
+        let plain = parse(&plain);
+        assert_eq!(
+            plain["hooks"]["PermissionRequest"][0]["hooks"],
+            json!([{ "type": "command", "command": "hakoniwa hook --agent mina" }])
+        );
+        let gated = install_hooks(Target::Claude, "", "mina", true).unwrap();
+        assert_eq!(parse(&remove_hooks(&gated).unwrap()), json!({}));
+    }
+
+    #[test]
     fn connecting_gemini_registers_its_own_events() {
-        let out = parse(&install_hooks(Target::Gemini, "", "ren").unwrap());
+        let out = parse(&install_hooks(Target::Gemini, "", "ren", false).unwrap());
         let cmd = json!([{ "type": "command", "command": "hakoniwa hook --agent ren" }]);
         assert_eq!(
             out,
@@ -595,6 +648,7 @@ outfit = "#FF86B4"
             agent: None,
             global: false,
             local: false,
+            gate: false,
             dry_run,
             config_path: None,
         }

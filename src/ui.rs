@@ -295,7 +295,7 @@ fn draw_office(
         &app.agents,
         app.tick,
         app.midnight_mode,
-        app.approval.is_some(),
+        app.current_approval().is_some(),
     );
 }
 
@@ -457,8 +457,11 @@ fn truncate(s: &str, max: usize) -> String {
 
 fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let w = area.width as usize;
-    let line = if let Some(ref req) = app.approval {
-        let badge = " ⚠ APPROVAL ";
+    let line = if let Some(req) = app.current_approval() {
+        let badge = match app.approval_count() {
+            1 => " ⚠ APPROVAL ".to_string(),
+            n => format!(" ⚠ APPROVAL 1/{n} "),
+        };
         let keys = if w >= 60 {
             "  [Y] approve  [N] reject "
         } else {
@@ -593,6 +596,29 @@ mod tests {
             screen.contains("gemini"),
             "harness missing from the TEAM panel"
         );
+    }
+
+    #[test]
+    fn the_approval_bar_counts_queued_requests() {
+        let mut app = App::from_config(&StudioConfig::default());
+        for line in [
+            r#"{"request_id":"r1","agent":"mina","approval":"Run cargo test"}"#,
+            r#"{"request_id":"r2","agent":"ren","approval":"Push to main"}"#,
+        ] {
+            app.apply_event(crate::events::parse_jsonl_line(line).unwrap().unwrap());
+        }
+        let mut r = renderer();
+        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        term.draw(|f| draw(f, &app, &mut r)).unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("APPROVAL 1/2"), "queue position missing");
+        assert!(screen.contains("Run cargo test"));
     }
 
     #[test]

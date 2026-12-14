@@ -1,5 +1,6 @@
 //! Pure studio state machine driven by keyboard commands and external `StudioEvent`s.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::{
@@ -17,6 +18,8 @@ pub struct ApprovalRequest {
     pub summary: String,
     pub branch: String,
     pub agent_idx: Option<usize>,
+    /// Set by `hakoniwa gate` / `hakoniwa hook --gate`, which wait for the decision.
+    pub request_id: Option<String>,
 }
 
 pub struct App {
@@ -25,7 +28,8 @@ pub struct App {
     pub should_quit: bool,
     pub agents: Vec<IsometricAgent>,
     pub pipeline: Vec<PipelineStage>,
-    pub approval: Option<ApprovalRequest>,
+    /// Approval requests waiting for Y/N, oldest first. Y/N answers the front one.
+    approvals: VecDeque<ApprovalRequest>,
     pub logs: Vec<String>,
     pub input: String,
     pub midnight_mode: bool,
@@ -70,7 +74,7 @@ impl App {
             should_quit: false,
             agents,
             pipeline,
-            approval: None,
+            approvals: VecDeque::new(),
             logs,
             input: String::new(),
             midnight_mode: cfg.midnight_mode,
@@ -240,7 +244,18 @@ impl App {
             }
         }
 
-        if let Some((summary, branch)) = ev.approval {
+        if ev.withdraw {
+            if let Some(id) = ev.request_id.as_deref() {
+                self.withdraw_approval(id);
+            }
+        }
+
+        let already_queued = ev.request_id.as_deref().is_some_and(|id| {
+            self.approvals
+                .iter()
+                .any(|r| r.request_id.as_deref() == Some(id))
+        });
+        if let (Some((summary, branch)), false) = (ev.approval, already_queued) {
             if let Some(idx) = agent_idx {
                 if ev.station.is_none() {
                     self.agents[idx].is_alert = true;
@@ -248,10 +263,11 @@ impl App {
                 }
             }
             self.push_log(format!("[GATE] {summary} ({branch})"));
-            self.approval = Some(ApprovalRequest {
+            self.approvals.push_back(ApprovalRequest {
                 summary,
                 branch,
                 agent_idx,
+                request_id: ev.request_id.clone(),
             });
         }
 
@@ -326,15 +342,51 @@ impl App {
         }
     }
 
+    /// The request Y/N answers now.
+    pub fn current_approval(&self) -> Option<&ApprovalRequest> {
+        self.approvals.front()
+    }
+
+    /// How many requests are waiting, the current one included.
+    pub fn approval_count(&self) -> usize {
+        self.approvals.len()
+    }
+
+    /// Whether another queued request still needs this agent at the gate.
+    fn waiting_at_gate(&self, idx: usize) -> bool {
+        self.approvals.iter().any(|r| r.agent_idx == Some(idx))
+    }
+
+    /// Drops a request whose requester stopped waiting (it timed out, or the agent asked
+    /// in its own terminal instead).
+    fn withdraw_approval(&mut self, request_id: &str) {
+        let Some(pos) = self
+            .approvals
+            .iter()
+            .position(|r| r.request_id.as_deref() == Some(request_id))
+        else {
+            return;
+        };
+        let req = self.approvals.remove(pos).expect("position is in range");
+        self.push_log(format!("[GATE] withdrawn: {}", req.summary));
+        if let Some(idx) = req.agent_idx.filter(|&i| !self.waiting_at_gate(i)) {
+            if idx < self.agents.len() {
+                self.agents[idx].is_alert = false;
+                let home = self.agents[idx].home_station;
+                self.agents[idx].walk_to_station(home, idx);
+            }
+        }
+    }
+
     pub fn approve(&mut self, accepted: bool) -> Option<WireDecision> {
-        let req = self.approval.take()?;
+        let req = self.approvals.pop_front()?;
         let verb = if accepted { "APPROVED" } else { "REJECTED" };
         self.push_log(format!("[{verb}] {}", req.summary));
 
         let idx = req
             .agent_idx
             .unwrap_or(if self.agents.len() > 1 { 1 } else { 0 });
-        if idx < self.agents.len() {
+        if idx < self.agents.len() && !self.waiting_at_gate(idx) {
             let next_station = if accepted {
                 Station::ServerRack
             } else {
@@ -349,6 +401,7 @@ impl App {
             accepted,
             summary: req.summary,
             branch: req.branch,
+            request_id: req.request_id,
         })
     }
 }
@@ -438,6 +491,71 @@ role = "reviewer"
 
         command(&mut app, "/gate @nobody");
         assert!(app.logs.last().unwrap().contains("Unknown agent '@nobody'"));
+    }
+
+    #[test]
+    fn approval_requests_queue_in_order_and_decisions_carry_their_id() {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.apply_event(event(
+            r#"{"request_id":"req_a","agent":"mina","approval":"Run cargo test","branch":"main"}"#,
+        ));
+        app.apply_event(event(
+            r#"{"request_id":"req_b","agent":"ren","approval":"Push to main","branch":"main"}"#,
+        ));
+        // The same request again (a hook retried) is not queued twice.
+        app.apply_event(event(
+            r#"{"request_id":"req_a","agent":"mina","approval":"Run cargo test","branch":"main"}"#,
+        ));
+        assert_eq!(app.approval_count(), 2);
+        assert_eq!(app.current_approval().unwrap().summary, "Run cargo test");
+        assert!(app.agents[1].is_alert && app.agents[2].is_alert);
+
+        let first = app.approve(true).unwrap();
+        assert_eq!(first.request_id.as_deref(), Some("req_a"));
+        assert!(first.accepted);
+        assert_eq!(app.current_approval().unwrap().summary, "Push to main");
+        assert!(app.agents[2].is_alert);
+
+        let second = app.approve(false).unwrap();
+        assert_eq!(second.request_id.as_deref(), Some("req_b"));
+        assert!(!second.accepted);
+        assert!(app.current_approval().is_none());
+        assert!(app.approve(true).is_none());
+    }
+
+    #[test]
+    fn a_withdrawn_request_leaves_the_queue() {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.apply_event(event(
+            r#"{"request_id":"req_a","agent":"mina","approval":"Run cargo test"}"#,
+        ));
+        app.apply_event(event(
+            r#"{"request_id":"req_b","agent":"ren","approval":"Push"}"#,
+        ));
+        app.apply_event(event(r#"{"request_id":"req_a","withdraw":true}"#));
+        assert_eq!(app.approval_count(), 1);
+        assert_eq!(app.current_approval().unwrap().summary, "Push");
+        assert!(!app.agents[1].is_alert);
+        assert!(app.logs.last().unwrap().contains("withdrawn"));
+        // Withdrawing an unknown request changes nothing.
+        app.apply_event(event(r#"{"request_id":"req_zzz","withdraw":true}"#));
+        assert_eq!(app.approval_count(), 1);
+    }
+
+    #[test]
+    fn requests_without_an_id_still_work_and_decisions_keep_the_old_shape() {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.apply_event(event(
+            r#"{"agent":"mina","approval":"Old style","branch":"dev"}"#,
+        ));
+        let d = app.approve(true).unwrap();
+        assert_eq!(d.request_id, None);
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains("request_id"), "{json}");
+        assert!(
+            parse_jsonl_line(r#"{"withdraw":true}"#).is_err(),
+            "withdraw needs an id"
+        );
     }
 
     #[test]
@@ -590,13 +708,13 @@ role = "reviewer"
         assert!(app.apply_event(ev2).is_none());
         assert_eq!(app.agents[1].station, Station::ApprovalGate);
         assert!(app.agents[1].is_alert);
-        assert!(app.approval.is_some());
+        assert!(app.current_approval().is_some());
 
         // 3. Approval decision clears alert, emits WireDecision, and sends agent to ServerRack
         let decision = app.approve(true).unwrap();
         assert!(decision.accepted);
         assert_eq!(decision.branch, "feat/auth");
-        assert!(app.approval.is_none());
+        assert!(app.current_approval().is_none());
         assert!(!app.agents[1].is_alert);
         assert_eq!(app.agents[1].station, Station::ServerRack);
     }

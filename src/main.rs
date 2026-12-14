@@ -3,6 +3,7 @@ mod assets;
 mod config;
 mod connect;
 mod events;
+mod gate;
 mod hook;
 mod micro_studio;
 mod scene;
@@ -67,6 +68,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             Ok(())
         }
+        CliCommand::Gate(opts) => {
+            let outcome = gate::run(&opts)?;
+            eprintln!(
+                "hakoniwa gate: {}",
+                match outcome {
+                    gate::Outcome::Approved => "approved",
+                    gate::Outcome::Rejected => "rejected",
+                    gate::Outcome::NoAnswer =>
+                        "no answer (Hakoniwa isn't running, or nobody pressed Y/N in time)",
+                }
+            );
+            process::exit(gate::exit_code(outcome));
+        }
         CliCommand::Hook(mut opts) => {
             // Never fail the agent: read what we can, always answer with valid JSON.
             opts.env_agent = std::env::var("HAKONIWA_AGENT_ID").ok();
@@ -102,9 +116,16 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::from_config(&cfg);
+    // Tells `hakoniwa gate` / `hook --gate` that someone can answer approval requests.
+    let alive = gate::alive_file(&cfg.events_file);
+    let mut last_beat: Option<std::time::Instant> = None;
 
     let loop_res: io::Result<()> = (|| {
         while !app.should_quit {
+            if last_beat.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                let _ = gate::mark_alive(&alive);
+                last_beat = Some(std::time::Instant::now());
+            }
             // Poll live external AI agent events from .hakoniwa/events.jsonl
             for item in tailer.poll() {
                 match item {
@@ -143,14 +164,18 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
                                 app.send_agent_to(idx, Station::Lounge);
                             }
                         }
-                        KeyCode::Char('y') | KeyCode::Char('Y') if app.approval.is_some() => {
+                        KeyCode::Char('y') | KeyCode::Char('Y')
+                            if app.current_approval().is_some() =>
+                        {
                             if let Some(decision) = app.approve(true) {
                                 if let Err(e) = append_decision(&decisions_file, &decision) {
                                     app.push_log(format!("[warn] {e}"));
                                 }
                             }
                         }
-                        KeyCode::Char('n') | KeyCode::Char('N') if app.approval.is_some() => {
+                        KeyCode::Char('n') | KeyCode::Char('N')
+                            if app.current_approval().is_some() =>
+                        {
                             if let Some(decision) = app.approve(false) {
                                 if let Err(e) = append_decision(&decisions_file, &decision) {
                                     app.push_log(format!("[warn] {e}"));
@@ -173,6 +198,7 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
         Ok(())
     })();
 
+    gate::clear_alive(&alive);
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let _ = terminal.show_cursor();

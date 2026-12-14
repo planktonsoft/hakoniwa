@@ -44,6 +44,12 @@ pub struct WireEvent {
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolve: Option<bool>,
+    /// Ties an `approval` to the decision that answers it (`hakoniwa gate`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// With `request_id`: the requester stopped waiting, so drop that request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub withdraw: Option<bool>,
 }
 
 impl Default for WireEvent {
@@ -60,6 +66,8 @@ impl Default for WireEvent {
             approval: None,
             branch: None,
             resolve: None,
+            request_id: None,
+            withdraw: None,
         }
     }
 }
@@ -75,6 +83,9 @@ pub struct StudioEvent {
     pub stage_update: Option<(String, StageStatus)>,
     pub approval: Option<(String, String)>,
     pub resolve: Option<bool>,
+    pub request_id: Option<String>,
+    /// Drop the queued request `request_id`.
+    pub withdraw: bool,
 }
 
 /// Versioned human sign-off decision written to `.hakoniwa/decisions.jsonl`.
@@ -84,6 +95,9 @@ pub struct WireDecision {
     pub accepted: bool,
     pub summary: String,
     pub branch: String,
+    /// The `request_id` of the approval this answers; absent for requests without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 impl StudioEvent {
@@ -131,7 +145,16 @@ impl StudioEvent {
             None => None,
         };
 
-        let has_action = station.is_some()
+        let request_id = wire.request_id.filter(|s| !s.trim().is_empty());
+        let withdraw = wire.withdraw.unwrap_or(false);
+        if withdraw && request_id.is_none() {
+            return Err(ConfigError::new(
+                "event 'withdraw' needs the 'request_id' to drop",
+            ));
+        }
+
+        let has_action = withdraw
+            || station.is_some()
             || wire.role.is_some()
             || wire.log.is_some()
             || wire.alert.is_some()
@@ -141,7 +164,7 @@ impl StudioEvent {
 
         if !has_action {
             return Err(ConfigError::new(
-                "event contains no action (provide station, role, log, alert, stage+status, approval, or resolve)",
+                "event contains no action (provide station, role, log, alert, stage+status, approval, resolve, or withdraw)",
             ));
         }
 
@@ -154,6 +177,8 @@ impl StudioEvent {
             stage_update,
             approval,
             resolve: wire.resolve,
+            request_id,
+            withdraw,
         })
     }
 }
@@ -291,6 +316,8 @@ pub enum CliCommand {
     Hook(crate::hook::HookOptions),
     /// `hakoniwa connect` / `hakoniwa disconnect`.
     Connect(crate::connect::ConnectOptions),
+    /// `hakoniwa gate`: ask for approval in the TUI and wait for Y/N.
+    Gate(crate::gate::GateOptions),
     Help,
 }
 
@@ -302,6 +329,7 @@ USAGE:
   hakoniwa [--config <hakoniwa.toml>] [--events <events.jsonl>] [--replay]
   hakoniwa emit [OPTIONS]
   hakoniwa hook [OPTIONS] < payload.json
+  hakoniwa gate --agent <id> --summary <text> [OPTIONS]
   hakoniwa connect <claude|gemini|all> [OPTIONS]
   hakoniwa disconnect <claude|gemini|all> [OPTIONS]
 
@@ -330,11 +358,22 @@ HOOK OPTIONS (register as a Claude Code / Gemini CLI / Antigravity hook command)
   --events <path>       Override JSONL events file
   --config <path>       Read events_file path from specified hakoniwa.toml
   --verbose             Explain skipped payloads on stderr (stdout is always valid JSON)
+  --gate                Claude permission requests wait for Y/N in Hakoniwa (if it's open)
+  --gate-timeout <secs> How long --gate waits before Claude asks itself (default: 120)
+  --decisions <path>    Override JSONL decisions file
+
+GATE OPTIONS (wait for Y/N in the running TUI; exit 0 approved, 2 rejected, 3 no answer):
+  --agent <id>          Agent that walks to the Approval Gate
+  --summary <text>      What to approve, shown in the approval bar
+  --branch <name>       Label next to the summary (default: current git branch)
+  --timeout <secs>      Give up after this long (default: 120)
+  --events / --decisions / --config <path>   Override files, as for emit
 
 CONNECT / DISCONNECT OPTIONS (install or remove the hook in .claude/ or .gemini/settings.json):
   --agent <id>          Agent id for the hook and hakoniwa.toml (default: claude / gemini)
   --global              Edit ~/.claude or ~/.gemini settings instead of the project's
   --local               Claude only: edit .claude/settings.local.json (not committed)
+  --gate                Claude only: permission prompts wait for Y/N in Hakoniwa
   --dry-run             Show what would change without writing anything
   --config <path>       hakoniwa.toml to add the agent to (default: ./hakoniwa.toml)
 "
@@ -368,6 +407,13 @@ where
         }
         return crate::connect::parse_args(cmd == "disconnect", &rest[1..])
             .map(CliCommand::Connect);
+    }
+
+    if rest.first().is_some_and(|a| a == "gate") {
+        if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        return crate::gate::parse_args(&rest[1..]).map(CliCommand::Gate);
     }
 
     if rest.first().is_some_and(|a| a == "hook") {
@@ -511,6 +557,8 @@ fn parse_hook_args(args: &[String]) -> Result<CliCommand, ConfigError> {
         events_path: None,
         config_path: None,
         verbose: false,
+        gate: None,
+        decisions_path: None,
     };
     let need_val = |idx: usize, flag: &str| -> Result<String, ConfigError> {
         args.get(idx)
@@ -538,6 +586,23 @@ fn parse_hook_args(args: &[String]) -> Result<CliCommand, ConfigError> {
                 opts.config_path = Some(PathBuf::from(need_val(i, flag)?));
             }
             "--verbose" | "-v" => opts.verbose = true,
+            "--gate" => {
+                opts.gate = opts.gate.or(Some(crate::hook::DEFAULT_GATE_TIMEOUT));
+            }
+            "--gate-timeout" => {
+                i += 1;
+                let raw = need_val(i, flag)?;
+                let secs: u64 = raw.parse().map_err(|_| {
+                    ConfigError::new(format!(
+                        "--gate-timeout '{raw}' must be a number of seconds"
+                    ))
+                })?;
+                opts.gate = Some(std::time::Duration::from_secs(secs));
+            }
+            "--decisions" => {
+                i += 1;
+                opts.decisions_path = Some(PathBuf::from(need_val(i, flag)?));
+            }
             unknown => {
                 return Err(ConfigError::new(format!(
                     "unknown hook flag '{unknown}' (run 'hakoniwa --help' for usage)"
@@ -557,6 +622,17 @@ fn parse_bool_flag(flag: &str, raw: &str) -> Result<bool, ConfigError> {
             "invalid boolean '{raw}' for {flag} (expected true or false)"
         ))),
     }
+}
+
+/// The decisions file: `explicit` if given, else `decisions_file` from the config.
+pub fn resolve_decisions_path(
+    explicit: Option<PathBuf>,
+    config_path: Option<&Path>,
+) -> Result<PathBuf, ConfigError> {
+    if let Some(p) = explicit {
+        return Ok(p);
+    }
+    Ok(StudioConfig::load_or_default(config_path)?.decisions_file)
 }
 
 pub fn resolve_events_path(
@@ -653,6 +729,7 @@ mod tests {
                 agent: Some("mina".to_string()),
                 global: false,
                 local: false,
+                gate: false,
                 dry_run: true,
                 config_path: None,
             })
@@ -665,6 +742,7 @@ mod tests {
                 agent: None,
                 global: true,
                 local: false,
+                gate: false,
                 dry_run: false,
                 config_path: None,
             })
@@ -677,6 +755,7 @@ mod tests {
                 agent: None,
                 global: false,
                 local: true,
+                gate: false,
                 dry_run: false,
                 config_path: None,
             })
@@ -690,6 +769,13 @@ mod tests {
         assert!(err(&["hakoniwa", "connect", "gemini", "--local"]).contains("only for claude"));
         assert!(err(&["hakoniwa", "connect", "all", "-l"]).contains("only for claude"));
         assert!(err(&["hakoniwa", "connect", "claude", "-l", "-g"]).contains("--global"));
+        assert!(matches!(
+            parse(&["hakoniwa", "connect", "claude", "--gate"]).unwrap(),
+            CliCommand::Connect(ConnectOptions { gate: true, .. })
+        ));
+        assert!(err(&["hakoniwa", "connect", "gemini", "--gate"]).contains("only for"));
+        assert!(err(&["hakoniwa", "connect", "all", "--gate"]).contains("only for"));
+        assert!(err(&["hakoniwa", "disconnect", "claude", "--gate"]).contains("only for"));
     }
 
     #[test]
@@ -720,6 +806,8 @@ mod tests {
                 events_path: Some(PathBuf::from("ev.jsonl")),
                 config_path: Some(PathBuf::from("h.toml")),
                 verbose: true,
+                gate: None,
+                decisions_path: None,
             })
         );
 
@@ -733,6 +821,19 @@ mod tests {
         }
 
         assert!(parse_cli_args(args(&["hakoniwa", "hook", "--harness", "codex"])).is_err());
+        match parse_cli_args(args(&["hakoniwa", "gate", "-a", "mina", "-s", "Deploy"])).unwrap() {
+            CliCommand::Gate(o) => assert_eq!(o.summary, "Deploy"),
+            other => panic!("expected Gate, got {other:?}"),
+        }
+        match parse_cli_args(args(&["hakoniwa", "hook", "--gate"])).unwrap() {
+            CliCommand::Hook(o) => assert_eq!(o.gate, Some(std::time::Duration::from_secs(120))),
+            other => panic!("expected Hook, got {other:?}"),
+        }
+        match parse_cli_args(args(&["hakoniwa", "hook", "--gate-timeout", "45"])).unwrap() {
+            CliCommand::Hook(o) => assert_eq!(o.gate, Some(std::time::Duration::from_secs(45))),
+            other => panic!("expected Hook, got {other:?}"),
+        }
+        assert!(parse_cli_args(args(&["hakoniwa", "hook", "--gate-timeout", "soon"])).is_err());
         assert!(parse_cli_args(args(&["hakoniwa", "hook", "--bogus"])).is_err());
     }
 
