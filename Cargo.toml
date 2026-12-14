@@ -2,18 +2,20 @@
 name = "hakoniwa"
 version = "0.2.0"
 edition = "2021"
-# is_multiple_of (used in the renderer) is stable since 1.87
-rust-version = "1.87"
+# ratatui 0.30 needs Rust 1.88
+rust-version = "1.88"
 repository = "https://github.com/planktonsoft/hakoniwa"
 homepage = "https://github.com/planktonsoft/hakoniwa"
 license = "MIT"
 description = "Isometric pixel-art virtual office TUI that shows your Claude and Gemini agents at work"
 
 [dependencies]
-crossterm = "0.28"
-image = "0.25"
-ratatui = "0.29"
-ratatui-image = { version = "4", default-features = false, features = ["crossterm", "image-defaults"] }
+crossterm = "0.29"
+# Only PNG: the bundled art, snapshots and the iTerm2 image protocol all use it. The
+# default formats pull in an AVIF encoder (rav1e) and its unmaintained `paste` macro.
+image = { version = "0.25", default-features = false, features = ["png"] }
+ratatui = "0.30"
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }

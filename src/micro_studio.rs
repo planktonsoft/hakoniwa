@@ -5,7 +5,7 @@
 //! and resolves floating agent badge collisions cleanly inside the canvas bounds.
 
 use ratatui::{
-    buffer::Buffer,
+    buffer::{Buffer, CellDiffOption},
     layout::Rect,
     style::{Color, Modifier, Style},
 };
@@ -1045,7 +1045,7 @@ fn blit_halfblocks_to_buffer(grid: &PixelGrid, buf: &mut Buffer, area: Rect) {
             let top = grid.get(px, py_top);
             let bot = grid.get(px, py_bot);
             if let Some(cell) = buf.cell_mut((area.x + col, area.y + row)) {
-                cell.set_skip(false);
+                cell.set_diff_option(CellDiffOption::None);
                 if top == bot {
                     cell.set_symbol(" ");
                     cell.set_bg(Color::Rgb(top[0], top[1], top[2]));
@@ -1074,7 +1074,7 @@ fn overlay_badges(buf: &mut Buffer, area: Rect, badges: &[FloatingBadge]) {
                     let mut tmp = [0u8; 4];
                     cell.set_symbol(ch.encode_utf8(&mut tmp));
                     cell.set_style(style);
-                    cell.set_skip(false);
+                    cell.set_diff_option(CellDiffOption::None);
                 }
             }
         }
