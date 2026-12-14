@@ -262,13 +262,11 @@ pub struct AgentConfig {
     /// The coding agent behind this character, if it's tied to one.
     pub harness: Option<Harness>,
     /// Model name passed to the harness when Hakoniwa starts the agent.
-    // `model`, `worktree` and `skills` are read once Hakoniwa can start agents (#9).
-    #[allow(dead_code)]
     pub model: Option<String>,
-    /// Folder the agent works in, usually a git worktree.
-    #[allow(dead_code)]
+    /// Folder the agent works in, usually a git worktree; created when missing.
     pub worktree: Option<PathBuf>,
     /// Skills the agent should have installed.
+    // Not read yet: installing skills into a worktree is a follow-up to #9.
     #[allow(dead_code)]
     pub skills: Vec<String>,
 }

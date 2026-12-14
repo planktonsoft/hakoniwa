@@ -153,6 +153,9 @@ pub fn request(
             approval: Some(summary.to_string()),
             branch: Some(branch.to_string()),
             request_id: Some(id.clone()),
+            run_id: std::env::var(crate::dispatch::RUN_ENV)
+                .ok()
+                .filter(|r| !r.is_empty()),
             ..WireEvent::default()
         },
     )?;
@@ -263,14 +266,28 @@ pub fn exit_code(outcome: Outcome) -> i32 {
 
 /// The git branch of the current folder, or `-`.
 fn current_branch() -> String {
-    fs::read_to_string(".git/HEAD")
-        .ok()
-        .and_then(|h| {
-            h.trim()
-                .strip_prefix("ref: refs/heads/")
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "-".to_string())
+    git_branch(Path::new(".")).unwrap_or_else(|| "-".to_string())
+}
+
+/// The branch checked out in `dir`, read from git's files (no `git` process). Works in a
+/// linked worktree too, where `.git` is a file that points at the worktree's git folder.
+pub(crate) fn git_branch(dir: &Path) -> Option<String> {
+    let dot_git = dir.join(".git");
+    let git_dir = if dot_git.is_file() {
+        let pointer = fs::read_to_string(&dot_git).ok()?;
+        let target = PathBuf::from(pointer.trim().strip_prefix("gitdir:")?.trim());
+        if target.is_absolute() {
+            target
+        } else {
+            dir.join(target)
+        }
+    } else {
+        dot_git
+    };
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    head.trim()
+        .strip_prefix("ref: refs/heads/")
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -614,6 +631,32 @@ pub(crate) mod tests {
         let human = answer_next_request(events.clone(), decisions.clone(), true);
         assert_eq!(run(&opts).unwrap(), Outcome::Approved);
         human.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_branch_is_read_in_a_repo_and_in_a_linked_worktree() {
+        let dir = temp_dir("branch");
+        fs::create_dir_all(dir.join("repo/.git/worktrees/wt")).unwrap();
+        fs::write(dir.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            dir.join("repo/.git/worktrees/wt/HEAD"),
+            "ref: refs/heads/hakoniwa/dev\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("wt")).unwrap();
+        let pointer = format!("gitdir: {}\n", dir.join("repo/.git/worktrees/wt").display());
+        fs::write(dir.join("wt/.git"), pointer).unwrap();
+        fs::create_dir_all(dir.join("rel")).unwrap();
+        fs::write(dir.join("rel/.git"), "gitdir: ../repo/.git/worktrees/wt\n").unwrap();
+
+        assert_eq!(git_branch(&dir.join("repo")).as_deref(), Some("main"));
+        assert_eq!(git_branch(&dir.join("wt")).as_deref(), Some("hakoniwa/dev"));
+        assert_eq!(
+            git_branch(&dir.join("rel")).as_deref(),
+            Some("hakoniwa/dev")
+        );
+        assert_eq!(git_branch(&dir), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

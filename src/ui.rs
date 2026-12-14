@@ -199,7 +199,11 @@ pub fn draw(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer) {
             let lines: Vec<Line> = app
                 .agents
                 .iter()
-                .map(|a| roster_line(a, &p, false, roster.width))
+                .enumerate()
+                .map(|(i, a)| {
+                    let run = app.run_status.get(i).copied().unwrap_or((false, 0));
+                    roster_line(a, run, &p, false, roster.width)
+                })
                 .collect();
             f.render_widget(Paragraph::new(lines), roster);
             draw_pipeline_chips(f, chips, app, &p);
@@ -325,7 +329,13 @@ fn swatch(a: &IsometricAgent) -> Color {
     a.outfit.to_ratatui()
 }
 
-fn roster_line<'a>(a: &'a IsometricAgent, p: &Palette, wide: bool, width: u16) -> Line<'a> {
+fn roster_line<'a>(
+    a: &'a IsometricAgent,
+    run: (bool, usize),
+    p: &Palette,
+    wide: bool,
+    width: u16,
+) -> Line<'a> {
     let (status, scol) = agent_status(a);
     let mut spans = vec![
         Span::styled(" ▐█▌", Style::default().fg(swatch(a))),
@@ -347,6 +357,22 @@ fn roster_line<'a>(a: &'a IsometricAgent, p: &Palette, wide: bool, width: u16) -
             Style::default().fg(p.dim).add_modifier(Modifier::ITALIC),
         ));
     }
+    // A run Hakoniwa started (`/run`), and prompts waiting behind it.
+    match run {
+        (false, 0) => {}
+        (running, queued) => {
+            let mut badge = String::from(if running { " ▶" } else { " " });
+            if queued > 0 {
+                badge.push_str(&format!("+{queued}"));
+            }
+            spans.push(Span::styled(
+                badge,
+                Style::default()
+                    .fg(Color::Rgb(56, 183, 100))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
     if wide {
         spans.push(Span::styled(
             format!("  {}", a.role),
@@ -362,7 +388,11 @@ fn draw_roster(f: &mut Frame, area: Rect, app: &App, p: &Palette, wide: bool) {
     let lines: Vec<Line> = app
         .agents
         .iter()
-        .map(|a| roster_line(a, p, wide, inner_w))
+        .enumerate()
+        .map(|(i, a)| {
+            let run = app.run_status.get(i).copied().unwrap_or((false, 0));
+            roster_line(a, run, p, wide, inner_w)
+        })
         .collect();
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -491,6 +521,9 @@ fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
             .iter()
             .filter_map(|a| a.command.as_deref())
             .collect();
+        if app.agents.iter().any(|a| a.harness.is_some()) {
+            cmds.extend(["/run", "/cancel"]);
+        }
         cmds.extend(["/move", "/gate", "/coffee"]);
         Line::from(Span::styled(
             truncate(
@@ -594,6 +627,36 @@ mod tests {
         assert!(
             screen.contains("gemini"),
             "harness missing from the TEAM panel"
+        );
+    }
+
+    #[test]
+    fn the_team_panel_marks_running_and_queued_agents() {
+        let cfg = crate::config::StudioConfig::parse_toml(
+            "[[agents]]\nid = \"sora\"\nharness = \"claude\"\n\n[[agents]]\nid = \"ren\"\nharness = \"claude\"\n",
+        )
+        .unwrap();
+        let mut app = App::from_config(&cfg);
+        let mut r = renderer();
+        let screen = |app: &App, r: &mut IsometricStudioRenderer| {
+            let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+            term.draw(|f| draw(f, app, r)).unwrap();
+            term.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        let before = screen(&app, &mut r);
+        assert!(!before.contains("claude ▶"));
+        app.run_status = vec![(true, 2), (false, 0)];
+        let s = screen(&app, &mut r);
+        assert!(s.contains("claude ▶+2"), "running badge missing");
+        assert_eq!(
+            s.matches('▶').count(),
+            before.matches('▶').count() + 1,
+            "only the running agent is marked"
         );
     }
 

@@ -50,6 +50,10 @@ pub struct WireEvent {
     /// With `request_id`: the requester stopped waiting, so drop that request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub withdraw: Option<bool>,
+    /// With `approval`: the run Hakoniwa started that asks (`HAKONIWA_RUN_ID`). When that
+    /// run ends, a request it left behind is dropped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 impl Default for WireEvent {
@@ -68,6 +72,7 @@ impl Default for WireEvent {
             resolve: None,
             request_id: None,
             withdraw: None,
+            run_id: None,
         }
     }
 }
@@ -86,6 +91,7 @@ pub struct StudioEvent {
     pub request_id: Option<String>,
     /// Drop the queued request `request_id`.
     pub withdraw: bool,
+    pub run_id: Option<String>,
 }
 
 /// Versioned human sign-off decision written to `.hakoniwa/decisions.jsonl`.
@@ -179,6 +185,7 @@ impl StudioEvent {
             resolve: wire.resolve,
             request_id,
             withdraw,
+            run_id: wire.run_id.filter(|s| !s.trim().is_empty()),
         })
     }
 }
@@ -318,6 +325,8 @@ pub enum CliCommand {
     Connect(crate::connect::ConnectOptions),
     /// `hakoniwa gate`: ask for approval in the TUI and wait for Y/N.
     Gate(crate::gate::GateOptions),
+    /// `hakoniwa run`: start an agent on a prompt and wait for it.
+    Run(crate::dispatch::RunOptions),
     Help,
 }
 
@@ -330,6 +339,7 @@ USAGE:
   hakoniwa emit [OPTIONS]
   hakoniwa hook [OPTIONS] < payload.json
   hakoniwa gate --agent <id> --summary <text> [OPTIONS]
+  hakoniwa run --agent <id|@role> [--resume <session|last>] [-c <config>] <prompt>
   hakoniwa connect <claude|gemini|all> [OPTIONS]
   hakoniwa disconnect <claude|gemini|all> [OPTIONS]
 
@@ -409,6 +419,12 @@ where
             .map(CliCommand::Connect);
     }
 
+    if rest.first().is_some_and(|a| a == "run") {
+        if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        return crate::dispatch::parse_args(&rest[1..]).map(CliCommand::Run);
+    }
     if rest.first().is_some_and(|a| a == "gate") {
         if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
             return Ok(CliCommand::Help);
@@ -559,6 +575,8 @@ fn parse_hook_args(args: &[String]) -> Result<CliCommand, ConfigError> {
         verbose: false,
         gate: None,
         decisions_path: None,
+        from_run: false,
+        env_run: false,
     };
     let need_val = |idx: usize, flag: &str| -> Result<String, ConfigError> {
         args.get(idx)
@@ -603,6 +621,7 @@ fn parse_hook_args(args: &[String]) -> Result<CliCommand, ConfigError> {
                 i += 1;
                 opts.decisions_path = Some(PathBuf::from(need_val(i, flag)?));
             }
+            "--run" => opts.from_run = true,
             unknown => {
                 return Err(ConfigError::new(format!(
                     "unknown hook flag '{unknown}' (run 'hakoniwa --help' for usage)"
@@ -808,8 +827,14 @@ mod tests {
                 verbose: true,
                 gate: None,
                 decisions_path: None,
+                from_run: false,
+                env_run: false,
             })
         );
+        match parse_cli_args(args(&["hakoniwa", "hook", "--run"])).unwrap() {
+            CliCommand::Hook(o) => assert!(o.from_run),
+            other => panic!("unexpected {other:?}"),
+        }
 
         // Bare `hakoniwa hook` is valid: the agent comes from the env or the harness name.
         match parse_cli_args(args(&["hakoniwa", "hook"])).unwrap() {

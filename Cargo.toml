@@ -21,6 +21,10 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
+# Signals to stop an agent Hakoniwa started, with everything it started (`hakoniwa run`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # The build `dist` uses for release binaries.
 [profile.dist]
 inherits = "release"

@@ -74,7 +74,7 @@ prop = "notebook"            # none | notebook | headphones | tablet | mug
 sprite = "assets/chars/sora.png"
 harness = "claude"           # optional: claude | gemini | antigravity (shown in the TEAM panel)
 model = "opus"               # optional: model to use when Hakoniwa starts the agent
-worktree = ".worktrees/sora" # optional: folder the agent works in
+worktree = ".worktrees/sora" # optional: folder the agent works in (created by /run if missing)
 skills = ["tdd"]             # optional: skills the agent should have
 ```
 
@@ -204,11 +204,39 @@ if hakoniwa gate --agent mina --summary "Deploy to production"; then ./deploy.sh
 
 Hakoniwa knows it's running from `.hakoniwa/tui.alive`, which it refreshes every second and deletes when it quits.
 
+## Start Agents From Hakoniwa (`/run`)
+
+Hakoniwa can also give agents work. Type a prompt for an agent in the prompt bar:
+
+```text
+/run @dev fix the failing test in src/auth.rs
+/resume @dev now add a regression test        # continues dev's last session
+/cancel @dev                                  # stops dev and drops its queued prompts
+/tdd #2 @dev                                  # an agent's own `command`, sent as a prompt
+```
+
+Hakoniwa starts the agent's harness headless (`claude -p … --output-format stream-json`) in its `worktree`, or in the project folder when it has none. A missing worktree is created with `git worktree add` on a branch `hakoniwa/<id>` from the current branch. The agent's `model` is passed on. The TEAM panel marks a running agent with `▶` and its queued prompts with `+n`, and the activity log shows each run start and finish with its result.
+
+- **Approvals:** the run gets Hakoniwa's hooks, permission requests included, so you answer every tool permission with `Y`/`N` in the approval bar. A request nobody answers in 120 seconds is denied, and Claude carries on without that tool. You don't need `hakoniwa connect` for this. If the project is connected too, its hooks stand down inside a run, so nothing shows up twice.
+- **One run per agent:** a prompt for a busy agent waits in its queue and starts when the current run ends.
+- **Sessions:** each run is recorded in `.hakoniwa/runs.jsonl` with its session id, result, exit code and cost. `/resume` picks up the agent's last session, even after Hakoniwa restarts.
+- **Stopping:** `/cancel` stops the run and everything it started. Quitting Hakoniwa stops every run.
+
+The same from a terminal or script. It waits for the run and prints the result; the exit code is 0 when it succeeded:
+
+```bash
+hakoniwa run --agent @dev "fix the failing test in src/auth.rs"
+hakoniwa run --agent dev --resume last "now add a regression test"
+```
+
+Only agents with `harness = "claude"` can be started so far; Gemini CLI is next. Set `HAKONIWA_CLAUDE_BIN` to use a `claude` that isn't on your `PATH`. With `hakoniwa run` and Hakoniwa closed, nobody can answer the agent's permission requests, so they are denied.
+
 ## Controls
 
 - `1` / `2` / `3` (or custom `hotkey`): Toggle each agent between `station` and `hotkey_station`
 - `g`: Walk agent to the Sign-Off Gate · `c`: Send all agents to the Coffee Lounge
 - `Y` / `N`: Approve or reject the oldest pending gate request
+- `/run @agent <prompt>`, `/resume @agent <prompt>`, `/cancel @agent`: start, continue or stop an agent's work (see below)
 - `/move <agent> <station>`, `/gate [agent]`, `/coffee`, `/quit` (plus custom agent `command`s)
 - `z` or `b`: Zoom: hide the side panels so the office fills the window
 - `p`: Cycle render mode (`Diorama` → `Native Pixel` → `HD Halfblocks` → `HD Kitty` → `HD Sixel` → `HD iTerm2`)

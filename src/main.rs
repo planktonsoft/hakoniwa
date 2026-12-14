@@ -2,6 +2,7 @@ mod app;
 mod assets;
 mod config;
 mod connect;
+mod dispatch;
 mod events;
 mod gate;
 mod hook;
@@ -68,6 +69,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             Ok(())
         }
+        CliCommand::Run(opts) => {
+            let code = dispatch::run_cli(&opts)?;
+            process::exit(code);
+        }
         CliCommand::Gate(opts) => {
             let outcome = gate::run(&opts)?;
             eprintln!(
@@ -84,6 +89,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         CliCommand::Hook(mut opts) => {
             // Never fail the agent: read what we can, always answer with valid JSON.
             opts.env_agent = std::env::var("HAKONIWA_AGENT_ID").ok();
+            opts.env_run = std::env::var_os(dispatch::RUN_ENV).is_some_and(|v| !v.is_empty());
             let mut payload = String::new();
             let _ = io::Read::read_to_string(&mut io::stdin(), &mut payload);
             println!("{}", hook::run_hook(&payload, &opts));
@@ -106,6 +112,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut tailer = EventTailer::new(cfg.events_file.clone(), replay);
+    // Agents started from the prompt bar (`/run`, `/resume`, an agent's own command).
+    let mut dispatcher = dispatch::Dispatcher::new(dispatch::RunPaths::from_config(&cfg)?, true);
     let decisions_file = cfg.decisions_file.clone();
 
     let mut stdout = io::stdout();
@@ -139,6 +147,36 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
                     Err(e) => app.push_log(format!("[warn] {e}")),
                 }
             }
+
+            for action in app.take_run_actions() {
+                match action {
+                    app::RunAction::Run {
+                        agent,
+                        prompt,
+                        resume,
+                    } => {
+                        let resume = if resume {
+                            dispatch::Resume::Last
+                        } else {
+                            dispatch::Resume::New
+                        };
+                        dispatcher.submit(dispatch::spec_for(&cfg, &agent, prompt, resume));
+                    }
+                    app::RunAction::Cancel { agent } => {
+                        if !dispatcher.cancel(&agent) {
+                            app.push_log(format!("[{agent}] nothing to cancel"));
+                        }
+                    }
+                }
+            }
+            for update in dispatcher.poll() {
+                app.apply_run_update(&update);
+            }
+            app.run_status = app
+                .agents
+                .iter()
+                .map(|a| dispatcher.status(&a.id))
+                .collect();
 
             terminal.draw(|f| ui::draw(f, &app, &mut renderer))?;
 
@@ -199,6 +237,7 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
     })();
 
     gate::clear_alive(&alive);
+    dispatcher.shutdown();
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let _ = terminal.show_cursor();
