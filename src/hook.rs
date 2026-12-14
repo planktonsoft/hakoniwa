@@ -128,6 +128,10 @@ pub struct HookOptions {
     pub gate: Option<std::time::Duration>,
     /// `--decisions`; otherwise `decisions_file` from the config.
     pub decisions_path: Option<std::path::PathBuf>,
+    /// `--run`: this hook was passed to an agent that Hakoniwa started (`hakoniwa run`).
+    pub from_run: bool,
+    /// [`crate::dispatch::RUN_ENV`] is set: the agent was started by Hakoniwa.
+    pub env_run: bool,
 }
 
 /// Handles one hook call end to end and returns what to print on stdout.
@@ -135,6 +139,11 @@ pub struct HookOptions {
 /// Fails open: a payload it cannot read, a config it cannot load or an events file it
 /// cannot write all still answer `{}`, so a hook problem never stalls the agent.
 pub fn run_hook(stdin: &str, opts: &HookOptions) -> String {
+    // An agent Hakoniwa started carries its own `--run` hooks. Hooks from `connect` in the
+    // same project fire too; they stand down so each event and request shows up once.
+    if opts.env_run && !opts.from_run {
+        return "{}".to_string();
+    }
     let result = (|| -> Result<HookReply, ConfigError> {
         let harness = match opts.harness {
             Harness::Auto => serde_json::from_str::<Value>(stdin)
@@ -211,13 +220,7 @@ fn branch_of(payload: &str) -> String {
     let Some(cwd) = cwd else {
         return "-".to_string();
     };
-    std::fs::read_to_string(cwd.join(".git/HEAD"))
-        .ok()
-        .and_then(|head| {
-            head.trim()
-                .strip_prefix("ref: refs/heads/")
-                .map(str::to_string)
-        })
+    crate::gate::git_branch(&cwd)
         .or_else(|| cwd.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "-".to_string())
 }
@@ -671,6 +674,8 @@ mod tests {
             verbose: false,
             gate: None,
             decisions_path: None,
+            from_run: false,
+            env_run: false,
         };
 
         let edit = r#"{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"/r/a.rs"}}"#;
@@ -691,9 +696,24 @@ mod tests {
         // An events path that cannot be created still answers `{}`.
         let blocked = HookOptions {
             events_path: Some(events.join("under-a-file.jsonl")),
-            ..opts
+            ..opts.clone()
         };
         assert_eq!(run_hook(edit, &blocked), "{}");
+
+        // In an agent Hakoniwa started, only its own `--run` hooks report.
+        let connected = HookOptions {
+            env_run: true,
+            ..opts.clone()
+        };
+        assert_eq!(run_hook(edit, &connected), "{}");
+        assert_eq!(std::fs::read_to_string(&events).unwrap().lines().count(), 1);
+        let ours = HookOptions {
+            env_run: true,
+            from_run: true,
+            ..opts
+        };
+        assert_eq!(run_hook(edit, &ours), "{}");
+        assert_eq!(std::fs::read_to_string(&events).unwrap().lines().count(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -715,6 +735,8 @@ mod tests {
             verbose: false,
             gate: Some(Duration::from_secs(10)),
             decisions_path: Some(decisions.clone()),
+            from_run: false,
+            env_run: false,
         };
         let ask = r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf target"},"cwd":"/nowhere"}"#;
         let reply = |out: &str| serde_json::from_str::<Value>(out).unwrap();

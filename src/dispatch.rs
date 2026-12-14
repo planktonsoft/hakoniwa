@@ -1,0 +1,1346 @@
+//! Starting agents from Hakoniwa (#9).
+//!
+//! A run starts the agent's harness headless (`claude -p … --output-format stream-json`) in
+//! the agent's worktree, with `HAKONIWA_AGENT_ID` set and Hakoniwa's own hooks passed in
+//! through `--settings`. So the run animates the right avatar, and every permission request
+//! waits for Y/N at the approval gate (headless Claude denies what nothing approves).
+//!
+//! Each agent runs one prompt at a time; more wait in its queue. A finished run's result and
+//! session id go to `.hakoniwa/runs.jsonl`, so a later prompt can resume that session.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::config::{ConfigError, Harness, StudioConfig};
+
+/// Set on every agent Hakoniwa starts. Hooks without `--run` (from `hakoniwa connect`) see it
+/// and stand down, so the run's own hooks are the only ones that report.
+pub const RUN_ENV: &str = "HAKONIWA_RUN_ID";
+/// Overrides the `claude` program Hakoniwa starts.
+pub const CLAUDE_BIN_ENV: &str = "HAKONIWA_CLAUDE_BIN";
+const RUN_VERSION: u32 = 1;
+/// How long a cancelled run gets to exit after SIGTERM before it is killed.
+const KILL_GRACE: Duration = Duration::from_secs(3);
+/// Lines of stderr kept to explain a failed run.
+const STDERR_TAIL: usize = 20;
+
+/// Which session a run continues.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resume {
+    /// A fresh session.
+    New,
+    /// The agent's most recent session, looked up when the run starts.
+    Last,
+    /// This session id.
+    Session(String),
+}
+
+/// One prompt for one agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunSpec {
+    pub agent_id: String,
+    pub harness: Option<Harness>,
+    pub model: Option<String>,
+    /// Folder to run in; created as a git worktree when missing. `None` runs in the project.
+    pub worktree: Option<PathBuf>,
+    pub prompt: String,
+    pub resume: Resume,
+}
+
+/// Builds the run for `agent_id` from its `[[agents]]` entry. An agent that isn't in the
+/// config (one that joined the office on its own) gets no harness, so it won't start.
+pub fn spec_for(cfg: &StudioConfig, agent_id: &str, prompt: String, resume: Resume) -> RunSpec {
+    let agent = cfg
+        .agents
+        .iter()
+        .find(|a| a.id.eq_ignore_ascii_case(agent_id));
+    RunSpec {
+        agent_id: agent_id.to_string(),
+        harness: agent.and_then(|a| a.harness),
+        model: agent.and_then(|a| a.model.clone()),
+        worktree: agent.and_then(|a| a.worktree.clone()),
+        prompt,
+        resume,
+    }
+}
+
+/// Where runs start and report. Every path is absolute, because runs work in other folders.
+#[derive(Clone, Debug)]
+pub struct RunPaths {
+    pub project: PathBuf,
+    pub events: PathBuf,
+    pub decisions: PathBuf,
+    pub runs_log: PathBuf,
+    /// The `hakoniwa` the run's hooks call.
+    pub hakoniwa_bin: PathBuf,
+    pub claude_bin: PathBuf,
+}
+
+impl RunPaths {
+    pub fn from_config(cfg: &StudioConfig) -> Result<Self, ConfigError> {
+        let project = std::env::current_dir()
+            .map_err(|e| ConfigError::with_cause("failed to read the current folder", e))?;
+        let abs = |p: &Path| {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                project.join(p)
+            }
+        };
+        let events = abs(&cfg.events_file);
+        Ok(Self {
+            runs_log: events.with_file_name("runs.jsonl"),
+            decisions: abs(&cfg.decisions_file),
+            hakoniwa_bin: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hakoniwa")),
+            claude_bin: std::env::var_os(CLAUDE_BIN_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("claude")),
+            events,
+            project,
+        })
+    }
+}
+
+/// Quotes `s` for the shell that runs hook commands.
+fn shell_quote(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:@%+=,".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+/// The `--settings` JSON for a run: Hakoniwa's hooks for `agent`, with permission requests
+/// going to the approval gate.
+pub fn hook_settings(paths: &RunPaths, agent: &str) -> String {
+    let base = format!(
+        "{} hook --agent {} --run --events {} --decisions {}",
+        shell_quote(&paths.hakoniwa_bin.to_string_lossy()),
+        shell_quote(agent),
+        shell_quote(&paths.events.to_string_lossy()),
+        shell_quote(&paths.decisions.to_string_lossy()),
+    );
+    let plain = json!([{ "type": "command", "command": base }]);
+    json!({
+        "hooks": {
+            "PreToolUse": [{ "matcher": "*", "hooks": plain }],
+            "PermissionRequest": [{ "matcher": "*", "hooks": [{
+                "type": "command",
+                "command": format!("{base} --gate"),
+                "timeout": crate::connect::GATE_HOOK_TIMEOUT_SECS,
+            }]}],
+            "Notification": [{ "hooks": plain }],
+            "UserPromptSubmit": [{ "hooks": plain }],
+            "Stop": [{ "hooks": plain }],
+        }
+    })
+    .to_string()
+}
+
+/// Arguments for a headless Claude Code run.
+pub fn claude_args(spec: &RunSpec, session: Option<&str>, settings: &str) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--settings",
+        settings,
+    ]
+    .map(String::from)
+    .to_vec();
+    if let Some(model) = &spec.model {
+        args.extend(["--model".to_string(), model.clone()]);
+    }
+    if let Some(session) = session {
+        args.extend(["--resume".to_string(), session.to_string()]);
+    }
+    if spec.prompt.starts_with('-') {
+        args.push("--".to_string());
+    }
+    args.push(spec.prompt.clone());
+    args
+}
+
+/// What a run's final `result` line says.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunResult {
+    pub text: Option<String>,
+    pub is_error: bool,
+    pub session_id: Option<String>,
+    pub cost_usd: Option<f64>,
+}
+
+/// The stream-json lines Hakoniwa reads; everything else is left to the hooks.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StreamItem {
+    /// `system`/`init`: the run's session id.
+    Session(String),
+    /// The final `result`.
+    Result(RunResult),
+}
+
+pub fn parse_stream_line(line: &str) -> Option<StreamItem> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    let text = |key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    match v.get("type").and_then(Value::as_str)? {
+        "result" => Some(StreamItem::Result(RunResult {
+            // A run that failed early has no `result`, only its `errors`.
+            text: text("result").or_else(|| {
+                let errors: Vec<&str> = v
+                    .get("errors")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                Some(errors.join("; ")).filter(|e| !e.is_empty())
+            }),
+            is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+            session_id: text("session_id"),
+            cost_usd: v.get("total_cost_usd").and_then(Value::as_f64),
+        })),
+        "system" if v.get("subtype").and_then(Value::as_str) == Some("init") => {
+            text("session_id").map(StreamItem::Session)
+        }
+        _ => None,
+    }
+}
+
+/// One finished run, as kept in `.hakoniwa/runs.jsonl`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub v: u32,
+    pub agent: String,
+    /// Unique per run; also in the run's `HAKONIWA_RUN_ID` and its gate requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub prompt: String,
+    /// The run finished, exited 0 and reported no error.
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// Why a failed run failed: the end of its stderr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Each agent's most recent session id in `runs.jsonl`.
+fn load_last_sessions(runs_log: &Path) -> HashMap<String, String> {
+    let mut last = HashMap::new();
+    if let Ok(text) = fs::read_to_string(runs_log) {
+        for rec in text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<RunRecord>(l).ok())
+        {
+            if let Some(s) = rec.session_id {
+                last.insert(rec.agent, s);
+            }
+        }
+    }
+    last
+}
+
+fn append_record(runs_log: &Path, rec: &RunRecord) -> std::io::Result<()> {
+    if let Some(dir) = runs_log.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(runs_log)?;
+    let line = serde_json::to_string(rec).map_err(std::io::Error::other)?;
+    writeln!(f, "{line}")
+}
+
+/// Makes sure the agent's worktree exists, and returns its absolute path. A missing one is
+/// added with `git worktree add` on branch `hakoniwa/<agent>`, made from the current branch
+/// unless it already exists.
+pub fn ensure_worktree(
+    project: &Path,
+    worktree: &Path,
+    agent: &str,
+) -> Result<PathBuf, ConfigError> {
+    let path = if worktree.is_absolute() {
+        worktree.to_path_buf()
+    } else {
+        project.join(worktree)
+    };
+    if path.is_dir() {
+        return Ok(path);
+    }
+    if path.exists() {
+        return Err(ConfigError::new(format!(
+            "worktree '{}' exists but isn't a folder",
+            path.display()
+        )));
+    }
+    let safe: String = agent
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let branch = format!("hakoniwa/{safe}");
+    let target = path.to_string_lossy().to_string();
+    let exists = git(
+        project,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .is_ok();
+    if exists {
+        git(project, &["worktree", "add", &target, &branch])?;
+    } else {
+        git(project, &["worktree", "add", "-b", &branch, &target])?;
+    }
+    Ok(path)
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, ConfigError> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| ConfigError::with_cause("failed to run git", e))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(ConfigError::new(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
+}
+
+/// What happened to a run, for the activity log.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RunUpdate {
+    /// The agent was busy; the prompt waits with `waiting - 1` others ahead of it.
+    Queued {
+        agent: String,
+        waiting: usize,
+    },
+    Started {
+        agent: String,
+        prompt: String,
+        resumed: Option<String>,
+    },
+    Finished(RunRecord),
+    /// The run couldn't start.
+    Failed {
+        agent: String,
+        prompt: String,
+        error: String,
+    },
+}
+
+enum Msg {
+    Line(u64, String),
+    Eof(u64),
+}
+
+struct Active {
+    serial: u64,
+    run_id: String,
+    spec: RunSpec,
+    child: Child,
+    session_id: Option<String>,
+    result: Option<RunResult>,
+    stderr: Arc<Mutex<VecDeque<String>>>,
+    cancelled_at: Option<Instant>,
+    killed: bool,
+}
+
+/// Starts runs, queues prompts for busy agents, and collects what finished.
+pub struct Dispatcher {
+    paths: RunPaths,
+    /// Start each run in its own process group, so cancelling also stops what it started.
+    /// The CLI keeps runs in its own group instead, so Ctrl-C reaches them.
+    own_group: bool,
+    active: HashMap<String, Active>,
+    queues: HashMap<String, VecDeque<RunSpec>>,
+    last_session: HashMap<String, String>,
+    serial: u64,
+    tx: mpsc::Sender<Msg>,
+    rx: mpsc::Receiver<Msg>,
+    updates: Vec<RunUpdate>,
+}
+
+impl Dispatcher {
+    pub fn new(paths: RunPaths, own_group: bool) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            last_session: load_last_sessions(&paths.runs_log),
+            paths,
+            own_group,
+            active: HashMap::new(),
+            queues: HashMap::new(),
+            serial: 0,
+            tx,
+            rx,
+            updates: Vec::new(),
+        }
+    }
+
+    /// Starts `spec`, or queues it behind the agent's current run.
+    pub fn submit(&mut self, spec: RunSpec) {
+        let agent = spec.agent_id.clone();
+        if self.active.contains_key(&agent) {
+            let queue = self.queues.entry(agent.clone()).or_default();
+            queue.push_back(spec);
+            let waiting = queue.len();
+            self.updates.push(RunUpdate::Queued { agent, waiting });
+        } else {
+            self.start(spec);
+        }
+    }
+
+    /// Stops the agent's run and drops its queue. Returns whether there was anything to stop.
+    pub fn cancel(&mut self, agent: &str) -> bool {
+        let dropped = self.queues.remove(agent).map_or(0, |q| q.len());
+        match self.active.get_mut(agent) {
+            Some(a) => {
+                if a.cancelled_at.is_none() {
+                    a.cancelled_at = Some(Instant::now());
+                    signal(&mut a.child, self.own_group, false);
+                }
+                true
+            }
+            None => dropped > 0,
+        }
+    }
+
+    /// Whether the agent is running, and how many prompts wait behind it.
+    pub fn status(&self, agent: &str) -> (bool, usize) {
+        (
+            self.active.contains_key(agent),
+            self.queues.get(agent).map_or(0, VecDeque::len),
+        )
+    }
+
+    /// Reads the runs' output and returns what happened since the last call.
+    pub fn poll(&mut self) -> Vec<RunUpdate> {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Line(serial, line) => {
+                    let Some(a) = self.active.values_mut().find(|a| a.serial == serial) else {
+                        continue;
+                    };
+                    match parse_stream_line(&line) {
+                        Some(StreamItem::Session(s)) => a.session_id = Some(s),
+                        Some(StreamItem::Result(r)) => {
+                            if r.session_id.is_some() {
+                                a.session_id = r.session_id.clone();
+                            }
+                            a.result = Some(r);
+                        }
+                        None => {}
+                    }
+                }
+                Msg::Eof(serial) => {
+                    let agent = self
+                        .active
+                        .iter()
+                        .find(|(_, a)| a.serial == serial)
+                        .map(|(k, _)| k.clone());
+                    if let Some(agent) = agent {
+                        self.finish(&agent);
+                    }
+                }
+            }
+        }
+        for a in self.active.values_mut() {
+            if !a.killed && a.cancelled_at.is_some_and(|t| t.elapsed() >= KILL_GRACE) {
+                signal(&mut a.child, self.own_group, true);
+                a.killed = true;
+            }
+        }
+        std::mem::take(&mut self.updates)
+    }
+
+    /// Stops every run (recording each as cancelled) and drops the queues. Called on quit.
+    pub fn shutdown(&mut self) {
+        self.queues.clear();
+        for a in self.active.values_mut() {
+            a.cancelled_at.get_or_insert_with(Instant::now);
+            signal(&mut a.child, self.own_group, false);
+        }
+        let agents: Vec<String> = self.active.keys().cloned().collect();
+        for agent in agents {
+            let Some(mut a) = self.active.remove(&agent) else {
+                continue;
+            };
+            let status = wait_or_kill(&mut a.child, self.own_group, KILL_GRACE);
+            let rec = self.record(a, status);
+            let _ = append_record(&self.paths.runs_log, &rec);
+        }
+    }
+
+    fn start(&mut self, spec: RunSpec) {
+        match self.spawn(&spec) {
+            Ok(active) => {
+                self.updates.push(RunUpdate::Started {
+                    agent: spec.agent_id.clone(),
+                    prompt: spec.prompt.clone(),
+                    resumed: active.session_id.clone(),
+                });
+                self.active.insert(spec.agent_id.clone(), active);
+            }
+            Err(error) => {
+                self.updates.push(RunUpdate::Failed {
+                    agent: spec.agent_id.clone(),
+                    prompt: spec.prompt.clone(),
+                    error,
+                });
+                self.start_next(&spec.agent_id);
+            }
+        }
+    }
+
+    fn start_next(&mut self, agent: &str) {
+        let next = self.queues.get_mut(agent).and_then(VecDeque::pop_front);
+        if self.queues.get(agent).is_some_and(VecDeque::is_empty) {
+            self.queues.remove(agent);
+        }
+        if let Some(spec) = next {
+            self.start(spec);
+        }
+    }
+
+    fn spawn(&mut self, spec: &RunSpec) -> Result<Active, String> {
+        match spec.harness {
+            Some(Harness::Claude) => {}
+            Some(other) => {
+                return Err(format!(
+                    "starting {} agents isn't supported yet (only claude)",
+                    other.as_str()
+                ))
+            }
+            None => {
+                return Err(format!(
+                    "{} has no harness; set harness = \"claude\" in hakoniwa.toml",
+                    spec.agent_id
+                ))
+            }
+        }
+        let session = match &spec.resume {
+            Resume::New => None,
+            Resume::Session(s) => Some(s.clone()),
+            Resume::Last => Some(self.last_session.get(&spec.agent_id).cloned().ok_or_else(
+                || {
+                    format!(
+                        "{} has no earlier session to resume; start one with /run",
+                        spec.agent_id
+                    )
+                },
+            )?),
+        };
+        let cwd = match &spec.worktree {
+            Some(w) => ensure_worktree(&self.paths.project, w, &spec.agent_id)
+                .map_err(|e| e.to_string())?,
+            None => self.paths.project.clone(),
+        };
+
+        self.serial += 1;
+        let serial = self.serial;
+        let run_id = format!("{}-{:x}-{serial}", spec.agent_id, std::process::id());
+        let settings = hook_settings(&self.paths, &spec.agent_id);
+        let mut cmd = Command::new(&self.paths.claude_bin);
+        cmd.args(claude_args(spec, session.as_deref(), &settings))
+            .current_dir(&cwd)
+            .env("HAKONIWA_AGENT_ID", &spec.agent_id)
+            .env(RUN_ENV, &run_id)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        if self.own_group {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            let bin = self.paths.claude_bin.display();
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("couldn't find '{bin}': install Claude Code, or set {CLAUDE_BIN_ENV}")
+            } else {
+                format!("couldn't start '{bin}': {e}")
+            }
+        })?;
+
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        read_stdout(stdout, serial, self.tx.clone());
+        read_stderr(stderr, Arc::clone(&tail));
+        Ok(Active {
+            serial,
+            run_id,
+            spec: spec.clone(),
+            child,
+            session_id: session,
+            result: None,
+            stderr: tail,
+            cancelled_at: None,
+            killed: false,
+        })
+    }
+
+    /// The run's output ended: collect its exit, record it, and start the next prompt.
+    fn finish(&mut self, agent: &str) {
+        let Some(mut a) = self.active.remove(agent) else {
+            return;
+        };
+        let status = wait_or_kill(&mut a.child, self.own_group, Duration::from_secs(5));
+        let rec = self.record(a, status);
+        if let Err(e) = append_record(&self.paths.runs_log, &rec) {
+            self.updates.push(RunUpdate::Failed {
+                agent: rec.agent.clone(),
+                prompt: rec.prompt.clone(),
+                error: format!("couldn't write '{}': {e}", self.paths.runs_log.display()),
+            });
+        }
+        if let Some(s) = &rec.session_id {
+            self.last_session.insert(rec.agent.clone(), s.clone());
+        }
+        self.updates.push(RunUpdate::Finished(rec));
+        self.start_next(agent);
+    }
+
+    fn record(&self, a: Active, status: Option<ExitStatus>) -> RunRecord {
+        let exit_code = status.and_then(|s| s.code());
+        let result = a.result.unwrap_or_default();
+        let cancelled = a.cancelled_at.is_some();
+        let ok = !cancelled && exit_code == Some(0) && !result.is_error;
+        let error = if ok || cancelled {
+            None
+        } else {
+            let tail = a.stderr.lock().map(|t| t.clone()).unwrap_or_default();
+            let lines: Vec<String> = tail.into_iter().rev().take(5).rev().collect();
+            Some(lines.join("\n")).filter(|s| !s.trim().is_empty())
+        };
+        RunRecord {
+            v: RUN_VERSION,
+            agent: a.spec.agent_id,
+            run_id: Some(a.run_id),
+            prompt: a.spec.prompt,
+            ok,
+            cancelled,
+            session_id: a.session_id,
+            exit_code,
+            result: result.text,
+            cost_usd: result.cost_usd,
+            error,
+        }
+    }
+}
+
+impl Drop for Dispatcher {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Reads stdout line by line (lossily, so odd bytes can't end the run early).
+fn read_stdout(stdout: ChildStdout, serial: u64, tx: mpsc::Sender<Msg>) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    if tx.send(Msg::Line(serial, line)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = tx.send(Msg::Eof(serial));
+    });
+}
+
+/// Keeps the last lines of stderr, to explain a failure.
+fn read_stderr(stderr: ChildStderr, tail: Arc<Mutex<VecDeque<String>>>) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+                    if let Ok(mut t) = tail.lock() {
+                        t.push_back(line);
+                        while t.len() > STDERR_TAIL {
+                            t.pop_front();
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Sends SIGTERM (or SIGKILL with `kill`) to the run, and to everything it started when it
+/// has its own process group.
+fn signal(child: &mut Child, group: bool, kill: bool) {
+    #[cfg(unix)]
+    {
+        let sig = if kill { libc::SIGKILL } else { libc::SIGTERM };
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: plain signal syscalls on a process id we started; failure only means the
+        // process is already gone.
+        unsafe {
+            if group {
+                libc::killpg(pid, sig);
+            } else {
+                libc::kill(pid, sig);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (group, kill);
+        let _ = child.kill();
+    }
+}
+
+/// Waits up to `grace` for the run to exit, then kills it.
+fn wait_or_kill(child: &mut Child, group: bool, grace: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Err(_) => return None,
+            Ok(None) if Instant::now() >= deadline => {
+                signal(child, group, true);
+                return child.wait().ok();
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// Options for `hakoniwa run`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunOptions {
+    pub agent: String,
+    pub prompt: String,
+    pub resume: Resume,
+    pub config_path: Option<PathBuf>,
+}
+
+/// Parses the arguments after `run`.
+pub fn parse_args(args: &[String]) -> Result<RunOptions, ConfigError> {
+    let (mut agent, mut resume, mut config_path) = (None, Resume::New, None);
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let mut value = || {
+            i += 1;
+            args.get(i)
+                .cloned()
+                .ok_or_else(|| ConfigError::new(format!("missing value after {arg}")))
+        };
+        match arg {
+            "--agent" | "-a" => agent = Some(value()?),
+            "--resume" | "-r" => {
+                resume = match value()?.as_str() {
+                    "last" => Resume::Last,
+                    id => Resume::Session(id.to_string()),
+                }
+            }
+            "--config" | "-c" => config_path = Some(PathBuf::from(value()?)),
+            "--" => {
+                words.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            flag if flag.starts_with('-') && flag.len() > 1 => {
+                return Err(ConfigError::new(format!(
+                    "unknown run flag '{flag}' (run 'hakoniwa --help' for usage)"
+                )));
+            }
+            word => words.push(word.to_string()),
+        }
+        i += 1;
+    }
+    let agent = agent.ok_or_else(|| ConfigError::new("run needs --agent <id>"))?;
+    let prompt = words.join(" ");
+    if prompt.trim().is_empty() {
+        return Err(ConfigError::new(
+            "run needs a prompt, like: hakoniwa run --agent dev \"fix the build\"",
+        ));
+    }
+    Ok(RunOptions {
+        agent,
+        prompt,
+        resume,
+        config_path,
+    })
+}
+
+/// `hakoniwa run`: starts one run, waits for it, prints its result, and returns the exit code.
+pub fn run_cli(opts: &RunOptions) -> Result<i32, ConfigError> {
+    let cfg = StudioConfig::load_or_default(opts.config_path.as_deref())?;
+    let app = crate::app::App::from_config(&cfg);
+    let idx = app.resolve_agent(&opts.agent).map_err(ConfigError::new)?;
+    let agent = app.agents[idx].id.clone();
+    let spec = spec_for(&cfg, &agent, opts.prompt.clone(), opts.resume.clone());
+    let paths = RunPaths::from_config(&cfg)?;
+    if !crate::gate::is_alive(&crate::gate::alive_file(&paths.events)) {
+        eprintln!(
+            "hakoniwa run: Hakoniwa isn't open, so any tool permission {agent} asks for is denied. \
+             Open Hakoniwa to answer them at the gate."
+        );
+    }
+    let mut dispatcher = Dispatcher::new(paths, false);
+    dispatcher.submit(spec);
+    loop {
+        for update in dispatcher.poll() {
+            match update {
+                RunUpdate::Started { resumed, .. } => match resumed {
+                    Some(s) => eprintln!("hakoniwa run: {agent} resumed session {s}"),
+                    None => eprintln!("hakoniwa run: {agent} started"),
+                },
+                RunUpdate::Failed { error, .. } => {
+                    eprintln!("hakoniwa run: {error}");
+                    return Ok(1);
+                }
+                RunUpdate::Finished(rec) => {
+                    if let Some(text) = &rec.result {
+                        println!("{text}");
+                    }
+                    if let Some(err) = &rec.error {
+                        eprintln!("{err}");
+                    }
+                    let session = rec.session_id.as_deref().unwrap_or("-");
+                    eprintln!(
+                        "hakoniwa run: {agent} {} (session {session})",
+                        if rec.ok { "finished" } else { "failed" }
+                    );
+                    return Ok(if rec.ok {
+                        0
+                    } else {
+                        rec.exit_code.filter(|&c| c != 0).unwrap_or(1)
+                    });
+                }
+                RunUpdate::Queued { .. } => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hakoniwa-run-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A stand-in for `claude`: records its arguments, environment and folder, then prints
+    /// stream-json. A prompt containing `slow` keeps it busy (through a child process, as a
+    /// real tool call would); `brief` makes it take a moment; `fail` makes it fail.
+    fn fake_claude(dir: &Path) -> PathBuf {
+        let bin = dir.join("fake-claude");
+        let script = r#"#!/bin/sh
+log="$(dirname "$0")/calls.log"
+{ printf 'agent=%s run=%s cwd=%s\n' "$HAKONIWA_AGENT_ID" "$HAKONIWA_RUN_ID" "$(pwd)"; for a in "$@"; do printf 'arg=%s\n' "$a"; done; echo end; } >> "$log"
+prompt=""
+for a in "$@"; do prompt="$a"; done
+echo '{"type":"system","subtype":"init","session_id":"sess-'"$$"'"}'
+case "$prompt" in
+  *slow*) sleep 30 ;;
+  *brief*) sleep 0.3 ;;
+esac
+case "$prompt" in
+  *fail*) echo "boom: no credit" >&2; exit 3 ;;
+esac
+echo '{"type":"assistant","message":{"content":[]}}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"Did: '"$prompt"'","session_id":"sess-'"$$"'","total_cost_usd":0.25}'
+"#;
+        fs::write(&bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        bin
+    }
+
+    fn paths(dir: &Path) -> RunPaths {
+        RunPaths {
+            project: dir.to_path_buf(),
+            events: dir.join(".hakoniwa/events.jsonl"),
+            decisions: dir.join(".hakoniwa/decisions.jsonl"),
+            runs_log: dir.join(".hakoniwa/runs.jsonl"),
+            hakoniwa_bin: PathBuf::from("/opt/hakoniwa"),
+            claude_bin: fake_claude(dir),
+        }
+    }
+
+    fn spec(agent: &str, prompt: &str) -> RunSpec {
+        RunSpec {
+            agent_id: agent.to_string(),
+            harness: Some(Harness::Claude),
+            model: None,
+            worktree: None,
+            prompt: prompt.to_string(),
+            resume: Resume::New,
+        }
+    }
+
+    /// Polls until `n` runs have finished or failed, or panics after 10 s.
+    fn settle(d: &mut Dispatcher, n: usize) -> Vec<RunUpdate> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut all = Vec::new();
+        loop {
+            all.extend(d.poll());
+            let done = all
+                .iter()
+                .filter(|u| matches!(u, RunUpdate::Finished(_) | RunUpdate::Failed { .. }))
+                .count();
+            if done >= n {
+                return all;
+            }
+            assert!(Instant::now() < deadline, "runs didn't finish: {all:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn finished(updates: &[RunUpdate]) -> Vec<&RunRecord> {
+        updates
+            .iter()
+            .filter_map(|u| match u {
+                RunUpdate::Finished(r) => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn calls(dir: &Path) -> Vec<Vec<String>> {
+        let text = fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+        text.split("end\n")
+            .filter(|c| !c.trim().is_empty())
+            .map(|c| c.lines().map(str::to_string).collect())
+            .collect()
+    }
+
+    #[test]
+    fn the_run_hooks_report_to_hakoniwa_and_gate_permission_requests() {
+        let p = RunPaths {
+            project: PathBuf::from("/p"),
+            events: PathBuf::from("/p/.hakoniwa/events.jsonl"),
+            decisions: PathBuf::from("/p/my decisions.jsonl"),
+            runs_log: PathBuf::from("/p/.hakoniwa/runs.jsonl"),
+            hakoniwa_bin: PathBuf::from("/usr/local/bin/hakoniwa"),
+            claude_bin: PathBuf::from("claude"),
+        };
+        let v: Value = serde_json::from_str(&hook_settings(&p, "mina")).unwrap();
+        let base = "/usr/local/bin/hakoniwa hook --agent mina --run \
+                    --events /p/.hakoniwa/events.jsonl --decisions '/p/my decisions.jsonl'";
+        assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["command"], base);
+        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], base);
+        assert_eq!(
+            v["hooks"]["PermissionRequest"][0]["hooks"][0],
+            json!({
+                "type": "command",
+                "command": format!("{base} --gate"),
+                "timeout": crate::connect::GATE_HOOK_TIMEOUT_SECS,
+            })
+        );
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn claude_runs_headless_with_stream_json() {
+        let mut s = spec("mina", "/tdd #2");
+        assert_eq!(
+            claude_args(&s, None, "{}"),
+            [
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--settings",
+                "{}",
+                "/tdd #2"
+            ]
+        );
+        s.model = Some("opus".into());
+        s.prompt = "-x looks like a flag".into();
+        let args = claude_args(&s, Some("sess-1"), "{}");
+        assert_eq!(
+            args[6..],
+            [
+                "--model",
+                "opus",
+                "--resume",
+                "sess-1",
+                "--",
+                "-x looks like a flag"
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_json_gives_the_session_and_the_result() {
+        assert_eq!(
+            parse_stream_line(
+                r#"{"type":"system","subtype":"init","session_id":"abc","tools":[]}"#
+            ),
+            Some(StreamItem::Session("abc".into()))
+        );
+        assert_eq!(
+            parse_stream_line(
+                r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":"","session_id":"abc","total_cost_usd":1.5}"#
+            ),
+            Some(StreamItem::Result(RunResult {
+                text: None,
+                is_error: true,
+                session_id: Some("abc".into()),
+                cost_usd: Some(1.5),
+            }))
+        );
+        // Seen from Claude Code 2.1 when `--resume` names a session that doesn't exist.
+        let missing = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"0000","total_cost_usd":0,"errors":["No conversation found with session ID: 0000"]}"#;
+        match parse_stream_line(missing) {
+            Some(StreamItem::Result(r)) => {
+                assert!(r.is_error);
+                assert_eq!(
+                    r.text.as_deref(),
+                    Some("No conversation found with session ID: 0000")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            parse_stream_line(r#"{"type":"assistant","message":{}}"#),
+            None
+        );
+        assert_eq!(parse_stream_line("not json"), None);
+    }
+
+    #[test]
+    fn a_run_starts_the_harness_and_records_its_result() {
+        let dir = temp_dir("basic");
+        let mut d = Dispatcher::new(paths(&dir), true);
+        d.submit(spec("mina", "write the parser"));
+        assert_eq!(d.status("mina"), (true, 0));
+        let updates = settle(&mut d, 1);
+        assert!(
+            matches!(&updates[0], RunUpdate::Started { agent, resumed: None, .. } if agent == "mina")
+        );
+
+        let rec = finished(&updates)[0].clone();
+        assert!(rec.ok, "{rec:?}");
+        assert_eq!(rec.exit_code, Some(0));
+        assert_eq!(rec.result.as_deref(), Some("Did: write the parser"));
+        assert_eq!(rec.cost_usd, Some(0.25));
+        let session = rec.session_id.clone().unwrap();
+        assert!(session.starts_with("sess-"));
+        assert_eq!(d.status("mina"), (false, 0));
+
+        let call = &calls(&dir)[0];
+        let run_id = rec.run_id.clone().unwrap();
+        assert!(
+            run_id.starts_with("mina-") && run_id.ends_with("-1"),
+            "{run_id}"
+        );
+        assert!(
+            call[0].starts_with(&format!("agent=mina run={run_id} cwd={}", dir.display())),
+            "{call:?}"
+        );
+        assert_eq!(
+            call[1..6],
+            [
+                "arg=-p",
+                "arg=--output-format",
+                "arg=stream-json",
+                "arg=--verbose",
+                "arg=--settings"
+            ]
+        );
+        assert!(call[6].contains("hook --agent mina --run"));
+        assert_eq!(call.last().unwrap(), "arg=write the parser");
+
+        // The record is kept, so a new Hakoniwa (or `hakoniwa run`) can resume the session.
+        let kept: RunRecord = serde_json::from_str(
+            fs::read_to_string(dir.join(".hakoniwa/runs.jsonl"))
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kept, rec);
+        drop(d);
+        let mut d = Dispatcher::new(paths(&dir), true);
+        let mut again = spec("mina", "now the tests");
+        again.resume = Resume::Last;
+        d.submit(again);
+        let updates = settle(&mut d, 1);
+        assert!(
+            matches!(&updates[0], RunUpdate::Started { resumed: Some(s), .. } if *s == session)
+        );
+        assert!(calls(&dir)[1]
+            .windows(2)
+            .any(|w| w == ["arg=--resume", &format!("arg={session}")]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_busy_agent_queues_prompts_and_the_next_can_resume_the_last() {
+        let dir = temp_dir("queue");
+        let mut d = Dispatcher::new(paths(&dir), true);
+        d.submit(spec("mina", "brief first"));
+        let mut second = spec("mina", "second");
+        second.resume = Resume::Last;
+        d.submit(second);
+        d.submit(spec("ren", "brief other agent"));
+        assert_eq!(d.status("mina"), (true, 1));
+        assert_eq!(d.status("ren"), (true, 0));
+
+        let updates = settle(&mut d, 3);
+        assert!(updates.contains(&RunUpdate::Queued {
+            agent: "mina".into(),
+            waiting: 1
+        }));
+        let recs = finished(&updates);
+        let mina: Vec<_> = recs.iter().filter(|r| r.agent == "mina").collect();
+        assert_eq!(mina[0].prompt, "brief first");
+        assert_eq!(mina[1].prompt, "second");
+        // The queued prompt resumed the session the first one left.
+        let first_session = mina[0].session_id.clone().unwrap();
+        let second_call = calls(&dir)
+            .into_iter()
+            .find(|c| c.last().unwrap() == "arg=second")
+            .unwrap();
+        assert!(second_call
+            .windows(2)
+            .any(|w| w == ["arg=--resume", &format!("arg={first_session}")]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_stops_the_run_and_what_it_started_and_drops_the_queue() {
+        let dir = temp_dir("cancel");
+        let mut d = Dispatcher::new(paths(&dir), true);
+        d.submit(spec("mina", "slow job"));
+        d.submit(spec("mina", "never runs"));
+        std::thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        assert!(d.cancel("mina"));
+        let updates = settle(&mut d, 1);
+        // The `sleep 30` child held stdout; only stopping the whole group ends the run this fast.
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        let rec = finished(&updates)[0];
+        assert!(rec.cancelled && !rec.ok, "{rec:?}");
+        assert!(
+            rec.session_id.is_some(),
+            "a cancelled run can still be resumed"
+        );
+        assert_eq!(d.status("mina"), (false, 0));
+        assert!(!d.cancel("mina"), "nothing left to cancel");
+        assert_eq!(calls(&dir).len(), 1, "the queued prompt was dropped");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quitting_stops_running_agents() {
+        let dir = temp_dir("shutdown");
+        let mut d = Dispatcher::new(paths(&dir), true);
+        d.submit(spec("mina", "slow job"));
+        std::thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        drop(d);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let log = fs::read_to_string(dir.join(".hakoniwa/runs.jsonl")).unwrap();
+        let rec: RunRecord = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        assert!(rec.cancelled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failures_say_why() {
+        let dir = temp_dir("fail");
+        let mut d = Dispatcher::new(paths(&dir), true);
+        d.submit(spec("mina", "fail please"));
+        let mut gemini = spec("ren", "hi");
+        gemini.harness = Some(Harness::Gemini);
+        d.submit(gemini);
+        let mut none = spec("visitor", "hi");
+        none.harness = None;
+        d.submit(none);
+        let mut resume = spec("sora", "hi");
+        resume.resume = Resume::Last;
+        d.submit(resume);
+        let updates = settle(&mut d, 4);
+
+        let rec = finished(&updates)[0];
+        assert!(!rec.ok);
+        assert_eq!(rec.exit_code, Some(3));
+        assert_eq!(rec.error.as_deref(), Some("boom: no credit"));
+        let errors: Vec<&str> = updates
+            .iter()
+            .filter_map(|u| match u {
+                RunUpdate::Failed { error, .. } => Some(error.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            errors[0].contains("gemini agents isn't supported yet"),
+            "{errors:?}"
+        );
+        assert!(errors[1].contains("has no harness"), "{errors:?}");
+        assert!(errors[2].contains("no earlier session"), "{errors:?}");
+
+        let mut missing = paths(&dir);
+        missing.claude_bin = dir.join("no-such-claude");
+        let mut d = Dispatcher::new(missing, true);
+        d.submit(spec("mina", "hi"));
+        let updates = settle(&mut d, 1);
+        assert!(
+            matches!(&updates[0], RunUpdate::Failed { error, .. } if error.contains("couldn't find"))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_worktree_is_created_from_the_current_branch() {
+        let dir = temp_dir("worktree");
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let g = |args: &[&str]| git(&repo, args).unwrap();
+        g(&["init", "-q", "-b", "main"]);
+        g(&[
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+
+        let wt = ensure_worktree(&repo, Path::new("../wt-mina"), "mina").unwrap();
+        assert!(wt.join(".git").exists());
+        assert_eq!(
+            git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(),
+            "hakoniwa/mina"
+        );
+        // Existing: used as it is.
+        assert_eq!(
+            ensure_worktree(&repo, Path::new("../wt-mina"), "mina").unwrap(),
+            wt
+        );
+        // Removed again: re-added on the branch that is already there.
+        g(&["worktree", "remove", &wt.to_string_lossy()]);
+        let again = ensure_worktree(&repo, Path::new("../wt-mina"), "mina").unwrap();
+        assert_eq!(
+            git(&again, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(),
+            "hakoniwa/mina"
+        );
+
+        // A run goes to its worktree.
+        let mut d = Dispatcher::new(
+            RunPaths {
+                project: repo.clone(),
+                ..paths(&dir)
+            },
+            true,
+        );
+        let mut s = spec("mina", "hi");
+        s.worktree = Some(PathBuf::from("../wt-mina"));
+        d.submit(s);
+        settle(&mut d, 1);
+        assert!(
+            calls(&dir)[0][0].ends_with(&format!("cwd={}", wt.canonicalize().unwrap().display())),
+            "{:?}",
+            calls(&dir)
+        );
+
+        fs::write(dir.join("a-file"), "").unwrap();
+        let err = ensure_worktree(&repo, &dir.join("a-file"), "mina").unwrap_err();
+        assert!(err.to_string().contains("isn't a folder"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_command_flags_parse() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_args(&args(&["--agent", "@qa", "fix", "the", "build"])).unwrap(),
+            RunOptions {
+                agent: "@qa".into(),
+                prompt: "fix the build".into(),
+                resume: Resume::New,
+                config_path: None,
+            }
+        );
+        let o = parse_args(&args(&[
+            "-a", "mina", "-r", "last", "-c", "h.toml", "--", "-v", "again",
+        ]))
+        .unwrap();
+        assert_eq!(o.resume, Resume::Last);
+        assert_eq!(o.prompt, "-v again");
+        assert_eq!(o.config_path, Some(PathBuf::from("h.toml")));
+        assert_eq!(
+            parse_args(&args(&["-a", "mina", "--resume", "sess-9", "go"]))
+                .unwrap()
+                .resume,
+            Resume::Session("sess-9".into())
+        );
+        let err = |v: &[&str]| parse_args(&args(v)).unwrap_err().to_string();
+        assert!(err(&["fix"]).contains("--agent"));
+        assert!(err(&["-a", "mina"]).contains("needs a prompt"));
+        assert!(err(&["-a", "mina", "--bogus", "x"]).contains("--bogus"));
+    }
+}

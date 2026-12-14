@@ -555,6 +555,7 @@ version = "0.2.0"
 dependencies = [
  "crossterm",
  "image",
+ "libc",
  "ratatui",
  "ratatui-image",
  "serde",
