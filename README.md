@@ -109,6 +109,8 @@ When you press `Y` or `N` on a pending approval in the TUI, Hakoniwa appends the
 {"v":1,"accepted":true,"summary":"Apply patch to src/auth.rs (+12/-3)","branch":"feat/auth"}
 ```
 
+Several approvals wait in a queue (the bar shows `APPROVAL 1/3`); `Y` / `N` answers the oldest. A request sent with `hakoniwa gate` (below) also has a `request_id`, and its decision carries the same id.
+
 ## Connect Claude Code and Gemini CLI (`hakoniwa hook`)
 
 `hakoniwa hook` is a hook command for coding agents. It reads the agent's hook payload from stdin, moves the agent to the matching station and logs what it is doing:
@@ -168,11 +170,45 @@ Gemini CLI (`.gemini/settings.json`):
 
 After-tool events (`PostToolUse`, `AfterTool`) are ignored, so registering them only costs time. Add `--verbose` to see on stderr why a payload was skipped.
 
+## Approve From Hakoniwa (`--gate`)
+
+By default the Approval Gate only shows that an agent is waiting; you still answer in the agent's own terminal. With the gate turned on, you answer in Hakoniwa instead:
+
+```bash
+hakoniwa connect claude --gate
+```
+
+Now when Claude Code would ask for permission, the agent walks to the gate and the request shows up in Hakoniwa's approval bar. Press `Y` to allow it or `N` to reject it, and Claude carries on (or stops) without you switching windows.
+
+It is opt-in, and Claude always keeps its own prompt as a fallback. When Hakoniwa isn't running, or nobody presses `Y`/`N` within 120 seconds (`--gate-timeout <secs>` on the hook command), the hook steps aside and Claude asks in its terminal as usual. Closing Hakoniwa hands any waiting requests back to Claude right away. Run `hakoniwa connect claude` without `--gate` to turn it off.
+
+`connect --gate` writes this `PermissionRequest` hook, with a `timeout` longer than the gate's wait so Claude doesn't cut it off:
+
+```json
+"PermissionRequest": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "hakoniwa hook --agent mina --gate", "timeout": 180 }] }]
+```
+
+Only Claude Code can be gated so far. Gemini CLI and Antigravity still show their requests at the gate without waiting for your answer.
+
+Scripts can ask too. `hakoniwa gate` waits for your answer and reports it in its exit code:
+
+```bash
+if hakoniwa gate --agent mina --summary "Deploy to production"; then ./deploy.sh; fi
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Approved (`Y`) |
+| `2` | Rejected (`N`) |
+| `3` | No answer: Hakoniwa isn't running, or `--timeout` (default 120 s) passed |
+
+Hakoniwa knows it's running from `.hakoniwa/tui.alive`, which it refreshes every second and deletes when it quits.
+
 ## Controls
 
 - `1` / `2` / `3` (or custom `hotkey`): Toggle each agent between `station` and `hotkey_station`
 - `g`: Walk agent to the Sign-Off Gate · `c`: Send all agents to the Coffee Lounge
-- `Y` / `N`: Approve or reject the pending gate request
+- `Y` / `N`: Approve or reject the oldest pending gate request
 - `/move <agent> <station>`, `/gate [agent]`, `/coffee`, `/quit` (plus custom agent `command`s)
 - `z` or `b`: Zoom: hide the side panels so the office fills the window
 - `p`: Cycle render mode (`Diorama` → `Native Pixel` → `HD Halfblocks` → `HD Kitty` → `HD Sixel` → `HD iTerm2`)

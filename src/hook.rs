@@ -38,7 +38,12 @@ impl Harness {
 pub struct HookReply {
     pub event: Option<WireEvent>,
     pub stdout: String,
+    /// For a permission request: what the agent asks to do, for the approval gate.
+    pub ask: Option<String>,
 }
+
+/// How long `--gate` waits for Y/N before the agent asks in its own terminal.
+pub const DEFAULT_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Event names only Gemini CLI uses (Claude Code and Antigravity use `PreToolUse`, `Stop`, …).
 const GEMINI_EVENTS: [&str; 8] = [
@@ -119,6 +124,10 @@ pub struct HookOptions {
     pub config_path: Option<std::path::PathBuf>,
     /// Print why a payload was skipped to stderr.
     pub verbose: bool,
+    /// `--gate`: wait this long for Y/N in Hakoniwa on Claude permission requests.
+    pub gate: Option<std::time::Duration>,
+    /// `--decisions`; otherwise `decisions_file` from the config.
+    pub decisions_path: Option<std::path::PathBuf>,
 }
 
 /// Handles one hook call end to end and returns what to print on stdout.
@@ -135,12 +144,31 @@ pub fn run_hook(stdin: &str, opts: &HookOptions) -> String {
         };
         let agent = resolve_agent_id(opts.env_agent.as_deref(), opts.agent.as_deref(), harness);
         let reply = handle_hook(stdin, &agent)?;
-        if let Some(event) = &reply.event {
-            let path = crate::events::resolve_events_path(
+        let events = || {
+            crate::events::resolve_events_path(
                 opts.events_path.clone(),
                 opts.config_path.as_deref(),
-            )?;
-            crate::events::append_wire_event(&path, event)?;
+            )
+        };
+        // Claude permission requests wait for Y/N when the gate is on and Hakoniwa is open.
+        if let (Some(timeout), Some(ask), Harness::Claude) = (opts.gate, &reply.ask, harness) {
+            let events = events()?;
+            if crate::gate::is_alive(&crate::gate::alive_file(&events)) {
+                let decisions = crate::events::resolve_decisions_path(
+                    opts.decisions_path.clone(),
+                    opts.config_path.as_deref(),
+                )?;
+                let branch = branch_of(stdin);
+                let outcome =
+                    crate::gate::request(&events, &decisions, &agent, ask, &branch, timeout)?;
+                return Ok(HookReply {
+                    stdout: claude_permission_reply(outcome),
+                    ..reply
+                });
+            }
+        }
+        if let Some(event) = &reply.event {
+            crate::events::append_wire_event(&events()?, event)?;
         }
         Ok(reply)
     })();
@@ -153,6 +181,45 @@ pub fn run_hook(stdin: &str, opts: &HookOptions) -> String {
             "{}".to_string()
         }
     }
+}
+
+/// Claude Code's answer to a `PermissionRequest` hook. `{}` makes no decision, so Claude
+/// shows its own prompt.
+fn claude_permission_reply(outcome: crate::gate::Outcome) -> String {
+    use crate::gate::Outcome;
+    let decision = match outcome {
+        Outcome::Approved => serde_json::json!({ "behavior": "allow" }),
+        Outcome::Rejected => serde_json::json!({
+            "behavior": "deny",
+            "message": "Rejected in the Hakoniwa approval gate",
+        }),
+        Outcome::NoAnswer => return "{}".to_string(),
+    };
+    serde_json::json!({
+        "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision }
+    })
+    .to_string()
+}
+
+/// A label for the approval bar: the git branch in the payload's `cwd`, else its folder name.
+fn branch_of(payload: &str) -> String {
+    let cwd = serde_json::from_str::<Value>(payload).ok().and_then(|v| {
+        v.get("cwd")
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from)
+    });
+    let Some(cwd) = cwd else {
+        return "-".to_string();
+    };
+    std::fs::read_to_string(cwd.join(".git/HEAD"))
+        .ok()
+        .and_then(|head| {
+            head.trim()
+                .strip_prefix("ref: refs/heads/")
+                .map(str::to_string)
+        })
+        .or_else(|| cwd.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "-".to_string())
 }
 
 /// Which harness a payload comes from, judged by its keys and event name.
@@ -205,6 +272,10 @@ pub fn handle_hook(payload: &str, agent: &str) -> Result<HookReply, ConfigError>
         _ => None,
     };
 
+    let ask = match (name, &classified) {
+        ("PermissionRequest", Some((_, _, log))) => Some(clean_log(log)),
+        _ => None,
+    };
     let event = classified.map(|(station, alert, log)| WireEvent {
         agent: Some(agent.to_string()),
         station: Some(station.as_str().to_string()),
@@ -217,6 +288,7 @@ pub fn handle_hook(payload: &str, agent: &str) -> Result<HookReply, ConfigError>
         // `{}` is a no-op for every harness. Antigravity's `{"decision":"stop"}` is not sent
         // on Stop: in Claude Code a blocking decision there makes the agent keep going.
         stdout: "{}".to_string(),
+        ask,
     })
 }
 
@@ -597,6 +669,8 @@ mod tests {
             events_path: Some(events.clone()),
             config_path: None,
             verbose: false,
+            gate: None,
+            decisions_path: None,
         };
 
         let edit = r#"{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"/r/a.rs"}}"#;
@@ -620,6 +694,68 @@ mod tests {
             ..opts
         };
         assert_eq!(run_hook(edit, &blocked), "{}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_gate_answers_claude_permission_requests() {
+        use crate::gate::{alive_file, clear_alive, mark_alive, tests::answer_next_request};
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("hakoniwa_gate_hook_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (events, decisions) = (dir.join("events.jsonl"), dir.join("decisions.jsonl"));
+        mark_alive(&alive_file(&events)).unwrap();
+        let opts = HookOptions {
+            agent: Some("mina".to_string()),
+            env_agent: None,
+            harness: Harness::Auto,
+            events_path: Some(events.clone()),
+            config_path: None,
+            verbose: false,
+            gate: Some(Duration::from_secs(10)),
+            decisions_path: Some(decisions.clone()),
+        };
+        let ask = r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf target"},"cwd":"/nowhere"}"#;
+        let reply = |out: &str| serde_json::from_str::<Value>(out).unwrap();
+
+        let human = answer_next_request(events.clone(), decisions.clone(), true);
+        let out = reply(&run_hook(ask, &opts));
+        human.join().unwrap();
+        assert_eq!(
+            out["hookSpecificOutput"]["hookEventName"],
+            "PermissionRequest"
+        );
+        assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "allow");
+
+        let human = answer_next_request(events.clone(), decisions.clone(), false);
+        let out = reply(&run_hook(ask, &opts));
+        human.join().unwrap();
+        assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "deny");
+        assert!(out["hookSpecificOutput"]["decision"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Hakoniwa"));
+        let posted = std::fs::read_to_string(&events).unwrap();
+        assert!(posted.contains("Wants to run rm -rf target"), "{posted}");
+
+        // Only permission requests wait; other events answer at once.
+        let read =
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"a"}}"#;
+        assert_eq!(run_hook(read, &opts), "{}");
+
+        // Without --gate, a permission request only animates.
+        let plain = HookOptions {
+            gate: None,
+            ..opts.clone()
+        };
+        assert_eq!(run_hook(ask, &plain), "{}");
+
+        // With Hakoniwa closed, Claude asks in its own terminal: `{}` at once.
+        clear_alive(&alive_file(&events));
+        let start = std::time::Instant::now();
+        assert_eq!(run_hook(ask, &opts), "{}");
+        assert!(start.elapsed() < Duration::from_secs(2));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
