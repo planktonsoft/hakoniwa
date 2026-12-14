@@ -10,10 +10,10 @@ license = "MIT"
 description = "Isometric pixel-art virtual office TUI that shows your Claude and Gemini agents at work"
 
 [dependencies]
-crossterm = "0.28"
+crossterm = "0.29"
 image = "0.25"
-ratatui = "0.29"
-ratatui-image = { version = "4", default-features = false, features = ["crossterm", "image-defaults"] }
+ratatui = "0.30"
+ratatui-image = { version = "12", default-features = false, features = ["crossterm", "image-defaults"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
