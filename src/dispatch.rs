@@ -1089,7 +1089,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Did: '"$pr
             "{run_id}"
         );
         assert!(
-            call[0].starts_with(&format!("agent=mina run={run_id} cwd={}", dir.display())),
+            // `pwd` resolves symlinks (macOS temp folders live under /private/var).
+            call[0].starts_with(&format!(
+                "agent=mina run={run_id} cwd={}",
+                dir.canonicalize().unwrap().display()
+            )),
             "{call:?}"
         );
         assert_eq!(
