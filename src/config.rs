@@ -16,6 +16,8 @@ use toml_edit::{Document, Item, Table};
 pub const DEFAULT_CONFIG_PATH: &str = "hakoniwa.toml";
 pub const DEFAULT_EVENTS_PATH: &str = ".hakoniwa/events.jsonl";
 pub const DEFAULT_DECISIONS_PATH: &str = ".hakoniwa/decisions.jsonl";
+/// Activity log entries kept when `log_history` isn't set.
+pub const DEFAULT_LOG_HISTORY: usize = 200;
 
 #[derive(Debug)]
 pub struct ConfigError {
@@ -355,6 +357,8 @@ pub struct StudioConfig {
     pub auto_spawn_agents: bool,
     /// Seconds without events before an agent walks to the Lounge (0 turns this off).
     pub idle_lounge_secs: u64,
+    /// Activity log entries kept for scrolling back (at least 1).
+    pub log_history: usize,
     pub agents: Vec<AgentConfig>,
     pub pipeline: Vec<PipelineStageConfig>,
 }
@@ -369,6 +373,7 @@ impl Default for StudioConfig {
             office_bg: PathBuf::from("assets/office_bg.png"),
             auto_spawn_agents: true,
             idle_lounge_secs: 120,
+            log_history: DEFAULT_LOG_HISTORY,
             agents: vec![
                 AgentConfig {
                     id: "sora".to_string(),
@@ -514,6 +519,17 @@ impl StudioConfig {
                     .ok_or_else(|| {
                         ConfigError::new(
                             "expected 'idle_lounge_secs' to be a whole number of seconds (0 or more)",
+                        )
+                    })?;
+            }
+            if let Some(item) = studio.get("log_history") {
+                cfg.log_history = item
+                    .as_integer()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| {
+                        ConfigError::new(
+                            "expected 'log_history' to be a number of log entries (1 or more)",
                         )
                     })?;
             }
@@ -781,6 +797,18 @@ id = "plain"
 
         let err = StudioConfig::parse_toml("[studio]\nidle_lounge_secs = -1\n").unwrap_err();
         assert!(err.to_string().contains("idle_lounge_secs"), "{err}");
+    }
+
+    #[test]
+    fn log_history_is_configurable() {
+        assert_eq!(StudioConfig::default().log_history, 200);
+        let cfg = StudioConfig::parse_toml("[studio]\nlog_history = 50\n").unwrap();
+        assert_eq!(cfg.log_history, 50);
+        for bad in ["0", "-3", "\"lots\""] {
+            let err =
+                StudioConfig::parse_toml(&format!("[studio]\nlog_history = {bad}\n")).unwrap_err();
+            assert!(err.to_string().contains("log_history"), "{bad}: {err}");
+        }
     }
 
     #[test]

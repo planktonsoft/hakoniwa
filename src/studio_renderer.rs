@@ -56,6 +56,8 @@ pub struct IsometricAgent {
     /// rather than looking busy.
     pub active: bool,
     pub harness: Option<Harness>,
+    /// Being inspected (`Tab`): drawn with a light ring under the feet.
+    pub focused: bool,
 }
 
 /// Walking speed in tiles per tick.
@@ -95,6 +97,7 @@ impl IsometricAgent {
             is_alert: cfg.alert,
             active: false,
             harness: cfg.harness,
+            focused: false,
         }
     }
 
@@ -211,6 +214,7 @@ impl IsometricAgent {
             front,
             flip,
             alert: self.is_alert,
+            focused: self.focused,
         }
     }
 }
@@ -834,6 +838,33 @@ mod tests {
                 assert!(dump.contains("Ren"), "expected Ren floating badge");
             }
         }
+    }
+
+    #[test]
+    fn native_pixel_lights_the_inspected_agents_badge_and_ring() {
+        let mut renderer = test_renderer(RenderMode::NativePixel);
+        let mut agents = vec![IsometricAgent::new("sora", "Sora", "/to-spec", "Lounge", 0)];
+        let draw = |r: &mut IsometricStudioRenderer, agents: &[IsometricAgent]| {
+            let mut t = Terminal::new(TestBackend::new(140, 44)).unwrap();
+            t.draw(|f| r.render(f, Rect::new(0, 0, 140, 44), agents, 7, false, true))
+                .unwrap();
+            t.backend().buffer().clone()
+        };
+        let plain = draw(&mut renderer, &agents);
+        agents[0].focused = true;
+        let lit = draw(&mut renderer, &agents);
+        let light = ratatui::style::Color::Rgb(255, 231, 168);
+        let badge_lit = (0..44)
+            .any(|y| (0..140).any(|x| lit[(x, y)].symbol() == "S" && lit[(x, y)].bg == light));
+        assert!(badge_lit, "the badge takes the light");
+        let changed = (0..44)
+            .flat_map(|y| (0..140).map(move |x| (x, y)))
+            .filter(|&p| plain[p] != lit[p])
+            .count();
+        assert!(
+            changed > 6,
+            "more than the badge changes: the ring ({changed} cells)"
+        );
     }
 
     #[test]
