@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::{
     config::{AgentConfig, StageStatus, Station, StudioConfig},
     events::{StudioEvent, WireDecision, WIRE_VERSION},
+    skills::{Skill, SkillIndex},
     studio_renderer::{IsometricAgent, WALK_SPEED},
 };
 
@@ -91,6 +92,30 @@ pub struct App {
     run_actions: Vec<RunAction>,
     /// Per agent (same order as `agents`): whether it is running, and how many prompts wait.
     pub run_status: Vec<(bool, usize)>,
+    /// Skills found on disk, for `/name` commands and completion.
+    pub skills: SkillIndex,
+    /// The highlighted entry in the prompt bar's completion list.
+    completion_sel: usize,
+}
+
+/// Hakoniwa's own commands as `(name, arguments, what it does)`. Each also works as
+/// `/hk:name`, which is the only way to reach it when a skill has the same name.
+pub const BUILTINS: [(&str, &str, &str); 7] = [
+    ("run", "@agent <prompt>", "start an agent's work"),
+    ("resume", "@agent <prompt>", "continue its last session"),
+    ("cancel", "@agent", "stop its run"),
+    ("move", "<agent> <station>", "walk an agent to a station"),
+    ("gate", "[agent]", "send an agent to the approval gate"),
+    ("coffee", "", "send everyone to the lounge"),
+    ("quit", "", "leave Hakoniwa"),
+];
+
+/// One entry in the prompt bar's completion list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Completion {
+    /// Replaces the word being typed.
+    pub text: String,
+    pub detail: String,
 }
 
 impl App {
@@ -150,6 +175,8 @@ impl App {
             clock,
             last_active,
             run_actions: Vec::new(),
+            skills: SkillIndex::default(),
+            completion_sel: 0,
             run_status: Vec::new(),
         };
         for line in ready {
@@ -491,8 +518,57 @@ impl App {
             return;
         }
 
-        // Built-in commands: /run, /resume, /cancel, /move, /gate, /coffee, /quit
-        match parts.as_slice() {
+        // `/hk:name` is always Hakoniwa's own command, even when a skill has the same name.
+        if let Some(name) = parts[0].strip_prefix("/hk:") {
+            let verb = format!("/{name}");
+            let mut words = parts.clone();
+            words[0] = &verb;
+            if !self.run_builtin(&words) {
+                self.push_log(format!("[warn] {} isn't a Hakoniwa command", parts[0]));
+            }
+            return;
+        }
+
+        // A skill (`/tdd add a parser @dev`) goes to the agent named with `@`, or the one
+        // being inspected. It wins over a built-in of the same name.
+        if let Some(skill) = parts[0]
+            .strip_prefix('/')
+            .and_then(|name| self.skills.find(name))
+            .cloned()
+        {
+            if let Some((target, args)) = self.command_target(&parts) {
+                self.send_skill(&skill, &args.join(" "), target);
+            }
+            return;
+        }
+
+        if self.run_builtin(&parts) {
+            return;
+        }
+
+        // Any other `/x` is the agent's business (a skill Hakoniwa didn't find, or one of
+        // the harness's own commands): send it as typed.
+        if parts[0].starts_with('/') {
+            if let Some((target, args)) = self.command_target(&parts) {
+                if self.agents[target].harness.is_some() {
+                    let prompt = std::iter::once(parts[0]).chain(args).collect::<Vec<_>>();
+                    self.request_run(target, prompt.join(" "), false);
+                } else {
+                    let name = self.agents[target].name.clone();
+                    self.push_log(format!(
+                        "[warn] {name} has no harness to send {} to",
+                        parts[0]
+                    ));
+                }
+            }
+            return;
+        }
+        self.push_log(format!("> {cmd}"));
+    }
+
+    /// Runs a built-in command (`/run`, `/gate`, …); `false` if `parts` isn't one.
+    fn run_builtin(&mut self, parts: &[&str]) -> bool {
+        match parts {
             [verb @ ("/run" | "/resume"), rest @ ..] => {
                 let resume = *verb == "/resume";
                 match rest {
@@ -533,8 +609,182 @@ impl App {
                 }
             }
             ["/quit"] => self.should_quit = true,
-            _ => self.push_log(format!("> {cmd}")),
+            _ => return false,
         }
+        true
+    }
+
+    /// Who a `/command` goes to: the agent named by its first `@word`, else the inspected
+    /// agent. Returns the target and the other words. Logs a warning when there is none.
+    fn command_target<'a>(&mut self, parts: &[&'a str]) -> Option<(usize, Vec<&'a str>)> {
+        let mention = parts[1..].iter().position(|w| w.starts_with('@'));
+        let target = match mention {
+            Some(i) => match self.resolve_agent(parts[1 + i]) {
+                Ok(idx) => idx,
+                Err(msg) => {
+                    self.push_log(msg);
+                    return None;
+                }
+            },
+            None => match self.focus {
+                Some(idx) => idx,
+                None => {
+                    self.push_log(format!(
+                        "[warn] Who should do {0}? Add @agent ({0} … @dev) or inspect one with Tab",
+                        parts[0]
+                    ));
+                    return None;
+                }
+            },
+        };
+        let args = parts[1..]
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| Some(i) != mention)
+            .map(|(_, w)| *w)
+            .collect();
+        Some((target, args))
+    }
+
+    /// Asks agent `target` to run `skill`, worded the way its harness runs skills.
+    fn send_skill(&mut self, skill: &Skill, args: &str, target: usize) {
+        let agent = &self.agents[target];
+        let name = agent.name.clone();
+        let Some(harness) = agent.harness else {
+            return self.push_log(format!(
+                "[warn] {name} has no harness to run /{}",
+                skill.name
+            ));
+        };
+        if !skill.usable_by(harness) {
+            return self.push_log(format!(
+                "[warn] {name} ({}) can't see /{}; `hakoniwa skills add` installs a skill for Claude and Gemini",
+                harness.as_str(),
+                skill.name
+            ));
+        }
+        self.request_run(target, skill.prompt_for(harness, args), false);
+    }
+
+    /// What the word being typed in the prompt bar could become: a command or skill for the
+    /// first word after `/`, an agent or role after `@`. Empty when nothing fits.
+    pub fn completions(&self) -> Vec<Completion> {
+        if self.input.ends_with(char::is_whitespace) {
+            return Vec::new();
+        }
+        let first = !self.input.trim_start().contains(char::is_whitespace);
+        let word = self.input.split_whitespace().last().unwrap_or("");
+        let lower = word.to_lowercase();
+        let fits = |text: &str| text.to_lowercase().starts_with(&lower);
+        let mut out: Vec<Completion> = Vec::new();
+        let mut add = |text: String, detail: String| {
+            if !out.iter().any(|c| c.text == text) {
+                out.push(Completion { text, detail });
+            }
+        };
+
+        if first && word.starts_with('/') {
+            for (name, args, what) in BUILTINS {
+                let short = format!("/{name}");
+                let full = format!("/hk:{name}");
+                let shadowed = self.skills.find(name).is_some();
+                let text = if shadowed || lower.starts_with("/hk:") {
+                    full
+                } else {
+                    short
+                };
+                if fits(&text) {
+                    let detail = if args.is_empty() {
+                        what.to_string()
+                    } else {
+                        format!("{args} · {what}")
+                    };
+                    add(text, detail);
+                }
+            }
+            for a in &self.agents {
+                if let Some(cmd) = a.command.as_deref().filter(|c| fits(c)) {
+                    add(cmd.to_string(), format!("{}'s command", a.name));
+                }
+            }
+            for skill in &self.skills.skills {
+                let text = format!("/{}", skill.name);
+                if fits(&text)
+                    || (skill.name.contains(':') && fits(&format!("/{}", skill.short_name())))
+                {
+                    add(text, skill.description.clone());
+                }
+            }
+        } else if word.starts_with('@') {
+            for a in &self.agents {
+                let text = format!("@{}", a.id);
+                if fits(&text) || fits(&format!("@{}", a.name)) {
+                    add(text, format!("{} · {}", a.name, a.role));
+                }
+            }
+            for a in &self.agents {
+                let role = a.role.as_str();
+                let unique = self
+                    .agents
+                    .iter()
+                    .filter(|b| b.role.eq_ignore_ascii_case(role))
+                    .count()
+                    == 1;
+                let plain = !role.is_empty()
+                    && role
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "-_".contains(c));
+                let text = format!("@{role}");
+                if unique && plain && fits(&text) {
+                    add(text, format!("role · {}", a.name));
+                }
+            }
+        }
+        // `/` or `@` alone lists everything; a finished word lists nothing more.
+        if out.len() == 1 && out[0].text == word {
+            out.clear();
+        }
+        out
+    }
+
+    /// The highlighted completion, as an index into [`App::completions`].
+    pub fn completion_index(&self, count: usize) -> usize {
+        self.completion_sel.min(count.saturating_sub(1))
+    }
+
+    /// Moves the highlight through the completion list, wrapping around.
+    pub fn move_completion(&mut self, delta: isize) {
+        let n = self.completions().len();
+        if n > 0 {
+            let at = self.completion_index(n) as isize;
+            self.completion_sel = (at + delta).rem_euclid(n as isize) as usize;
+        }
+    }
+
+    /// Replaces the word being typed with the highlighted completion. `false` when there
+    /// is nothing to complete.
+    pub fn accept_completion(&mut self) -> bool {
+        let list = self.completions();
+        let Some(choice) = list.get(self.completion_index(list.len())) else {
+            return false;
+        };
+        let keep =
+            self.input.trim_end().len() - self.input.split_whitespace().last().unwrap_or("").len();
+        self.input.truncate(keep);
+        self.input.push_str(&choice.text);
+        self.input.push(' ');
+        self.completion_sel = 0;
+        true
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        self.input.push(c);
+        self.completion_sel = 0;
+    }
+
+    pub fn backspace(&mut self) {
+        self.input.pop();
+        self.completion_sel = 0;
     }
 
     fn request_run(&mut self, idx: usize, prompt: String, resume: bool) {
@@ -926,6 +1176,222 @@ role = "reviewer"
         app.apply_run_update(&RunUpdate::Finished(rec.clone()));
         assert_eq!(app.info[0].last_run, Some(rec));
         assert_eq!(app.logs.back().unwrap().agent, Some(0));
+    }
+
+    fn skill(name: &str, claude: bool, gemini: bool) -> crate::skills::Skill {
+        crate::skills::Skill {
+            name: name.into(),
+            description: format!("about {name}"),
+            source: crate::skills::Source::Project,
+            claude,
+            gemini,
+        }
+    }
+
+    fn with_skills(skills: Vec<crate::skills::Skill>) -> App {
+        let mut app = team();
+        app.skills = SkillIndex { skills };
+        app
+    }
+
+    #[test]
+    fn a_skill_goes_to_the_named_agent_worded_for_its_harness() {
+        let mut app = with_skills(vec![
+            skill("tdd", true, true),
+            skill("pocock:grill", true, false),
+        ]);
+        command(&mut app, "/tdd add a parser @dev");
+        command(&mut app, "/tdd @qa add a parser");
+        command(&mut app, "/grill the plan @Mina");
+        assert_eq!(
+            app.take_run_actions(),
+            [
+                run("dev-claude", "/tdd add a parser", false),
+                run("qa-gemini", "Use the `tdd` skill: add a parser", false),
+                run("dev-claude", "/pocock:grill the plan", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_skill_without_a_target_goes_to_the_inspected_agent() {
+        let mut app = with_skills(vec![skill("tdd", true, true)]);
+        command(&mut app, "/tdd add a parser");
+        assert!(app.take_run_actions().is_empty());
+        assert!(
+            app.last_log().contains("Who should do /tdd?"),
+            "{}",
+            app.last_log()
+        );
+
+        app.set_focus(Some(0));
+        command(&mut app, "/tdd add a parser");
+        assert_eq!(
+            app.take_run_actions(),
+            [run("dev-claude", "/tdd add a parser", false)]
+        );
+    }
+
+    #[test]
+    fn a_skill_only_goes_to_an_agent_whose_harness_can_see_it() {
+        let mut app = with_skills(vec![skill("claude-only", true, false)]);
+        command(&mut app, "/claude-only @qa");
+        assert!(
+            app.last_log()
+                .contains("Ren (gemini) can't see /claude-only"),
+            "{}",
+            app.last_log()
+        );
+        command(&mut app, "/claude-only @Kai");
+        assert!(
+            app.last_log().contains("Kai has no harness"),
+            "{}",
+            app.last_log()
+        );
+        command(&mut app, "/claude-only @nobody");
+        assert!(app.last_log().contains("Unknown agent"));
+        assert!(app.take_run_actions().is_empty());
+    }
+
+    #[test]
+    fn a_skill_named_like_a_built_in_wins_and_hk_reaches_the_built_in() {
+        let mut app = with_skills(vec![skill("run", true, false)]);
+        command(&mut app, "/run the tests @dev");
+        assert_eq!(
+            app.take_run_actions(),
+            [run("dev-claude", "/run the tests", false)]
+        );
+
+        command(&mut app, "/hk:run @dev the tests");
+        assert_eq!(
+            app.take_run_actions(),
+            [run("dev-claude", "the tests", false)]
+        );
+        command(&mut app, "/hk:gate Ren");
+        assert!(app.agents[1].is_alert);
+        command(&mut app, "/hk:nope");
+        assert!(app.last_log().contains("/hk:nope isn't a Hakoniwa command"));
+    }
+
+    #[test]
+    fn any_other_slash_command_is_sent_to_the_agent_as_typed() {
+        let mut app = team();
+        command(&mut app, "/code-review the diff @dev");
+        assert_eq!(
+            app.take_run_actions(),
+            [run("dev-claude", "/code-review the diff", false)]
+        );
+        command(&mut app, "/code-review");
+        assert!(app.last_log().contains("Who should do /code-review?"));
+        command(&mut app, "/code-review @Kai");
+        assert!(app.last_log().contains("Kai has no harness"));
+        command(&mut app, "just words");
+        assert_eq!(app.last_log(), "> just words");
+        assert!(app.take_run_actions().is_empty());
+    }
+
+    fn texts_of(app: &App) -> Vec<String> {
+        app.completions().into_iter().map(|c| c.text).collect()
+    }
+
+    #[test]
+    fn slash_completes_commands_and_skills_with_descriptions() {
+        let mut app = with_skills(vec![
+            skill("gate", true, false),
+            skill("pocock:tdd", true, false),
+            skill("review", true, true),
+        ]);
+        app.input = "/".into();
+        let all = app.completions();
+        assert!(all
+            .iter()
+            .any(|c| c.text == "/run" && c.detail.contains("start an agent's work")));
+        assert!(
+            all.iter().any(|c| c.text == "/hk:gate"),
+            "a shadowed built-in shows its full name"
+        );
+        assert!(!all
+            .iter()
+            .any(|c| c.text == "/gate" && c.detail.contains("approval")));
+        assert!(all
+            .iter()
+            .any(|c| c.text == "/gate" && c.detail == "about gate"));
+        assert!(all
+            .iter()
+            .any(|c| c.text == "/pocock:tdd" && c.detail == "about pocock:tdd"));
+
+        app.input = "/td".into();
+        assert_eq!(
+            texts_of(&app),
+            ["/pocock:tdd"],
+            "a plugin skill by its own name"
+        );
+        app.input = "/RE".into();
+        assert_eq!(texts_of(&app), ["/resume", "/review"]);
+        app.input = "/hk:".into();
+        assert!(texts_of(&app).iter().all(|t| t.starts_with("/hk:")));
+        app.input = "/review".into();
+        assert!(app.completions().is_empty(), "nothing left to complete");
+        app.input = "/review ".into();
+        assert!(app.completions().is_empty());
+        app.input = "say /re".into();
+        assert!(
+            app.completions().is_empty(),
+            "only the first word is a command"
+        );
+    }
+
+    #[test]
+    fn at_completes_agents_and_unique_roles() {
+        let mut app = team();
+        app.input = "/run @".into();
+        let all = texts_of(&app);
+        for t in [
+            "@dev-claude",
+            "@qa-gemini",
+            "@sec-claude",
+            "@review-gemini",
+            "@dev",
+            "@qa",
+        ] {
+            assert!(all.contains(&t.to_string()), "{t} in {all:?}");
+        }
+        assert!(
+            !all.contains(&"@reviewer".to_string()),
+            "a shared role names nobody"
+        );
+        app.input = "/run @mi".into();
+        assert_eq!(texts_of(&app), ["@dev-claude"], "by name too");
+    }
+
+    #[test]
+    fn tab_takes_the_highlighted_completion() {
+        let mut app = with_skills(vec![skill("review", true, true)]);
+        for c in "/re".chars() {
+            app.type_char(c);
+        }
+        app.move_completion(1);
+        assert!(app.accept_completion());
+        assert_eq!(app.input, "/review ");
+        assert!(
+            !app.accept_completion(),
+            "nothing to complete after a space"
+        );
+
+        for c in "now @q".chars() {
+            app.type_char(c);
+        }
+        assert!(app.accept_completion());
+        assert_eq!(app.input, "/review now @qa-gemini ");
+
+        app.move_completion(-1);
+        app.input = "/re".into();
+        app.move_completion(-1);
+        assert_eq!(
+            app.completions()[app.completion_index(2)].text,
+            "/review",
+            "wraps around"
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
     Frame,
 };
 
@@ -100,6 +100,17 @@ fn panel<'a>(title: &'a str, p: &Palette) -> Block<'a> {
 }
 
 pub fn draw(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer) {
+    draw_screen(f, app, renderer);
+    // On top of everything, just above the prompt bar (its last 3 rows).
+    let area = f.area();
+    let above = Rect {
+        height: area.height.saturating_sub(3),
+        ..area
+    };
+    draw_completions(f, above, app, &palette(app));
+}
+
+fn draw_screen(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer) {
     renderer.set_theme(if app.midnight_mode {
         Theme::Night
     } else {
@@ -707,6 +718,80 @@ fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     f.render_widget(Paragraph::new(line), area);
 }
 
+/// The most completions shown at once; the list scrolls to keep the highlight in view.
+const COMPLETION_ROWS: usize = 8;
+
+/// The prompt bar's completion list, drawn at the bottom of `above` (the screen over the
+/// prompt bar), as wide as it needs to be.
+fn draw_completions(f: &mut Frame, above: Rect, app: &App, p: &Palette) {
+    let list = app.completions();
+    let rows = list
+        .len()
+        .min(COMPLETION_ROWS)
+        .min(above.height.saturating_sub(2) as usize);
+    if rows == 0 || above.width < 12 {
+        return;
+    }
+    let sel = app.completion_index(list.len());
+    let first = sel.saturating_sub(rows - 1);
+    let text_w = list
+        .iter()
+        .map(|c| c.text.chars().count())
+        .max()
+        .unwrap_or(0);
+    let detail_w = list
+        .iter()
+        .map(|c| c.detail.chars().count())
+        .max()
+        .unwrap_or(0);
+    let width = ((text_w + detail_w + 5) as u16)
+        .clamp(28, 90)
+        .min(above.width);
+    let area = Rect {
+        x: above.x,
+        y: above.y + above.height - rows as u16 - 2,
+        width,
+        height: rows as u16 + 2,
+    };
+    let more = if list.len() > rows {
+        format!(" {}/{} ", sel + 1, list.len())
+    } else {
+        String::new()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.border))
+        .title(Span::styled(
+            " Tab complete · ↑↓ choose ",
+            Style::default().fg(p.dim),
+        ))
+        .title_bottom(Line::from(Span::styled(more, Style::default().fg(p.dim))).right_aligned());
+    let inner = block.inner(area);
+    let lines: Vec<Line> = list[first..first + rows]
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let chosen = first + i == sel;
+            let line = Line::from(vec![
+                Span::styled(
+                    format!("{:<text_w$}", c.text),
+                    Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {}", c.detail), Style::default().fg(p.dim)),
+            ]);
+            if chosen {
+                line.style(Style::default().bg(p.focus_bg))
+            } else {
+                line
+            }
+        })
+        .collect();
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_prompt(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -919,6 +1004,43 @@ mod tests {
             mini.contains("✓ Parser shipped"),
             "Mini's one-line card: {mini}"
         );
+    }
+
+    #[test]
+    fn typing_a_slash_lists_commands_above_the_prompt_bar() {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.skills = crate::skills::SkillIndex {
+            skills: vec![crate::skills::Skill {
+                name: "grill".into(),
+                description: "Ask hard questions".into(),
+                source: crate::skills::Source::Project,
+                claude: true,
+                gemini: true,
+            }],
+        };
+        let mut r = renderer();
+        assert!(!screen(&app, &mut r, 160, 48).contains("Tab complete"));
+        app.input = "/".into();
+        let s = screen(&app, &mut r, 160, 48);
+        assert!(s.contains("Tab complete"), "{s}");
+        assert!(s.contains("start an agent's work"));
+        let rows: Vec<&str> = s.lines().collect();
+        // The prompt bar is the last 3 rows; the list's bottom border sits right above it.
+        let n = rows.len();
+        assert!(rows[n - 4].starts_with('╰'), "{}", rows[n - 4]);
+        assert!(rows[n - 5].starts_with("│/"), "{}", rows[n - 5]);
+
+        app.input = "/gr".into();
+        let s = screen(&app, &mut r, 160, 48);
+        assert!(
+            s.contains("/grill") && s.contains("Ask hard questions"),
+            "{s}"
+        );
+        assert!(s.contains("Tab complete · ↑↓ choose"), "the title fits");
+        for (w, h) in [(1, 1), (12, 5), (20, 8), (40, 14), (80, 24)] {
+            app.input = "/".into();
+            screen(&app, &mut r, w, h);
+        }
     }
 
     #[test]
