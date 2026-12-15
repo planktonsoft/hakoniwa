@@ -451,7 +451,7 @@ fn pipeline_example(role: &str) -> String {
     format!(
         r#"
 # To hand work from agent to agent with `/pipeline <input>`, add stages. Each stage's
-# role is an agent Hakoniwa can start (harness = "claude"). See docs/cookbook.md.
+# role is an agent Hakoniwa can start (harness = "claude" or "gemini"). See docs/cookbook.md.
 #
 # [[pipeline]]
 # name = "build"

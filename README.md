@@ -260,7 +260,10 @@ hakoniwa run --agent @dev "fix the failing test in src/auth.rs"
 hakoniwa run --agent dev --resume last "now add a regression test"
 ```
 
-Only agents with `harness = "claude"` can be started so far; Gemini CLI is next. Set `HAKONIWA_CLAUDE_BIN` to use a `claude` that isn't on your `PATH`. With `hakoniwa run` and Hakoniwa closed, nobody can answer the agent's permission requests, so they are denied.
+Agents with `harness = "claude"` or `harness = "gemini"` can be started; Antigravity can't be yet. Set `HAKONIWA_CLAUDE_BIN` or `HAKONIWA_GEMINI_BIN` to use a `claude` or `gemini` that isn't on your `PATH`.
+
+- **Claude Code** permission requests come to the approval gate. With `hakoniwa run` and Hakoniwa closed, nobody can answer them, so they are denied.
+- **Gemini CLI** keeps its own approval rules. Run headless, it denies every tool call that would need your approval (writing files and running shell commands, by default), and the gate can't change that. Allow tools in Gemini's own settings or policies if the agent needs them. Hakoniwa animates a Gemini run from its output, so it needs no `connect`. Gemini refuses to run headless in a folder it doesn't trust: trust the folder in `gemini` first, or set `GEMINI_CLI_TRUST_WORKSPACE=true`.
 
 ## Pipeline (`/pipeline`)
 
@@ -306,7 +309,7 @@ Skills are folders with a `SKILL.md`, in the Agent Skills format that Claude Cod
 ```
 
 - **Claude** agents get the line as typed (`/tdd add a parser …`), and Claude Code runs the skill.
-- **Gemini** agents choose skills themselves, so they are asked by name: ``Use the `tdd` skill: add a parser …``. (Hakoniwa can't start Gemini agents yet, so for now this tells you so.)
+- **Gemini** agents choose skills themselves, so they are asked by name: ``Use the `tdd` skill: add a parser …``.
 - An agent whose harness can't see the skill isn't sent it; Hakoniwa says why instead.
 - Any other `/x` goes to the agent as typed too, for skills Hakoniwa didn't find and the harness's own commands.
 
