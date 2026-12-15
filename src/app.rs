@@ -705,7 +705,7 @@ impl App {
         };
         if !skill.usable_by(harness) {
             return self.push_log(format!(
-                "[warn] {name} ({}) can't see /{}; `hakoniwa skills add` installs a skill for Claude and Gemini",
+                "[warn] {name} ({}) can't see /{}; `hakoniwa skills add` installs a skill for Claude, Gemini and Antigravity",
                 harness.as_str(),
                 skill.name
             ));
