@@ -2,6 +2,8 @@
 
 Isometric pixel-art virtual office TUI for AI coding agents. By default it draws a detailed pixel-art room (the `Diorama` mode) with the best image protocol your terminal has; `[p]` switches to the native text-cell renderer or the painted HD art.
 
+New here? The [cookbook](docs/cookbook.md) walks through setting up agents and running Hakoniwa, one short recipe at a time.
+
 ## Install
 
 With Homebrew (macOS on Apple Silicon, Linux on ARM or Intel/AMD):
