@@ -139,12 +139,12 @@ pub struct Completion {
 
 impl App {
     pub fn from_config(cfg: &StudioConfig) -> Self {
-        let agents: Vec<IsometricAgent> = cfg
-            .agents
-            .iter()
-            .enumerate()
-            .map(|(idx, a)| IsometricAgent::from_config(a, idx))
-            .collect();
+        let mut agents: Vec<IsometricAgent> = Vec::with_capacity(cfg.agents.len());
+        for a in &cfg.agents {
+            // Each agent starts at the first free spot of its home station.
+            let slot = crate::studio_renderer::free_slot(&agents, a.station);
+            agents.push(IsometricAgent::from_config(a, slot));
+        }
 
         let ready: Vec<String> = agents
             .iter()
@@ -232,7 +232,7 @@ impl App {
             let quiet = now.saturating_duration_since(self.last_active[idx]) >= timeout;
             if quiet && !agent.is_alert && agent.station != Station::Lounge {
                 let name = agent.name.clone();
-                self.agents[idx].walk_to_station(Station::Lounge, idx);
+                self.walk_agent(idx, Station::Lounge);
                 self.push_log(format!("[{name}] Idle, resting in the Lounge"));
             }
         }
@@ -248,7 +248,9 @@ impl App {
     /// Adds a character for an id that isn't in the roster, and returns its index.
     fn spawn_agent(&mut self, id: &str) -> usize {
         let idx = self.agents.len();
-        let agent = IsometricAgent::from_config(&AgentConfig::spawned(id), idx);
+        let cfg = AgentConfig::spawned(id);
+        let slot = crate::studio_renderer::free_slot(&self.agents, cfg.station);
+        let agent = IsometricAgent::from_config(&cfg, slot);
         let line = format!("[{}] joined the office", agent.name);
         self.info.push(AgentInfo {
             station_since: Some((agent.station, self.clock)),
@@ -377,10 +379,29 @@ impl App {
         self.touch(agent_idx);
         if let Some(agent) = self.agents.get_mut(agent_idx) {
             agent.is_alert = station == Station::ApprovalGate;
-            agent.walk_to_station(station, agent_idx);
             let line = format!("[{}] Walking to {}", agent.name, station.as_str());
+            self.walk_agent(agent_idx, station);
             self.push_log(line);
         }
+    }
+
+    /// Sends an agent to a station. An agent already there keeps its spot; one arriving
+    /// takes the first spot nobody else there holds, so nobody already there moves.
+    pub fn walk_agent(&mut self, idx: usize, station: Station) {
+        let agent = &self.agents[idx];
+        let slot = if agent.station == station {
+            agent.slot
+        } else {
+            let others: Vec<&IsometricAgent> = self
+                .agents
+                .iter()
+                .enumerate()
+                .filter(|&(k, _)| k != idx)
+                .map(|(_, a)| a)
+                .collect();
+            crate::studio_renderer::free_slot(others, station)
+        };
+        self.agents[idx].walk_to_station(station, slot);
     }
 
     /// Toggles an agent between their configured `hotkey_station` and `home_station` on hotkey press.
@@ -423,7 +444,7 @@ impl App {
                 && ev.approval.is_none()
             {
                 let home = agent.home_station;
-                self.agents[idx].walk_to_station(home, idx);
+                self.walk_agent(idx, home);
             }
         }
 
@@ -461,7 +482,7 @@ impl App {
             if let Some(idx) = agent_idx {
                 if ev.station.is_none() {
                     self.agents[idx].is_alert = true;
-                    self.agents[idx].walk_to_station(Station::ApprovalGate, idx);
+                    self.walk_agent(idx, Station::ApprovalGate);
                 }
             }
             if let (Some(idx), true) = (agent_idx, branch != "-") {
@@ -480,7 +501,7 @@ impl App {
 
         if let (Some(idx), Some(station)) = (agent_idx, ev.station) {
             self.agents[idx].is_alert = ev.alert.unwrap_or(station == Station::ApprovalGate);
-            self.agents[idx].walk_to_station(station, idx);
+            self.walk_agent(idx, station);
             if ev.log.is_none() {
                 let name = self.agents[idx].name.clone();
                 self.push_log(format!("[{name}] -> {}", station.as_str()));
@@ -964,7 +985,7 @@ impl App {
             if idx < self.agents.len() {
                 self.agents[idx].is_alert = false;
                 let home = self.agents[idx].home_station;
-                self.agents[idx].walk_to_station(home, idx);
+                self.walk_agent(idx, home);
             }
         }
     }
@@ -1225,7 +1246,7 @@ impl App {
         let agent_idx = self.stage_agent(i).ok();
         if let Some(idx) = agent_idx {
             self.agents[idx].is_alert = true;
-            self.agents[idx].walk_to_station(Station::ApprovalGate, idx);
+            self.walk_agent(idx, Station::ApprovalGate);
         }
         self.push_log_for(agent_idx, format!("[GATE] {summary}"));
         self.approvals.push_back(ApprovalRequest {
@@ -1396,6 +1417,131 @@ fn first_line(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ticks until nobody is walking.
+    fn arrive(app: &mut App) {
+        for _ in 0..2000 {
+            if app.agents.iter().all(|a| a.waypoints.is_empty()) {
+                return;
+            }
+            app.on_tick();
+        }
+        panic!("agents never arrived");
+    }
+
+    /// The default team plus Kai: four agents.
+    fn four_agents() -> App {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.auto_spawn_agents = true;
+        app.apply_event(
+            crate::events::parse_jsonl_line(r#"{"agent":"kai","log":"hi"}"#)
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(app.agents.len(), 4);
+        app
+    }
+
+    #[test]
+    fn four_agents_at_one_station_stand_apart_in_every_mode() {
+        use crate::config::Station::*;
+        for station in [Whiteboard, DevDesk, ServerRack, ApprovalGate, Lounge] {
+            let mut app = four_agents();
+            for idx in 0..4 {
+                app.walk_agent(idx, station);
+            }
+            arrive(&mut app);
+            let tiles: Vec<(f32, f32)> = app.agents.iter().map(|a| a.pos).collect();
+            for (a, p) in tiles.iter().enumerate() {
+                assert!(
+                    (0.0..7.0).contains(&p.0) && (0.0..7.0).contains(&p.1),
+                    "{station:?}: {p:?} is outside the room"
+                );
+                for q in &tiles[a + 1..] {
+                    let d = ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt();
+                    assert!(d >= 0.6, "{station:?}: {p:?} and {q:?} are {d:.2} apart");
+                }
+            }
+            // HD draws from the same tiles; Native Pixel maps them into its own room.
+            let px: Vec<(f32, f32)> = app.agents.iter().map(|a| (a.x, a.y)).collect();
+            let uv: Vec<(f32, f32)> = app
+                .agents
+                .iter()
+                .map(crate::micro_studio::agent_uv)
+                .collect();
+            for points in [&px, &uv] {
+                for (a, p) in points.iter().enumerate() {
+                    for q in &points[a + 1..] {
+                        assert!(p != q, "{station:?}: two agents drawn at {p:?}");
+                    }
+                }
+            }
+            for (w, h) in [(46, 28), (78, 44), (160, 88)] {
+                let (_, badges) =
+                    crate::micro_studio::build_scene(w, h, &app.agents, 0, false, false);
+                assert_eq!(badges.len(), 4);
+                for (a, b) in badges.iter().enumerate() {
+                    for c in &badges[a + 1..] {
+                        let (b_end, c_end) = (
+                            b.start_col + b.label.chars().count() as i32,
+                            c.start_col + c.label.chars().count() as i32,
+                        );
+                        assert!(
+                            b.row != c.row || b_end <= c.start_col || c_end <= b.start_col,
+                            "{station:?} {w}x{h}: badges {b:?} and {c:?} overlap"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn agents_keep_their_spot_while_others_come_and_go() {
+        let mut app = four_agents();
+        for idx in 0..3 {
+            app.walk_agent(idx, Station::DevDesk);
+        }
+        arrive(&mut app);
+        let slots: Vec<usize> = app.agents[..3].iter().map(|a| a.slot).collect();
+        assert_eq!(
+            slots,
+            [1, 0, 2],
+            "Mina was home at the desk first, in spot 0"
+        );
+        let before: Vec<(f32, f32)> = app.agents.iter().map(|a| a.pos).collect();
+
+        // Mina leaves: Sora and Ren stay exactly where they are.
+        app.walk_agent(1, Station::Lounge);
+        arrive(&mut app);
+        assert_eq!(app.agents[0].pos, before[0]);
+        assert_eq!(app.agents[2].pos, before[2]);
+
+        // Kai arrives and takes the spot Mina left; nobody else moves.
+        app.walk_agent(3, Station::DevDesk);
+        arrive(&mut app);
+        assert_eq!(app.agents[3].slot, 0);
+        assert_eq!(app.agents[3].pos, before[1]);
+        assert_eq!(app.agents[0].pos, before[0]);
+        assert_eq!(app.agents[2].pos, before[2]);
+
+        // Sent again to where it already is, an agent keeps its spot.
+        app.walk_agent(2, Station::DevDesk);
+        assert_eq!(app.agents[2].slot, 2);
+        assert!(app.agents[2].waypoints.iter().all(|p| *p == before[2]));
+    }
+
+    #[test]
+    fn agents_sharing_a_home_station_start_in_different_spots() {
+        let mut cfg = StudioConfig::default();
+        for a in &mut cfg.agents {
+            a.station = Station::Lounge;
+        }
+        let app = App::from_config(&cfg);
+        let slots: Vec<usize> = app.agents.iter().map(|a| a.slot).collect();
+        assert_eq!(slots, [0, 1, 2]);
+        assert_ne!(app.agents[0].pos, app.agents[1].pos);
+    }
     use crate::config::AgentConfig;
     use crate::events::parse_jsonl_line;
     use crate::studio_renderer::AnimState;
