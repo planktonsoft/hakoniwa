@@ -1,0 +1,183 @@
+# Hakoniwa cookbook
+
+Short recipes for getting agents into the office. Each one says what to run and what you should see. Start with recipe 1, then pick the ones you need. The [README](../README.md) has the full reference.
+
+You run Hakoniwa in one terminal and your agents in others, all from the same project folder: Hakoniwa watches the files in `.hakoniwa/` there.
+
+## 1. Install and look around
+
+```bash
+brew install planktonsoft/tap/hakoniwa
+```
+
+Or, from a clone of this repository: `cargo install --path .`
+
+Then try the demo, from any folder:
+
+```bash
+hakoniwa --demo
+```
+
+**You should see:** Sora, Mina and Ren working through a story: a spec, an approval, TDD, a review and QA, then a coffee break. When the approval bar shows up, press `Y` or `N`. Press `q` to quit. The demo reads no config and writes nothing.
+
+## 2. Watch Claude Code work
+
+From your project folder:
+
+```bash
+hakoniwa connect claude
+```
+
+This adds Hakoniwa's hooks to `.claude/settings.json` and creates `hakoniwa.toml` with one agent, `claude`. Then:
+
+```bash
+# terminal 1
+hakoniwa
+
+# terminal 2, same folder
+claude
+```
+
+**You should see:** Claude in the Lounge at first. As soon as you give Claude a task, it walks to the whiteboard while it reads, the desk while it edits and the server rack while it runs commands. Each step is logged under ACTIVITY. When Claude finishes, it goes back to the Lounge.
+
+To keep the hooks out of git, use `hakoniwa connect claude --local` (it writes `.claude/settings.local.json`). To connect every project at once, use `--global`. `hakoniwa disconnect claude` takes the hooks out again.
+
+## 3. Answer Claude's permission prompts in Hakoniwa
+
+```bash
+hakoniwa connect claude --gate
+```
+
+**You should see:** when Claude asks to run a tool, it walks to the torii gate and the approval bar shows what it wants to do. `Y` allows it, `N` rejects it, and Claude carries on. If Hakoniwa is closed, or you don't answer within 120 seconds, Claude asks in its own terminal as usual.
+
+## 4. Watch Gemini CLI or Antigravity
+
+```bash
+hakoniwa connect gemini
+hakoniwa connect antigravity
+hakoniwa connect all              # Claude, Gemini and Antigravity together
+```
+
+- **Gemini CLI:** the hooks go into `.gemini/settings.json`. Run `gemini` in the folder as usual.
+- **Antigravity** (the app or the `agy` CLI): the hooks go into `.agents/hooks.json`. **Trust the folder in Antigravity**, or it won't load them. Antigravity has no permission hook, so its agent never walks to the gate.
+
+## 5. Two agents of the same kind
+
+Name each one. The name you give becomes the character's id:
+
+```bash
+hakoniwa connect claude --agent dev
+```
+
+For a second Claude in the same project, set its id when you start it:
+
+```bash
+HAKONIWA_AGENT_ID=qa claude
+```
+
+**You should see:** two characters, `dev` and `qa`. A new id gets its own character automatically, with colours that stay the same every time. To choose its name, colours, station or hotkey yourself, add it to `hakoniwa.toml`:
+
+```toml
+[[agents]]
+id = "qa"
+name = "QA"
+role = "qa"
+station = "ServerRack"     # Whiteboard | DevDesk | ServerRack | ApprovalGate | Lounge
+hotkey = "2"
+outfit = "#8AE8A8"
+```
+
+## 6. Give an agent work from Hakoniwa
+
+Hakoniwa can start Claude for you. Give the agent a harness in `hakoniwa.toml`. `connect` doesn't add this line, so add it yourself:
+
+```toml
+[[agents]]
+id = "dev"
+name = "Dev"
+role = "dev"
+station = "DevDesk"
+harness = "claude"
+# worktree = ".worktrees/dev"   # optional: work on a branch of its own
+```
+
+Start `hakoniwa` and type into the prompt bar at the bottom:
+
+```text
+/run @dev fix the failing test in src/auth.rs
+/resume @dev now add a regression test
+/cancel @dev
+```
+
+**You should see:** `▶` next to Dev in TEAM while it works, and a line in ACTIVITY when it starts and when it finishes, with its answer. Claude's permission requests come to the approval bar. Answer with `Y`/`N`; a request nobody answers in 120 seconds is denied. You don't need `connect` for this.
+
+From a script instead: `hakoniwa run --agent @dev "fix the failing test"`. It waits for the run and exits with 0 when the run succeeded.
+
+## 7. Hand work from agent to agent
+
+Add stages to `hakoniwa.toml`. Each stage's `role` must be an agent with `harness = "claude"` (recipe 6):
+
+```toml
+[[pipeline]]
+name = "build"
+role = "dev"
+# skill = "tdd"            # optional: run a skill on the input
+
+[[pipeline]]
+name = "check"
+role = "qa"
+gate = true                # ask before finishing
+```
+
+Then, in the prompt bar:
+
+```text
+/pipeline fix the login timeout
+```
+
+**You should see:** the PIPELINE panel step through `▶ build`, then `▶ check`. Each stage hands its result to the next. At a `gate` stage the approval bar asks whether to go on: `Y` continues, `N` stops. `/pipeline` on its own shows where it is, and `/pipeline stop` stops it. If you quit, it picks up at the same stage next time.
+
+Without `[[pipeline]]` in your file, Hakoniwa shows its demo chain, which names Sora and Mina. Define your own stages before you use `/pipeline`.
+
+## 8. Use skills
+
+```bash
+hakoniwa skills add https://github.com/<owner>/<repo>
+hakoniwa skills list
+```
+
+This installs the skills for both Claude Code and Gemini CLI. In the prompt bar, type `/` to see every skill, and add `@agent` to say who should do it:
+
+```text
+/tdd add a parser for the config file @dev
+```
+
+## 9. Show anything else: scripts, CI, git hooks
+
+Anything that can run a command can move a character:
+
+```bash
+hakoniwa emit --agent ci --station ServerRack --log "Running the test suite"
+hakoniwa emit --agent ci --log "All green" --station Lounge
+```
+
+A script can also wait for your OK:
+
+```bash
+if hakoniwa gate --agent ci --summary "Deploy to production"; then ./deploy.sh; fi
+```
+
+It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in [docs/events.md](events.md).
+
+## When something doesn't show up
+
+| What you see | Try |
+| --- | --- |
+| The agent never moves | Run `hakoniwa` and the agent in the **same folder**. Check that `hakoniwa` is on the `PATH` the agent sees (`which hakoniwa`). |
+| A second, unexpected character appears | The hook's id doesn't match an `id` in `hakoniwa.toml`. Connect again with the id you want (`hakoniwa connect claude --agent <id>`), and remove the extra `[[agents]]` entry from `hakoniwa.toml`. |
+| `has no harness` in the log | Add `harness = "claude"` to that agent (recipe 6). |
+| Antigravity's agent never moves | Trust the folder in Antigravity, then start a new session. |
+| You want to know why a hook skipped something | Add `--verbose` to the hook command in the settings file; it explains on stderr. |
+| The room looks blurry or blocky | Press `p` to switch render mode, or `z` to give the office more room. |
+
+To undo everything: `hakoniwa disconnect all` removes only Hakoniwa's hooks. Delete `hakoniwa.toml` and `.hakoniwa/` if you don't want them either.
