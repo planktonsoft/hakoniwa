@@ -10,6 +10,10 @@
 //!   for one run: it reads an extra settings file only when root owns it. So Hakoniwa animates
 //!   the avatar from the run's own stream instead. Gemini keeps its own approval rules, and
 //!   headless it denies every tool call that would need approval; the gate can't change that.
+//! - **Antigravity** (`agy --output-format stream-json --print=…`) can't be handed hooks for
+//!   one run either: its `--settings` refuses a `hooks` key. So it is animated from its stream
+//!   too. Headless, agy doesn't stop to ask: tools run as its own permission settings allow,
+//!   and the gate never sees them.
 //!
 //! Each agent runs one prompt at a time; more wait in its queue. A finished run's result and
 //! session id go to `.hakoniwa/runs.jsonl`, so a later prompt can resume that session.
@@ -34,6 +38,8 @@ pub const RUN_ENV: &str = "HAKONIWA_RUN_ID";
 pub const CLAUDE_BIN_ENV: &str = "HAKONIWA_CLAUDE_BIN";
 /// Overrides the `gemini` program Hakoniwa starts.
 pub const GEMINI_BIN_ENV: &str = "HAKONIWA_GEMINI_BIN";
+/// Overrides the `agy` program Hakoniwa starts.
+pub const AGY_BIN_ENV: &str = "HAKONIWA_AGY_BIN";
 const RUN_VERSION: u32 = 1;
 /// How long a cancelled run gets to exit after SIGTERM before it is killed.
 const KILL_GRACE: Duration = Duration::from_secs(3);
@@ -94,6 +100,7 @@ pub struct RunPaths {
     pub hakoniwa_bin: PathBuf,
     pub claude_bin: PathBuf,
     pub gemini_bin: PathBuf,
+    pub agy_bin: PathBuf,
 }
 
 impl RunPaths {
@@ -114,6 +121,7 @@ impl RunPaths {
             hakoniwa_bin: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hakoniwa")),
             claude_bin: bin_from_env(CLAUDE_BIN_ENV, "claude"),
             gemini_bin: bin_from_env(GEMINI_BIN_ENV, "gemini"),
+            agy_bin: bin_from_env(AGY_BIN_ENV, "agy"),
             events,
             project,
         })
@@ -203,6 +211,20 @@ pub fn gemini_args(spec: &RunSpec, session: Option<&str>) -> Vec<String> {
     args
 }
 
+/// Arguments for a headless Antigravity run. `--print` takes the prompt as its value, so one
+/// that starts with `-` can't be read as a flag.
+pub fn agy_args(spec: &RunSpec, session: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = vec!["--output-format".into(), "stream-json".into()];
+    if let Some(model) = &spec.model {
+        args.extend(["--model".to_string(), model.clone()]);
+    }
+    if let Some(session) = session {
+        args.extend(["--conversation".to_string(), session.to_string()]);
+    }
+    args.push(format!("--print={}", spec.prompt));
+    args
+}
+
 /// What a run's final `result` line says.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunResult {
@@ -215,13 +237,13 @@ pub struct RunResult {
 /// The stream-json lines Hakoniwa reads. For Claude everything else is left to the hooks.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamItem {
-    /// `system`/`init` (Claude) or `init` (Gemini): the run's session id.
+    /// `system`/`init` (Claude) or `init` (Gemini, Antigravity): the run's session id.
     Session(String),
     /// The final `result`.
     Result(RunResult),
-    /// Gemini: a piece of the answer.
+    /// Gemini, Antigravity: a piece of the answer.
     Text(String),
-    /// Gemini: the agent calls a tool.
+    /// Gemini, Antigravity: the agent calls a tool.
     Tool { name: String, input: Value },
 }
 
@@ -229,6 +251,7 @@ pub enum StreamItem {
 pub fn parse_stream_line(harness: Harness, line: &str) -> Option<StreamItem> {
     match harness {
         Harness::Gemini => parse_gemini_line(line),
+        Harness::Antigravity => parse_agy_line(line),
         _ => parse_claude_line(line),
     }
 }
@@ -293,8 +316,93 @@ fn parse_gemini_line(line: &str) -> Option<StreamItem> {
     }
 }
 
-/// What a Gemini run's stream item shows in the office: the same stations and log lines its
-/// hooks would give.
+/// Antigravity's stream-json: `init`, then `step_update`s, then `result`. A tool step is
+/// reported twice (`ACTIVE`, then `DONE`); only the first counts as the call.
+fn parse_agy_line(line: &str) -> Option<StreamItem> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    let text = |v: &Value, key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    match v.get("event").and_then(Value::as_str)? {
+        "init" => text(&v, "conversation_id").map(StreamItem::Session),
+        "step_update" => {
+            let step = v.get("step_update")?;
+            match step.get("step_type").and_then(Value::as_str)? {
+                "agent_response" => text(step, "text_delta").map(StreamItem::Text),
+                "tool" if step.get("state").and_then(Value::as_str) == Some("ACTIVE") => {
+                    let info = step.get("tool_info");
+                    Some(StreamItem::Tool {
+                        name: text(step, "tool_name")
+                            .or_else(|| info.and_then(|i| text(i, "name")))?,
+                        input: info
+                            .and_then(|i| i.get("parameters"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    })
+                }
+                _ => None,
+            }
+        }
+        "result" => {
+            let r = v.get("result")?;
+            let is_error = r.get("status").and_then(Value::as_str) != Some("SUCCESS");
+            Some(StreamItem::Result(RunResult {
+                // agy ends its answer with a newline; the record keeps just the answer.
+                text: if is_error {
+                    text(r, "error").or_else(|| text(r, "response"))
+                } else {
+                    text(r, "response")
+                }
+                .map(|t| t.trim_end().to_string())
+                .filter(|t| !t.is_empty()),
+                is_error,
+                session_id: text(r, "conversation_id"),
+                cost_usd: None,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// What a Gemini or Antigravity run's stream item shows in the office: the same stations and
+/// log lines that harness's hooks would give. Claude runs have real hooks, so they get none.
+fn stream_wire_event(
+    harness: Harness,
+    agent: &str,
+    item: &StreamItem,
+) -> Option<crate::events::WireEvent> {
+    match harness {
+        Harness::Gemini => gemini_wire_event(agent, item),
+        Harness::Antigravity => agy_wire_event(agent, item),
+        _ => None,
+    }
+}
+
+fn agy_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::WireEvent> {
+    use crate::hook::{classify, Harness as HookHarness};
+    let (event, payload) = match item {
+        StreamItem::Session(_) => ("PreInvocation", json!({ "invocationNum": 0 })),
+        StreamItem::Tool { name, input } => (
+            "PreToolUse",
+            json!({ "toolCall": { "name": name, "args": input } }),
+        ),
+        StreamItem::Result(r) if r.is_error => ("Stop", json!({ "terminationReason": "ERROR" })),
+        StreamItem::Result(_) => ("Stop", json!({})),
+        StreamItem::Text(_) => return None,
+    };
+    classify(
+        &payload.to_string(),
+        agent,
+        HookHarness::Antigravity,
+        Some(event),
+    )
+    .ok()?
+    .event
+}
+
 fn gemini_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::WireEvent> {
     use crate::hook::{classify, Harness as HookHarness};
     let payload = match item {
@@ -483,7 +591,7 @@ struct Active {
     child: Child,
     session_id: Option<String>,
     result: Option<RunResult>,
-    /// Gemini: the answer so far, since the last tool call.
+    /// Gemini, Antigravity: the answer so far, since the last tool call.
     answer: String,
     stderr: Arc<Mutex<VecDeque<String>>>,
     cancelled_at: Option<Instant>,
@@ -569,11 +677,9 @@ impl Dispatcher {
                     let Some(item) = parse_stream_line(harness, &line) else {
                         continue;
                     };
-                    if harness == Harness::Gemini {
-                        if let Some(event) = gemini_wire_event(&a.spec.agent_id, &item) {
-                            // Like a hook, a run never stalls because the office can't hear it.
-                            let _ = crate::events::append_wire_event(&self.paths.events, &event);
-                        }
+                    if let Some(event) = stream_wire_event(harness, &a.spec.agent_id, &item) {
+                        // Like a hook, a run never stalls because the office can't hear it.
+                        let _ = crate::events::append_wire_event(&self.paths.events, &event);
                     }
                     match item {
                         StreamItem::Session(s) => a.session_id = Some(s),
@@ -664,16 +770,11 @@ impl Dispatcher {
 
     fn spawn(&mut self, spec: &RunSpec) -> Result<Active, String> {
         let harness = match spec.harness {
-            Some(h @ (Harness::Claude | Harness::Gemini)) => h,
-            Some(other) => {
-                return Err(format!(
-                    "starting {} agents isn't supported yet (only claude and gemini)",
-                    other.as_str()
-                ))
-            }
+            Some(h) => h,
             None => {
                 return Err(format!(
-                    "{} has no harness; set harness = \"claude\" or \"gemini\" in hakoniwa.toml",
+                    "{} has no harness; set harness = \"claude\", \"gemini\" or \"antigravity\" \
+                     in hakoniwa.toml",
                     spec.agent_id
                 ))
             }
@@ -706,7 +807,13 @@ impl Dispatcher {
                 "Gemini CLI",
                 GEMINI_BIN_ENV,
             ),
-            _ => (
+            Harness::Antigravity => (
+                &self.paths.agy_bin,
+                agy_args(spec, session.as_deref()),
+                "the Antigravity CLI",
+                AGY_BIN_ENV,
+            ),
+            Harness::Claude => (
                 &self.paths.claude_bin,
                 claude_args(
                     spec,
@@ -966,15 +1073,23 @@ pub fn run_cli(opts: &RunOptions) -> Result<i32, ConfigError> {
     let agent = app.agents[idx].id.clone();
     let spec = spec_for(&cfg, &agent, opts.prompt.clone(), opts.resume.clone());
     let paths = RunPaths::from_config(&cfg)?;
-    if spec.harness == Some(Harness::Gemini) {
-        eprintln!(
+    match spec.harness {
+        Some(Harness::Gemini) => eprintln!(
             "hakoniwa run: Gemini CLI runs headless, so it denies any tool call that needs approval"
-        );
-    } else if !crate::gate::is_alive(&crate::gate::alive_file(&paths.events)) {
-        eprintln!(
-            "hakoniwa run: Hakoniwa isn't open, so any tool permission {agent} asks for is denied. \
-             Open Hakoniwa to answer them at the gate."
-        );
+        ),
+        Some(Harness::Antigravity) => eprintln!(
+            "hakoniwa run: Antigravity runs headless without asking: its tools run as its own \
+             permission settings allow, and the gate isn't used"
+        ),
+        Some(Harness::Claude)
+            if !crate::gate::is_alive(&crate::gate::alive_file(&paths.events)) =>
+        {
+            eprintln!(
+                "hakoniwa run: Hakoniwa isn't open, so any tool permission {agent} asks for is \
+                 denied. Open Hakoniwa to answer them at the gate."
+            )
+        }
+        _ => {}
     }
     let mut dispatcher = Dispatcher::new(paths, false);
     dispatcher.submit(spec);
@@ -1072,6 +1187,29 @@ echo '{"type":"result","status":"success","stats":{"total_tokens":10}}'
         fake_bin(dir, "fake-gemini", script)
     }
 
+    /// A stand-in for `agy`, with Antigravity's stream-json (as agy 1.5.31 writes it): it runs
+    /// a command, then answers in pieces. A prompt containing `fail` ends in an `ERROR` result.
+    fn fake_agy(dir: &Path) -> PathBuf {
+        let script = r#"#!/bin/sh
+[ "$1" = "--probe" ] && exit 0
+log="$(dirname "$0")/calls.log"
+{ printf 'agent=%s run=%s cwd=%s\n' "$HAKONIWA_AGENT_ID" "$HAKONIWA_RUN_ID" "$(pwd)"; for a in "$@"; do printf 'arg=%s\n' "$a"; done; echo end; } >> "$log"
+c="agy-$$"
+echo '{"event":"init","conversation_id":"'"$c"'","init":{"cwd":"/w","tools":["run_command"],"permission_mode":"request-review"}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"'"$c"'","step_index":0,"state":"DONE","step_type":"user_input"}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"'"$c"'","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Let me check."}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"'"$c"'","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"}}}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"'"$c"'","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"},"output":"ok"}}}'
+case "$*" in
+  *fail*) echo '{"event":"result","result":{"conversation_id":"'"$c"'","status":"ERROR","response":"","error":"quota exhausted","finished_reason":"error"}}'; echo 'error: quota exhausted' >&2; exit 1 ;;
+esac
+echo '{"event":"step_update","step_update":{"conversation_id":"'"$c"'","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"All "}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"'"$c"'","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"green."}}'
+echo '{"event":"result","result":{"conversation_id":"'"$c"'","status":"SUCCESS","response":"All green.","num_turns":1}}'
+"#;
+        fake_bin(dir, "fake-agy", script)
+    }
+
     fn fake_bin(dir: &Path, name: &str, script: &str) -> PathBuf {
         let bin = dir.join(name);
         fs::write(&bin, script).unwrap();
@@ -1103,6 +1241,7 @@ echo '{"type":"result","status":"success","stats":{"total_tokens":10}}'
             hakoniwa_bin: PathBuf::from("/opt/hakoniwa"),
             claude_bin: fake_claude(dir),
             gemini_bin: fake_gemini(dir),
+            agy_bin: fake_agy(dir),
         }
     }
 
@@ -1309,6 +1448,7 @@ skill = "tdd"
             hakoniwa_bin: PathBuf::from("/usr/local/bin/hakoniwa"),
             claude_bin: PathBuf::from("claude"),
             gemini_bin: PathBuf::from("gemini"),
+            agy_bin: PathBuf::from("agy"),
         };
         let v: Value = serde_json::from_str(&hook_settings(&p, "mina")).unwrap();
         let base = "/usr/local/bin/hakoniwa hook --agent mina --run \
@@ -1461,6 +1601,152 @@ skill = "tdd"
             g(r#"{"type":"system","subtype":"init","session_id":"abc"}"#),
             None
         );
+    }
+
+    #[test]
+    fn agy_runs_headless_with_stream_json() {
+        let mut s = spec("ren", "-v is broken");
+        s.harness = Some(Harness::Antigravity);
+        assert_eq!(
+            agy_args(&s, None),
+            ["--output-format", "stream-json", "--print=-v is broken"]
+        );
+        s.model = Some("Gemini 4 Neon".into());
+        assert_eq!(
+            agy_args(&s, Some("1234-abcd")),
+            [
+                "--output-format",
+                "stream-json",
+                "--model",
+                "Gemini 4 Neon",
+                "--conversation",
+                "1234-abcd",
+                "--print=-v is broken"
+            ]
+        );
+    }
+
+    #[test]
+    fn agy_stream_json_gives_the_session_the_answer_and_the_tools() {
+        let g = |l: &str| parse_stream_line(Harness::Antigravity, l);
+        assert_eq!(
+            g(r#"{"event":"init","conversation_id":"c-1","init":{"cwd":"/w"}}"#),
+            Some(StreamItem::Session("c-1".into()))
+        );
+        assert_eq!(
+            g(
+                r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"PONG"}}"#
+            ),
+            Some(StreamItem::Text("PONG".into()))
+        );
+        assert_eq!(
+            g(
+                r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}"#
+            ),
+            None
+        );
+        let tool = |state: &str| {
+            format!(
+                r#"{{"event":"step_update","step_update":{{"state":"{state}","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"ls"}}}}}}}}"#
+            )
+        };
+        assert_eq!(
+            g(&tool("ACTIVE")),
+            Some(StreamItem::Tool {
+                name: "run_command".into(),
+                input: json!({ "CommandLine": "ls" }),
+            })
+        );
+        // The same call again, finished: not a second call.
+        assert_eq!(g(&tool("DONE")), None);
+        assert_eq!(
+            g(
+                r#"{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"PONG\n"}}"#
+            ),
+            Some(StreamItem::Result(RunResult {
+                text: Some("PONG".into()),
+                session_id: Some("c-1".into()),
+                ..RunResult::default()
+            }))
+        );
+        // A bad --model fails before there is a conversation.
+        assert_eq!(
+            g(
+                r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"invalid model"}}"#
+            ),
+            Some(StreamItem::Result(RunResult {
+                text: Some("invalid model".into()),
+                is_error: true,
+                ..RunResult::default()
+            }))
+        );
+        // Gemini's and Claude's lines mean nothing to the Antigravity reader.
+        assert_eq!(g(r#"{"type":"init","session_id":"s"}"#), None);
+        assert_eq!(
+            g(r#"{"type":"system","subtype":"init","session_id":"abc"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn an_agy_run_animates_its_agent_and_records_the_answer() {
+        let dir = temp_dir("agy");
+        let mut d = Dispatcher::new(paths(&dir), true);
+        let mut s = spec("ren", "run the tests");
+        s.harness = Some(Harness::Antigravity);
+        d.submit(s.clone());
+        let rec = finished(&settle(&mut d, 1))[0].clone();
+        assert!(rec.ok, "{rec:?}");
+        assert_eq!(rec.result.as_deref(), Some("All green."));
+        let session = rec.session_id.clone().unwrap();
+        assert!(session.starts_with("agy-"), "{session}");
+        let call = &calls(&dir)[0];
+        assert!(call[0].starts_with("agent=ren run=ren-"), "{call:?}");
+        assert_eq!(
+            call[1..],
+            [
+                "arg=--output-format",
+                "arg=stream-json",
+                "arg=--print=run the tests"
+            ]
+        );
+
+        // The office saw the prompt, the command and the end of the turn, from the stream.
+        let seen: Vec<(String, String, String)> =
+            fs::read_to_string(dir.join(".hakoniwa/events.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|l| {
+                    let e: Value = serde_json::from_str(l).unwrap();
+                    let f = |k: &str| e[k].as_str().unwrap().to_string();
+                    (f("agent"), f("station"), f("log"))
+                })
+                .collect();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(seen[0].1, "Whiteboard");
+        assert_eq!(seen[0].2, "Reading a new prompt");
+        assert_eq!(seen[1].1, "ServerRack");
+        assert!(seen[1].2.contains("cargo test"), "{seen:?}");
+        assert_eq!(seen[2].1, "Lounge");
+        assert_eq!(seen[2].2, "Turn complete");
+
+        // The next prompt continues the conversation, and a failed one keeps agy's error.
+        s.prompt = "and fail now".into();
+        s.resume = Resume::Last;
+        d.submit(s);
+        let rec = finished(&settle(&mut d, 1))[0].clone();
+        assert!(!rec.ok);
+        assert_eq!(rec.exit_code, Some(1));
+        assert_eq!(rec.result.as_deref(), Some("quota exhausted"));
+        assert_eq!(rec.error.as_deref(), Some("error: quota exhausted"));
+        let call = &calls(&dir)[1];
+        assert_eq!(
+            call[3..5],
+            ["arg=--conversation".to_string(), format!("arg={session}")]
+        );
+        let log = fs::read_to_string(dir.join(".hakoniwa/events.jsonl")).unwrap();
+        assert!(log.lines().last().unwrap().contains("Turn failed"), "{log}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1679,16 +1965,13 @@ skill = "tdd"
         let dir = temp_dir("fail");
         let mut d = Dispatcher::new(paths(&dir), true);
         d.submit(spec("mina", "fail please"));
-        let mut agy = spec("ren", "hi");
-        agy.harness = Some(Harness::Antigravity);
-        d.submit(agy);
         let mut none = spec("visitor", "hi");
         none.harness = None;
         d.submit(none);
         let mut resume = spec("sora", "hi");
         resume.resume = Resume::Last;
         d.submit(resume);
-        let updates = settle(&mut d, 4);
+        let updates = settle(&mut d, 3);
 
         let rec = finished(&updates)[0];
         assert!(!rec.ok);
@@ -1701,12 +1984,8 @@ skill = "tdd"
                 _ => None,
             })
             .collect();
-        assert!(
-            errors[0].contains("antigravity agents isn't supported yet"),
-            "{errors:?}"
-        );
-        assert!(errors[1].contains("has no harness"), "{errors:?}");
-        assert!(errors[2].contains("no earlier session"), "{errors:?}");
+        assert!(errors[0].contains("has no harness"), "{errors:?}");
+        assert!(errors[1].contains("no earlier session"), "{errors:?}");
 
         let mut missing = paths(&dir);
         missing.claude_bin = dir.join("no-such-claude");
@@ -1726,6 +2005,18 @@ skill = "tdd"
         assert!(
             matches!(&updates[0], RunUpdate::Failed { error, .. }
                 if error.contains("install Gemini CLI, or set HAKONIWA_GEMINI_BIN")),
+            "{updates:?}"
+        );
+        let mut missing = paths(&dir);
+        missing.agy_bin = dir.join("no-such-agy");
+        let mut d = Dispatcher::new(missing, true);
+        let mut s = spec("ren", "hi");
+        s.harness = Some(Harness::Antigravity);
+        d.submit(s);
+        let updates = settle(&mut d, 1);
+        assert!(
+            matches!(&updates[0], RunUpdate::Failed { error, .. }
+                if error.contains("install the Antigravity CLI, or set HAKONIWA_AGY_BIN")),
             "{updates:?}"
         );
         let _ = fs::remove_dir_all(&dir);

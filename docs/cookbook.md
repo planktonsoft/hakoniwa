@@ -89,7 +89,7 @@ outfit = "#8AE8A8"
 
 ## 6. Give an agent work from Hakoniwa
 
-Hakoniwa can start Claude Code and Gemini CLI for you. An agent added by `hakoniwa connect claude` or `hakoniwa connect gemini` is ready as it is: it has a `harness` line, so try `/run @claude …` or `/run @gemini …`. For an agent you write yourself, give it that line (`"claude"` or `"gemini"`):
+Hakoniwa can start Claude Code, Gemini CLI and Antigravity (`agy`) for you. An agent added by `hakoniwa connect claude`, `gemini` or `antigravity` is ready as it is: it has a `harness` line, so try `/run @claude …`, `/run @gemini …` or `/run @antigravity …`. For an agent you write yourself, give it that line (`"claude"`, `"gemini"` or `"antigravity"`):
 
 ```toml
 [[agents]]
@@ -111,13 +111,15 @@ Start `hakoniwa` and type into the prompt bar at the bottom:
 
 **You should see:** `▶` next to Dev in TEAM while it works, and a line in ACTIVITY when it starts and when it finishes, with its answer. Claude's permission requests come to the approval bar. Answer with `Y`/`N`; a request nobody answers in 120 seconds is denied. You don't need `connect` for this.
 
-Gemini doesn't ask: run headless, it denies every tool call that would need your approval (writing files and running shell commands, by default). Allow the tools it needs in Gemini's own settings or policies. It also won't run in a folder it doesn't trust, so open `gemini` there once and trust it. Antigravity agents can't be started yet.
+Gemini doesn't ask: run headless, it denies every tool call that would need your approval (writing files and running shell commands, by default). Allow the tools it needs in Gemini's own settings or policies. It also won't run in a folder it doesn't trust, so open `gemini` there once and trust it.
+
+Antigravity doesn't ask either, the other way round: run headless, it uses its tools as its own permission settings allow, shell commands included, and nothing comes to the approval bar. Only give it work you'd let it do unattended.
 
 From a script instead: `hakoniwa run --agent @dev "fix the failing test"`. It waits for the run and exits with 0 when the run succeeded.
 
 ## 7. Hand work from agent to agent
 
-Add stages to `hakoniwa.toml`; a file made by `connect` ends with a commented-out example to start from. Each stage's `role` must be an agent with a `harness` Hakoniwa can start, `claude` or `gemini` (recipe 6):
+Add stages to `hakoniwa.toml`; a file made by `connect` ends with a commented-out example to start from. Each stage's `role` must be an agent with a `harness` Hakoniwa can start: `claude`, `gemini` or `antigravity` (recipe 6):
 
 ```toml
 [[pipeline]]
@@ -148,7 +150,7 @@ hakoniwa skills add https://github.com/<owner>/<repo>
 hakoniwa skills list
 ```
 
-This installs the skills for both Claude Code and Gemini CLI. In the prompt bar, type `/` to see every skill, and add `@agent` to say who should do it:
+This installs the skills for Claude Code, Gemini CLI and Antigravity. In the prompt bar, type `/` to see every skill, and add `@agent` to say who should do it:
 
 ```text
 /tdd add a parser for the config file @dev
@@ -177,10 +179,11 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | --- | --- |
 | The agent never moves | Run `hakoniwa` and the agent in the **same folder**. Check that `hakoniwa` is on the `PATH` the agent sees (`which hakoniwa`). |
 | A second, unexpected character appears | The hook's id doesn't match an `id` in `hakoniwa.toml`. Connect again with the id you want (`hakoniwa connect claude --agent <id>`), and remove the extra `[[agents]]` entry from `hakoniwa.toml`. |
-| `has no harness` in the log | Add `harness = "claude"` or `harness = "gemini"` to that agent (recipe 6). |
+| `has no harness` in the log | Add `harness = "claude"`, `"gemini"` or `"antigravity"` to that agent (recipe 6). |
 | A Gemini run says the folder isn't trusted | Open `gemini` in that folder once and trust it, or set `GEMINI_CLI_TRUST_WORKSPACE=true`. |
 | A Gemini run couldn't write or run a command | Headless Gemini denies tools that need approval. Allow them in Gemini's settings or policies. |
-| Antigravity's agent never moves | Trust the folder in Antigravity, then start a new session. |
+| Antigravity's agent never moves | Trust the folder in Antigravity, then start a new session. (Runs Hakoniwa starts move without this.) |
+| An Antigravity run fails with `invalid model selection` | Set `model` to a name from `agy models`, or leave it out. |
 | You want to know why a hook skipped something | Add `--verbose` to the hook command in the settings file; it explains on stderr. |
 | The room looks blurry or blocky | Press `p` to switch render mode, or `z` to give the office more room. |
 

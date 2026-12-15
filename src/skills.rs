@@ -6,6 +6,8 @@
 //!   It runs them when a prompt starts with `/name`.
 //! - Gemini CLI reads the same `SKILL.md` format from `.gemini/skills/` and `.agents/skills/`
 //!   (project and `~`), but picks skills itself, so Hakoniwa asks for one by name.
+//! - Antigravity (`agy`) reads the Gemini folders too, and in print mode expands a prompt
+//!   starting with `/name` into that skill, so it gets the line as typed, like Claude.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -51,12 +53,13 @@ impl Skill {
         match harness {
             Harness::Claude => self.claude,
             Harness::Gemini => self.gemini,
-            Harness::Antigravity => false,
+            // agy reads the same folders Gemini does (checked with agy 1.5.31).
+            Harness::Antigravity => self.gemini,
         }
     }
 
-    /// The prompt that runs this skill: Claude takes `/name args`; Gemini chooses skills
-    /// itself, so it is asked for this one by name.
+    /// The prompt that runs this skill: Claude and Antigravity take `/name args`; Gemini
+    /// chooses skills itself, so it is asked for this one by name.
     pub fn prompt_for(&self, harness: Harness, args: &str) -> String {
         let args = args.trim();
         match harness {
@@ -750,6 +753,23 @@ mod tests {
             "Use the `tdd` skill: add a parser"
         );
         assert_eq!(s.prompt_for(Harness::Gemini, ""), "Use the `tdd` skill.");
+        assert_eq!(
+            s.prompt_for(Harness::Antigravity, "add a parser"),
+            "/pocock:tdd add a parser"
+        );
+    }
+
+    #[test]
+    fn antigravity_uses_the_skills_gemini_can_see() {
+        let skill = |claude: bool| Skill {
+            name: "tdd".into(),
+            description: String::new(),
+            source: Source::Project,
+            claude,
+            gemini: !claude,
+        };
+        assert!(skill(false).usable_by(Harness::Antigravity));
+        assert!(!skill(true).usable_by(Harness::Antigravity));
     }
 
     fn opts(command: SkillsCommand, force: bool) -> SkillsOptions {

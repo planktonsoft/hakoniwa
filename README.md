@@ -260,10 +260,11 @@ hakoniwa run --agent @dev "fix the failing test in src/auth.rs"
 hakoniwa run --agent dev --resume last "now add a regression test"
 ```
 
-Agents with `harness = "claude"` or `harness = "gemini"` can be started; Antigravity can't be yet. Set `HAKONIWA_CLAUDE_BIN` or `HAKONIWA_GEMINI_BIN` to use a `claude` or `gemini` that isn't on your `PATH`.
+Agents with `harness = "claude"`, `"gemini"` or `"antigravity"` can be started. Set `HAKONIWA_CLAUDE_BIN`, `HAKONIWA_GEMINI_BIN` or `HAKONIWA_AGY_BIN` to use a `claude`, `gemini` or `agy` that isn't on your `PATH`.
 
 - **Claude Code** permission requests come to the approval gate. With `hakoniwa run` and Hakoniwa closed, nobody can answer them, so they are denied.
 - **Gemini CLI** keeps its own approval rules. Run headless, it denies every tool call that would need your approval (writing files and running shell commands, by default), and the gate can't change that. Allow tools in Gemini's own settings or policies if the agent needs them. Hakoniwa animates a Gemini run from its output, so it needs no `connect`. Gemini refuses to run headless in a folder it doesn't trust: trust the folder in `gemini` first, or set `GEMINI_CLI_TRUST_WORKSPACE=true`.
+- **Antigravity** (`agy`) doesn't stop to ask when run headless: tools run as its own permission settings allow (in testing with agy 1.5.31, shell commands ran without asking), and the gate never sees them. Give an Antigravity agent only work you'd let it do unattended. Like Gemini, a run is animated from its output and needs no `connect`. `model` takes a name from `agy models`, and `--resume` continues the agy conversation.
 
 ## Pipeline (`/pipeline`)
 
@@ -300,7 +301,7 @@ A `hakoniwa.toml` with its own `[[agents]]` and no `[[pipeline]]` has no stages:
 
 ## Skills (`/name`)
 
-Skills are folders with a `SKILL.md`, in the Agent Skills format that Claude Code and Gemini CLI both read. Type one in the prompt bar like a command, and add `@agent` or `@role` for who should do it. With no `@`, it goes to the agent you're inspecting (`Tab`):
+Skills are folders with a `SKILL.md`, in the Agent Skills format that Claude Code, Gemini CLI and Antigravity all read. Type one in the prompt bar like a command, and add `@agent` or `@role` for who should do it. With no `@`, it goes to the agent you're inspecting (`Tab`):
 
 ```text
 /tdd add a parser for the config file @dev
@@ -308,7 +309,7 @@ Skills are folders with a `SKILL.md`, in the Agent Skills format that Claude Cod
 /grill-me the plan                             # a plugin skill by its own name works too
 ```
 
-- **Claude** agents get the line as typed (`/tdd add a parser …`), and Claude Code runs the skill.
+- **Claude** and **Antigravity** agents get the line as typed (`/tdd add a parser …`), and the harness runs the skill. Antigravity sees the skills Gemini sees.
 - **Gemini** agents choose skills themselves, so they are asked by name: ``Use the `tdd` skill: add a parser …``.
 - An agent whose harness can't see the skill isn't sent it; Hakoniwa says why instead.
 - Any other `/x` goes to the agent as typed too, for skills Hakoniwa didn't find and the harness's own commands.
