@@ -442,6 +442,7 @@ fn stage_style(s: StageStatus, p: &Palette) -> (&'static str, Style) {
                 .add_modifier(Modifier::BOLD),
         ),
         StageStatus::Pending => ("·", Style::default().fg(p.dim)),
+        StageStatus::Failed => ("✗", Style::default().fg(Color::Rgb(177, 62, 83))),
     }
 }
 
@@ -948,6 +949,7 @@ mod tests {
                 result: Some("\nParser shipped".into()),
                 cost_usd: None,
                 error: None,
+                tag: None,
             },
         ));
         app.set_focus(Some(0));

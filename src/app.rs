@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    config::{AgentConfig, StageStatus, Station, StudioConfig},
+    config::{AgentConfig, PipelineStageConfig, StageStatus, Station, StudioConfig},
     events::{StudioEvent, WireDecision, WIRE_VERSION},
+    pipeline::{Pending, Phase, PipelineState},
     skills::{Skill, SkillIndex},
     studio_renderer::{IsometricAgent, WALK_SPEED},
 };
@@ -24,6 +25,8 @@ pub struct ApprovalRequest {
     pub request_id: Option<String>,
     /// The run Hakoniwa started that asked, if any.
     pub run_id: Option<String>,
+    /// A `/pipeline` gate: answered inside Hakoniwa, not written to the decisions file.
+    pub pipeline: bool,
 }
 
 /// Work for the agent dispatcher, produced by commands such as `/run @dev <prompt>`.
@@ -34,10 +37,15 @@ pub enum RunAction {
         agent: String,
         prompt: String,
         resume: bool,
+        /// Comes back with the run's result (see [`crate::dispatch::RunSpec::tag`]).
+        tag: Option<String>,
     },
     /// Stop the agent's run and drop its queued prompts.
     Cancel { agent: String },
 }
+
+/// The request id of a `/pipeline` gate in the approval queue.
+const PIPELINE_GATE: &str = "pipeline-gate";
 
 /// One line of the activity log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,14 +104,25 @@ pub struct App {
     pub skills: SkillIndex,
     /// The highlighted entry in the prompt bar's completion list.
     completion_sel: usize,
+    /// The configured pipeline stages (the first entries of `pipeline`).
+    stages: Vec<PipelineStageConfig>,
+    /// The running `/pipeline` chain.
+    pub chain: Option<PipelineState>,
+    /// The chain changed since [`App::take_chain_change`].
+    chain_changed: bool,
 }
 
 /// Hakoniwa's own commands as `(name, arguments, what it does)`. Each also works as
 /// `/hk:name`, which is the only way to reach it when a skill has the same name.
-pub const BUILTINS: [(&str, &str, &str); 7] = [
+pub const BUILTINS: [(&str, &str, &str); 8] = [
     ("run", "@agent <prompt>", "start an agent's work"),
     ("resume", "@agent <prompt>", "continue its last session"),
     ("cancel", "@agent", "stop its run"),
+    (
+        "pipeline",
+        "<input> | stop",
+        "run the pipeline's stages in turn",
+    ),
     ("move", "<agent> <station>", "walk an agent to a station"),
     ("gate", "[agent]", "send an agent to the approval gate"),
     ("coffee", "", "send everyone to the lounge"),
@@ -177,6 +196,9 @@ impl App {
             run_actions: Vec::new(),
             skills: SkillIndex::default(),
             completion_sel: 0,
+            stages: cfg.pipeline.clone(),
+            chain: None,
+            chain_changed: false,
             run_status: Vec::new(),
         };
         for line in ready {
@@ -452,6 +474,7 @@ impl App {
                 agent_idx,
                 request_id: ev.request_id.clone(),
                 run_id: ev.run_id.clone(),
+                pipeline: false,
             });
         }
 
@@ -609,6 +632,9 @@ impl App {
                 }
             }
             ["/quit"] => self.should_quit = true,
+            ["/pipeline"] => self.pipeline_status(),
+            ["/pipeline", "stop"] => self.stop_pipeline(),
+            ["/pipeline", input @ ..] => self.start_pipeline(&input.join(" ")),
             _ => return false,
         }
         true
@@ -788,12 +814,23 @@ impl App {
     }
 
     fn request_run(&mut self, idx: usize, prompt: String, resume: bool) {
+        self.request_tagged_run(idx, prompt, resume, None);
+    }
+
+    fn request_tagged_run(
+        &mut self,
+        idx: usize,
+        prompt: String,
+        resume: bool,
+        tag: Option<String>,
+    ) {
         self.touch(idx);
         let agent = self.agents[idx].id.clone();
         self.run_actions.push(RunAction::Run {
             agent,
             prompt,
             resume,
+            tag,
         });
     }
 
@@ -857,6 +894,27 @@ impl App {
         }
         self.push_log_for(idx, line);
 
+        let tagged = match update {
+            RunUpdate::Finished(rec) => rec.tag.as_deref().map(|t| {
+                let text = if rec.ok {
+                    rec.result.clone()
+                } else if rec.cancelled {
+                    Some("cancelled".to_string())
+                } else {
+                    rec.error.clone().or(rec.result.clone())
+                };
+                (t, rec.ok, text)
+            }),
+            RunUpdate::Failed { tag, error, .. } => {
+                tag.as_deref().map(|t| (t, false, Some(error.clone())))
+            }
+            _ => None,
+        };
+        if let Some((tag, ok, text)) = tagged {
+            let tag = tag.to_string();
+            self.stage_run_ended(&tag, ok, text);
+        }
+
         // A run that ended can't be waiting for Y/N any more. Its hook was stopped along
         // with it (on /cancel or quit) before it could withdraw, so drop what it left.
         if let RunUpdate::Finished(RunRecord {
@@ -911,10 +969,375 @@ impl App {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // /pipeline: run the configured stages in turn
+    // -----------------------------------------------------------------------
+
+    /// The chain's state when it changed since the last call (`Some(None)`: it ended), for
+    /// saving to disk.
+    pub fn take_chain_change(&mut self) -> Option<Option<PipelineState>> {
+        std::mem::take(&mut self.chain_changed).then(|| self.chain.clone())
+    }
+
+    fn pipeline_log(&mut self, agent: Option<usize>, msg: String) {
+        self.push_log_for(agent, format!("[Pipeline] {msg}"));
+    }
+
+    fn set_stage_status(&mut self, i: usize, status: StageStatus) {
+        if let Some(stage) = self.pipeline.get_mut(i) {
+            stage.status = status;
+        }
+    }
+
+    /// Who does stage `i`: its agent's index, or why there is none.
+    fn stage_agent(&self, i: usize) -> Result<usize, String> {
+        let stage = &self.stages[i];
+        let role = stage
+            .role
+            .as_deref()
+            .ok_or_else(|| format!("stage {} has no role", stage.name))?;
+        let idx = self
+            .resolve_agent(role)
+            .map_err(|e| format!("stage {}: {}", stage.name, e.trim_start_matches("[warn] ")))?;
+        if self.agents[idx].harness.is_none() {
+            return Err(format!(
+                "stage {}: {} has no harness to run it",
+                stage.name, self.agents[idx].name
+            ));
+        }
+        Ok(idx)
+    }
+
+    /// Checks every stage has an agent that can run it, and every reviewer exists.
+    fn check_stages(&self) -> Result<(), String> {
+        if self.stages.is_empty() {
+            return Err("no stages: add [[pipeline]] entries with a role to hakoniwa.toml".into());
+        }
+        for (i, stage) in self.stages.iter().enumerate() {
+            self.stage_agent(i)?;
+            for r in &stage.reviewers {
+                let idx = self.resolve_agent(r).map_err(|e| {
+                    format!(
+                        "stage {} reviewer: {}",
+                        stage.name,
+                        e.trim_start_matches("[warn] ")
+                    )
+                })?;
+                if self.agents[idx].harness.is_none() {
+                    return Err(format!(
+                        "stage {}: reviewer {} has no harness",
+                        stage.name, self.agents[idx].name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn start_pipeline(&mut self, input: &str) {
+        if let Some(chain) = &self.chain {
+            let name = self.stages[chain.stage].name.clone();
+            return self.pipeline_log(
+                None,
+                format!("already running ({name}); /pipeline stop first"),
+            );
+        }
+        if let Err(why) = self.check_stages() {
+            return self.pipeline_log(None, format!("can't start: {why}"));
+        }
+        for i in 0..self.stages.len() {
+            self.set_stage_status(i, StageStatus::Pending);
+        }
+        let n = self.stages.len();
+        self.pipeline_log(None, format!("started ({n} stages): {}", input.trim()));
+        self.chain = Some(PipelineState::new(input));
+        self.begin_stage();
+    }
+
+    /// Picks up a chain saved before a restart, at the step it was on.
+    pub fn resume_pipeline(&mut self, mut state: PipelineState) {
+        if state.stage >= self.stages.len() {
+            return self.pipeline_log(
+                None,
+                "the saved chain doesn't fit the configured stages; dropped it".into(),
+            );
+        }
+        for i in 0..self.stages.len() {
+            let status = match i.cmp(&state.stage) {
+                std::cmp::Ordering::Less => StageStatus::Done,
+                std::cmp::Ordering::Equal => StageStatus::Active,
+                std::cmp::Ordering::Greater => StageStatus::Pending,
+            };
+            self.set_stage_status(i, status);
+        }
+        let name = self.stages[state.stage].name.clone();
+        self.pipeline_log(None, format!("resuming at {name}"));
+        let rerun = std::mem::take(&mut state.waiting);
+        let phase = state.phase;
+        self.chain = Some(state);
+        self.chain_changed = true;
+        match phase {
+            Phase::Main if rerun.is_empty() => self.begin_stage(),
+            Phase::Gate => self.open_gate(),
+            // Runs that were out when Hakoniwa stopped were stopped with it: start them again.
+            _ => {
+                for run in rerun {
+                    match self.resolve_agent(&run.agent) {
+                        Ok(idx) => self.dispatch_stage_run(idx, run.prompt),
+                        Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Starts the current stage's own run.
+    fn begin_stage(&mut self) {
+        let Some(chain) = &self.chain else { return };
+        let i = chain.stage;
+        let idx = match self.stage_agent(i) {
+            Ok(idx) => idx,
+            Err(why) => return self.fail_stage(why),
+        };
+        let stage = self.stages[i].clone();
+        let harness = self.agents[idx].harness.expect("checked by stage_agent");
+        let previous = i.checked_sub(1).map(|p| {
+            (
+                self.stages[p].name.clone(),
+                chain.outputs.get(p).cloned().unwrap_or_default(),
+            )
+        });
+        let prompt = crate::pipeline::stage_prompt(
+            &self.skills,
+            stage.skill.as_deref(),
+            harness,
+            &chain.input,
+            previous.as_ref().map(|(n, o)| (n.as_str(), o.as_str())),
+        );
+        self.set_stage_status(i, StageStatus::Active);
+        let name = self.agents[idx].name.clone();
+        self.pipeline_log(Some(idx), format!("{} → {name}", stage.name));
+        let station = stage.station.unwrap_or(self.agents[idx].home_station);
+        self.send_agent_to(idx, station);
+        if let Some(chain) = &mut self.chain {
+            chain.phase = Phase::Main;
+            chain.result = None;
+            chain.findings.clear();
+        }
+        self.dispatch_stage_run(idx, prompt);
+    }
+
+    fn dispatch_stage_run(&mut self, idx: usize, prompt: String) {
+        let Some(chain) = &mut self.chain else { return };
+        let tag = chain.next_tag();
+        chain.waiting.push(Pending {
+            tag: tag.clone(),
+            agent: self.agents[idx].id.clone(),
+            prompt: prompt.clone(),
+        });
+        self.chain_changed = true;
+        self.request_tagged_run(idx, prompt, false, Some(tag));
+    }
+
+    /// A run the chain started ended.
+    fn stage_run_ended(&mut self, tag: &str, ok: bool, text: Option<String>) {
+        let Some(chain) = &mut self.chain else { return };
+        let Some(pos) = chain.waiting.iter().position(|p| p.tag == tag) else {
+            return; // from an earlier chain, or one stopped meanwhile
+        };
+        let run = chain.waiting.remove(pos);
+        self.chain_changed = true;
+        let who = self
+            .find_agent_index(&run.agent)
+            .map_or(run.agent.clone(), |i| self.agents[i].name.clone());
+        if !ok {
+            let why = text
+                .as_deref()
+                .map_or("no reason given", first_line)
+                .to_string();
+            return self.fail_stage(format!("{who}'s run failed: {why}"));
+        }
+        let text = text.unwrap_or_default();
+        let Some(chain) = &mut self.chain else { return };
+        match chain.phase {
+            Phase::Main => {
+                chain.result = Some(text);
+                let stage = self.stages[chain.stage].clone();
+                if stage.reviewers.is_empty() {
+                    return self.finish_stage();
+                }
+                chain.phase = Phase::Review;
+                let result = chain.result.clone().unwrap_or_default();
+                let input = chain.input.clone();
+                for r in &stage.reviewers {
+                    match self.resolve_agent(r) {
+                        Ok(idx) => {
+                            let name = self.agents[idx].name.clone();
+                            self.pipeline_log(Some(idx), format!("{} review → {name}", stage.name));
+                            let prompt =
+                                crate::pipeline::review_prompt(&stage.name, &input, &result);
+                            self.dispatch_stage_run(idx, prompt);
+                        }
+                        Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
+                    }
+                }
+            }
+            Phase::Review => {
+                chain.findings.push((who, text));
+                if chain.waiting.is_empty() {
+                    self.finish_stage();
+                }
+            }
+            Phase::Gate => {}
+        }
+    }
+
+    /// The stage's runs are done: ask at its gate, or move on.
+    fn finish_stage(&mut self) {
+        let Some(chain) = &mut self.chain else { return };
+        let output = chain.stage_output();
+        let i = chain.stage;
+        chain.outputs.truncate(i);
+        chain.outputs.push(output);
+        self.chain_changed = true;
+        if self.stages[i].gate {
+            self.open_gate();
+        } else {
+            self.advance();
+        }
+    }
+
+    fn open_gate(&mut self) {
+        let Some(chain) = &mut self.chain else { return };
+        chain.phase = Phase::Gate;
+        self.chain_changed = true;
+        let i = chain.stage;
+        let summary = match self.stages.get(i + 1) {
+            Some(next) => format!(
+                "Pipeline: {} is done. Go on to {}?",
+                self.stages[i].name, next.name
+            ),
+            None => format!(
+                "Pipeline: {} is done. Finish the pipeline?",
+                self.stages[i].name
+            ),
+        };
+        let agent_idx = self.stage_agent(i).ok();
+        if let Some(idx) = agent_idx {
+            self.agents[idx].is_alert = true;
+            self.agents[idx].walk_to_station(Station::ApprovalGate, idx);
+        }
+        self.push_log_for(agent_idx, format!("[GATE] {summary}"));
+        self.approvals.push_back(ApprovalRequest {
+            summary,
+            branch: "pipeline".into(),
+            agent_idx,
+            request_id: Some(PIPELINE_GATE.into()),
+            run_id: None,
+            pipeline: true,
+        });
+    }
+
+    fn gate_answered(&mut self, accepted: bool) {
+        let Some(chain) = &self.chain else { return };
+        if chain.phase != Phase::Gate {
+            return;
+        }
+        if accepted {
+            self.advance();
+        } else {
+            let name = self.stages[chain.stage].name.clone();
+            self.set_stage_status(chain.stage, StageStatus::Done);
+            self.pipeline_log(None, format!("stopped: {name} was rejected at the gate"));
+            self.end_chain();
+        }
+    }
+
+    /// The current stage is done: start the next, or finish.
+    fn advance(&mut self) {
+        let Some(chain) = &mut self.chain else { return };
+        let done = chain.stage;
+        self.set_stage_status(done, StageStatus::Done);
+        if done + 1 >= self.stages.len() {
+            let n = self.stages.len();
+            self.pipeline_log(None, format!("done: all {n} stages finished"));
+            return self.end_chain();
+        }
+        if let Some(chain) = &mut self.chain {
+            chain.stage = done + 1;
+        }
+        self.begin_stage();
+    }
+
+    fn fail_stage(&mut self, why: String) {
+        let Some(chain) = &self.chain else { return };
+        let i = chain.stage;
+        self.set_stage_status(i, StageStatus::Failed);
+        let name = self.stages.get(i).map_or("?".into(), |s| s.name.clone());
+        self.pipeline_log(None, format!("{name} failed: {why}"));
+        self.cancel_chain_runs();
+        self.end_chain();
+    }
+
+    pub fn stop_pipeline(&mut self) {
+        let Some(chain) = &self.chain else {
+            return self.pipeline_log(None, "nothing to stop".into());
+        };
+        let i = chain.stage;
+        self.set_stage_status(i, StageStatus::Pending);
+        let name = self.stages[i].name.clone();
+        self.pipeline_log(None, format!("stopped at {name}"));
+        self.cancel_chain_runs();
+        self.withdraw_approval(PIPELINE_GATE);
+        self.end_chain();
+    }
+
+    fn pipeline_status(&mut self) {
+        let msg = match &self.chain {
+            Some(chain) => {
+                let stage = &self.stages[chain.stage].name;
+                let doing = match chain.phase {
+                    Phase::Main => "working",
+                    Phase::Review => "in review",
+                    Phase::Gate => "waiting at the gate",
+                };
+                format!(
+                    "{stage} ({}/{}) is {doing}: {}",
+                    chain.stage + 1,
+                    self.stages.len(),
+                    chain.input
+                )
+            }
+            None => "usage: /pipeline <what to do> · /pipeline stop".into(),
+        };
+        self.pipeline_log(None, msg);
+    }
+
+    /// Stops the chain's runs still out (and whatever their agents had queued).
+    fn cancel_chain_runs(&mut self) {
+        let Some(chain) = &mut self.chain else { return };
+        let agents: Vec<String> = chain.waiting.drain(..).map(|p| p.agent).collect();
+        for agent in agents {
+            self.run_actions.push(RunAction::Cancel { agent });
+        }
+    }
+
+    fn end_chain(&mut self) {
+        self.chain = None;
+        self.chain_changed = true;
+    }
+
     pub fn approve(&mut self, accepted: bool) -> Option<WireDecision> {
         let req = self.approvals.pop_front()?;
         let verb = if accepted { "APPROVED" } else { "REJECTED" };
         self.push_log_for(req.agent_idx, format!("[{verb}] {}", req.summary));
+        if req.pipeline {
+            if let Some(idx) = req.agent_idx.filter(|&i| !self.waiting_at_gate(i)) {
+                self.agents[idx].is_alert = false;
+            }
+            self.gate_answered(accepted);
+            return None;
+        }
 
         let idx = req
             .agent_idx
@@ -1033,6 +1456,7 @@ role = "reviewer"
             agent: agent.into(),
             prompt: prompt.into(),
             resume,
+            tag: None,
         }
     }
 
@@ -1172,6 +1596,7 @@ role = "reviewer"
             result: Some("All done".into()),
             cost_usd: None,
             error: None,
+            tag: None,
         };
         app.apply_run_update(&RunUpdate::Finished(rec.clone()));
         assert_eq!(app.info[0].last_run, Some(rec));
@@ -1394,6 +1819,339 @@ role = "reviewer"
         );
     }
 
+    fn chain_app() -> App {
+        let cfg = StudioConfig::parse_toml(
+            r#"
+[[agents]]
+id = "dev"
+name = "Mina"
+role = "dev"
+harness = "claude"
+
+[[agents]]
+id = "sec"
+name = "Kai"
+role = "security"
+harness = "gemini"
+
+[[agents]]
+id = "qa"
+name = "Ren"
+role = "qa"
+harness = "claude"
+
+[[pipeline]]
+name = "spec"
+role = "dev"
+skill = "to-spec"
+reviewers = ["security"]
+gate = true
+
+[[pipeline]]
+name = "tdd"
+role = "@dev"
+skill = "/tdd"
+station = "Whiteboard"
+
+[[pipeline]]
+name = "test"
+role = "Ren"
+"#,
+        )
+        .unwrap();
+        App::from_config(&cfg)
+    }
+
+    /// The runs the app asked for: `(agent, prompt, tag)`.
+    fn runs_asked(app: &mut App) -> Vec<(String, String, String)> {
+        app.take_run_actions()
+            .into_iter()
+            .filter_map(|a| match a {
+                RunAction::Run {
+                    agent, prompt, tag, ..
+                } => Some((agent, prompt, tag?)),
+                RunAction::Cancel { .. } => None,
+            })
+            .collect()
+    }
+
+    fn finish(app: &mut App, agent: &str, tag: &str, ok: bool, text: &str) {
+        app.apply_run_update(&crate::dispatch::RunUpdate::Finished(
+            crate::dispatch::RunRecord {
+                v: 1,
+                agent: agent.into(),
+                run_id: None,
+                prompt: String::new(),
+                ok,
+                cancelled: false,
+                session_id: None,
+                exit_code: Some(if ok { 0 } else { 1 }),
+                result: ok.then(|| text.to_string()),
+                cost_usd: None,
+                error: (!ok).then(|| text.to_string()),
+                tag: Some(tag.into()),
+            },
+        ));
+    }
+
+    fn statuses(app: &App) -> Vec<StageStatus> {
+        app.pipeline.iter().map(|s| s.status).collect()
+    }
+
+    use StageStatus::{Active, Done, Failed, Pending};
+
+    #[test]
+    fn a_pipeline_runs_each_stage_with_reviews_a_gate_and_the_last_result() {
+        let mut app = chain_app();
+        command(&mut app, "/pipeline fix login timeouts");
+        assert_eq!(statuses(&app), [Active, Pending, Pending]);
+        let runs = runs_asked(&mut app);
+        assert_eq!(runs.len(), 1);
+        let (agent, prompt, tag) = &runs[0];
+        assert_eq!(
+            (agent.as_str(), prompt.as_str()),
+            ("dev", "/to-spec fix login timeouts")
+        );
+
+        // The stage's agent finishes; its reviewer (Gemini) is asked next.
+        finish(&mut app, "dev", tag, true, "Spec in docs/login.md");
+        let runs = runs_asked(&mut app);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].0, "sec");
+        assert!(runs[0]
+            .1
+            .starts_with("Review the result of the spec stage, for: fix login timeouts"));
+        assert!(runs[0].1.ends_with("Result:\nSpec in docs/login.md"));
+        assert_eq!(app.chain.as_ref().unwrap().phase, Phase::Review);
+
+        // Reviews done: the gate opens, and nothing runs until Y.
+        finish(
+            &mut app,
+            "sec",
+            &runs[0].2,
+            true,
+            "Rate-limit the endpoint.",
+        );
+        assert!(runs_asked(&mut app).is_empty());
+        let gate = app.current_approval().unwrap();
+        assert_eq!(gate.summary, "Pipeline: spec is done. Go on to tdd?");
+        assert!(app.agents[0].is_alert);
+        assert_eq!(
+            app.approve(true),
+            None,
+            "a pipeline gate isn't written to decisions.jsonl"
+        );
+        assert_eq!(statuses(&app), [Done, Active, Pending]);
+
+        // The next stage gets its skill on the input, and what the last one handed on.
+        let runs = runs_asked(&mut app);
+        assert_eq!(runs[0].0, "dev");
+        assert_eq!(
+            runs[0].1,
+            "/tdd fix login timeouts\n\nThe previous stage (spec) handed on:\nSpec in docs/login.md\n\nReview by Kai:\nRate-limit the endpoint."
+        );
+        settle(&mut app, Instant::now());
+        assert_eq!(
+            app.agents[0].station,
+            Station::Whiteboard,
+            "the stage's station"
+        );
+
+        finish(&mut app, "dev", &runs[0].2, true, "Tests pass.");
+        let runs = runs_asked(&mut app);
+        assert_eq!(runs[0].0, "qa");
+        assert_eq!(
+            runs[0].1,
+            "fix login timeouts\n\nThe previous stage (tdd) handed on:\nTests pass."
+        );
+        finish(&mut app, "qa", &runs[0].2, true, "Works.");
+        assert_eq!(statuses(&app), [Done, Done, Done]);
+        assert!(app.chain.is_none());
+        assert!(
+            app.last_log().contains("done: all 3 stages finished"),
+            "{}",
+            app.last_log()
+        );
+    }
+
+    #[test]
+    fn no_at_the_gate_stops_the_chain() {
+        let mut app = chain_app();
+        command(&mut app, "/pipeline fix login");
+        let tag = runs_asked(&mut app)[0].2.clone();
+        finish(&mut app, "dev", &tag, true, "Spec.");
+        let tag = runs_asked(&mut app)[0].2.clone();
+        finish(&mut app, "sec", &tag, true, "Fine.");
+        assert_eq!(app.approve(false), None);
+        assert!(app.chain.is_none());
+        assert!(runs_asked(&mut app).is_empty(), "no next stage");
+        assert_eq!(statuses(&app), [Done, Pending, Pending]);
+        assert!(app
+            .last_log()
+            .contains("stopped: spec was rejected at the gate"));
+        assert_eq!(app.take_chain_change(), Some(None), "the saved state goes");
+    }
+
+    #[test]
+    fn a_failed_run_fails_its_stage_and_stops_the_chain() {
+        let mut app = chain_app();
+        command(&mut app, "/pipeline fix login");
+        let tag = runs_asked(&mut app)[0].2.clone();
+        finish(&mut app, "dev", &tag, false, "boom: no credit\nmore");
+        assert_eq!(statuses(&app), [Failed, Pending, Pending]);
+        assert!(app.chain.is_none());
+        assert!(
+            app.last_log()
+                .contains("spec failed: Mina's run failed: boom: no credit"),
+            "{}",
+            app.last_log()
+        );
+
+        // A run that couldn't even start fails it too.
+        command(&mut app, "/pipeline again");
+        let tag = runs_asked(&mut app)[0].2.clone();
+        app.apply_run_update(&crate::dispatch::RunUpdate::Failed {
+            agent: "dev".into(),
+            prompt: String::new(),
+            error: "no harness".into(),
+            tag: Some(tag),
+        });
+        assert_eq!(statuses(&app)[0], Failed);
+        assert!(app.chain.is_none());
+    }
+
+    #[test]
+    fn only_the_chains_own_runs_move_it_on() {
+        let mut app = chain_app();
+        command(&mut app, "/pipeline fix login");
+        let tag = runs_asked(&mut app)[0].2.clone();
+        finish(&mut app, "dev", "pipeline:0:999", true, "stale");
+        app.apply_run_update(&crate::dispatch::RunUpdate::Finished(
+            crate::dispatch::RunRecord {
+                v: 1,
+                agent: "dev".into(),
+                run_id: None,
+                prompt: "a /run of its own".into(),
+                ok: true,
+                cancelled: false,
+                session_id: None,
+                exit_code: Some(0),
+                result: Some("other".into()),
+                cost_usd: None,
+                error: None,
+                tag: None,
+            },
+        ));
+        assert_eq!(app.chain.as_ref().unwrap().phase, Phase::Main);
+        finish(&mut app, "dev", &tag, true, "Spec.");
+        assert_eq!(app.chain.as_ref().unwrap().phase, Phase::Review);
+    }
+
+    #[test]
+    fn stop_cancels_the_chains_runs_and_its_gate() {
+        let mut app = chain_app();
+        command(&mut app, "/pipeline fix login");
+        runs_asked(&mut app);
+        command(&mut app, "/pipeline fix more");
+        assert!(app.last_log().contains("already running (spec)"));
+        command(&mut app, "/pipeline");
+        assert!(
+            app.last_log().contains("spec (1/3) is working: fix login"),
+            "{}",
+            app.last_log()
+        );
+        command(&mut app, "/pipeline stop");
+        assert_eq!(
+            app.take_run_actions(),
+            [RunAction::Cancel {
+                agent: "dev".into()
+            }]
+        );
+        assert!(app.chain.is_none());
+        assert_eq!(statuses(&app), [Pending, Pending, Pending]);
+
+        // Stopping at a gate takes the gate away.
+        command(&mut app, "/pipeline fix login");
+        let tag = runs_asked(&mut app)[0].2.clone();
+        finish(&mut app, "dev", &tag, true, "Spec.");
+        let tag = runs_asked(&mut app)[0].2.clone();
+        finish(&mut app, "sec", &tag, true, "Fine.");
+        assert_eq!(app.approval_count(), 1);
+        command(&mut app, "/pipeline stop");
+        assert_eq!(app.approval_count(), 0);
+        command(&mut app, "/pipeline stop");
+        assert!(app.last_log().contains("nothing to stop"));
+    }
+
+    #[test]
+    fn a_pipeline_needs_an_agent_that_can_run_every_stage() {
+        let cfg = StudioConfig::parse_toml(
+            "[[agents]]\nid = \"dev\"\nharness = \"claude\"\n\n[[agents]]\nid = \"art\"\n\n[[pipeline]]\nname = \"a\"\nrole = \"dev\"\n\n[[pipeline]]\nname = \"b\"\nrole = \"art\"\n",
+        )
+        .unwrap();
+        let mut app = App::from_config(&cfg);
+        command(&mut app, "/pipeline go");
+        assert!(
+            app.last_log()
+                .contains("can't start: stage b: art has no harness"),
+            "{}",
+            app.last_log()
+        );
+        assert!(app.chain.is_none() && app.take_run_actions().is_empty());
+
+        let cfg = StudioConfig::parse_toml(
+            "[[agents]]\nid = \"dev\"\nharness = \"claude\"\n\n[[pipeline]]\nname = \"a\"\n",
+        )
+        .unwrap();
+        let mut app = App::from_config(&cfg);
+        command(&mut app, "/pipeline go");
+        assert!(
+            app.last_log().contains("stage a has no role"),
+            "{}",
+            app.last_log()
+        );
+    }
+
+    #[test]
+    fn a_restart_picks_the_chain_up_where_it_was() {
+        // Saved mid-review: the review that was out runs again.
+        let mut app = chain_app();
+        command(&mut app, "/pipeline fix login");
+        let tag = runs_asked(&mut app)[0].2.clone();
+        finish(&mut app, "dev", &tag, true, "Spec.");
+        let review = runs_asked(&mut app)[0].clone();
+        let saved = app.take_chain_change().unwrap().unwrap();
+
+        let mut app = chain_app();
+        app.resume_pipeline(saved.clone());
+        assert_eq!(statuses(&app), [Active, Pending, Pending]);
+        let runs = runs_asked(&mut app);
+        assert_eq!(
+            (runs[0].0.as_str(), runs[0].1.as_str()),
+            (review.0.as_str(), review.1.as_str())
+        );
+        assert_ne!(runs[0].2, review.2, "a new tag");
+        finish(&mut app, "sec", &runs[0].2, true, "Fine.");
+        assert_eq!(app.approval_count(), 1, "on to the gate as before");
+
+        // Saved at the gate: the gate opens again.
+        let at_gate = app.take_chain_change().unwrap().unwrap();
+        assert_eq!(at_gate.phase, Phase::Gate);
+        let mut app = chain_app();
+        app.resume_pipeline(at_gate);
+        assert_eq!(app.approval_count(), 1);
+        assert!(runs_asked(&mut app).is_empty());
+        app.approve(true);
+        assert_eq!(runs_asked(&mut app)[0].0, "dev");
+        assert_eq!(statuses(&app), [Done, Active, Pending]);
+
+        // A saved chain that doesn't fit the stages any more is dropped.
+        let mut app = chain_app();
+        app.resume_pipeline(PipelineState { stage: 7, ..saved });
+        assert!(app.chain.is_none());
+        assert!(app.last_log().contains("doesn't fit"));
+    }
+
     #[test]
     fn run_resume_and_cancel_commands_dispatch_to_the_named_agent() {
         let mut app = team();
@@ -1485,6 +2243,7 @@ harness = "claude"
             result: None,
             cost_usd: None,
             error: None,
+            tag: None,
         }));
         assert_eq!(
             app.approval_count(),
@@ -1511,6 +2270,7 @@ harness = "claude"
                 result: result.map(String::from),
                 cost_usd: None,
                 error: error.map(String::from),
+                tag: None,
             })
         };
         let mut log = |u: RunUpdate| {
@@ -1545,7 +2305,8 @@ harness = "claude"
             log(RunUpdate::Failed {
                 agent: "dev-claude".into(),
                 prompt: "p".into(),
-                error: "no harness".into()
+                error: "no harness".into(),
+                tag: None,
             }),
             "[Mina] ✗ no harness"
         );

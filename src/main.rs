@@ -7,6 +7,7 @@ mod events;
 mod gate;
 mod hook;
 mod micro_studio;
+mod pipeline;
 mod scene;
 mod skills;
 mod studio_renderer;
@@ -146,7 +147,15 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
     let alive = gate::alive_file(&cfg.events_file);
     let mut last_beat: Option<std::time::Instant> = None;
     // Skills are looked for again now and then, so one added meanwhile shows up.
-    let mut last_skill_scan: Option<std::time::Instant> = None;
+    app.skills = skills::SkillIndex::discover(&project, home.as_deref());
+    let mut last_skill_scan = Some(std::time::Instant::now());
+    // A `/pipeline` chain running when Hakoniwa last stopped picks up where it was.
+    let chain_file = pipeline::state_file(&cfg.events_file);
+    match pipeline::load(&chain_file) {
+        Ok(Some(state)) => app.resume_pipeline(state),
+        Ok(None) => {}
+        Err(e) => app.push_log(format!("[warn] {e}")),
+    }
 
     let loop_res: io::Result<()> = (|| {
         while !app.should_quit {
@@ -178,13 +187,16 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
                         agent,
                         prompt,
                         resume,
+                        tag,
                     } => {
                         let resume = if resume {
                             dispatch::Resume::Last
                         } else {
                             dispatch::Resume::New
                         };
-                        dispatcher.submit(dispatch::spec_for(&cfg, &agent, prompt, resume));
+                        let mut spec = dispatch::spec_for(&cfg, &agent, prompt, resume);
+                        spec.tag = tag;
+                        dispatcher.submit(spec);
                     }
                     app::RunAction::Cancel { agent } => {
                         if !dispatcher.cancel(&agent) {
@@ -201,6 +213,12 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
                 .iter()
                 .map(|a| dispatcher.status(&a.id))
                 .collect();
+
+            if let Some(state) = app.take_chain_change() {
+                if let Err(e) = pipeline::save(&chain_file, state.as_ref()) {
+                    app.push_log(format!("[warn] {e}"));
+                }
+            }
 
             terminal.draw(|f| ui::draw(f, &app, &mut renderer))?;
 

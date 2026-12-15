@@ -224,6 +224,8 @@ pub enum StageStatus {
     Done,
     Active,
     Pending,
+    /// Its run failed, which stopped the `/pipeline` chain.
+    Failed,
 }
 
 impl StageStatus {
@@ -232,8 +234,9 @@ impl StageStatus {
             "done" | "complete" | "completed" => Ok(Self::Done),
             "active" | "running" | "in_progress" | "in-progress" => Ok(Self::Active),
             "pending" | "todo" | "queued" => Ok(Self::Pending),
+            "failed" | "error" => Ok(Self::Failed),
             _ => Err(ConfigError::new(format!(
-                "invalid stage status '{raw}' (expected done, active, or pending)"
+                "invalid stage status '{raw}' (expected done, active, pending, or failed)"
             ))),
         }
     }
@@ -243,6 +246,31 @@ impl StageStatus {
 pub struct PipelineStageConfig {
     pub name: String,
     pub status: StageStatus,
+    /// Who does the stage when `/pipeline` runs: an agent id, name or role.
+    pub role: Option<String>,
+    /// The skill the stage runs (`tdd` sends `/tdd <input>`).
+    pub skill: Option<String>,
+    /// Where the agent works during the stage; its own station when unset.
+    pub station: Option<Station>,
+    /// Wait for Y/N in the approval bar before the next stage.
+    pub gate: bool,
+    /// Agents (ids, names or roles) that review the stage's result before it moves on.
+    pub reviewers: Vec<String>,
+}
+
+impl PipelineStageConfig {
+    /// A display-only stage, as `hakoniwa emit --stage` adds them.
+    pub fn named(name: &str, status: StageStatus) -> Self {
+        Self {
+            name: name.to_string(),
+            status,
+            role: None,
+            skill: None,
+            station: None,
+            gate: false,
+            reviewers: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -436,22 +464,27 @@ impl Default for StudioConfig {
                     skills: Vec::new(),
                 },
             ],
+            // The default chain: spec (with a human sign-off), TDD, review, QA.
             pipeline: vec![
                 PipelineStageConfig {
-                    name: "/to-spec".to_string(),
-                    status: StageStatus::Done,
+                    role: Some("sora".into()),
+                    skill: Some("to-spec".into()),
+                    gate: true,
+                    ..PipelineStageConfig::named("/to-spec", StageStatus::Done)
                 },
                 PipelineStageConfig {
-                    name: "/tdd".to_string(),
-                    status: StageStatus::Active,
+                    role: Some("mina".into()),
+                    skill: Some("tdd".into()),
+                    ..PipelineStageConfig::named("/tdd", StageStatus::Active)
                 },
                 PipelineStageConfig {
-                    name: "/review".to_string(),
-                    status: StageStatus::Pending,
+                    role: Some("sora".into()),
+                    skill: Some("code-review".into()),
+                    ..PipelineStageConfig::named("/review", StageStatus::Pending)
                 },
                 PipelineStageConfig {
-                    name: "/qa".to_string(),
-                    status: StageStatus::Pending,
+                    role: Some("ren".into()),
+                    ..PipelineStageConfig::named("/qa", StageStatus::Pending)
                 },
             ],
         }
@@ -566,12 +599,46 @@ impl StudioConfig {
                 .ok_or_else(|| ConfigError::new("expected [[pipeline]] array of tables"))?;
             let mut stages = Vec::with_capacity(arr.len());
             for (idx, tbl) in arr.iter().enumerate() {
-                let name = req_str(tbl, "name", &format!("pipeline[{idx}]"))?;
+                let scope = format!("pipeline[{idx}]");
+                let name = req_str(tbl, "name", &scope)?;
                 let status = match opt_str(tbl, "status")? {
                     Some(s) => StageStatus::parse(&s)?,
                     None => StageStatus::Pending,
                 };
-                stages.push(PipelineStageConfig { name, status });
+                let nonempty = |key: &str| -> Result<Option<String>, ConfigError> {
+                    match opt_str(tbl, key)? {
+                        Some(v) if v.trim().is_empty() => Err(ConfigError::new(format!(
+                            "{scope}.{key} is empty; give a value or leave it out"
+                        ))),
+                        v => Ok(v.map(|v| v.trim().trim_start_matches(['/', '@']).to_string())),
+                    }
+                };
+                let reviewers = match tbl.get("reviewers") {
+                    None => Vec::new(),
+                    Some(item) => item
+                        .as_array()
+                        .and_then(|arr| {
+                            arr.iter()
+                                .map(|v| v.as_str().map(|s| s.trim_start_matches('@').to_string()))
+                                .collect::<Option<Vec<_>>>()
+                        })
+                        .ok_or_else(|| {
+                            ConfigError::new(format!(
+                                "{scope}.reviewers must be a list of agents or roles, like [\"security\"]"
+                            ))
+                        })?,
+                };
+                stages.push(PipelineStageConfig {
+                    name,
+                    status,
+                    role: nonempty("role")?,
+                    skill: nonempty("skill")?,
+                    station: opt_str(tbl, "station")?
+                        .map(|s| Station::parse(&s))
+                        .transpose()?,
+                    gate: opt_bool(tbl, "gate")?.unwrap_or(false),
+                    reviewers,
+                });
             }
             cfg.pipeline = stages;
         }
@@ -723,6 +790,45 @@ fn opt_bool(tbl: &Table, key: &str) -> Result<Option<bool>, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_stages_name_who_does_them_and_how() {
+        let cfg = StudioConfig::parse_toml(
+            r#"
+[[pipeline]]
+name = "spec"
+role = "@qa"
+skill = "/to-spec"
+station = "Whiteboard"
+gate = true
+reviewers = ["@security", "Kai"]
+
+[[pipeline]]
+name = "shown only"
+status = "failed"
+"#,
+        )
+        .unwrap();
+        let spec = &cfg.pipeline[0];
+        assert_eq!(spec.role.as_deref(), Some("qa"));
+        assert_eq!(spec.skill.as_deref(), Some("to-spec"));
+        assert_eq!(spec.station, Some(Station::Whiteboard));
+        assert!(spec.gate);
+        assert_eq!(spec.reviewers, ["security", "Kai"]);
+        let shown = &cfg.pipeline[1];
+        assert_eq!((shown.role.as_ref(), shown.gate), (None, false));
+        assert_eq!(shown.status, StageStatus::Failed);
+
+        let err = |body: &str| {
+            StudioConfig::parse_toml(&format!("[[pipeline]]\nname = \"x\"\n{body}\n"))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(err("reviewers = \"security\"").contains("reviewers must be a list"));
+        assert!(err("gate = \"yes\"").contains("'gate' to be a boolean"));
+        assert!(err("role = \" \"").contains("pipeline[0].role is empty"));
+        assert!(err("station = \"Roof\"").to_lowercase().contains("roof"));
+    }
 
     #[test]
     fn agents_declare_a_harness_model_worktree_and_skills() {

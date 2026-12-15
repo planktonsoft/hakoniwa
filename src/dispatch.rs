@@ -53,6 +53,8 @@ pub struct RunSpec {
     pub worktree: Option<PathBuf>,
     pub prompt: String,
     pub resume: Resume,
+    /// Comes back in the run's result, so whoever asked can tell its runs apart.
+    pub tag: Option<String>,
 }
 
 /// Builds the run for `agent_id` from its `[[agents]]` entry. An agent that isn't in the
@@ -69,6 +71,7 @@ pub fn spec_for(cfg: &StudioConfig, agent_id: &str, prompt: String, resume: Resu
         worktree: agent.and_then(|a| a.worktree.clone()),
         prompt,
         resume,
+        tag: None,
     }
 }
 
@@ -245,6 +248,9 @@ pub struct RunRecord {
     /// Why a failed run failed: the end of its stderr.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The tag the run was started with (a pipeline stage, say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
 }
 
 /// Each agent's most recent session id in `runs.jsonl`.
@@ -364,6 +370,7 @@ pub enum RunUpdate {
         agent: String,
         prompt: String,
         error: String,
+        tag: Option<String>,
     },
 }
 
@@ -524,6 +531,7 @@ impl Dispatcher {
                     agent: spec.agent_id.clone(),
                     prompt: spec.prompt.clone(),
                     error,
+                    tag: spec.tag.clone(),
                 });
                 self.start_next(&spec.agent_id);
             }
@@ -630,6 +638,7 @@ impl Dispatcher {
                 agent: rec.agent.clone(),
                 prompt: rec.prompt.clone(),
                 error: format!("couldn't write '{}': {e}", self.paths.runs_log.display()),
+                tag: None,
             });
         }
         if let Some(s) = &rec.session_id {
@@ -663,6 +672,7 @@ impl Dispatcher {
             result: result.text,
             cost_usd: result.cost_usd,
             error,
+            tag: a.spec.tag,
         }
     }
 }
@@ -885,6 +895,7 @@ mod tests {
     fn fake_claude(dir: &Path) -> PathBuf {
         let bin = dir.join("fake-claude");
         let script = r#"#!/bin/sh
+[ "$1" = "--probe" ] && exit 0
 log="$(dirname "$0")/calls.log"
 { printf 'agent=%s run=%s cwd=%s\n' "$HAKONIWA_AGENT_ID" "$HAKONIWA_RUN_ID" "$(pwd)"; for a in "$@"; do printf 'arg=%s\n' "$a"; done; echo end; } >> "$log"
 prompt=""
@@ -898,13 +909,25 @@ case "$prompt" in
   *fail*) echo "boom: no credit" >&2; exit 3 ;;
 esac
 echo '{"type":"assistant","message":{"content":[]}}'
-echo '{"type":"result","subtype":"success","is_error":false,"result":"Did: '"$prompt"'","session_id":"sess-'"$$"'","total_cost_usd":0.25}'
+first=$(printf '%s\n' "$prompt" | head -n 1)
+echo '{"type":"result","subtype":"success","is_error":false,"result":"Did: '"$first"'","session_id":"sess-'"$$"'","total_cost_usd":0.25}'
 "#;
         fs::write(&bin, script).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // A thread that forked while the script was open for writing holds it open until it
+        // execs, and running the script meanwhile fails with "Text file busy". Wait that out.
+        const ETXTBSY: i32 = 26;
+        for _ in 0..200 {
+            match Command::new(&bin).arg("--probe").status() {
+                Err(e) if e.raw_os_error() == Some(ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                _ => break,
+            }
         }
         bin
     }
@@ -928,6 +951,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Did: '"$pr
             worktree: None,
             prompt: prompt.to_string(),
             resume: Resume::New,
+            tag: None,
         }
     }
 
@@ -947,6 +971,151 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Did: '"$pr
             assert!(Instant::now() < deadline, "runs didn't finish: {all:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Runs `/pipeline <input>` through a real dispatcher and the fake harness, answering
+    /// each gate with `answer`, until the chain ends. Returns the app and the prompts sent.
+    fn drive_pipeline(
+        dir: &Path,
+        toml: &str,
+        input: &str,
+        answer: bool,
+    ) -> (crate::app::App, Vec<String>) {
+        use crate::app::{App, RunAction};
+        let cfg = StudioConfig::parse_toml(toml).unwrap();
+        let mut app = App::from_config(&cfg);
+        let mut d = Dispatcher::new(paths(dir), true);
+        app.input = format!("/pipeline {input}");
+        app.submit_command();
+        let mut prompts = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            for action in app.take_run_actions() {
+                match action {
+                    RunAction::Run {
+                        agent,
+                        prompt,
+                        resume: _,
+                        tag,
+                    } => {
+                        prompts.push(prompt.clone());
+                        let mut spec = spec_for(&cfg, &agent, prompt, Resume::New);
+                        spec.tag = tag;
+                        d.submit(spec);
+                    }
+                    RunAction::Cancel { agent } => {
+                        d.cancel(&agent);
+                    }
+                }
+            }
+            for update in d.poll() {
+                app.apply_run_update(&update);
+            }
+            if app.current_approval().is_some_and(|r| r.pipeline) {
+                app.approve(answer);
+            }
+            if app.chain.is_none() {
+                return (app, prompts);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the chain didn't end: {:?}",
+                app.chain
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    const CHAIN: &str = r#"
+[[agents]]
+id = "dev"
+name = "Mina"
+role = "dev"
+harness = "claude"
+
+[[agents]]
+id = "sec"
+name = "Kai"
+role = "security"
+harness = "claude"
+
+[[pipeline]]
+name = "spec"
+role = "dev"
+skill = "to-spec"
+reviewers = ["security"]
+gate = true
+
+[[pipeline]]
+name = "build"
+role = "dev"
+skill = "tdd"
+"#;
+
+    #[test]
+    fn a_pipeline_runs_a_full_chain_through_a_fake_harness() {
+        use crate::config::StageStatus::Done;
+        let dir = temp_dir("pipeline-full");
+        let (app, prompts) = drive_pipeline(&dir, CHAIN, "fix login", true);
+        let statuses: Vec<_> = app.pipeline.iter().map(|s| s.status).collect();
+        let log: Vec<_> = app.logs.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(statuses, [Done, Done], "{log:#?}");
+        assert_eq!(prompts.len(), 3, "{prompts:?}");
+        assert_eq!(prompts[0], "/to-spec fix login");
+        assert!(prompts[1].starts_with("Review the result of the spec stage"));
+        // The build stage hears what spec and its reviewer said, through the real runs.
+        assert!(prompts[2].starts_with(
+            "/tdd fix login\n\nThe previous stage (spec) handed on:\nDid: /to-spec fix login"
+        ));
+        assert!(
+            prompts[2].contains("Review by Kai:\nDid: Review the result"),
+            "{}",
+            prompts[2]
+        );
+        let runs = fs::read_to_string(dir.join(".hakoniwa/runs.jsonl")).unwrap();
+        assert_eq!(
+            runs.matches("\"tag\":\"pipeline:").count(),
+            3,
+            "every run is tagged"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pipeline_stops_at_a_rejected_gate_through_a_fake_harness() {
+        use crate::config::StageStatus::{Done, Pending};
+        let dir = temp_dir("pipeline-reject");
+        let (app, prompts) = drive_pipeline(&dir, CHAIN, "fix login", false);
+        let statuses: Vec<_> = app.pipeline.iter().map(|s| s.status).collect();
+        assert_eq!(statuses, [Done, Pending]);
+        assert_eq!(prompts.len(), 2, "the build stage never runs: {prompts:?}");
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.text.contains("rejected at the gate")));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pipeline_stage_fails_through_a_fake_harness() {
+        use crate::config::StageStatus::{Failed, Pending};
+        let dir = temp_dir("pipeline-fail");
+        // The fake harness fails any prompt that mentions "fail".
+        let (app, prompts) = drive_pipeline(&dir, CHAIN, "make it fail", true);
+        let statuses: Vec<_> = app.pipeline.iter().map(|s| s.status).collect();
+        assert_eq!(statuses, [Failed, Pending]);
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        let why = app
+            .logs
+            .iter()
+            .find(|l| l.text.contains("spec failed"))
+            .unwrap();
+        assert!(
+            why.text.contains("Mina's run failed: boom: no credit"),
+            "{}",
+            why.text
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     fn finished(updates: &[RunUpdate]) -> Vec<&RunRecord> {

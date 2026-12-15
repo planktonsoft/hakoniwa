@@ -91,7 +91,7 @@ Any script, CLI wrapper, or coding-agent hook (Claude Code, Codex, Gemini, Git h
 # Move an agent and log what they're doing
 cargo run -- emit --agent mina --station DevDesk --log "Running cargo test"
 
-# Update pipeline stage status (done | active | pending)
+# Update pipeline stage status (done | active | pending | failed)
 cargo run -- emit --stage "/tdd" --status active
 
 # Request human sign-off (walks agent to the Torii Approval Gate & lights lantern)
@@ -232,6 +232,39 @@ hakoniwa run --agent dev --resume last "now add a regression test"
 
 Only agents with `harness = "claude"` can be started so far; Gemini CLI is next. Set `HAKONIWA_CLAUDE_BIN` to use a `claude` that isn't on your `PATH`. With `hakoniwa run` and Hakoniwa closed, nobody can answer the agent's permission requests, so they are denied.
 
+## Pipeline (`/pipeline`)
+
+The `[[pipeline]]` stages in `hakoniwa.toml` can hand work from agent to agent. Give each stage a `role` (an agent id, name or role) and, usually, a `skill`:
+
+```toml
+[[pipeline]]
+name = "spec"
+role = "qa"
+skill = "to-spec"
+reviewers = ["security"]     # check the stage's result before it moves on
+gate = true                  # wait for Y/N before the next stage
+
+[[pipeline]]
+name = "tdd"
+role = "dev"
+skill = "tdd"
+station = "DevDesk"          # where the agent works during the stage (default: its own station)
+
+[[pipeline]]
+name = "test"
+role = "qa"                  # no skill: the agent gets the input as it is
+```
+
+Then type `/pipeline fix the login timeout` in the prompt bar. Each stage runs in turn:
+
+1. The stage's agent walks to its station and gets the stage's skill on your input (`/to-spec fix the login timeout`), followed by what the previous stage handed on: its result, and its reviewers' findings.
+2. Its `reviewers` then each review that result.
+3. At a `gate` stage, the approval bar asks whether to go on: `Y` starts the next stage, `N` stops the chain.
+
+The PIPELINE panel shows each stage as `·` pending, `▶` active, `✓` done or `✗` failed. A failed run fails its stage and stops the chain. `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs. The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
+
+Stages run through `/run` (see above), so every stage's agent needs a `harness` that Hakoniwa can start. Stages without a `role` are only shown, and `hakoniwa emit --stage` still updates them.
+
 ## Skills (`/name`)
 
 Skills are folders with a `SKILL.md`, in the Agent Skills format that Claude Code and Gemini CLI both read. Type one in the prompt bar like a command, and add `@agent` or `@role` for who should do it. With no `@`, it goes to the agent you're inspecting (`Tab`):
@@ -279,6 +312,7 @@ A skill is copied into `.agents/skills/<name>/` (which Gemini reads) and linked 
 - `PgUp` / `PgDn` (or `[` / `]`): Scroll the activity log · `End`: back to the newest line
 - `/run @agent <prompt>`, `/resume @agent <prompt>`, `/cancel @agent`: start, continue or stop an agent's work (see below)
 - `/move <agent> <station>`, `/gate [agent]`, `/coffee`, `/quit` (plus custom agent `command`s); each also as `/hk:name`
+- `/pipeline <what to do>`, `/pipeline stop`: run the pipeline's stages in turn (see above)
 - `/skill … @agent`: run a skill (see above) · typing `/` or `@` lists what fits: `↑`/`↓` choose, `Tab` fills it in
 - `z` or `b`: Zoom: hide the side panels so the office fills the window
 - `p`: Cycle render mode (`Diorama` → `Native Pixel` → `HD Halfblocks` → `HD Kitty` → `HD Sixel` → `HD iTerm2`)
