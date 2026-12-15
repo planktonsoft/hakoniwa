@@ -61,18 +61,29 @@ prop = "tablet"
 sprite = "assets/chars/ren.png"
 harness = "gemini"
 
+# Pipeline stages. `/pipeline <what to do>` runs them in turn: each stage's agent (role)
+# gets its skill on the input plus what the previous stage handed on. `gate = true` waits
+# for Y/N before the next stage; `reviewers` check the stage's result first.
 [[pipeline]]
 name = "/to-spec"
 status = "done"
+role = "sora"
+skill = "to-spec"
+gate = true
 
 [[pipeline]]
 name = "/tdd"
 status = "active"
+role = "mina"
+skill = "tdd"
 
 [[pipeline]]
 name = "/review"
 status = "pending"
+role = "sora"
+skill = "code-review"
 
 [[pipeline]]
 name = "/qa"
 status = "pending"
+role = "ren"

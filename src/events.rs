@@ -358,7 +358,7 @@ EMIT OPTIONS (drive live agents from hooks, scripts, or Claude Code / Codex):
   --log <message>       Append a message to the Activity Log
   --alert <true|false>  Toggle alert indicator on target agent
   --stage <name>        Pipeline stage name to update (requires --status)
-  --status <status>     Stage status: done | active | pending
+  --status <status>     Stage status: done | active | pending | failed
   --approval <summary>  Open an approval gate request (walks --agent to ApprovalGate)
   --branch <branch>     Branch/worktree label for --approval (default: main)
   --resolve <decision>  Resolve pending approval: approve | reject
