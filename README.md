@@ -232,6 +232,44 @@ hakoniwa run --agent dev --resume last "now add a regression test"
 
 Only agents with `harness = "claude"` can be started so far; Gemini CLI is next. Set `HAKONIWA_CLAUDE_BIN` to use a `claude` that isn't on your `PATH`. With `hakoniwa run` and Hakoniwa closed, nobody can answer the agent's permission requests, so they are denied.
 
+## Skills (`/name`)
+
+Skills are folders with a `SKILL.md`, in the Agent Skills format that Claude Code and Gemini CLI both read. Type one in the prompt bar like a command, and add `@agent` or `@role` for who should do it. With no `@`, it goes to the agent you're inspecting (`Tab`):
+
+```text
+/tdd add a parser for the config file @dev
+/mattpocock-skills:grill-me the plan @qa
+/grill-me the plan                             # a plugin skill by its own name works too
+```
+
+- **Claude** agents get the line as typed (`/tdd add a parser …`), and Claude Code runs the skill.
+- **Gemini** agents choose skills themselves, so they are asked by name: ``Use the `tdd` skill: add a parser …``. (Hakoniwa can't start Gemini agents yet, so for now this tells you so.)
+- An agent whose harness can't see the skill isn't sent it; Hakoniwa says why instead.
+- Any other `/x` goes to the agent as typed too, for skills Hakoniwa didn't find and the harness's own commands.
+
+Typing `/` lists Hakoniwa's commands and every skill found, with descriptions; `@` lists agents and roles. `↑`/`↓` choose, `Tab` fills it in. Hakoniwa finds skills in:
+
+| Harness | Project | User |
+| --- | --- | --- |
+| Claude Code | `.claude/skills/` | `~/.claude/skills/` and installed plugins (as `plugin:skill`) |
+| Gemini CLI | `.gemini/skills/`, `.agents/skills/` | `~/.gemini/skills/`, `~/.agents/skills/` |
+
+It looks again every 15 seconds, so a skill you add shows up while Hakoniwa is open.
+
+**Hakoniwa's own commands** also work as `/hk:name` (`/hk:run`, `/hk:gate`, …). When a skill has the same name as one of them, the bare name runs the skill and `/hk:` reaches Hakoniwa's command.
+
+**Install a skill once for both harnesses:**
+
+```bash
+hakoniwa skills add https://github.com/<owner>/<repo>         # every skill in a git repository
+hakoniwa skills add ./my-skills --skill tdd                    # just one, from a folder
+hakoniwa skills add <source> --global                          # into ~ instead of the project
+hakoniwa skills list
+hakoniwa skills remove tdd
+```
+
+A skill is copied into `.agents/skills/<name>/` (which Gemini reads) and linked into `.claude/skills/<name>` (which Claude reads). Adding it again updates it. Hakoniwa never replaces or removes a skill it didn't install unless you pass `--force`.
+
 ## Controls
 
 - `1` / `2` / `3` (or custom `hotkey`): Toggle each agent between `station` and `hotkey_station`
@@ -240,7 +278,8 @@ Only agents with `harness = "claude"` can be started so far; Gemini CLI is next.
 - `Tab` / `Shift+Tab`: Inspect the next or previous agent · `Esc`: back to everyone (see below)
 - `PgUp` / `PgDn` (or `[` / `]`): Scroll the activity log · `End`: back to the newest line
 - `/run @agent <prompt>`, `/resume @agent <prompt>`, `/cancel @agent`: start, continue or stop an agent's work (see below)
-- `/move <agent> <station>`, `/gate [agent]`, `/coffee`, `/quit` (plus custom agent `command`s)
+- `/move <agent> <station>`, `/gate [agent]`, `/coffee`, `/quit` (plus custom agent `command`s); each also as `/hk:name`
+- `/skill … @agent`: run a skill (see above) · typing `/` or `@` lists what fits: `↑`/`↓` choose, `Tab` fills it in
 - `z` or `b`: Zoom: hide the side panels so the office fills the window
 - `p`: Cycle render mode (`Diorama` → `Native Pixel` → `HD Halfblocks` → `HD Kitty` → `HD Sixel` → `HD iTerm2`)
 - `t`: Toggle midnight theme · `q`: Quit

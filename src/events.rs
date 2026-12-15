@@ -327,6 +327,8 @@ pub enum CliCommand {
     Gate(crate::gate::GateOptions),
     /// `hakoniwa run`: start an agent on a prompt and wait for it.
     Run(crate::dispatch::RunOptions),
+    /// `hakoniwa skills add|list|remove`.
+    Skills(crate::skills::SkillsOptions),
     Help,
 }
 
@@ -342,6 +344,7 @@ USAGE:
   hakoniwa run --agent <id|@role> [--resume <session|last>] [-c <config>] <prompt>
   hakoniwa connect <claude|gemini|all> [OPTIONS]
   hakoniwa disconnect <claude|gemini|all> [OPTIONS]
+  hakoniwa skills add <git-url|path> | list | remove <name> [OPTIONS]
 
 TUI OPTIONS:
   --config <path>       Path to TOML config (defaults to ./hakoniwa.toml if present)
@@ -386,6 +389,11 @@ CONNECT / DISCONNECT OPTIONS (install or remove the hook in .claude/ or .gemini/
   --gate                Claude only: permission prompts wait for Y/N in Hakoniwa
   --dry-run             Show what would change without writing anything
   --config <path>       hakoniwa.toml to add the agent to (default: ./hakoniwa.toml)
+
+SKILLS OPTIONS (one copy in .agents/skills/ for Gemini, linked into .claude/skills/ for Claude):
+  --skill <name>        add: install only this skill from the source (repeatable)
+  --global              Use ~/.agents and ~/.claude instead of the project's
+  --force               Replace or remove a skill Hakoniwa didn't install
 "
 }
 
@@ -424,6 +432,12 @@ where
             return Ok(CliCommand::Help);
         }
         return crate::dispatch::parse_args(&rest[1..]).map(CliCommand::Run);
+    }
+    if rest.first().is_some_and(|a| a == "skills") {
+        if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        return crate::skills::parse_args(&rest[1..]).map(CliCommand::Skills);
     }
     if rest.first().is_some_and(|a| a == "gate") {
         if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
@@ -783,6 +797,15 @@ mod tests {
         let err = |v: &[&str]| parse(v).unwrap_err().to_string();
         assert!(err(&["hakoniwa", "connect"]).contains("claude, gemini, or all"));
         assert!(err(&["hakoniwa", "connect", "antigravity"]).contains("not supported yet"));
+        assert!(matches!(
+            parse(&["hakoniwa", "skills", "list"]).unwrap(),
+            CliCommand::Skills(_)
+        ));
+        assert!(matches!(
+            parse(&["hakoniwa", "skills", "--help"]).unwrap(),
+            CliCommand::Help
+        ));
+        assert!(err(&["hakoniwa", "skills"]).contains("usage: hakoniwa skills"));
         assert!(err(&["hakoniwa", "connect", "all", "--agent", "x"]).contains("one target"));
         assert!(err(&["hakoniwa", "connect", "gemini", "--bogus"]).contains("--bogus"));
         assert!(err(&["hakoniwa", "connect", "gemini", "--local"]).contains("only for claude"));

@@ -8,6 +8,7 @@ mod gate;
 mod hook;
 mod micro_studio;
 mod scene;
+mod skills;
 mod studio_renderer;
 mod ui;
 
@@ -29,6 +30,9 @@ use studio_renderer::IsometricStudioRenderer;
 
 /// Log entries one `PgUp`/`PgDn` (or `[`/`]`) scrolls.
 const LOG_PAGE: isize = 5;
+
+/// How often the TUI looks for skills again.
+const SKILL_RESCAN: Duration = Duration::from_secs(15);
 
 #[tokio::main]
 async fn main() {
@@ -69,6 +73,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             print!(
                 "{}",
                 connect::run(&opts, std::path::Path::new("."), home.as_deref())?
+            );
+            Ok(())
+        }
+        CliCommand::Skills(opts) => {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            print!(
+                "{}",
+                skills::run(&opts, std::path::Path::new("."), home.as_deref())?
             );
             Ok(())
         }
@@ -116,7 +128,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut tailer = EventTailer::new(cfg.events_file.clone(), replay);
     // Agents started from the prompt bar (`/run`, `/resume`, an agent's own command).
-    let mut dispatcher = dispatch::Dispatcher::new(dispatch::RunPaths::from_config(&cfg)?, true);
+    let paths = dispatch::RunPaths::from_config(&cfg)?;
+    let project = paths.project.clone();
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let mut dispatcher = dispatch::Dispatcher::new(paths, true);
     let decisions_file = cfg.decisions_file.clone();
 
     let mut stdout = io::stdout();
@@ -130,12 +145,18 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
     // Tells `hakoniwa gate` / `hook --gate` that someone can answer approval requests.
     let alive = gate::alive_file(&cfg.events_file);
     let mut last_beat: Option<std::time::Instant> = None;
+    // Skills are looked for again now and then, so one added meanwhile shows up.
+    let mut last_skill_scan: Option<std::time::Instant> = None;
 
     let loop_res: io::Result<()> = (|| {
         while !app.should_quit {
             if last_beat.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 let _ = gate::mark_alive(&alive);
                 last_beat = Some(std::time::Instant::now());
+            }
+            if last_skill_scan.is_none_or(|t| t.elapsed() >= SKILL_RESCAN) {
+                app.skills = skills::SkillIndex::discover(&project, home.as_deref());
+                last_skill_scan = Some(std::time::Instant::now());
             }
             // Poll live external AI agent events from .hakoniwa/events.jsonl
             for item in tailer.poll() {
@@ -189,6 +210,9 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
                         continue;
                     }
                     match key.code {
+                        KeyCode::Tab if app.accept_completion() => {}
+                        KeyCode::Up if !app.completions().is_empty() => app.move_completion(-1),
+                        KeyCode::Down if !app.completions().is_empty() => app.move_completion(1),
                         KeyCode::Tab => app.cycle_focus(false),
                         KeyCode::BackTab => app.cycle_focus(true),
                         KeyCode::Esc if !app.input.is_empty() => app.input.clear(),
@@ -197,11 +221,9 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
                         KeyCode::PageDown => app.scroll_log(-LOG_PAGE),
                         KeyCode::End => app.scroll_log(isize::MIN),
                         KeyCode::Enter => app.submit_command(),
-                        KeyCode::Backspace => {
-                            app.input.pop();
-                        }
-                        KeyCode::Char(c) if !app.input.is_empty() => app.input.push(c),
-                        KeyCode::Char('/') => app.input.push('/'),
+                        KeyCode::Backspace => app.backspace(),
+                        KeyCode::Char(c) if !app.input.is_empty() => app.type_char(c),
+                        KeyCode::Char('/') => app.type_char('/'),
                         KeyCode::Char(c) if app.trigger_hotkey(c) => {}
                         KeyCode::Char('[') => app.scroll_log(LOG_PAGE),
                         KeyCode::Char(']') => app.scroll_log(-LOG_PAGE),
@@ -238,7 +260,7 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
                         KeyCode::Char('p') => renderer.cycle_protocol(),
                         KeyCode::Char('t') => app.midnight_mode = !app.midnight_mode,
                         KeyCode::Char('q') => app.should_quit = true,
-                        KeyCode::Char(c) => app.input.push(c),
+                        KeyCode::Char(c) => app.type_char(c),
                         _ => {}
                     }
                 }
