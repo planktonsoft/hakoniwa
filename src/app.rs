@@ -1032,7 +1032,10 @@ impl App {
     /// Checks every stage has an agent that can run it, and every reviewer exists.
     fn check_stages(&self) -> Result<(), String> {
         if self.stages.is_empty() {
-            return Err("no stages: add [[pipeline]] entries with a role to hakoniwa.toml".into());
+            return Err(
+                "no stages: add [[pipeline]] entries with a role to hakoniwa.toml (see docs/cookbook.md)"
+                    .into(),
+            );
         }
         for (i, stage) in self.stages.iter().enumerate() {
             self.stage_agent(i)?;

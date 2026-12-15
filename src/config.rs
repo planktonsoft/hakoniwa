@@ -593,6 +593,12 @@ impl StudioConfig {
             cfg.agents = agents;
         }
 
+        // The demo chain names the demo team. A file with a team of its own but no stages
+        // gets no stages, rather than a chain whose agents it doesn't have.
+        if doc.contains_key("agents") && !doc.contains_key("pipeline") {
+            cfg.pipeline = Vec::new();
+        }
+
         if let Some(pipe_item) = doc.get("pipeline") {
             let arr = pipe_item
                 .as_array_of_tables()
@@ -790,6 +796,23 @@ fn opt_bool(tbl: &Table, key: &str) -> Result<Option<bool>, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_team_of_its_own_without_stages_gets_no_demo_stages() {
+        let own = "[[agents]]\nid = \"dev\"\nharness = \"claude\"\n";
+        assert!(StudioConfig::parse_toml(own).unwrap().pipeline.is_empty());
+
+        let with_stages = format!("{own}\n[[pipeline]]\nname = \"build\"\nrole = \"dev\"\n");
+        let cfg = StudioConfig::parse_toml(&with_stages).unwrap();
+        let names: Vec<&str> = cfg.pipeline.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["build"]);
+
+        // Without a team of its own, the demo team keeps the demo chain.
+        let studio_only = "[studio]\ntitle = \"MINE\"\n";
+        let cfg = StudioConfig::parse_toml(studio_only).unwrap();
+        assert_eq!(cfg.pipeline.len(), StudioConfig::default().pipeline.len());
+        assert_eq!(cfg.agents.len(), 3);
+    }
 
     #[test]
     fn pipeline_stages_name_who_does_them_and_how() {

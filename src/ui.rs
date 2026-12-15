@@ -154,7 +154,11 @@ fn draw_screen(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer)
             draw_office(f, office, app, renderer, &p);
 
             let roster_rows = app.agents.len() as u16 + 2;
-            let pipe_rows = app.pipeline.len() as u16 + 2;
+            // No stages, no panel: it comes back when one is added or sent by an event.
+            let pipe_rows = match app.pipeline.len() as u16 {
+                0 => 0,
+                n => n + 2,
+            };
             let [roster, pipe, log] = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
