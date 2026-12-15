@@ -151,7 +151,7 @@ hakoniwa connect gemini --agent ren --dry-run   # show the changes first
 hakoniwa disconnect all          # remove only Hakoniwa's hooks
 ```
 
-`connect` adds the hook entries to `.claude/settings.json`, `.gemini/settings.json` or Antigravity's `.agents/hooks.json`, and keeps everything else in those files. `--global` uses the ones in your home folder (for Antigravity, `~/.gemini/config/hooks.json`, which its app and `agy` CLI share); `--local` uses Claude's personal `.claude/settings.local.json`, which Claude Code keeps out of git. Running it again changes nothing. It also adds the agent to `hakoniwa.toml` with its own colour and hotkey if it isn't there yet. A new `hakoniwa.toml` holds only the connected agents, not the demo team. `disconnect` removes only Hakoniwa's hooks (commands starting with `hakoniwa hook`, or Antigravity's `"hakoniwa"` group) and leaves the roster as it is.
+`connect` adds the hook entries to `.claude/settings.json`, `.gemini/settings.json` or Antigravity's `.agents/hooks.json`, and keeps everything else in those files. `--global` uses the ones in your home folder (for Antigravity, `~/.gemini/config/hooks.json`, which its app and `agy` CLI share); `--local` uses Claude's personal `.claude/settings.local.json`, which Claude Code keeps out of git. Running it again changes nothing. It also adds the agent to `hakoniwa.toml` with its own colour, hotkey and `harness` if it isn't there yet, so `/run` can start it. A new `hakoniwa.toml` holds only the connected agents, not the demo team or its pipeline, and ends with a commented-out `[[pipeline]]` example. `disconnect` removes only Hakoniwa's hooks (commands starting with `hakoniwa hook`, or Antigravity's `"hakoniwa"` group) and leaves the roster as it is.
 
 Antigravity loads a project's `.agents/hooks.json` only once you trust the folder in Antigravity. Its hooks have no permission event, so an Antigravity agent never walks to the Approval Gate.
 
@@ -293,7 +293,7 @@ Then type `/pipeline fix the login timeout` in the prompt bar. Each stage runs i
 
 The PIPELINE panel shows each stage as `·` pending, `▶` active, `✓` done or `✗` failed. A failed run fails its stage and stops the chain. `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs. The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
 
-Stages run through `/run` (see above), so every stage's agent needs a `harness` that Hakoniwa can start. Stages without a `role` are only shown, and `hakoniwa emit --stage` still updates them.
+A `hakoniwa.toml` with its own `[[agents]]` and no `[[pipeline]]` has no stages: the PIPELINE panel is hidden and `/pipeline` says how to add some. Only the demo team, with no `[[agents]]` in the file, comes with the demo chain. Stages run through `/run` (see above), so every stage's agent needs a `harness` that Hakoniwa can start. Stages without a `role` are only shown, and `hakoniwa emit --stage` still updates them.
 
 ## Skills (`/name`)
 

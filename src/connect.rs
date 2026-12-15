@@ -28,6 +28,15 @@ impl Target {
         }
     }
 
+    /// The `harness` value for the agent's `[[agents]]` entry.
+    fn harness(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Gemini => "gemini",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
     /// Agent id used when `--agent` is not given.
     fn default_agent(self) -> &'static str {
         match self {
@@ -256,7 +265,12 @@ pub fn run(
             next = ensure_agent(
                 &next,
                 opts.agent.as_deref().unwrap_or(target.default_agent()),
+                target.harness(),
             )?;
+        }
+        if let (None, Some(first)) = (&current, opts.targets.first()) {
+            let role = opts.agent.as_deref().unwrap_or(first.default_agent());
+            next.push_str(&pipeline_example(role));
         }
         let label = match &opts.config_path {
             Some(p) => p.display().to_string(),
@@ -430,10 +444,32 @@ const OUTFITS: [HexColor; 8] = [
     HexColor::from_rgb(230, 230, 120),
 ];
 
-/// Returns `hakoniwa.toml` text with an `[[agents]]` entry for `id` appended, unless the
-/// roster already has that id (compared without case). Existing text is kept byte for byte.
-/// An empty `existing` gives a new roster holding just this agent.
-pub fn ensure_agent(existing: &str, id: &str) -> Result<String, ConfigError> {
+/// Ends a `hakoniwa.toml` that `connect` creates, with `role` as the example stages' agent.
+/// Stages are the project's own choice, so `connect` writes none; this shows how to add them.
+fn pipeline_example(role: &str) -> String {
+    let role = toml_string(role);
+    format!(
+        r#"
+# To hand work from agent to agent with `/pipeline <input>`, add stages. Each stage's
+# role is an agent Hakoniwa can start (harness = "claude"). See docs/cookbook.md.
+#
+# [[pipeline]]
+# name = "build"
+# role = {role}
+# skill = "tdd"      # optional
+#
+# [[pipeline]]
+# name = "check"
+# role = {role}
+# gate = true        # ask before finishing
+"#
+    )
+}
+
+/// Returns `hakoniwa.toml` text with an `[[agents]]` entry for `id`, run by `harness`,
+/// appended, unless the roster already has that id (compared without case). Existing text
+/// is kept byte for byte. An empty `existing` gives a new roster holding just this agent.
+pub fn ensure_agent(existing: &str, id: &str, harness: &str) -> Result<String, ConfigError> {
     let roster = if existing.trim().is_empty() {
         Vec::new()
     } else {
@@ -473,6 +509,7 @@ pub fn ensure_agent(existing: &str, id: &str) -> Result<String, ConfigError> {
     text.push_str(&format!("id = {}\n", toml_string(id)));
     text.push_str(&format!("name = {}\n", toml_string(&name)));
     text.push_str("station = \"Lounge\"\n");
+    text.push_str(&format!("harness = {}\n", toml_string(harness)));
     if let Some(k) = hotkey {
         text.push_str(&format!("hotkey = \"{k}\"\n"));
     }
@@ -838,7 +875,7 @@ outfit = "#FF86B4"
 
     #[test]
     fn a_new_agent_is_appended_with_its_own_colour_and_hotkey() {
-        let text = ensure_agent(ROSTER, "claude").unwrap();
+        let text = ensure_agent(ROSTER, "claude", "claude").unwrap();
         assert!(
             text.starts_with(ROSTER),
             "existing roster text must stay as it was"
@@ -856,17 +893,74 @@ outfit = "#FF86B4"
 
     #[test]
     fn an_agent_already_in_the_roster_is_left_alone() {
-        assert_eq!(ensure_agent(ROSTER, "mina").unwrap(), ROSTER);
-        assert_eq!(ensure_agent(ROSTER, "SORA").unwrap(), ROSTER);
+        assert_eq!(ensure_agent(ROSTER, "mina", "claude").unwrap(), ROSTER);
+        assert_eq!(ensure_agent(ROSTER, "SORA", "claude").unwrap(), ROSTER);
     }
 
     #[test]
     fn a_missing_roster_is_created_with_just_that_agent() {
-        let text = ensure_agent("", "gemini").unwrap();
+        let text = ensure_agent("", "gemini", "gemini").unwrap();
         let cfg = StudioConfig::parse_toml(&text).unwrap();
         let ids: Vec<&str> = cfg.agents.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, ["gemini"]);
         assert_eq!(cfg.agents[0].hotkey, Some('1'));
+        assert_eq!(cfg.agents[0].harness, Some(crate::config::Harness::Gemini));
+    }
+
+    #[test]
+    fn a_connected_project_can_run_its_agent_and_has_no_demo_stages() {
+        use crate::app::{App, RunAction};
+        let dir = temp_dir("connect_ready");
+        let mut o = opts(false, false);
+        o.targets = vec![Target::Claude];
+        run(&o, &dir, None).unwrap();
+        let text = std::fs::read_to_string(dir.join("hakoniwa.toml")).unwrap();
+        assert!(text.contains("harness = \"claude\""), "{text}");
+        // A new file shows how to add stages, without adding any.
+        assert!(
+            text.contains("# [[pipeline]]") && text.contains("# role = \"claude\""),
+            "{text}"
+        );
+
+        let cfg = StudioConfig::load_file(&dir.join("hakoniwa.toml")).unwrap();
+        assert!(
+            cfg.pipeline.is_empty(),
+            "no demo stages for a connected roster"
+        );
+        let mut app = App::from_config(&cfg);
+        app.input = "/run @claude say hi".to_string();
+        app.submit_command();
+        assert!(
+            matches!(app.take_run_actions().as_slice(), [RunAction::Run { agent, .. }] if agent == "claude"),
+            "{}",
+            app.last_log()
+        );
+        app.input = "/pipeline fix the bug".to_string();
+        app.submit_command();
+        assert!(app.last_log().contains("no stages"), "{}", app.last_log());
+
+        // Connecting a second agent adds it with its own harness, and no second example.
+        o.targets = vec![Target::Gemini];
+        run(&o, &dir, None).unwrap();
+        let text = std::fs::read_to_string(dir.join("hakoniwa.toml")).unwrap();
+        assert!(text.contains("harness = \"gemini\""), "{text}");
+        assert_eq!(text.matches("# [[pipeline]]").count(), 2, "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agent_already_in_the_roster_keeps_its_entry_and_no_example_is_added() {
+        let dir = temp_dir("connect_existing");
+        std::fs::write(dir.join("hakoniwa.toml"), ROSTER).unwrap();
+        let mut o = opts(false, false);
+        o.targets = vec![Target::Claude];
+        o.agent = Some("mina".to_string());
+        run(&o, &dir, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hakoniwa.toml")).unwrap(),
+            ROSTER
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {

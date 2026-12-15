@@ -89,7 +89,7 @@ outfit = "#8AE8A8"
 
 ## 6. Give an agent work from Hakoniwa
 
-Hakoniwa can start Claude for you. Give the agent a harness in `hakoniwa.toml`. `connect` doesn't add this line, so add it yourself:
+Hakoniwa can start Claude for you. An agent added by `hakoniwa connect claude` is ready as it is: it has `harness = "claude"`, so try `/run @claude …`. For an agent you write yourself, give it that line:
 
 ```toml
 [[agents]]
@@ -115,7 +115,7 @@ From a script instead: `hakoniwa run --agent @dev "fix the failing test"`. It wa
 
 ## 7. Hand work from agent to agent
 
-Add stages to `hakoniwa.toml`. Each stage's `role` must be an agent with `harness = "claude"` (recipe 6):
+Add stages to `hakoniwa.toml`; a file made by `connect` ends with a commented-out example to start from. Each stage's `role` must be an agent with `harness = "claude"` (recipe 6):
 
 ```toml
 [[pipeline]]
@@ -137,7 +137,7 @@ Then, in the prompt bar:
 
 **You should see:** the PIPELINE panel step through `▶ build`, then `▶ check`. Each stage hands its result to the next. At a `gate` stage the approval bar asks whether to go on: `Y` continues, `N` stops. `/pipeline` on its own shows where it is, and `/pipeline stop` stops it. If you quit, it picks up at the same stage next time.
 
-Without `[[pipeline]]` in your file, Hakoniwa shows its demo chain, which names Sora and Mina. Define your own stages before you use `/pipeline`.
+Until you add stages, there is no PIPELINE panel, and `/pipeline` tells you to add some.
 
 ## 8. Use skills
 
