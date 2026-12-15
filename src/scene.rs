@@ -181,32 +181,73 @@ fn tint_image(img: &mut RgbaImage, t: [f32; 3]) {
 // Stations & navigation
 // ---------------------------------------------------------------------------
 
+/// How many agents a station has room for side by side. More than this share spots.
+pub const STATION_SLOTS: usize = 5;
+
+/// Where agents stand at each station, in tile coordinates. The first spot is the one a
+/// lone agent takes. The others were picked from the open floor within 1.6 tiles of it, at
+/// least 0.8 tiles from other stations' spots, to spread out on screen in both the
+/// diorama and Native Pixel rooms: spots far apart on the floor can still line up one
+/// behind the other. In order, each is as far from the ones before it as the floor allows.
+const SPOTS: [[(f32, f32); STATION_SLOTS]; 5] = [
+    // Whiteboard
+    [
+        (0.85, 2.6),
+        (1.95, 1.45),
+        (2.25, 2.9),
+        (1.15, 3.95),
+        (0.65, 1.15),
+    ],
+    // DevDesk
+    [
+        (2.75, 1.75),
+        (3.95, 0.7),
+        (1.65, 2.35),
+        (4.25, 2.15),
+        (3.1, 2.95),
+    ],
+    // ServerRack
+    [
+        (5.15, 1.55),
+        (3.6, 1.65),
+        (6.7, 1.6),
+        (5.5, 3.1),
+        (4.6, 3.05),
+    ],
+    // ApprovalGate: under the torii first.
+    [
+        (6.05, 4.95),
+        (4.65, 5.7),
+        (6.7, 3.5),
+        (5.2, 5.15),
+        (6.7, 4.55),
+    ],
+    // Lounge: the sofa first.
+    [
+        (1.05, 4.75),
+        (2.25, 3.7),
+        (1.3, 6.3),
+        (1.8, 4.45),
+        (2.6, 4.65),
+    ],
+];
+
+/// The least floor distance between two spots of one station, in tiles.
+#[cfg(test)]
+pub const MIN_SLOT_GAP: f32 = 0.6;
+
 /// Where an agent stands at a station, in tile coordinates, and which way it faces there.
+/// Slots past [`STATION_SLOTS`] wrap around.
 pub fn station_spot(station: Station, slot: usize) -> ((f32, f32), crate::studio_renderer::Facing) {
     use crate::studio_renderer::Facing::*;
-    match station {
-        Station::Whiteboard => (
-            (
-                0.85 + 0.2 * (slot % 2) as f32,
-                2.6 + 0.8 * (slot % 2) as f32,
-            ),
-            UpLeft,
-        ),
-        Station::DevDesk => ((2.75 - 1.0 * (slot % 2) as f32, 1.75), UpRight),
-        Station::ServerRack => ((5.15 + 0.95 * (slot % 2) as f32, 1.55), UpRight),
-        Station::ApprovalGate => (
-            if slot.is_multiple_of(2) {
-                (6.05, 4.95)
-            } else {
-                (6.55, 5.7)
-            },
-            DownRight,
-        ),
-        Station::Lounge => {
-            let k = slot % 3;
-            ((1.05, 4.75 + 0.7 * k as f32), DownRight)
-        }
-    }
+    let (row, facing) = match station {
+        Station::Whiteboard => (0, UpLeft),
+        Station::DevDesk => (1, UpRight),
+        Station::ServerRack => (2, UpRight),
+        Station::ApprovalGate => (3, DownRight),
+        Station::Lounge => (4, DownRight),
+    };
+    (SPOTS[row][slot % STATION_SLOTS], facing)
 }
 
 /// Axis-aligned footprints (i0, j0, i1, j1) that agents must walk around.
@@ -2025,9 +2066,26 @@ mod tests {
     ];
 
     #[test]
+    fn every_station_has_room_for_five_apart() {
+        for st in STATIONS {
+            let spots: Vec<(f32, f32)> =
+                (0..STATION_SLOTS).map(|k| station_spot(st, k).0).collect();
+            for (a, p) in spots.iter().enumerate() {
+                for (b, q) in spots.iter().enumerate().skip(a + 1) {
+                    let d = ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt();
+                    assert!(
+                        d >= MIN_SLOT_GAP,
+                        "{st:?} slots {a} and {b} are {d:.2} apart"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn station_spots_are_inside_the_room_and_walkable() {
         for st in STATIONS {
-            for slot in 0..4 {
+            for slot in 0..STATION_SLOTS {
                 let ((i, j), _) = station_spot(st, slot);
                 assert!(
                     (0.0..ROOM_TILES).contains(&i) && (0.0..ROOM_TILES).contains(&j),
@@ -2045,12 +2103,15 @@ mod tests {
     fn paths_avoid_furniture() {
         for a in STATIONS {
             for b in STATIONS {
-                let from = station_spot(a, 0).0;
-                let path = find_path(from, station_spot(b, 1).0);
-                let mut prev = from;
-                for p in &path {
-                    assert!(line_clear(prev, *p), "{a:?} -> {b:?} crosses furniture");
-                    prev = *p;
+                for (from_slot, to_slot) in (0..STATION_SLOTS).map(|k| (k, STATION_SLOTS - 1 - k)) {
+                    let from = station_spot(a, from_slot).0;
+                    let path = find_path(from, station_spot(b, to_slot).0);
+                    let mut prev = from;
+                    for p in &path {
+                        assert!(line_clear(prev, *p), "{a:?} {from_slot} -> {b:?} {to_slot} crosses furniture at {prev:?}->{p:?}");
+                        prev = *p;
+                    }
+                    assert_eq!(path.last(), Some(&station_spot(b, to_slot).0));
                 }
             }
         }

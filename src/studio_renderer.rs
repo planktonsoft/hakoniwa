@@ -31,6 +31,8 @@ pub struct IsometricAgent {
     pub name: String,
     pub role: String,
     pub station: Station,
+    /// Which of the station's spots this agent holds (see [`free_slot`]).
+    pub slot: usize,
     pub home_station: Station,
     pub command: Option<String>,
     pub hotkey: Option<char>,
@@ -69,15 +71,32 @@ pub fn tile_to_px((i, j): (f32, f32)) -> (f32, f32) {
     (274.4 + 60.4 * i - 9.6 * j, 119.0 + 2.55 * i + 36.8 * j)
 }
 
+/// The first spot at `station` that none of `others` holds or is walking to. When all are
+/// taken, the one fewest share.
+pub fn free_slot<'a>(
+    others: impl IntoIterator<Item = &'a IsometricAgent>,
+    station: Station,
+) -> usize {
+    let mut taken = [0usize; scene::STATION_SLOTS];
+    for a in others.into_iter().filter(|a| a.station == station) {
+        taken[a.slot % scene::STATION_SLOTS] += 1;
+    }
+    (0..scene::STATION_SLOTS)
+        .min_by_key(|&k| taken[k])
+        .unwrap_or(0)
+}
+
 impl IsometricAgent {
-    pub fn from_config(cfg: &AgentConfig, idx: usize) -> Self {
-        let (pos, facing) = scene::station_spot(cfg.station, idx);
+    /// An agent standing at its home station, in spot `slot`.
+    pub fn from_config(cfg: &AgentConfig, slot: usize) -> Self {
+        let (pos, facing) = scene::station_spot(cfg.station, slot);
         let (x, y) = tile_to_px(pos);
         Self {
             id: cfg.id.clone(),
             name: cfg.name.clone(),
             role: cfg.role.clone(),
             station: cfg.station,
+            slot,
             home_station: cfg.station,
             command: cfg.command.clone(),
             hotkey: cfg.hotkey,
@@ -133,6 +152,7 @@ impl IsometricAgent {
         agent.name = name.to_string();
         agent.role = role.to_string();
         agent.station = st;
+        agent.slot = idx;
         let (pos, facing) = scene::station_spot(st, idx);
         agent.set_pos(pos);
         agent.facing = facing;
@@ -145,11 +165,13 @@ impl IsometricAgent {
         (self.x, self.y) = tile_to_px(pos);
     }
 
-    /// Plans a route around the furniture to the station's slot.
-    pub fn walk_to_station(&mut self, station: Station, idx: usize) {
+    /// Plans a route around the furniture to spot `slot` of `station`. Which spot is free
+    /// is the caller's to know: [`crate::app::App::walk_agent`] picks it.
+    pub fn walk_to_station(&mut self, station: Station, slot: usize) {
         self.station = station;
+        self.slot = slot;
         self.active = true;
-        let (dest, facing) = scene::station_spot(station, idx);
+        let (dest, facing) = scene::station_spot(station, slot);
         self.arrive_facing = facing;
         self.waypoints = scene::find_path(self.pos, dest).into();
     }

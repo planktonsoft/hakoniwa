@@ -415,12 +415,15 @@ fn format_badge_label(name: &str, icon: &str, area_w: i32) -> String {
     }
 }
 
-fn agent_uv(agent: &IsometricAgent) -> (f32, f32) {
-    let nx = (agent.x + 32.0 - 465.0) / 340.0;
-    let ny = (agent.y + 88.0 - 150.0) / 185.0;
-    let u = (0.5 * (ny + nx)).clamp(0.11, 0.88);
-    let v = (0.5 * (ny - nx)).clamp(0.14, 0.88);
-    (u, v)
+/// Where an agent stands in this room, straight from its room tile position.
+///
+/// This room's furniture sits in other places than the tile room's, so the map is a fit
+/// through the stations of both rather than a plain `tile / 7`.
+pub(crate) fn agent_uv(agent: &IsometricAgent) -> (f32, f32) {
+    let (i, j) = agent.pos;
+    let u = -0.0792 + 0.0957 * i + 0.0853 * j;
+    let v = 0.3873 - 0.0819 * i + 0.1136 * j;
+    (u.clamp(0.11, 0.88), v.clamp(0.14, 0.88))
 }
 
 fn draw_ambient_backdrop(grid: &mut PixelGrid, room: &IsoRoom, tick: usize, midnight: bool) {

@@ -361,7 +361,7 @@ Below the card, the log shows only that agent's lines. `Esc` (or `Tab` past the 
 
 ## Diorama Mode (Default)
 
-A hand-built isometric room: whiteboard, desk with monitors, server racks, torii approval gate, sofa lounge, day and night lighting. Agents take their hair and outfit colours from `hakoniwa.toml` (`style = "ponytail"` gives long hair) and walk around the furniture to their station.
+A hand-built isometric room: whiteboard, desk with monitors, server racks, torii approval gate, sofa lounge, day and night lighting. Agents take their hair and outfit colours from `hakoniwa.toml` (`style = "ponytail"` gives long hair) and walk around the furniture to their station. Each station has five spots: an agent arriving takes the first free one and keeps it until it leaves, so agents sharing a station stand side by side and nobody already there moves.
 
 - **Image protocol**: Hakoniwa asks the terminal what it supports. Kitty, WezTerm and other graphics terminals get real pixels; others get half-block characters. In iTerm2 it uses Sixel, because iTerm2 asks "Allow Terminal-Initiated Display?" for every iTerm2-protocol image. Force one with `HAKONIWA_GRAPHICS=sixel|kitty|iterm2|halfblocks`.
 - **Detail**: with room for 2× or more on a graphics terminal, the room is drawn at HD detail (faces, wood grain, monitor code). Force it with `HAKONIWA_DETAIL=native|hd`.
