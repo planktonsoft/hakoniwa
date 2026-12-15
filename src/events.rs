@@ -372,9 +372,11 @@ EMIT OPTIONS (drive live agents from hooks, scripts, or Claude Code / Codex):
 HOOK OPTIONS (register as a Claude Code / Gemini CLI / Antigravity hook command):
   --agent <id>          Agent id in hakoniwa.toml (HAKONIWA_AGENT_ID wins; default: harness name)
   --harness <name>      auto | claude | gemini | antigravity (default: auto-detect)
+  --event <name>        The hook event, for payloads that don't name it (older Antigravity)
   --events <path>       Override JSONL events file
   --config <path>       Read events_file path from specified hakoniwa.toml
-  --verbose             Explain skipped payloads on stderr (stdout is always valid JSON)
+  --verbose             Explain skipped payloads on stderr (stdout is always valid JSON;
+                        a bad flag is reported on stderr and the hook still answers)
   --gate                Claude permission requests wait for Y/N in Hakoniwa (if it's open)
   --gate-timeout <secs> How long --gate waits before Claude asks itself (default: 120)
   --decisions <path>    Override JSONL decisions file
@@ -586,11 +588,16 @@ fn parse_emit_args(args: &[String]) -> Result<CliCommand, ConfigError> {
     })
 }
 
+/// Hook flags never stop the hook: a bad one is noted in `problems` and the hook still
+/// reads the payload and answers, because some harnesses deny the tool call when a hook
+/// fails (Antigravity before agy 1.5.25).
 fn parse_hook_args(args: &[String]) -> Result<CliCommand, ConfigError> {
     let mut opts = crate::hook::HookOptions {
         agent: None,
         env_agent: None,
         harness: crate::hook::Harness::Auto,
+        event: None,
+        problems: Vec::new(),
         events_path: None,
         config_path: None,
         verbose: false,
@@ -599,55 +606,58 @@ fn parse_hook_args(args: &[String]) -> Result<CliCommand, ConfigError> {
         from_run: false,
         env_run: false,
     };
-    let need_val = |idx: usize, flag: &str| -> Result<String, ConfigError> {
-        args.get(idx)
-            .cloned()
-            .ok_or_else(|| ConfigError::new(format!("missing value after {flag}")))
-    };
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
+        let takes_value = matches!(
+            flag,
+            "--agent"
+                | "-a"
+                | "--harness"
+                | "--event"
+                | "--events"
+                | "-e"
+                | "--config"
+                | "-c"
+                | "--gate-timeout"
+                | "--decisions"
+        );
+        let value = if takes_value {
+            i += 1;
+            match args.get(i) {
+                Some(v) => v.clone(),
+                None => {
+                    opts.problems.push(format!("missing value after {flag}"));
+                    break;
+                }
+            }
+        } else {
+            String::new()
+        };
         match flag {
-            "--agent" | "-a" => {
-                i += 1;
-                opts.agent = Some(need_val(i, flag)?);
-            }
-            "--harness" => {
-                i += 1;
-                opts.harness = crate::hook::Harness::parse(&need_val(i, flag)?)?;
-            }
-            "--events" | "-e" => {
-                i += 1;
-                opts.events_path = Some(PathBuf::from(need_val(i, flag)?));
-            }
-            "--config" | "-c" => {
-                i += 1;
-                opts.config_path = Some(PathBuf::from(need_val(i, flag)?));
-            }
+            "--agent" | "-a" => opts.agent = Some(value),
+            "--harness" => match crate::hook::Harness::parse(&value) {
+                Ok(h) => opts.harness = h,
+                Err(e) => opts.problems.push(e.to_string()),
+            },
+            "--event" => opts.event = Some(value).filter(|v| !v.trim().is_empty()),
+            "--events" | "-e" => opts.events_path = Some(PathBuf::from(value)),
+            "--config" | "-c" => opts.config_path = Some(PathBuf::from(value)),
             "--verbose" | "-v" => opts.verbose = true,
             "--gate" => {
                 opts.gate = opts.gate.or(Some(crate::hook::DEFAULT_GATE_TIMEOUT));
             }
-            "--gate-timeout" => {
-                i += 1;
-                let raw = need_val(i, flag)?;
-                let secs: u64 = raw.parse().map_err(|_| {
-                    ConfigError::new(format!(
-                        "--gate-timeout '{raw}' must be a number of seconds"
-                    ))
-                })?;
-                opts.gate = Some(std::time::Duration::from_secs(secs));
-            }
-            "--decisions" => {
-                i += 1;
-                opts.decisions_path = Some(PathBuf::from(need_val(i, flag)?));
-            }
+            "--gate-timeout" => match value.parse::<u64>() {
+                Ok(secs) => opts.gate = Some(std::time::Duration::from_secs(secs)),
+                Err(_) => opts.problems.push(format!(
+                    "--gate-timeout '{value}' must be a number of seconds"
+                )),
+            },
+            "--decisions" => opts.decisions_path = Some(PathBuf::from(value)),
             "--run" => opts.from_run = true,
-            unknown => {
-                return Err(ConfigError::new(format!(
-                    "unknown hook flag '{unknown}' (run 'hakoniwa --help' for usage)"
-                )));
-            }
+            unknown => opts.problems.push(format!(
+                "unknown hook flag '{unknown}' (run 'hakoniwa --help' for usage)"
+            )),
         }
         i += 1;
     }
@@ -845,7 +855,7 @@ mod tests {
             parse(&["hakoniwa", "disconnect", "all", "--global"]).unwrap(),
             CliCommand::Connect(ConnectOptions {
                 remove: true,
-                targets: vec![Target::Claude, Target::Gemini],
+                targets: vec![Target::Claude, Target::Gemini, Target::Antigravity],
                 agent: None,
                 global: true,
                 local: false,
@@ -869,8 +879,13 @@ mod tests {
         );
 
         let err = |v: &[&str]| parse(v).unwrap_err().to_string();
-        assert!(err(&["hakoniwa", "connect"]).contains("claude, gemini, or all"));
-        assert!(err(&["hakoniwa", "connect", "antigravity"]).contains("not supported yet"));
+        assert!(err(&["hakoniwa", "connect"]).contains("antigravity, or all"));
+        assert!(matches!(
+            parse(&["hakoniwa", "connect", "antigravity", "--local"]).unwrap(),
+            CliCommand::Connect(ConnectOptions { local: true, ref targets, .. })
+                if targets == &[Target::Antigravity]
+        ));
+        assert!(err(&["hakoniwa", "connect", "antigravity", "--gate"]).contains("only for"));
         assert!(matches!(
             parse(&["hakoniwa", "skills", "list"]).unwrap(),
             CliCommand::Skills(_)
@@ -919,6 +934,8 @@ mod tests {
                 agent: Some("sora".to_string()),
                 env_agent: None,
                 harness: Harness::Gemini,
+                event: None,
+                problems: Vec::new(),
                 events_path: Some(PathBuf::from("ev.jsonl")),
                 config_path: Some(PathBuf::from("h.toml")),
                 verbose: true,
@@ -942,7 +959,6 @@ mod tests {
             other => panic!("expected Hook, got {other:?}"),
         }
 
-        assert!(parse_cli_args(args(&["hakoniwa", "hook", "--harness", "codex"])).is_err());
         match parse_cli_args(args(&["hakoniwa", "gate", "-a", "mina", "-s", "Deploy"])).unwrap() {
             CliCommand::Gate(o) => assert_eq!(o.summary, "Deploy"),
             other => panic!("expected Gate, got {other:?}"),
@@ -955,8 +971,29 @@ mod tests {
             CliCommand::Hook(o) => assert_eq!(o.gate, Some(std::time::Duration::from_secs(45))),
             other => panic!("expected Hook, got {other:?}"),
         }
-        assert!(parse_cli_args(args(&["hakoniwa", "hook", "--gate-timeout", "soon"])).is_err());
-        assert!(parse_cli_args(args(&["hakoniwa", "hook", "--bogus"])).is_err());
+
+        // A bad flag never stops the hook: it is noted, and the rest still counts.
+        let hook = |v: &[&str]| match parse_cli_args(args(v)).unwrap() {
+            CliCommand::Hook(o) => o,
+            other => panic!("expected Hook, got {other:?}"),
+        };
+        let o = hook(&[
+            "hakoniwa",
+            "hook",
+            "--harness",
+            "antigravity",
+            "--event",
+            "PreToolUse",
+            "--bogus",
+            "--gate-timeout",
+            "soon",
+        ]);
+        assert_eq!(o.harness, Harness::Antigravity);
+        assert_eq!(o.event.as_deref(), Some("PreToolUse"));
+        assert_eq!(o.problems.len(), 2, "{:?}", o.problems);
+        let o = hook(&["hakoniwa", "hook", "--harness", "codex", "--agent"]);
+        assert_eq!(o.harness, Harness::Auto);
+        assert_eq!(o.problems.len(), 2, "{:?}", o.problems);
     }
 
     #[test]

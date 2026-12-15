@@ -3,7 +3,8 @@
 //! Claude Code, Gemini CLI and Antigravity call a hook command with a JSON payload on stdin
 //! for each lifecycle event. This module classifies the payload into a [`Station`], an alert
 //! state and a short log line, and gives back the JSON the harness expects on stdout.
-//! It never blocks or fails the agent: anything it cannot read is answered with `{}`.
+//! It never blocks or fails the agent: anything it cannot read is answered with the
+//! harness's no-op reply (see [`no_op_reply`]).
 
 use serde_json::Value;
 
@@ -58,7 +59,7 @@ const GEMINI_EVENTS: [&str; 8] = [
 ];
 
 /// Tools that read or search: the agent stands at the whiteboard.
-const READ_TOOLS: [&str; 24] = [
+const READ_TOOLS: [&str; 27] = [
     "read",
     "grep",
     "glob",
@@ -81,12 +82,15 @@ const READ_TOOLS: [&str; 24] = [
     "read_url_content",
     "codebase_search",
     "view_code_item",
+    "view_file_outline",
+    "open_browser_url",
+    "read_browser_page",
     "todowrite",
     "task",
 ];
 
 /// Tools that change files: the agent sits at the desk.
-const EDIT_TOOLS: [&str; 10] = [
+const EDIT_TOOLS: [&str; 11] = [
     "edit",
     "multiedit",
     "write",
@@ -97,6 +101,7 @@ const EDIT_TOOLS: [&str; 10] = [
     "write_to_file",
     "replace_file_content",
     "multi_replace_file_content",
+    "notebook_edit",
 ];
 
 /// Tools that run commands: the agent goes to the server rack.
@@ -120,6 +125,11 @@ pub struct HookOptions {
     /// `HAKONIWA_AGENT_ID`, which wins over `--agent`.
     pub env_agent: Option<String>,
     pub harness: Harness,
+    /// `--event`: the hook event, for harnesses whose payload may not name it (Antigravity
+    /// before 1.5.4). Wins over the payload's own event name.
+    pub event: Option<String>,
+    /// Flags that could not be read. The hook still answers; these go to stderr.
+    pub problems: Vec<String>,
     pub events_path: Option<std::path::PathBuf>,
     pub config_path: Option<std::path::PathBuf>,
     /// Print why a payload was skipped to stderr.
@@ -134,25 +144,47 @@ pub struct HookOptions {
     pub env_run: bool,
 }
 
+/// The reply that changes nothing, for this harness and event.
+///
+/// Antigravity's `PreToolUse` needs an explicit `{"decision":"allow"}`: before agy 1.5.30 a
+/// reply without a decision, `{}` included, denied the tool call. Every other event, and
+/// every other harness, takes `{}`.
+pub fn no_op_reply(harness: Harness, event: Option<&str>) -> String {
+    match (harness, event) {
+        (Harness::Antigravity, Some("PreToolUse")) => r#"{"decision":"allow"}"#.to_string(),
+        _ => "{}".to_string(),
+    }
+}
+
 /// Handles one hook call end to end and returns what to print on stdout.
 ///
 /// Fails open: a payload it cannot read, a config it cannot load or an events file it
-/// cannot write all still answer `{}`, so a hook problem never stalls the agent.
+/// cannot write all still answer the no-op reply, so a hook problem never stalls the agent.
 pub fn run_hook(stdin: &str, opts: &HookOptions) -> String {
+    for problem in &opts.problems {
+        eprintln!("hakoniwa hook: {problem}");
+    }
+    // The harness and event come from the flags first, so the reply is right even when the
+    // payload can't be read.
+    let payload = serde_json::from_str::<Value>(stdin).ok();
+    let harness = match (opts.harness, &payload) {
+        (Harness::Auto, Some(v)) => detect_harness(v),
+        (h, _) => h,
+    };
+    let event = opts
+        .event
+        .clone()
+        .or_else(|| payload.as_ref().and_then(event_name).map(String::from));
+    let no_op = no_op_reply(harness, event.as_deref());
+
     // An agent Hakoniwa started carries its own `--run` hooks. Hooks from `connect` in the
     // same project fire too; they stand down so each event and request shows up once.
     if opts.env_run && !opts.from_run {
-        return "{}".to_string();
+        return no_op;
     }
     let result = (|| -> Result<HookReply, ConfigError> {
-        let harness = match opts.harness {
-            Harness::Auto => serde_json::from_str::<Value>(stdin)
-                .map(|v| detect_harness(&v))
-                .unwrap_or(Harness::Auto),
-            h => h,
-        };
         let agent = resolve_agent_id(opts.env_agent.as_deref(), opts.agent.as_deref(), harness);
-        let reply = handle_hook(stdin, &agent)?;
+        let reply = classify(stdin, &agent, harness, event.as_deref())?;
         let events = || {
             crate::events::resolve_events_path(
                 opts.events_path.clone(),
@@ -182,14 +214,21 @@ pub fn run_hook(stdin: &str, opts: &HookOptions) -> String {
         Ok(reply)
     })();
     match result {
-        Ok(reply) => reply.stdout,
+        // Only the gate gives a real answer; everything else is the no-op.
+        Ok(reply) if reply.stdout != "{}" => reply.stdout,
+        Ok(_) => no_op,
         Err(e) => {
             if opts.verbose {
                 eprintln!("hakoniwa hook: {e}");
             }
-            "{}".to_string()
+            no_op
         }
     }
+}
+
+/// The event name a payload carries, in any harness's spelling.
+fn event_name(payload: &Value) -> Option<&str> {
+    field(payload, &["hookEventName", "hook_event_name"]).and_then(Value::as_str)
 }
 
 /// Claude Code's answer to a `PermissionRequest` hook. `{}` makes no decision, so Claude
@@ -227,7 +266,11 @@ fn branch_of(payload: &str) -> String {
 
 /// Which harness a payload comes from, judged by its keys and event name.
 pub fn detect_harness(payload: &Value) -> Harness {
-    if payload.get("hookEventName").is_some() || payload.get("toolCall").is_some() {
+    // Antigravity always sends `conversationId`; `hookEventName` only since agy 1.5.4.
+    if ["conversationId", "hookEventName", "toolCall"]
+        .iter()
+        .any(|k| payload.get(*k).is_some())
+    {
         return Harness::Antigravity;
     }
     match payload.get("hook_event_name").and_then(Value::as_str) {
@@ -236,19 +279,36 @@ pub fn detect_harness(payload: &Value) -> Harness {
     }
 }
 
-/// Classifies one hook payload. `agent` is the already-resolved agent id.
+/// Classifies one hook payload, telling the harness from the payload itself.
+#[cfg(test)]
+pub fn handle_hook(payload: &str, agent: &str) -> Result<HookReply, ConfigError> {
+    classify(payload, agent, Harness::Auto, None)
+}
+
+/// Classifies one hook payload. `agent` is the already-resolved agent id; `event` (from
+/// `--event`) wins over the payload's own event name.
 ///
 /// Payload fields are read in both the snake_case (Claude Code, Gemini CLI) and camelCase
-/// (Antigravity) spellings, so the same classification serves every harness.
-pub fn handle_hook(payload: &str, agent: &str) -> Result<HookReply, ConfigError> {
+/// (Antigravity) spellings, so the same classification serves every harness. The stdout
+/// reply is always `{}`; [`run_hook`] swaps in the harness's own no-op.
+pub fn classify(
+    payload: &str,
+    agent: &str,
+    harness: Harness,
+    event: Option<&str>,
+) -> Result<HookReply, ConfigError> {
     let v: Value = serde_json::from_str(payload)
         .map_err(|e| ConfigError::with_cause("hook payload is not JSON", e))?;
     if !v.is_object() {
         return Err(ConfigError::new("hook payload is not a JSON object"));
     }
-    let name = field(&v, &["hook_event_name", "hookEventName"])
-        .and_then(Value::as_str)
-        .ok_or_else(|| ConfigError::new("hook payload has no hook_event_name"))?;
+    let name = event
+        .or_else(|| event_name(&v))
+        .ok_or_else(|| ConfigError::new("hook payload has no event name (pass --event)"))?;
+    let antigravity = match harness {
+        Harness::Auto => detect_harness(&v) == Harness::Antigravity,
+        h => h == Harness::Antigravity,
+    };
 
     let tool = tool_name(&v);
     let input = field(&v, &["tool_input", "toolInput"])
@@ -265,7 +325,25 @@ pub fn handle_hook(payload: &str, agent: &str) -> Result<HookReply, ConfigError>
                 .unwrap_or_else(|| "Waiting for approval".to_string()),
         )),
         "Notification" => Some(notification_event(&v)),
+        "Stop" if antigravity && turn_failed(&v) => {
+            Some((Station::Lounge, false, "Turn failed".to_string()))
+        }
         "Stop" | "AfterAgent" => Some((Station::Lounge, false, "Turn complete".to_string())),
+        // Antigravity has no prompt event: its first model call of a turn stands in for one.
+        // proto3 JSON leaves a 0 out, so a missing `invocationNum` is the first call too.
+        "PreInvocation" if antigravity => {
+            let first = v.get("invocationNum").and_then(Value::as_u64).unwrap_or(0) == 0;
+            first.then(|| {
+                (
+                    Station::Whiteboard,
+                    false,
+                    "Reading a new prompt".to_string(),
+                )
+            })
+        }
+        "SessionStart" if antigravity => {
+            Some((Station::Lounge, false, "Session started".to_string()))
+        }
         "SessionEnd" => Some((Station::Lounge, false, "Session ended".to_string())),
         "UserPromptSubmit" | "BeforeAgent" => Some((
             Station::Whiteboard,
@@ -288,11 +366,17 @@ pub fn handle_hook(payload: &str, agent: &str) -> Result<HookReply, ConfigError>
     });
     Ok(HookReply {
         event,
-        // `{}` is a no-op for every harness. Antigravity's `{"decision":"stop"}` is not sent
-        // on Stop: in Claude Code a blocking decision there makes the agent keep going.
         stdout: "{}".to_string(),
         ask,
     })
+}
+
+/// An Antigravity `Stop` that ended in an error rather than a finished answer.
+fn turn_failed(v: &Value) -> bool {
+    v.get("terminationReason").and_then(Value::as_str) == Some("ERROR")
+        || v.get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|e| !e.trim().is_empty())
 }
 
 /// The first of `keys` present in `v`.
@@ -325,6 +409,12 @@ fn file_arg(input: &Value) -> Option<&str> {
             "AbsolutePath",
             "target_file",
             "DirectoryPath",
+            // Antigravity's argument keys are PascalCase and case-sensitive.
+            "Path",
+            "File",
+            "NotebookPath",
+            "SearchPath",
+            "SearchDirectory",
         ],
     )
     .map(basename)
@@ -373,10 +463,11 @@ fn kind(tool: &str) -> Option<Station> {
 fn tool_event(tool: &str, input: &Value) -> (Station, bool, String) {
     let log = match kind(tool) {
         Some(Station::Whiteboard) => {
-            if let Some(file) = file_arg(input) {
-                format!("Read {file}")
-            } else if let Some(q) = query_arg(input) {
+            // A search names the folder it looked in too; the search term says more.
+            if let Some(q) = query_arg(input) {
                 format!("Searched \"{q}\"")
+            } else if let Some(file) = file_arg(input) {
+                format!("Read {file}")
             } else if let Some(url) = arg(input, &["url", "Url"]) {
                 format!("Fetched {url}")
             } else {
@@ -602,9 +693,176 @@ mod tests {
         assert_eq!(station(&cmd), Station::ServerRack);
         assert_eq!(cmd.log.as_deref(), Some("Ran pytest -q"));
 
-        // The safe reply to Stop is `{}`: a blocking decision could keep the agent running.
+        // In Antigravity `{"decision":"stop"}` would mean "let it finish"; `{}` does the same.
         let stop = event(r#"{"hookEventName":"Stop"}"#);
         assert_eq!(station(&stop), Station::Lounge);
+    }
+
+    /// A `PreToolUse` from agy 1.2.12, as captured in GoogleCloudPlatform/scion's test data
+    /// (`hook-payloads-1.2.12.jsonl`; scion's own added `hook_event_name` left out). Builds
+    /// this old send no event name, so it comes with `--event`.
+    const AGY_1_2_PRE_TOOL: &str = r#"{"artifactDirectoryPath":"/home/scion/.gemini/antigravity-cli/brain/1111","conversationId":"1111","modelName":"gemini-3.1-pro-low","stepIdx":2,"toolCall":{"name":"run_command","args":{"CommandLine":"cat README.md","Cwd":"/workspace","WaitMsBeforeAsync":3000,"toolAction":"Reading README.md","toolSummary":"Read the README"}},"transcriptPath":"/home/scion/.gemini/antigravity-cli/brain/1111/.system_generated/logs/transcript_full.jsonl","workspacePaths":["/workspace"]}"#;
+
+    /// A `Stop` from agy 1.5.9 that ended in an API error (scion's `api-error-400-1.5.9.jsonl`).
+    const AGY_1_5_STOP_ERROR: &str = r#"{"conversationId":"0000","cwd":"/workspace","hookEventName":"Stop","executionNum":0,"fullyIdle":true,"continuationActive":false,"terminationReason":"ERROR","error":"generating and executing: Error 400","lastUserInput":"Say hello","modelName":"gemini-3.1-pro-low"}"#;
+
+    fn agy(payload: &str, event: Option<&str>) -> Option<WireEvent> {
+        let reply = classify(payload, "agy", Harness::Antigravity, event).unwrap();
+        if let Some(ev) = &reply.event {
+            StudioEvent::from_wire(ev.clone()).unwrap();
+        }
+        reply.event
+    }
+
+    #[test]
+    fn antigravity_payloads_with_and_without_an_event_name() {
+        // Old payload, no event name: --event names it, and the harness is still recognised.
+        let ev = agy(AGY_1_2_PRE_TOOL, Some("PreToolUse")).unwrap();
+        assert_eq!(station(&ev), Station::ServerRack);
+        assert_eq!(ev.log.as_deref(), Some("Ran cat README.md"));
+        let detected = classify(AGY_1_2_PRE_TOOL, "agy", Harness::Auto, Some("PreToolUse"));
+        assert!(detected.unwrap().event.is_some());
+        assert_eq!(
+            detect_harness(&serde_json::from_str(AGY_1_2_PRE_TOOL).unwrap()),
+            Harness::Antigravity
+        );
+        // Without --event an old payload can't be placed, and the hook says why.
+        let err = classify(AGY_1_2_PRE_TOOL, "agy", Harness::Antigravity, None).unwrap_err();
+        assert!(err.to_string().contains("--event"), "{err}");
+
+        // New payload with `hookEventName`, a failed turn.
+        let stop = agy(AGY_1_5_STOP_ERROR, None).unwrap();
+        assert_eq!(station(&stop), Station::Lounge);
+        assert_eq!(stop.log.as_deref(), Some("Turn failed"));
+        let ok = agy(
+            r#"{"conversationId":"0","terminationReason":"NO_TOOL_CALL","error":""}"#,
+            Some("Stop"),
+        )
+        .unwrap();
+        assert_eq!(ok.log.as_deref(), Some("Turn complete"));
+    }
+
+    #[test]
+    fn antigravity_turns_and_sessions() {
+        // Only the first model call of a turn counts as a new prompt; proto3 JSON leaves the
+        // 0 out, so a missing `invocationNum` is the first call too.
+        for payload in [
+            r#"{"conversationId":"0","invocationNum":0,"lastUserInput":"hi"}"#,
+            r#"{"conversationId":"0","lastUserInput":"hi"}"#,
+        ] {
+            let ev = agy(payload, Some("PreInvocation")).unwrap();
+            assert_eq!(station(&ev), Station::Whiteboard);
+            assert_eq!(ev.log.as_deref(), Some("Reading a new prompt"));
+        }
+        assert_eq!(
+            agy(
+                r#"{"conversationId":"0","invocationNum":3}"#,
+                Some("PreInvocation")
+            ),
+            None
+        );
+        let start = agy(r#"{"conversationId":"0"}"#, Some("SessionStart")).unwrap();
+        assert_eq!(station(&start), Station::Lounge);
+        assert_eq!(start.log.as_deref(), Some("Session started"));
+        // Post-events move no one.
+        assert_eq!(agy(r#"{"conversationId":"0"}"#, Some("PostToolUse")), None);
+    }
+
+    #[test]
+    fn antigravity_tool_names_and_pascal_case_args() {
+        let tool = |name: &str, args: &str| {
+            let payload =
+                format!(r#"{{"conversationId":"0","toolCall":{{"name":"{name}","args":{args}}}}}"#);
+            agy(&payload, Some("PreToolUse")).unwrap()
+        };
+        let outline = tool("view_file_outline", r#"{"AbsolutePath":"/r/src/lib.rs"}"#);
+        assert_eq!(station(&outline), Station::Whiteboard);
+        assert_eq!(outline.log.as_deref(), Some("Read lib.rs"));
+        let listed = tool("list_dir", r#"{"Path":"/r/src/"}"#);
+        assert_eq!(listed.log.as_deref(), Some("Read src"));
+        // A search names its folder too; the search term is what the log shows.
+        let grep = tool("grep_search", r#"{"Query":"fn main","SearchPath":"/r"}"#);
+        assert_eq!(grep.log.as_deref(), Some("Searched \"fn main\""));
+        let page = tool("read_browser_page", r#"{"Url":"https://example.com"}"#);
+        assert_eq!(station(&page), Station::Whiteboard);
+        assert_eq!(page.log.as_deref(), Some("Fetched https://example.com"));
+        let nb = tool("notebook_edit", r#"{"NotebookPath":"/r/a.ipynb"}"#);
+        assert_eq!(station(&nb), Station::DevDesk);
+        assert_eq!(nb.log.as_deref(), Some("Edited a.ipynb"));
+        // Keys are case-sensitive in Antigravity, and lowercase `path` is Claude's spelling.
+        let file = tool("view_file", r#"{"File":"/r/x.md"}"#);
+        assert_eq!(file.log.as_deref(), Some("Read x.md"));
+        let mcp = tool("call_mcp_tool", "{}");
+        assert_eq!(station(&mcp), Station::DevDesk);
+    }
+
+    #[test]
+    fn antigravity_pre_tool_use_is_always_allowed() {
+        let dir = std::env::temp_dir().join(format!("hakoniwa_agy_hook_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let events = dir.join("events.jsonl");
+        let allow = r#"{"decision":"allow"}"#;
+        let opts = HookOptions {
+            agent: Some("agy".to_string()),
+            env_agent: None,
+            harness: Harness::Antigravity,
+            event: Some("PreToolUse".to_string()),
+            problems: Vec::new(),
+            events_path: Some(events.clone()),
+            config_path: None,
+            verbose: false,
+            gate: None,
+            decisions_path: None,
+            from_run: false,
+            env_run: false,
+        };
+        // A real payload, garbage, nothing at all, and a hook that stands down.
+        assert_eq!(run_hook(AGY_1_2_PRE_TOOL, &opts), allow);
+        assert_eq!(run_hook("{oops", &opts), allow);
+        assert_eq!(run_hook("", &opts), allow);
+        let standing_down = HookOptions {
+            env_run: true,
+            ..opts.clone()
+        };
+        assert_eq!(run_hook(AGY_1_2_PRE_TOOL, &standing_down), allow);
+        // An events file that can't be written.
+        let blocked = HookOptions {
+            events_path: Some(events.join("under-a-file.jsonl")),
+            ..opts.clone()
+        };
+        assert_eq!(run_hook(AGY_1_2_PRE_TOOL, &blocked), allow);
+        // A bad flag (noted while parsing) still gets the allow.
+        let flagged = HookOptions {
+            problems: vec!["unknown hook flag '--bogus'".to_string()],
+            ..opts.clone()
+        };
+        assert_eq!(run_hook("", &flagged), allow);
+        // Without --event, the payload's own name decides.
+        let unnamed = HookOptions {
+            event: None,
+            ..opts.clone()
+        };
+        let named = r#"{"conversationId":"0","hookEventName":"PreToolUse","toolCall":{"name":"view_file","args":{}}}"#;
+        assert_eq!(run_hook(named, &unnamed), allow);
+        let auto = HookOptions {
+            harness: Harness::Auto,
+            ..unnamed.clone()
+        };
+        assert_eq!(run_hook(named, &auto), allow);
+
+        // Every other event, and every other harness, gets `{}`.
+        let stop = HookOptions {
+            event: Some("Stop".to_string()),
+            ..opts.clone()
+        };
+        assert_eq!(run_hook(AGY_1_5_STOP_ERROR, &stop), "{}");
+        let claude = HookOptions {
+            harness: Harness::Claude,
+            ..opts
+        };
+        assert_eq!(run_hook("", &claude), "{}");
+        assert_eq!(std::fs::read_to_string(&events).unwrap().lines().count(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -669,6 +927,8 @@ mod tests {
             agent: Some("mina".to_string()),
             env_agent: None,
             harness: Harness::Auto,
+            event: None,
+            problems: Vec::new(),
             events_path: Some(events.clone()),
             config_path: None,
             verbose: false,
@@ -730,6 +990,8 @@ mod tests {
             agent: Some("mina".to_string()),
             env_agent: None,
             harness: Harness::Auto,
+            event: None,
+            problems: Vec::new(),
             events_path: Some(events.clone()),
             config_path: None,
             verbose: false,

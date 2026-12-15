@@ -12,14 +12,19 @@ use crate::config::{ConfigError, HexColor, StudioConfig};
 pub enum Target {
     Claude,
     Gemini,
+    Antigravity,
 }
 
 impl Target {
-    /// The settings file, relative to the project (or home, with `--global`).
-    fn settings_file(self) -> &'static str {
-        match self {
-            Self::Claude => ".claude/settings.json",
-            Self::Gemini => ".gemini/settings.json",
+    /// The settings file, relative to the project, or to home with `--global`.
+    fn settings_file(self, global: bool) -> &'static str {
+        match (self, global) {
+            (Self::Claude, _) => ".claude/settings.json",
+            (Self::Gemini, _) => ".gemini/settings.json",
+            // Antigravity reads workspace hooks from `.agents/`, and user hooks from the
+            // config it shares between its app and CLI (not `~/.gemini/antigravity-cli/`).
+            (Self::Antigravity, false) => ".agents/hooks.json",
+            (Self::Antigravity, true) => ".gemini/config/hooks.json",
         }
     }
 
@@ -28,6 +33,7 @@ impl Target {
         match self {
             Self::Claude => "claude",
             Self::Gemini => "gemini",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -47,8 +53,58 @@ impl Target {
                 ("BeforeAgent", None),
                 ("AfterAgent", None),
             ],
+            // No PostToolUse / PostInvocation: a process per call, and no station change.
+            Self::Antigravity => &[
+                ("SessionStart", None),
+                ("PreInvocation", None),
+                ("PreToolUse", Some(".*")),
+                ("Stop", None),
+            ],
         }
     }
+}
+
+/// The top-level group Hakoniwa owns in an Antigravity `hooks.json`.
+const ANTIGRAVITY_GROUP: &str = "hakoniwa";
+
+/// How long Antigravity lets one of our hooks run, in seconds.
+const ANTIGRAVITY_HOOK_TIMEOUT_SECS: u64 = 10;
+
+/// Returns an Antigravity `hooks.json` with Hakoniwa's group for `agent` in it. The file's
+/// top level is named groups; ours is `"hakoniwa"`, replaced in place, and every other
+/// group is kept in its order.
+///
+/// Each command names its harness and event: agy before 1.5.4 sends no event name, and the
+/// reply to `PreToolUse` has to be `{"decision":"allow"}` even when the payload can't be read.
+/// The agent goes on the command line, since hooks may not see the user's environment.
+fn install_antigravity(existing: &str, agent: &str) -> Result<String, ConfigError> {
+    let mut root = parse_settings(existing)?;
+    let mut group = Map::new();
+    for (event, matcher) in Target::Antigravity.events() {
+        let hook = json!({
+            "type": "command",
+            "command": format!("hakoniwa hook --harness antigravity --agent {agent} --event {event}"),
+            "timeout": ANTIGRAVITY_HOOK_TIMEOUT_SECS,
+        });
+        // Tool events take matcher groups; the others a flat list of handlers.
+        let handlers = match matcher {
+            Some(m) => json!([{ "matcher": m, "hooks": [hook] }]),
+            None => json!([hook]),
+        };
+        group.insert(event.to_string(), handlers);
+    }
+    root.insert(ANTIGRAVITY_GROUP.to_string(), Value::Object(group));
+    write_settings(&root)
+}
+
+/// Returns an Antigravity `hooks.json` without Hakoniwa's group, or `None` when that group
+/// was all the file held, so the file can go.
+fn remove_antigravity(existing: &str) -> Result<Option<String>, ConfigError> {
+    let mut root = parse_settings(existing)?;
+    if root.shift_remove(ANTIGRAVITY_GROUP).is_some() && root.is_empty() {
+        return Ok(None);
+    }
+    write_settings(&root).map(Some)
 }
 
 /// How long Claude lets a gated `PermissionRequest` hook run, in seconds. Longer than the
@@ -152,32 +208,41 @@ pub fn run(
 
     let mut report = String::new();
     for target in &opts.targets {
-        let rel = if opts.local {
+        let rel = if opts.local && *target == Target::Claude {
             ".claude/settings.local.json"
         } else {
-            target.settings_file()
+            target.settings_file(opts.global)
         };
         let path = base.join(rel);
+        let label = format!("{prefix}{rel}");
         let current = read_optional(&path)?;
-        let next = match (opts.remove, &current) {
-            (true, None) => {
-                report.push_str(&format!("unchanged {prefix}{rel} (no file)\n"));
+        let agent = opts.agent.as_deref().unwrap_or(target.default_agent());
+        let next = match (opts.remove, &current, target) {
+            (true, None, _) => {
+                report.push_str(&format!("unchanged {label} (no file)\n"));
                 continue;
             }
-            (true, Some(text)) => remove_hooks(text)?,
-            (false, text) => {
-                let agent = opts.agent.as_deref().unwrap_or(target.default_agent());
+            (true, Some(text), Target::Antigravity) => match remove_antigravity(text)? {
+                Some(next) => next,
+                None => {
+                    remove_file(&mut report, &path, &label, opts.dry_run)?;
+                    continue;
+                }
+            },
+            (true, Some(text), _) => remove_hooks(text)?,
+            (false, text, Target::Antigravity) => {
+                install_antigravity(text.as_deref().unwrap_or(""), agent)?
+            }
+            (false, text, _) => {
                 install_hooks(*target, text.as_deref().unwrap_or(""), agent, opts.gate)?
             }
         };
-        apply(
-            &mut report,
-            &path,
-            &format!("{prefix}{rel}"),
-            current,
-            next,
-            opts.dry_run,
-        )?;
+        apply(&mut report, &path, &label, current, next, opts.dry_run)?;
+        if *target == Target::Antigravity && !opts.remove && !opts.global {
+            report.push_str(
+                "note: Antigravity reads .agents/hooks.json only in a folder you trust in Antigravity\n",
+            );
+        }
     }
 
     if !opts.remove {
@@ -211,6 +276,33 @@ fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> {
             e,
         )),
     }
+}
+
+/// Deletes a settings file that held only Hakoniwa's hooks, and its folder if that is left
+/// empty.
+fn remove_file(
+    report: &mut String,
+    path: &Path,
+    label: &str,
+    dry_run: bool,
+) -> Result<(), ConfigError> {
+    if dry_run {
+        report.push_str(&format!(
+            "would remove {label} (only Hakoniwa's hooks were in it)\n"
+        ));
+        return Ok(());
+    }
+    fs::remove_file(path).map_err(|e| {
+        ConfigError::with_cause(format!("failed to remove '{}'", path.display()), e)
+    })?;
+    if let Some(parent) = path.parent() {
+        // Fails, and is meant to, when the folder holds anything else.
+        let _ = fs::remove_dir(parent);
+    }
+    report.push_str(&format!(
+        "removed {label} (only Hakoniwa's hooks were in it)\n"
+    ));
+    Ok(())
 }
 
 /// Writes `next` to `path` when it differs from `current`, and says what happened.
@@ -286,15 +378,11 @@ pub fn parse_args(remove: bool, args: &[String]) -> Result<ConnectOptions, Confi
                 targets = Some(match name.to_ascii_lowercase().as_str() {
                     "claude" | "claude-code" => vec![Target::Claude],
                     "gemini" | "gemini-cli" => vec![Target::Gemini],
-                    "all" => vec![Target::Claude, Target::Gemini],
-                    "antigravity" => {
-                        return Err(ConfigError::new(
-                            "antigravity is not supported yet: its hook file format is unconfirmed",
-                        ));
-                    }
+                    "antigravity" | "agy" => vec![Target::Antigravity],
+                    "all" => vec![Target::Claude, Target::Gemini, Target::Antigravity],
                     other => {
                         return Err(ConfigError::new(format!(
-                            "unknown agent '{other}' (expected claude, gemini, or all)"
+                            "unknown agent '{other}' (expected claude, gemini, antigravity, or all)"
                         )));
                     }
                 });
@@ -305,16 +393,18 @@ pub fn parse_args(remove: bool, args: &[String]) -> Result<ConnectOptions, Confi
         }
         i += 1;
     }
-    opts.targets = targets
-        .ok_or_else(|| ConfigError::new("name the agent to connect: claude, gemini, or all"))?;
+    opts.targets = targets.ok_or_else(|| {
+        ConfigError::new("name the agent to connect: claude, gemini, antigravity, or all")
+    })?;
     if opts.agent.is_some() && opts.targets.len() > 1 {
         return Err(ConfigError::new(
-            "--agent needs one target; connect claude and gemini separately",
+            "--agent needs one target; connect each agent separately",
         ));
     }
-    if opts.local && opts.targets != [Target::Claude] {
+    // Antigravity's project file is already the personal choice: `--local` means it too.
+    if opts.local && opts.targets.contains(&Target::Gemini) {
         return Err(ConfigError::new(
-            "--local is only for claude (.claude/settings.local.json)",
+            "--local is only for claude (.claude/settings.local.json) and antigravity (.agents/hooks.json)",
         ));
     }
     if opts.gate && (opts.remove || opts.targets != [Target::Claude]) {
@@ -581,6 +671,151 @@ mod tests {
                 "AfterAgent":   [{ "hooks": cmd }],
             }})
         );
+    }
+
+    /// Someone's own Antigravity hooks, in their order.
+    const AGY_HOOKS: &str = r#"{
+  "safety-gate": {
+    "enabled": true,
+    "PreToolUse": [{ "matcher": "run_command", "hooks": [{ "type": "command", "command": "./gate.py" }] }]
+  },
+  "notify": { "Stop": [{ "type": "command", "command": "./ding.sh" }] }
+}"#;
+
+    #[test]
+    fn connecting_antigravity_writes_one_group_of_its_own() {
+        let out = parse(&install_antigravity("", "agy").unwrap());
+        let cmd = |event: &str| {
+            json!({
+                "type": "command",
+                "command": format!("hakoniwa hook --harness antigravity --agent agy --event {event}"),
+                "timeout": 10,
+            })
+        };
+        assert_eq!(
+            out,
+            json!({ "hakoniwa": {
+                "SessionStart":  [cmd("SessionStart")],
+                "PreInvocation": [cmd("PreInvocation")],
+                "PreToolUse":    [{ "matcher": ".*", "hooks": [cmd("PreToolUse")] }],
+                "Stop":          [cmd("Stop")],
+            }})
+        );
+    }
+
+    #[test]
+    fn antigravity_connect_keeps_other_groups_and_is_idempotent() {
+        let once = install_antigravity(AGY_HOOKS, "agy").unwrap();
+        let out = parse(&once);
+        let keys: Vec<&str> = out
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["safety-gate", "notify", "hakoniwa"]);
+        assert_eq!(out["safety-gate"], parse(AGY_HOOKS)["safety-gate"]);
+        assert_eq!(install_antigravity(&once, "agy").unwrap(), once);
+
+        // Another agent replaces our group where it stands.
+        let moved = r#"{"hakoniwa":{"Stop":[]},"notify":{}}"#;
+        let out = parse(&install_antigravity(moved, "ren").unwrap());
+        let keys: Vec<&str> = out
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["hakoniwa", "notify"]);
+        assert!(out["hakoniwa"]["Stop"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--agent ren"));
+
+        // Disconnect takes our group out and leaves the rest exactly as it was.
+        let back = remove_antigravity(&once).unwrap().unwrap();
+        assert_eq!(parse(&back), parse(AGY_HOOKS));
+        let keys: Vec<String> = parse(&back).as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["safety-gate", "notify"]);
+        // A file that held only our group can go.
+        let ours = install_antigravity("", "agy").unwrap();
+        assert_eq!(remove_antigravity(&ours).unwrap(), None);
+    }
+
+    #[test]
+    fn connect_and_disconnect_antigravity_in_a_real_project() {
+        use std::fs;
+        let dir = temp_dir("connect_agy");
+        let (project, home) = (dir.join("project"), dir.join("home"));
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join(".agents/hooks.json");
+        let mut o = opts(false, false);
+        o.targets = vec![Target::Antigravity];
+
+        let plan = run(
+            &ConnectOptions {
+                dry_run: true,
+                ..o.clone()
+            },
+            &project,
+            None,
+        )
+        .unwrap();
+        assert!(plan.contains("would create .agents/hooks.json"), "{plan}");
+        assert!(!file.exists(), "a dry run writes nothing");
+
+        let report = run(&o, &project, None).unwrap();
+        assert!(report.contains("created .agents/hooks.json"), "{report}");
+        assert!(report.contains("trust"), "{report}");
+        let cfg = StudioConfig::load_file(&project.join("hakoniwa.toml")).unwrap();
+        assert_eq!(cfg.agents[0].id, "antigravity");
+        let again = run(&o, &project, None).unwrap();
+        assert!(again.contains("unchanged .agents/hooks.json"), "{again}");
+
+        // Disconnect: the file held only our group, so it goes, with its empty folder.
+        o.remove = true;
+        let plan = run(
+            &ConnectOptions {
+                dry_run: true,
+                ..o.clone()
+            },
+            &project,
+            None,
+        )
+        .unwrap();
+        assert!(plan.contains("would remove .agents/hooks.json"), "{plan}");
+        assert!(file.exists());
+        let report = run(&o, &project, None).unwrap();
+        assert!(report.contains("removed .agents/hooks.json"), "{report}");
+        assert!(!project.join(".agents").exists());
+        let again = run(&o, &project, None).unwrap();
+        assert!(
+            again.contains("unchanged .agents/hooks.json (no file)"),
+            "{again}"
+        );
+
+        // With other groups in it, the file stays, holding just those.
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, AGY_HOOKS).unwrap();
+        o.remove = false;
+        run(&o, &project, None).unwrap();
+        o.remove = true;
+        run(&o, &project, None).unwrap();
+        assert_eq!(parse(&fs::read_to_string(&file).unwrap()), parse(AGY_HOOKS));
+
+        // --global writes the hooks Antigravity's app and CLI share.
+        o.remove = false;
+        o.global = true;
+        let report = run(&o, &project, Some(&home)).unwrap();
+        assert!(
+            report.contains("created ~/.gemini/config/hooks.json"),
+            "{report}"
+        );
+        assert!(!report.contains("trust"), "{report}");
+        assert!(home.join(".gemini/config/hooks.json").is_file());
+        assert!(!home.join(".gemini/settings.json").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     use crate::config::StudioConfig;

@@ -122,19 +122,20 @@ When you press `Y` or `N` on a pending approval in the TUI, Hakoniwa appends the
 
 Several approvals wait in a queue (the bar shows `APPROVAL 1/3`); `Y` / `N` answers the oldest. A request sent with `hakoniwa gate` (below) also has a `request_id`, and its decision carries the same id.
 
-## Connect Claude Code and Gemini CLI (`hakoniwa hook`)
+## Connect Claude Code, Gemini CLI and Antigravity (`hakoniwa hook`)
 
 `hakoniwa hook` is a hook command for coding agents. It reads the agent's hook payload from stdin, moves the agent to the matching station and logs what it is doing:
 
 | Agent does | Station | Log example |
 | --- | --- | --- |
-| Reads or searches (`Read`, `Grep`, `read_file`, …) | Whiteboard | `Read Cargo.toml` |
-| Edits files (`Edit`, `Write`, `write_file`, `replace`, …) | DevDesk | `Edited auth.rs` |
-| Runs commands (`Bash`, `run_shell_command`, …) | ServerRack | `Ran cargo test` |
+| Reads or searches (`Read`, `Grep`, `read_file`, `view_file`, …) | Whiteboard | `Read Cargo.toml` |
+| Starts on a new prompt (`UserPromptSubmit`, `BeforeAgent`, Antigravity's first `PreInvocation` of a turn) | Whiteboard | `Reading a new prompt` |
+| Edits files (`Edit`, `Write`, `write_file`, `write_to_file`, …) | DevDesk | `Edited auth.rs` |
+| Runs commands (`Bash`, `run_shell_command`, `run_command`, …) | ServerRack | `Ran cargo test` |
 | Asks for permission (`PermissionRequest`, permission `Notification`) | ApprovalGate (alert) | `Wants to run rm -rf target` |
-| Finishes a turn or waits for input (`Stop`, `AfterAgent`, idle `Notification`) | Lounge | `Turn complete` |
+| Finishes a turn or waits for input (`Stop`, `AfterAgent`, idle `Notification`) | Lounge | `Turn complete` (`Turn failed` for an Antigravity turn that ended in an error) |
 
-It always prints valid JSON (`{}`) and exits 0, even on a payload it can't read, so it never stalls the agent. Put `hakoniwa` on your `PATH` first:
+It always prints valid JSON and exits 0, even on a payload it can't read or a flag it doesn't know, so it never stalls the agent. The reply is `{}`, except Antigravity's `PreToolUse`, which gets `{"decision":"allow"}`: older Antigravity versions deny the tool call on any other answer. Put `hakoniwa` on your `PATH` first:
 
 ```bash
 cargo install --path .
@@ -143,12 +144,14 @@ cargo install --path .
 Then connect your agents from the project folder:
 
 ```bash
-hakoniwa connect claude          # or: gemini, all
+hakoniwa connect claude          # or: gemini, antigravity, all
 hakoniwa connect gemini --agent ren --dry-run   # show the changes first
 hakoniwa disconnect all          # remove only Hakoniwa's hooks
 ```
 
-`connect` adds the hook entries to `.claude/settings.json` or `.gemini/settings.json` (`--global` uses the ones in your home folder; `--local` uses Claude's personal `.claude/settings.local.json`, which Claude Code keeps out of git) and keeps everything else in those files. Running it again changes nothing. It also adds the agent to `hakoniwa.toml` with its own colour and hotkey if it isn't there yet. A new `hakoniwa.toml` holds only the connected agents, not the demo team. `disconnect` removes only Hakoniwa's hooks (commands starting with `hakoniwa hook`) and leaves the roster as it is. Antigravity isn't supported by `connect` yet.
+`connect` adds the hook entries to `.claude/settings.json`, `.gemini/settings.json` or Antigravity's `.agents/hooks.json`, and keeps everything else in those files. `--global` uses the ones in your home folder (for Antigravity, `~/.gemini/config/hooks.json`, which its app and `agy` CLI share); `--local` uses Claude's personal `.claude/settings.local.json`, which Claude Code keeps out of git. Running it again changes nothing. It also adds the agent to `hakoniwa.toml` with its own colour and hotkey if it isn't there yet. A new `hakoniwa.toml` holds only the connected agents, not the demo team. `disconnect` removes only Hakoniwa's hooks (commands starting with `hakoniwa hook`, or Antigravity's `"hakoniwa"` group) and leaves the roster as it is.
+
+Antigravity loads a project's `.agents/hooks.json` only once you trust the folder in Antigravity. Its hooks have no permission event, so an Antigravity agent never walks to the Approval Gate.
 
 The agent id must match an `id` in `hakoniwa.toml`. `HAKONIWA_AGENT_ID` overrides `--agent`; with neither, the id is `claude`, `gemini` or `antigravity`.
 
@@ -179,7 +182,22 @@ Gemini CLI (`.gemini/settings.json`):
 }
 ```
 
-After-tool events (`PostToolUse`, `AfterTool`) are ignored, so registering them only costs time. Add `--verbose` to see on stderr why a payload was skipped.
+Antigravity (`.agents/hooks.json`). The top level holds named groups, and Hakoniwa owns the `"hakoniwa"` group: `connect` replaces only that, and `disconnect` deletes it (and the file, if nothing else was in it). Each command names its harness and event, because Antigravity before agy 1.5.4 doesn't put the event in the payload:
+
+```json
+{
+  "hakoniwa": {
+    "SessionStart":  [{ "type": "command", "command": "hakoniwa hook --harness antigravity --agent agy --event SessionStart", "timeout": 10 }],
+    "PreInvocation": [{ "type": "command", "command": "hakoniwa hook --harness antigravity --agent agy --event PreInvocation", "timeout": 10 }],
+    "PreToolUse":    [{ "matcher": ".*", "hooks": [{ "type": "command", "command": "hakoniwa hook --harness antigravity --agent agy --event PreToolUse", "timeout": 10 }] }],
+    "Stop":          [{ "type": "command", "command": "hakoniwa hook --harness antigravity --agent agy --event Stop", "timeout": 10 }]
+  }
+}
+```
+
+The research behind this, with sources and the open questions, is in [docs/research/antigravity-hooks.md](docs/research/antigravity-hooks.md).
+
+After-tool events (`PostToolUse`, `AfterTool`, `PostInvocation`) are ignored, so registering them only costs time. Add `--verbose` to see on stderr why a payload was skipped.
 
 ## Approve From Hakoniwa (`--gate`)
 
