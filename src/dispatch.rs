@@ -1,9 +1,15 @@
 //! Starting agents from Hakoniwa (#9).
 //!
-//! A run starts the agent's harness headless (`claude -p … --output-format stream-json`) in
-//! the agent's worktree, with `HAKONIWA_AGENT_ID` set and Hakoniwa's own hooks passed in
-//! through `--settings`. So the run animates the right avatar, and every permission request
-//! waits for Y/N at the approval gate (headless Claude denies what nothing approves).
+//! A run starts the agent's harness headless in the agent's worktree, with
+//! `HAKONIWA_AGENT_ID` set.
+//!
+//! - **Claude Code** (`claude -p … --output-format stream-json`) gets Hakoniwa's own hooks
+//!   through `--settings`. So the run animates the right avatar, and every permission request
+//!   waits for Y/N at the approval gate (headless Claude denies what nothing approves).
+//! - **Gemini CLI** (`gemini --prompt=… --output-format stream-json`) can't be handed hooks
+//!   for one run: it reads an extra settings file only when root owns it. So Hakoniwa animates
+//!   the avatar from the run's own stream instead. Gemini keeps its own approval rules, and
+//!   headless it denies every tool call that would need approval; the gate can't change that.
 //!
 //! Each agent runs one prompt at a time; more wait in its queue. A finished run's result and
 //! session id go to `.hakoniwa/runs.jsonl`, so a later prompt can resume that session.
@@ -26,6 +32,8 @@ use crate::config::{ConfigError, Harness, StudioConfig};
 pub const RUN_ENV: &str = "HAKONIWA_RUN_ID";
 /// Overrides the `claude` program Hakoniwa starts.
 pub const CLAUDE_BIN_ENV: &str = "HAKONIWA_CLAUDE_BIN";
+/// Overrides the `gemini` program Hakoniwa starts.
+pub const GEMINI_BIN_ENV: &str = "HAKONIWA_GEMINI_BIN";
 const RUN_VERSION: u32 = 1;
 /// How long a cancelled run gets to exit after SIGTERM before it is killed.
 const KILL_GRACE: Duration = Duration::from_secs(3);
@@ -85,6 +93,7 @@ pub struct RunPaths {
     /// The `hakoniwa` the run's hooks call.
     pub hakoniwa_bin: PathBuf,
     pub claude_bin: PathBuf,
+    pub gemini_bin: PathBuf,
 }
 
 impl RunPaths {
@@ -103,14 +112,19 @@ impl RunPaths {
             runs_log: events.with_file_name("runs.jsonl"),
             decisions: abs(&cfg.decisions_file),
             hakoniwa_bin: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hakoniwa")),
-            claude_bin: std::env::var_os(CLAUDE_BIN_ENV)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("claude")),
+            claude_bin: bin_from_env(CLAUDE_BIN_ENV, "claude"),
+            gemini_bin: bin_from_env(GEMINI_BIN_ENV, "gemini"),
             events,
             project,
         })
     }
+}
+
+fn bin_from_env(var: &str, default: &str) -> PathBuf {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(default))
 }
 
 /// Quotes `s` for the shell that runs hook commands.
@@ -175,6 +189,20 @@ pub fn claude_args(spec: &RunSpec, session: Option<&str>, settings: &str) -> Vec
     args
 }
 
+/// Arguments for a headless Gemini CLI run. The prompt goes in `--prompt=…`, so one that
+/// starts with `-` can't be read as a flag.
+pub fn gemini_args(spec: &RunSpec, session: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = vec!["--output-format".into(), "stream-json".into()];
+    if let Some(model) = &spec.model {
+        args.extend(["--model".to_string(), model.clone()]);
+    }
+    if let Some(session) = session {
+        args.extend(["--resume".to_string(), session.to_string()]);
+    }
+    args.push(format!("--prompt={}", spec.prompt));
+    args
+}
+
 /// What a run's final `result` line says.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunResult {
@@ -184,16 +212,28 @@ pub struct RunResult {
     pub cost_usd: Option<f64>,
 }
 
-/// The stream-json lines Hakoniwa reads; everything else is left to the hooks.
+/// The stream-json lines Hakoniwa reads. For Claude everything else is left to the hooks.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamItem {
-    /// `system`/`init`: the run's session id.
+    /// `system`/`init` (Claude) or `init` (Gemini): the run's session id.
     Session(String),
     /// The final `result`.
     Result(RunResult),
+    /// Gemini: a piece of the answer.
+    Text(String),
+    /// Gemini: the agent calls a tool.
+    Tool { name: String, input: Value },
 }
 
-pub fn parse_stream_line(line: &str) -> Option<StreamItem> {
+/// Reads one line of a run's stream-json, in its harness's format.
+pub fn parse_stream_line(harness: Harness, line: &str) -> Option<StreamItem> {
+    match harness {
+        Harness::Gemini => parse_gemini_line(line),
+        _ => parse_claude_line(line),
+    }
+}
+
+fn parse_claude_line(line: &str) -> Option<StreamItem> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     let text = |key: &str| {
         v.get(key)
@@ -222,6 +262,63 @@ pub fn parse_stream_line(line: &str) -> Option<StreamItem> {
         }
         _ => None,
     }
+}
+
+/// Gemini CLI's stream-json. Its `result` carries no answer, so the dispatcher puts the
+/// answer together from the assistant's `message` pieces.
+fn parse_gemini_line(line: &str) -> Option<StreamItem> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    let text = |v: &Value, key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    match v.get("type").and_then(Value::as_str)? {
+        "init" => text(&v, "session_id").map(StreamItem::Session),
+        "message" if v.get("role").and_then(Value::as_str) == Some("assistant") => {
+            text(&v, "content").map(StreamItem::Text)
+        }
+        "tool_use" => Some(StreamItem::Tool {
+            name: text(&v, "tool_name")?,
+            input: v.get("parameters").cloned().unwrap_or(Value::Null),
+        }),
+        "result" => Some(StreamItem::Result(RunResult {
+            text: v.get("error").and_then(|e| text(e, "message")),
+            is_error: v.get("status").and_then(Value::as_str) != Some("success"),
+            session_id: None,
+            cost_usd: None,
+        })),
+        _ => None,
+    }
+}
+
+/// What a Gemini run's stream item shows in the office: the same stations and log lines its
+/// hooks would give.
+fn gemini_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::WireEvent> {
+    use crate::hook::{classify, Harness as HookHarness};
+    let payload = match item {
+        StreamItem::Session(_) => json!({ "hook_event_name": "BeforeAgent" }),
+        StreamItem::Tool { name, input } => json!({
+            "hook_event_name": "BeforeTool",
+            "tool_name": name,
+            "tool_input": input,
+        }),
+        StreamItem::Result(r) if r.is_error => {
+            return Some(crate::events::WireEvent {
+                agent: Some(agent.to_string()),
+                station: Some(crate::config::Station::Lounge.as_str().to_string()),
+                alert: Some(false),
+                log: Some("Turn failed".to_string()),
+                ..Default::default()
+            })
+        }
+        StreamItem::Result(_) => json!({ "hook_event_name": "AfterAgent" }),
+        StreamItem::Text(_) => return None,
+    };
+    classify(&payload.to_string(), agent, HookHarness::Gemini, None)
+        .ok()?
+        .event
 }
 
 /// One finished run, as kept in `.hakoniwa/runs.jsonl`.
@@ -386,6 +483,8 @@ struct Active {
     child: Child,
     session_id: Option<String>,
     result: Option<RunResult>,
+    /// Gemini: the answer so far, since the last tool call.
+    answer: String,
     stderr: Arc<Mutex<VecDeque<String>>>,
     cancelled_at: Option<Instant>,
     killed: bool,
@@ -466,15 +565,30 @@ impl Dispatcher {
                     let Some(a) = self.active.values_mut().find(|a| a.serial == serial) else {
                         continue;
                     };
-                    match parse_stream_line(&line) {
-                        Some(StreamItem::Session(s)) => a.session_id = Some(s),
-                        Some(StreamItem::Result(r)) => {
+                    let harness = a.spec.harness.unwrap_or(Harness::Claude);
+                    let Some(item) = parse_stream_line(harness, &line) else {
+                        continue;
+                    };
+                    if harness == Harness::Gemini {
+                        if let Some(event) = gemini_wire_event(&a.spec.agent_id, &item) {
+                            // Like a hook, a run never stalls because the office can't hear it.
+                            let _ = crate::events::append_wire_event(&self.paths.events, &event);
+                        }
+                    }
+                    match item {
+                        StreamItem::Session(s) => a.session_id = Some(s),
+                        StreamItem::Result(mut r) => {
                             if r.session_id.is_some() {
                                 a.session_id = r.session_id.clone();
                             }
+                            let answer = a.answer.trim();
+                            if r.text.is_none() && !answer.is_empty() {
+                                r.text = Some(answer.to_string());
+                            }
                             a.result = Some(r);
                         }
-                        None => {}
+                        StreamItem::Text(t) => a.answer.push_str(&t),
+                        StreamItem::Tool { .. } => a.answer.clear(),
                     }
                 }
                 Msg::Eof(serial) => {
@@ -549,21 +663,21 @@ impl Dispatcher {
     }
 
     fn spawn(&mut self, spec: &RunSpec) -> Result<Active, String> {
-        match spec.harness {
-            Some(Harness::Claude) => {}
+        let harness = match spec.harness {
+            Some(h @ (Harness::Claude | Harness::Gemini)) => h,
             Some(other) => {
                 return Err(format!(
-                    "starting {} agents isn't supported yet (only claude)",
+                    "starting {} agents isn't supported yet (only claude and gemini)",
                     other.as_str()
                 ))
             }
             None => {
                 return Err(format!(
-                    "{} has no harness; set harness = \"claude\" in hakoniwa.toml",
+                    "{} has no harness; set harness = \"claude\" or \"gemini\" in hakoniwa.toml",
                     spec.agent_id
                 ))
             }
-        }
+        };
         let session = match &spec.resume {
             Resume::New => None,
             Resume::Session(s) => Some(s.clone()),
@@ -585,9 +699,26 @@ impl Dispatcher {
         self.serial += 1;
         let serial = self.serial;
         let run_id = format!("{}-{:x}-{serial}", spec.agent_id, std::process::id());
-        let settings = hook_settings(&self.paths, &spec.agent_id);
-        let mut cmd = Command::new(&self.paths.claude_bin);
-        cmd.args(claude_args(spec, session.as_deref(), &settings))
+        let (bin, args, install, bin_env) = match harness {
+            Harness::Gemini => (
+                &self.paths.gemini_bin,
+                gemini_args(spec, session.as_deref()),
+                "Gemini CLI",
+                GEMINI_BIN_ENV,
+            ),
+            _ => (
+                &self.paths.claude_bin,
+                claude_args(
+                    spec,
+                    session.as_deref(),
+                    &hook_settings(&self.paths, &spec.agent_id),
+                ),
+                "Claude Code",
+                CLAUDE_BIN_ENV,
+            ),
+        };
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
             .current_dir(&cwd)
             .env("HAKONIWA_AGENT_ID", &spec.agent_id)
             .env(RUN_ENV, &run_id)
@@ -600,9 +731,9 @@ impl Dispatcher {
             cmd.process_group(0);
         }
         let mut child = cmd.spawn().map_err(|e| {
-            let bin = self.paths.claude_bin.display();
+            let bin = bin.display();
             if e.kind() == std::io::ErrorKind::NotFound {
-                format!("couldn't find '{bin}': install Claude Code, or set {CLAUDE_BIN_ENV}")
+                format!("couldn't find '{bin}': install {install}, or set {bin_env}")
             } else {
                 format!("couldn't start '{bin}': {e}")
             }
@@ -620,6 +751,7 @@ impl Dispatcher {
             child,
             session_id: session,
             result: None,
+            answer: String::new(),
             stderr: tail,
             cancelled_at: None,
             killed: false,
@@ -834,7 +966,11 @@ pub fn run_cli(opts: &RunOptions) -> Result<i32, ConfigError> {
     let agent = app.agents[idx].id.clone();
     let spec = spec_for(&cfg, &agent, opts.prompt.clone(), opts.resume.clone());
     let paths = RunPaths::from_config(&cfg)?;
-    if !crate::gate::is_alive(&crate::gate::alive_file(&paths.events)) {
+    if spec.harness == Some(Harness::Gemini) {
+        eprintln!(
+            "hakoniwa run: Gemini CLI runs headless, so it denies any tool call that needs approval"
+        );
+    } else if !crate::gate::is_alive(&crate::gate::alive_file(&paths.events)) {
         eprintln!(
             "hakoniwa run: Hakoniwa isn't open, so any tool permission {agent} asks for is denied. \
              Open Hakoniwa to answer them at the gate."
@@ -893,7 +1029,6 @@ mod tests {
     /// stream-json. A prompt containing `slow` keeps it busy (through a child process, as a
     /// real tool call would); `brief` makes it take a moment; `fail` makes it fail.
     fn fake_claude(dir: &Path) -> PathBuf {
-        let bin = dir.join("fake-claude");
         let script = r#"#!/bin/sh
 [ "$1" = "--probe" ] && exit 0
 log="$(dirname "$0")/calls.log"
@@ -912,6 +1047,33 @@ echo '{"type":"assistant","message":{"content":[]}}'
 first=$(printf '%s\n' "$prompt" | head -n 1)
 echo '{"type":"result","subtype":"success","is_error":false,"result":"Did: '"$first"'","session_id":"sess-'"$$"'","total_cost_usd":0.25}'
 "#;
+        fake_bin(dir, "fake-claude", script)
+    }
+
+    /// A stand-in for `gemini`, with Gemini CLI's stream-json: it reads a file, then answers
+    /// in pieces. A prompt containing `fail` ends in an error `result`.
+    fn fake_gemini(dir: &Path) -> PathBuf {
+        let script = r#"#!/bin/sh
+[ "$1" = "--probe" ] && exit 0
+log="$(dirname "$0")/calls.log"
+{ printf 'agent=%s run=%s cwd=%s\n' "$HAKONIWA_AGENT_ID" "$HAKONIWA_RUN_ID" "$(pwd)"; for a in "$@"; do printf 'arg=%s\n' "$a"; done; echo end; } >> "$log"
+echo '{"type":"init","timestamp":"t","session_id":"gem-'"$$"'","model":"gemini-x"}'
+echo '{"type":"message","role":"user","content":"hi"}'
+echo '{"type":"message","role":"assistant","content":"Let me look.","delta":true}'
+echo '{"type":"tool_use","tool_name":"read_file","tool_id":"t1","parameters":{"absolute_path":"/w/src/main.rs"}}'
+echo '{"type":"tool_result","tool_id":"t1","status":"success","output":"..."}'
+case "$*" in
+  *fail*) echo '{"type":"result","status":"error","error":{"type":"FatalTurnLimitedError","message":"turn limit reached"},"stats":{}}'; exit 53 ;;
+esac
+echo '{"type":"message","role":"assistant","content":"All ","delta":true}'
+echo '{"type":"message","role":"assistant","content":"done.","delta":true}'
+echo '{"type":"result","status":"success","stats":{"total_tokens":10}}'
+"#;
+        fake_bin(dir, "fake-gemini", script)
+    }
+
+    fn fake_bin(dir: &Path, name: &str, script: &str) -> PathBuf {
+        let bin = dir.join(name);
         fs::write(&bin, script).unwrap();
         #[cfg(unix)]
         {
@@ -940,6 +1102,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"Did: '"$fi
             runs_log: dir.join(".hakoniwa/runs.jsonl"),
             hakoniwa_bin: PathBuf::from("/opt/hakoniwa"),
             claude_bin: fake_claude(dir),
+            gemini_bin: fake_gemini(dir),
         }
     }
 
@@ -1145,6 +1308,7 @@ skill = "tdd"
             runs_log: PathBuf::from("/p/.hakoniwa/runs.jsonl"),
             hakoniwa_bin: PathBuf::from("/usr/local/bin/hakoniwa"),
             claude_bin: PathBuf::from("claude"),
+            gemini_bin: PathBuf::from("gemini"),
         };
         let v: Value = serde_json::from_str(&hook_settings(&p, "mina")).unwrap();
         let base = "/usr/local/bin/hakoniwa hook --agent mina --run \
@@ -1197,12 +1361,14 @@ skill = "tdd"
     fn stream_json_gives_the_session_and_the_result() {
         assert_eq!(
             parse_stream_line(
+                Harness::Claude,
                 r#"{"type":"system","subtype":"init","session_id":"abc","tools":[]}"#
             ),
             Some(StreamItem::Session("abc".into()))
         );
         assert_eq!(
             parse_stream_line(
+                Harness::Claude,
                 r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":"","session_id":"abc","total_cost_usd":1.5}"#
             ),
             Some(StreamItem::Result(RunResult {
@@ -1214,7 +1380,7 @@ skill = "tdd"
         );
         // Seen from Claude Code 2.1 when `--resume` names a session that doesn't exist.
         let missing = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"0000","total_cost_usd":0,"errors":["No conversation found with session ID: 0000"]}"#;
-        match parse_stream_line(missing) {
+        match parse_stream_line(Harness::Claude, missing) {
             Some(StreamItem::Result(r)) => {
                 assert!(r.is_error);
                 assert_eq!(
@@ -1225,10 +1391,139 @@ skill = "tdd"
             other => panic!("{other:?}"),
         }
         assert_eq!(
-            parse_stream_line(r#"{"type":"assistant","message":{}}"#),
+            parse_stream_line(Harness::Claude, r#"{"type":"assistant","message":{}}"#),
             None
         );
-        assert_eq!(parse_stream_line("not json"), None);
+        assert_eq!(parse_stream_line(Harness::Claude, "not json"), None);
+    }
+
+    #[test]
+    fn gemini_runs_headless_with_stream_json() {
+        let mut s = spec("ren", "-v is broken");
+        s.harness = Some(Harness::Gemini);
+        assert_eq!(
+            gemini_args(&s, None),
+            ["--output-format", "stream-json", "--prompt=-v is broken"]
+        );
+        s.model = Some("gemini-2.5-pro".into());
+        assert_eq!(
+            gemini_args(&s, Some("1234-abcd")),
+            [
+                "--output-format",
+                "stream-json",
+                "--model",
+                "gemini-2.5-pro",
+                "--resume",
+                "1234-abcd",
+                "--prompt=-v is broken"
+            ]
+        );
+    }
+
+    #[test]
+    fn gemini_stream_json_gives_the_session_the_answer_and_the_tools() {
+        let g = |l: &str| parse_stream_line(Harness::Gemini, l);
+        assert_eq!(
+            g(r#"{"type":"init","timestamp":"t","session_id":"s-1","model":"m"}"#),
+            Some(StreamItem::Session("s-1".into()))
+        );
+        assert_eq!(
+            g(r#"{"type":"message","role":"assistant","content":"Hi","delta":true}"#),
+            Some(StreamItem::Text("Hi".into()))
+        );
+        assert_eq!(
+            g(r#"{"type":"message","role":"user","content":"Hi"}"#),
+            None
+        );
+        assert_eq!(
+            g(
+                r#"{"type":"tool_use","tool_name":"run_shell_command","tool_id":"1","parameters":{"command":"ls"}}"#
+            ),
+            Some(StreamItem::Tool {
+                name: "run_shell_command".into(),
+                input: json!({ "command": "ls" }),
+            })
+        );
+        assert_eq!(
+            g(r#"{"type":"result","status":"success","stats":{}}"#),
+            Some(StreamItem::Result(RunResult::default()))
+        );
+        assert_eq!(
+            g(r#"{"type":"result","status":"error","error":{"type":"X","message":"quota"}}"#),
+            Some(StreamItem::Result(RunResult {
+                text: Some("quota".into()),
+                is_error: true,
+                ..RunResult::default()
+            }))
+        );
+        // Claude's lines mean nothing to the Gemini reader.
+        assert_eq!(
+            g(r#"{"type":"system","subtype":"init","session_id":"abc"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn a_gemini_run_animates_its_agent_and_records_the_answer() {
+        let dir = temp_dir("gemini");
+        let mut d = Dispatcher::new(paths(&dir), true);
+        let mut s = spec("ren", "review the parser");
+        s.harness = Some(Harness::Gemini);
+        d.submit(s.clone());
+        let rec = finished(&settle(&mut d, 1))[0].clone();
+        assert!(rec.ok, "{rec:?}");
+        // The answer is what came after the last tool call.
+        assert_eq!(rec.result.as_deref(), Some("All done."));
+        let session = rec.session_id.clone().unwrap();
+        assert!(session.starts_with("gem-"), "{session}");
+        let call = &calls(&dir)[0];
+        assert!(call[0].starts_with("agent=ren run=ren-"), "{call:?}");
+        assert_eq!(
+            call[1..],
+            [
+                "arg=--output-format",
+                "arg=stream-json",
+                "arg=--prompt=review the parser"
+            ]
+        );
+
+        // The office saw the prompt, the read and the end of the turn, from the stream.
+        let events: Vec<Value> = fs::read_to_string(dir.join(".hakoniwa/events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let seen: Vec<(&str, &str, &str)> = events
+            .iter()
+            .map(|e| {
+                (
+                    e["agent"].as_str().unwrap(),
+                    e["station"].as_str().unwrap(),
+                    e["log"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(seen[0], ("ren", "Whiteboard", "Reading a new prompt"));
+        assert_eq!(seen[1].1, "Whiteboard");
+        assert!(seen[1].2.contains("main.rs"), "{seen:?}");
+        assert_eq!(seen[2], ("ren", "Lounge", "Turn complete"));
+
+        // The next prompt can resume Gemini's session.
+        s.prompt = "and fail now".into();
+        s.resume = Resume::Last;
+        d.submit(s);
+        let rec = finished(&settle(&mut d, 1))[0].clone();
+        assert!(!rec.ok);
+        assert_eq!(rec.exit_code, Some(53));
+        assert_eq!(rec.result.as_deref(), Some("turn limit reached"));
+        let call = &calls(&dir)[1];
+        assert_eq!(
+            call[3..5],
+            ["arg=--resume".to_string(), format!("arg={session}")]
+        );
+        let log = fs::read_to_string(dir.join(".hakoniwa/events.jsonl")).unwrap();
+        assert!(log.lines().last().unwrap().contains("Turn failed"), "{log}");
     }
 
     #[test]
@@ -1384,9 +1679,9 @@ skill = "tdd"
         let dir = temp_dir("fail");
         let mut d = Dispatcher::new(paths(&dir), true);
         d.submit(spec("mina", "fail please"));
-        let mut gemini = spec("ren", "hi");
-        gemini.harness = Some(Harness::Gemini);
-        d.submit(gemini);
+        let mut agy = spec("ren", "hi");
+        agy.harness = Some(Harness::Antigravity);
+        d.submit(agy);
         let mut none = spec("visitor", "hi");
         none.harness = None;
         d.submit(none);
@@ -1407,7 +1702,7 @@ skill = "tdd"
             })
             .collect();
         assert!(
-            errors[0].contains("gemini agents isn't supported yet"),
+            errors[0].contains("antigravity agents isn't supported yet"),
             "{errors:?}"
         );
         assert!(errors[1].contains("has no harness"), "{errors:?}");
@@ -1420,6 +1715,18 @@ skill = "tdd"
         let updates = settle(&mut d, 1);
         assert!(
             matches!(&updates[0], RunUpdate::Failed { error, .. } if error.contains("couldn't find"))
+        );
+        let mut missing = paths(&dir);
+        missing.gemini_bin = dir.join("no-such-gemini");
+        let mut d = Dispatcher::new(missing, true);
+        let mut s = spec("ren", "hi");
+        s.harness = Some(Harness::Gemini);
+        d.submit(s);
+        let updates = settle(&mut d, 1);
+        assert!(
+            matches!(&updates[0], RunUpdate::Failed { error, .. }
+                if error.contains("install Gemini CLI, or set HAKONIWA_GEMINI_BIN")),
+            "{updates:?}"
         );
         let _ = fs::remove_dir_all(&dir);
     }
