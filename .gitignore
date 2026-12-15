@@ -3,4 +3,4 @@
 /.hakoniwa/
 /.claude/settings.json
 /.gemini/settings.json
-/.agents/hooks.json
+/.agents/*
