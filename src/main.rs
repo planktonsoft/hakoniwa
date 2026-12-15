@@ -2,6 +2,7 @@ mod app;
 mod assets;
 mod config;
 mod connect;
+mod demo;
 mod dispatch;
 mod events;
 mod gate;
@@ -115,18 +116,34 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             config_path,
             events_path,
             replay,
+            demo,
         } => {
+            if demo {
+                // The demo plays the built-in team whatever this folder holds.
+                let cfg = StudioConfig {
+                    title: "HAKONIWA · DEMO".to_string(),
+                    ..StudioConfig::default()
+                };
+                return run_tui(cfg, false, Some(demo::Demo::new(std::time::Instant::now())));
+            }
             // Validate TOML config before entering raw mode so startup errors print cleanly.
             let mut cfg = StudioConfig::load_or_default(config_path.as_deref())?;
             if let Some(ev_override) = events_path {
                 cfg.events_file = ev_override;
             }
-            run_tui(cfg, replay)
+            run_tui(cfg, replay, None)
         }
     }
 }
 
-fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Error>> {
+/// With `demo`, its story stands in for the events file, and nothing is written: no
+/// decisions, no heartbeat, no pipeline state, and no agent runs.
+fn run_tui(
+    cfg: StudioConfig,
+    replay: bool,
+    mut demo: Option<demo::Demo>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let live = demo.is_none();
     let mut tailer = EventTailer::new(cfg.events_file.clone(), replay);
     // Agents started from the prompt bar (`/run`, `/resume`, an agent's own command).
     let paths = dispatch::RunPaths::from_config(&cfg)?;
@@ -134,6 +151,13 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let mut dispatcher = dispatch::Dispatcher::new(paths, true);
     let decisions_file = cfg.decisions_file.clone();
+    let record = |app: &mut App, decision: Option<events::WireDecision>| {
+        if let (true, Some(decision)) = (live, decision) {
+            if let Err(e) = append_decision(&decisions_file, &decision) {
+                app.push_log(format!("[warn] {e}"));
+            }
+        }
+    };
 
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -151,15 +175,19 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
     let mut last_skill_scan = Some(std::time::Instant::now());
     // A `/pipeline` chain running when Hakoniwa last stopped picks up where it was.
     let chain_file = pipeline::state_file(&cfg.events_file);
-    match pipeline::load(&chain_file) {
-        Ok(Some(state)) => app.resume_pipeline(state),
-        Ok(None) => {}
-        Err(e) => app.push_log(format!("[warn] {e}")),
+    if live {
+        match pipeline::load(&chain_file) {
+            Ok(Some(state)) => app.resume_pipeline(state),
+            Ok(None) => {}
+            Err(e) => app.push_log(format!("[warn] {e}")),
+        }
+    } else {
+        app.push_log("[demo] A scripted story; Y/N answers the approval, q quits".to_string());
     }
 
     let loop_res: io::Result<()> = (|| {
         while !app.should_quit {
-            if last_beat.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            if live && last_beat.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 let _ = gate::mark_alive(&alive);
                 last_beat = Some(std::time::Instant::now());
             }
@@ -168,20 +196,28 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
                 last_skill_scan = Some(std::time::Instant::now());
             }
             // Poll live external AI agent events from .hakoniwa/events.jsonl
-            for item in tailer.poll() {
-                match item {
-                    Ok(ev) => {
-                        if let Some(decision) = app.apply_event(ev) {
-                            if let Err(e) = append_decision(&decisions_file, &decision) {
-                                app.push_log(format!("[warn] {e}"));
-                            }
+            if let Some(demo) = demo.as_mut() {
+                for ev in demo.poll(std::time::Instant::now()) {
+                    let decision = app.apply_event(ev);
+                    record(&mut app, decision);
+                }
+            } else {
+                for item in tailer.poll() {
+                    match item {
+                        Ok(ev) => {
+                            let decision = app.apply_event(ev);
+                            record(&mut app, decision);
                         }
+                        Err(e) => app.push_log(format!("[warn] {e}")),
                     }
-                    Err(e) => app.push_log(format!("[warn] {e}")),
                 }
             }
 
             for action in app.take_run_actions() {
+                if !live {
+                    app.push_log("[demo] Agents don't run in the demo".to_string());
+                    continue;
+                }
                 match action {
                     app::RunAction::Run {
                         agent,
@@ -214,7 +250,7 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
                 .map(|a| dispatcher.status(&a.id))
                 .collect();
 
-            if let Some(state) = app.take_chain_change() {
+            if let Some(state) = app.take_chain_change().filter(|_| live) {
                 if let Err(e) = pipeline::save(&chain_file, state.as_ref()) {
                     app.push_log(format!("[warn] {e}"));
                 }
@@ -257,20 +293,14 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
                         KeyCode::Char('y') | KeyCode::Char('Y')
                             if app.current_approval().is_some() =>
                         {
-                            if let Some(decision) = app.approve(true) {
-                                if let Err(e) = append_decision(&decisions_file, &decision) {
-                                    app.push_log(format!("[warn] {e}"));
-                                }
-                            }
+                            let decision = app.approve(true);
+                            record(&mut app, decision);
                         }
                         KeyCode::Char('n') | KeyCode::Char('N')
                             if app.current_approval().is_some() =>
                         {
-                            if let Some(decision) = app.approve(false) {
-                                if let Err(e) = append_decision(&decisions_file, &decision) {
-                                    app.push_log(format!("[warn] {e}"));
-                                }
-                            }
+                            let decision = app.approve(false);
+                            record(&mut app, decision);
                         }
                         KeyCode::Char('b') | KeyCode::Char('z') => {
                             app.hide_sidebar = !app.hide_sidebar
@@ -288,7 +318,9 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
         Ok(())
     })();
 
-    gate::clear_alive(&alive);
+    if live {
+        gate::clear_alive(&alive);
+    }
     dispatcher.shutdown();
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);

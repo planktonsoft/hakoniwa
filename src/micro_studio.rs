@@ -1182,10 +1182,10 @@ mod tests {
     #[test]
     fn clustered_lounge_badges_never_overlap_and_adapt_density() {
         let agents = vec![
-            IsometricAgent::new("sora", "Sora", "/to-spec", "Lounge", 0),
-            IsometricAgent::new("mina", "Mina", "/tdd", "Lounge", 1),
-            IsometricAgent::new("ren", "Ren", "/qa", "Lounge", 2),
-            IsometricAgent::new("kai", "Kai", "/ops", "Lounge", 3),
+            IsometricAgent::new("sora", "Sora", "/to-spec", Station::Lounge, 0),
+            IsometricAgent::new("mina", "Mina", "/tdd", Station::Lounge, 1),
+            IsometricAgent::new("ren", "Ren", "/qa", Station::Lounge, 2),
+            IsometricAgent::new("kai", "Kai", "/ops", Station::Lounge, 3),
         ];
 
         for &(area_w, area_h) in &[(24, 10), (46, 14), (78, 22), (160, 44)] {
@@ -1229,9 +1229,9 @@ mod tests {
     #[test]
     fn multi_tier_scenes_render_cleanly() {
         let agents = vec![
-            IsometricAgent::new("sora", "Sora", "/to-spec", "Whiteboard", 0),
-            IsometricAgent::new("mina", "Mina", "/tdd", "DevDesk", 1),
-            IsometricAgent::new("ren", "Ren", "/qa", "ServerRack", 2),
+            IsometricAgent::new("sora", "Sora", "/to-spec", Station::Whiteboard, 0),
+            IsometricAgent::new("mina", "Mina", "/tdd", Station::DevDesk, 1),
+            IsometricAgent::new("ren", "Ren", "/qa", Station::ServerRack, 2),
         ];
 
         let tiers = [

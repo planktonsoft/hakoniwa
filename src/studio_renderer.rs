@@ -71,7 +71,7 @@ pub fn tile_to_px((i, j): (f32, f32)) -> (f32, f32) {
 
 impl IsometricAgent {
     pub fn from_config(cfg: &AgentConfig, idx: usize) -> Self {
-        let (pos, facing) = scene::station_spot(cfg.station.as_str(), idx);
+        let (pos, facing) = scene::station_spot(cfg.station, idx);
         let (x, y) = tile_to_px(pos);
         Self {
             id: cfg.id.clone(),
@@ -102,8 +102,7 @@ impl IsometricAgent {
     }
 
     #[cfg(test)]
-    pub fn new(id: &str, name: &str, role: &str, station: &str, idx: usize) -> Self {
-        let st = Station::parse(station).unwrap_or(Station::DevDesk);
+    pub fn new(id: &str, name: &str, role: &str, st: Station, idx: usize) -> Self {
         let default_cfg = StudioConfig::default();
         let template = default_cfg
             .agents
@@ -134,7 +133,7 @@ impl IsometricAgent {
         agent.name = name.to_string();
         agent.role = role.to_string();
         agent.station = st;
-        let (pos, facing) = scene::station_spot(st.as_str(), idx);
+        let (pos, facing) = scene::station_spot(st, idx);
         agent.set_pos(pos);
         agent.facing = facing;
         agent.arrive_facing = facing;
@@ -150,7 +149,7 @@ impl IsometricAgent {
     pub fn walk_to_station(&mut self, station: Station, idx: usize) {
         self.station = station;
         self.active = true;
-        let (dest, facing) = scene::station_spot(station.as_str(), idx);
+        let (dest, facing) = scene::station_spot(station, idx);
         self.arrive_facing = facing;
         self.waypoints = scene::find_path(self.pos, dest).into();
     }
@@ -811,9 +810,9 @@ mod tests {
     fn native_pixel_renders_room_and_floating_badges_across_sizes() {
         let mut renderer = test_renderer(RenderMode::NativePixel);
         let agents = vec![
-            IsometricAgent::new("sora", "Sora", "/to-spec", "Whiteboard", 0),
-            IsometricAgent::new("mina", "Mina", "/tdd", "DevDesk", 1),
-            IsometricAgent::new("ren", "Ren", "/qa", "ServerRack", 2),
+            IsometricAgent::new("sora", "Sora", "/to-spec", Station::Whiteboard, 0),
+            IsometricAgent::new("mina", "Mina", "/tdd", Station::DevDesk, 1),
+            IsometricAgent::new("ren", "Ren", "/qa", Station::ServerRack, 2),
         ];
 
         // Edge & standard sizes must never panic
@@ -843,7 +842,13 @@ mod tests {
     #[test]
     fn native_pixel_lights_the_inspected_agents_badge_and_ring() {
         let mut renderer = test_renderer(RenderMode::NativePixel);
-        let mut agents = vec![IsometricAgent::new("sora", "Sora", "/to-spec", "Lounge", 0)];
+        let mut agents = vec![IsometricAgent::new(
+            "sora",
+            "Sora",
+            "/to-spec",
+            Station::Lounge,
+            0,
+        )];
         let draw = |r: &mut IsometricStudioRenderer, agents: &[IsometricAgent]| {
             let mut t = Terminal::new(TestBackend::new(140, 44)).unwrap();
             t.draw(|f| r.render(f, Rect::new(0, 0, 140, 44), agents, 7, false, true))
@@ -874,7 +879,7 @@ mod tests {
             "sora",
             "Sora",
             "/to-spec",
-            "Whiteboard",
+            Station::Whiteboard,
             0,
         )];
 
@@ -951,7 +956,7 @@ mod tests {
         for _ in 0..2000 {
             agent.tick_walk(WALK_SPEED);
         }
-        let (dest, _) = scene::station_spot("Lounge", 1);
+        let (dest, _) = scene::station_spot(Station::Lounge, 1);
         assert!(agent.waypoints.is_empty());
         assert!((agent.pos.0 - dest.0).abs() < 1e-3 && (agent.pos.1 - dest.1).abs() < 1e-3);
         assert_eq!((agent.x, agent.y), tile_to_px(agent.pos));

@@ -10,6 +10,8 @@
 
 use image::{imageops, Rgba, RgbaImage};
 
+use crate::config::Station;
+
 pub const BASE_W: u32 = 96;
 pub const BASE_H: u32 = 64;
 pub const ROOM_TILES: f32 = 7.0;
@@ -180,19 +182,19 @@ fn tint_image(img: &mut RgbaImage, t: [f32; 3]) {
 // ---------------------------------------------------------------------------
 
 /// Where an agent stands at a station, in tile coordinates, and which way it faces there.
-pub fn station_spot(station: &str, slot: usize) -> ((f32, f32), crate::studio_renderer::Facing) {
+pub fn station_spot(station: Station, slot: usize) -> ((f32, f32), crate::studio_renderer::Facing) {
     use crate::studio_renderer::Facing::*;
     match station {
-        "Whiteboard" => (
+        Station::Whiteboard => (
             (
                 0.85 + 0.2 * (slot % 2) as f32,
                 2.6 + 0.8 * (slot % 2) as f32,
             ),
             UpLeft,
         ),
-        "DevDesk" => ((2.75 - 1.0 * (slot % 2) as f32, 1.75), UpRight),
-        "ServerRack" => ((5.15 + 0.95 * (slot % 2) as f32, 1.55), UpRight),
-        "ApprovalGate" => (
+        Station::DevDesk => ((2.75 - 1.0 * (slot % 2) as f32, 1.75), UpRight),
+        Station::ServerRack => ((5.15 + 0.95 * (slot % 2) as f32, 1.55), UpRight),
+        Station::ApprovalGate => (
             if slot.is_multiple_of(2) {
                 (6.05, 4.95)
             } else {
@@ -200,7 +202,7 @@ pub fn station_spot(station: &str, slot: usize) -> ((f32, f32), crate::studio_re
             },
             DownRight,
         ),
-        _ => {
+        Station::Lounge => {
             let k = slot % 3;
             ((1.05, 4.75 + 0.7 * k as f32), DownRight)
         }
@@ -2014,12 +2016,12 @@ fn glow(cv: &mut Canvas, at: (f32, f32), radius: f32, color: [f32; 3], strength:
 mod tests {
     use super::*;
 
-    const STATIONS: [&str; 5] = [
-        "Whiteboard",
-        "DevDesk",
-        "ServerRack",
-        "ApprovalGate",
-        "Lounge",
+    const STATIONS: [Station; 5] = [
+        Station::Whiteboard,
+        Station::DevDesk,
+        Station::ServerRack,
+        Station::ApprovalGate,
+        Station::Lounge,
     ];
 
     #[test]
@@ -2029,11 +2031,11 @@ mod tests {
                 let ((i, j), _) = station_spot(st, slot);
                 assert!(
                     (0.0..ROOM_TILES).contains(&i) && (0.0..ROOM_TILES).contains(&j),
-                    "{st} {slot}"
+                    "{st:?} {slot}"
                 );
                 assert!(
                     !blocked(i, j),
-                    "{st} slot {slot} at ({i},{j}) is inside furniture"
+                    "{st:?} slot {slot} at ({i},{j}) is inside furniture"
                 );
             }
         }
@@ -2047,7 +2049,7 @@ mod tests {
                 let path = find_path(from, station_spot(b, 1).0);
                 let mut prev = from;
                 for p in &path {
-                    assert!(line_clear(prev, *p), "{a} -> {b} crosses furniture");
+                    assert!(line_clear(prev, *p), "{a:?} -> {b:?} crosses furniture");
                     prev = *p;
                 }
             }

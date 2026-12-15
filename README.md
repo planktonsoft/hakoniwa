@@ -45,6 +45,14 @@ cargo run
 cargo run -- --config hakoniwa.toml --replay
 ```
 
+To see what it looks like before connecting anything, run the demo:
+
+```bash
+hakoniwa --demo   # or: cargo run -- --demo
+```
+
+The built-in team (Sora, Mina and Ren) acts out a short story on a loop: a spec, an approval you can answer with `Y` / `N` (the story answers it itself if you don't), TDD, a review and QA, then a coffee break. The demo ignores `hakoniwa.toml` and writes nothing: no events, decisions, pipeline state or agent runs, so it is safe to try in any folder.
+
 ## Configure Agents (`hakoniwa.toml`)
 
 Edit [`hakoniwa.toml`](hakoniwa.toml) to customize studio settings, pipeline stages, and any number of agents — no recompilation needed:
@@ -103,6 +111,8 @@ Or append one JSON line directly to `.hakoniwa/events.jsonl`:
 ```bash
 echo '{"v":1,"agent":"ren","station":"ServerRack","log":"CI green on main"}' >> .hakoniwa/events.jsonl
 ```
+
+Every field, the decision format and how the format may change are in [docs/events.md](docs/events.md).
 
 When you press `Y` or `N` on a pending approval in the TUI, Hakoniwa appends the decision to `.hakoniwa/decisions.jsonl`:
 

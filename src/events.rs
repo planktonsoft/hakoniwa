@@ -129,7 +129,7 @@ impl StudioEvent {
             }
             (Some(name), None) => {
                 return Err(ConfigError::new(format!(
-                    "event stage '{name}' requires a 'status' (done, active, or pending)"
+                    "event stage '{name}' requires a 'status' (done, active, pending, or failed)"
                 )));
             }
             (None, Some(st)) => {
@@ -313,6 +313,8 @@ pub enum CliCommand {
         config_path: Option<PathBuf>,
         events_path: Option<PathBuf>,
         replay: bool,
+        /// `--demo`: the built-in team acts out a story; no files are read or written.
+        demo: bool,
     },
     Emit {
         config_path: Option<PathBuf>,
@@ -338,6 +340,7 @@ hakoniwa — isometric pixel-art virtual office TUI for AI agents
 
 USAGE:
   hakoniwa [--config <hakoniwa.toml>] [--events <events.jsonl>] [--replay]
+  hakoniwa --demo
   hakoniwa emit [OPTIONS]
   hakoniwa hook [OPTIONS] < payload.json
   hakoniwa gate --agent <id> --summary <text> [OPTIONS]
@@ -350,6 +353,7 @@ TUI OPTIONS:
   --config <path>       Path to TOML config (defaults to ./hakoniwa.toml if present)
   --events <path>       Override JSONL events file path
   --replay              Replay existing events in events.jsonl on startup
+  --demo                Watch the built-in team act out a story (reads no config, writes nothing)
 
 EMIT OPTIONS (drive live agents from hooks, scripts, or Claude Code / Codex):
   --agent <id|name>     Target agent id or name (e.g. sora, mina, ren)
@@ -456,6 +460,7 @@ where
     let mut config_path = None;
     let mut events_path = None;
     let mut replay = false;
+    let mut demo = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -474,6 +479,7 @@ where
                 events_path = Some(PathBuf::from(val));
             }
             "--replay" => replay = true,
+            "--demo" => demo = true,
             unknown => {
                 return Err(ConfigError::new(format!(
                     "unknown argument '{unknown}' (run 'hakoniwa --help' for usage)"
@@ -487,6 +493,7 @@ where
         config_path,
         events_path,
         replay,
+        demo,
     })
 }
 
@@ -682,6 +689,73 @@ pub fn resolve_events_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_wire_field_survives_a_round_trip() {
+        let full = WireEvent {
+            v: WIRE_VERSION,
+            agent: Some("mina".into()),
+            station: Some("DevDesk".into()),
+            role: Some("dev".into()),
+            log: Some("Running cargo test".into()),
+            alert: Some(true),
+            stage: Some("/tdd".into()),
+            status: Some("failed".into()),
+            approval: Some("Push to main".into()),
+            branch: Some("feat/login".into()),
+            resolve: Some(false),
+            request_id: Some("req-42".into()),
+            withdraw: Some(true),
+            run_id: Some("dev-1f-3".into()),
+        };
+        let line = serde_json::to_string(&full).unwrap();
+        assert_eq!(serde_json::from_str::<WireEvent>(&line).unwrap(), full);
+
+        // Unset fields are left out, not written as null, and read back as unset.
+        let minimal = WireEvent {
+            agent: Some("mina".into()),
+            log: Some("hi".into()),
+            ..WireEvent::default()
+        };
+        let line = serde_json::to_string(&minimal).unwrap();
+        assert_eq!(line, r#"{"v":1,"agent":"mina","log":"hi"}"#);
+        assert_eq!(serde_json::from_str::<WireEvent>(&line).unwrap(), minimal);
+
+        let decision = WireDecision {
+            v: WIRE_VERSION,
+            accepted: true,
+            summary: "Push to main".into(),
+            branch: "feat/login".into(),
+            request_id: Some("req-42".into()),
+        };
+        let line = serde_json::to_string(&decision).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WireDecision>(&line).unwrap(),
+            decision
+        );
+        let old = r#"{"v":1,"accepted":false,"summary":"s","branch":"main"}"#;
+        assert_eq!(
+            serde_json::from_str::<WireDecision>(old)
+                .unwrap()
+                .request_id,
+            None
+        );
+    }
+
+    #[test]
+    fn readers_ignore_fields_they_do_not_know_and_default_the_version() {
+        // A newer writer adding an optional field still works here (see docs/events.md).
+        let ev = parse_jsonl_line(r#"{"agent":"mina","log":"hi","mood":"happy"}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev.log.as_deref(), Some("hi"));
+        assert!(parse_jsonl_line("# a comment").unwrap().is_none());
+        assert!(parse_jsonl_line("   ").unwrap().is_none());
+        let none = parse_jsonl_line(r#"{"agent":"mina"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(none.contains("no action"), "{none}");
+    }
 
     #[test]
     fn wire_event_v1_and_handwritten_json_both_parse() {
@@ -912,5 +986,23 @@ mod tests {
             }
             other => panic!("expected Emit, got {other:?}"),
         }
+
+        let tui = |v: &[&str]| parse_cli_args(v.iter().map(|s| s.to_string())).unwrap();
+        assert!(matches!(
+            tui(&["hakoniwa", "--demo"]),
+            CliCommand::RunTui {
+                demo: true,
+                replay: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            tui(&["hakoniwa", "--replay"]),
+            CliCommand::RunTui {
+                demo: false,
+                replay: true,
+                ..
+            }
+        ));
     }
 }
