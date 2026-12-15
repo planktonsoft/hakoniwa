@@ -432,6 +432,23 @@ impl Canvas {
     }
 }
 
+/// Light for the inspected agent's floor ring and head marker.
+const SPOTLIGHT: Px = rgb(0xffe7a8);
+
+/// A small chevron pointing down at the inspected agent's head.
+const FOCUS_MARK: [&str; 4] = ["ooooooo", "oyyyyyo", ".oyyyo.", "..ooo.."];
+
+/// The inspected agent's floor ring: a warm light band around the contact shadow.
+fn draw_spotlight(cv: &mut Canvas, center: (f32, f32)) {
+    let r = (5.6, 2.2);
+    cv.ellipse(center, r, |p, x, y| {
+        let k = ((x - center.0) / r.0).powi(2) + ((y - center.1) / r.1).powi(2);
+        // Brightest on the band at k ≈ 0.75, fading inwards and outwards.
+        let t = (1.0 - (k - 0.75).abs() * 4.0).clamp(0.0, 1.0);
+        *p = mix(*p, SPOTLIGHT, 0.65 * t);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Room (floor + walls)
 // ---------------------------------------------------------------------------
@@ -1806,6 +1823,8 @@ pub struct AgentSprite {
     pub front: bool,
     pub flip: bool,
     pub alert: bool,
+    /// Being inspected: a light ring is drawn on the floor around the feet.
+    pub focused: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1910,6 +1929,9 @@ impl Scene {
                 Item::Agent(a) => {
                     let (fx, fy) = project(a.pos.0, a.pos.1, 0.0);
                     let (fx, fy) = (fx.round(), fy.round());
+                    if a.focused {
+                        draw_spotlight(&mut cv, (fx, fy - 0.3));
+                    }
                     // Soft contact shadow.
                     cv.ellipse((fx, fy - 0.3), (3.6, 1.3), |p, _, _| *p = shade(*p, 0.65));
                     let mut frame = character_frame(&a.look, a.pose, a.front, a.flip, tick, hd);
@@ -1931,6 +1953,34 @@ impl Scene {
                     }
                 }
             }
+        }
+
+        // The inspected agent's marker goes on last, so furniture in front (the desk, the
+        // gate) can hide its floor ring but never this.
+        for a in agents.iter().filter(|a| a.focused) {
+            let (fx, fy) = project(a.pos.0, a.pos.1, 0.0);
+            let sit = if a.pose == Pose::Sit { 2 } else { 0 };
+            let head = fy.round() as i64 - SPRITE_H as i64 + 1 - sit;
+            let mut mark = RgbaImage::from_pixel(7, 4, TRANSPARENT);
+            for (y, row) in FOCUS_MARK.iter().enumerate() {
+                for (x, ch) in row.chars().enumerate() {
+                    let c = match ch {
+                        'o' => OUTLINE,
+                        'y' => SPOTLIGHT,
+                        _ => continue,
+                    };
+                    mark.put_pixel(x as u32, y as u32, c);
+                }
+            }
+            if hd {
+                mark = scale2x(&mark);
+            }
+            imageops::overlay(
+                &mut cv.img,
+                &mark,
+                (fx.round() as i64 - 3) * dd,
+                (head - 5) * dd,
+            );
         }
 
         if self.theme == Theme::Night && self.custom_bg.is_none() {
@@ -2035,6 +2085,30 @@ mod tests {
     }
 
     #[test]
+    fn an_inspected_agent_stands_in_a_lighter_ring() {
+        // No furniture in front, so the ring shows.
+        const OPEN_FLOOR: (f32, f32) = (4.5, 4.5);
+        let scene = Scene::new(Theme::Night, None);
+        let sprite = |focused| AgentSprite {
+            look: AgentLook::for_id("sora"),
+            pos: OPEN_FLOOR,
+            pose: Pose::Idle,
+            front: true,
+            flip: false,
+            alert: false,
+            focused,
+        };
+        let plain = scene.compose(&[sprite(false)], 0);
+        let lit = scene.compose(&[sprite(true)], 0);
+        let luma = |img: &RgbaImage| -> u64 {
+            img.pixels()
+                .map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64)
+                .sum()
+        };
+        assert!(luma(&lit) > luma(&plain), "the ring brightens the floor");
+    }
+
+    #[test]
     fn compose_size_follows_detail_in_both_themes() {
         for theme in [Theme::Day, Theme::Night] {
             for detail in 1..=MAX_DETAIL {
@@ -2047,6 +2121,7 @@ mod tests {
                     front: false,
                     flip: true,
                     alert: true,
+                    focused: false,
                 }];
                 let img = scene.compose(&agents, 7);
                 assert_eq!(

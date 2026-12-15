@@ -803,9 +803,7 @@ mod tests {
         assert_eq!(app.agents[1].station, Station::ApprovalGate);
         assert!(app.agents[1].is_alert);
         assert!(app
-            .logs
-            .last()
-            .unwrap()
+            .last_log()
             .contains("[Mina] Needs permission to use Bash"));
 
         feed(&mut app, r#"{"hook_event_name":"Stop"}"#);

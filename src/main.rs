@@ -27,6 +27,9 @@ use events::{
 use ratatui::{backend::CrosstermBackend, Terminal};
 use studio_renderer::IsometricStudioRenderer;
 
+/// Log entries one `PgUp`/`PgDn` (or `[`/`]`) scrolls.
+const LOG_PAGE: isize = 5;
+
 #[tokio::main]
 async fn main() {
     if let Err(err) = run().await {
@@ -186,6 +189,13 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
                         continue;
                     }
                     match key.code {
+                        KeyCode::Tab => app.cycle_focus(false),
+                        KeyCode::BackTab => app.cycle_focus(true),
+                        KeyCode::Esc if !app.input.is_empty() => app.input.clear(),
+                        KeyCode::Esc => app.set_focus(None),
+                        KeyCode::PageUp => app.scroll_log(LOG_PAGE),
+                        KeyCode::PageDown => app.scroll_log(-LOG_PAGE),
+                        KeyCode::End => app.scroll_log(isize::MIN),
                         KeyCode::Enter => app.submit_command(),
                         KeyCode::Backspace => {
                             app.input.pop();
@@ -193,6 +203,8 @@ fn run_tui(cfg: StudioConfig, replay: bool) -> Result<(), Box<dyn std::error::Er
                         KeyCode::Char(c) if !app.input.is_empty() => app.input.push(c),
                         KeyCode::Char('/') => app.input.push('/'),
                         KeyCode::Char(c) if app.trigger_hotkey(c) => {}
+                        KeyCode::Char('[') => app.scroll_log(LOG_PAGE),
+                        KeyCode::Char(']') => app.scroll_log(-LOG_PAGE),
                         KeyCode::Char('g') => {
                             let idx = if app.agents.len() > 1 { 1 } else { 0 };
                             app.send_agent_to(idx, Station::ApprovalGate);

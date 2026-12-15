@@ -57,6 +57,7 @@ events_file = ".hakoniwa/events.jsonl"
 decisions_file = ".hakoniwa/decisions.jsonl"
 auto_spawn_agents = true     # an unknown agent id in an event gets its own character
 idle_lounge_secs = 120       # quiet this long -> walk to the Lounge (0 = never)
+log_history = 200            # activity log entries kept for scrolling back
 
 [[agents]]
 id = "sora"
@@ -236,11 +237,26 @@ Only agents with `harness = "claude"` can be started so far; Gemini CLI is next.
 - `1` / `2` / `3` (or custom `hotkey`): Toggle each agent between `station` and `hotkey_station`
 - `g`: Walk agent to the Sign-Off Gate · `c`: Send all agents to the Coffee Lounge
 - `Y` / `N`: Approve or reject the oldest pending gate request
+- `Tab` / `Shift+Tab`: Inspect the next or previous agent · `Esc`: back to everyone (see below)
+- `PgUp` / `PgDn` (or `[` / `]`): Scroll the activity log · `End`: back to the newest line
 - `/run @agent <prompt>`, `/resume @agent <prompt>`, `/cancel @agent`: start, continue or stop an agent's work (see below)
 - `/move <agent> <station>`, `/gate [agent]`, `/coffee`, `/quit` (plus custom agent `command`s)
 - `z` or `b`: Zoom: hide the side panels so the office fills the window
 - `p`: Cycle render mode (`Diorama` → `Native Pixel` → `HD Halfblocks` → `HD Kitty` → `HD Sixel` → `HD iTerm2`)
 - `t`: Toggle midnight theme · `q`: Quit
+
+## Activity Log & Agent Inspector
+
+Every line in **ACTIVITY** has the time it happened, and Hakoniwa keeps the last `log_history` lines (200 by default) to scroll back through. While you're scrolled up, the title shows how far (`ACTIVITY ↑12`), and new lines arrive below without moving what you're reading.
+
+Press `Tab` to inspect an agent, and again for the next one. The inspected agent gets a light ring on the floor and a marker over its head (in Native Pixel mode, its name badge lights up), and its TEAM row is marked with `›`. The activity panel then shows the agent's card first:
+
+- name, role and harness;
+- what it's doing, where, and for how long;
+- its branch and worktree, once a hook event or a `/run` has told Hakoniwa;
+- its `/run` state: running (and how many prompts are queued), or how the last run ended.
+
+Below the card, the log shows only that agent's lines. `Esc` (or `Tab` past the last agent) goes back to everyone.
 
 ## Diorama Mode (Default)
 

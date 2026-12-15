@@ -7,7 +7,7 @@ use ratatui::{
 };
 
 use crate::{
-    app::App,
+    app::{App, LogEntry},
     config::{StageStatus, Station},
     scene::Theme,
     studio_renderer::{AnimState, IsometricAgent, IsometricStudioRenderer},
@@ -64,6 +64,8 @@ struct Palette {
     dim: Color,
     text: Color,
     border: Color,
+    /// Background of the focused agent's TEAM row.
+    focus_bg: Color,
 }
 
 fn palette(app: &App) -> Palette {
@@ -73,6 +75,7 @@ fn palette(app: &App) -> Palette {
             dim: Color::Rgb(86, 108, 134),
             text: Color::Rgb(220, 226, 240),
             border: Color::Rgb(59, 70, 105),
+            focus_bg: Color::Rgb(36, 48, 78),
         }
     } else {
         Palette {
@@ -80,6 +83,7 @@ fn palette(app: &App) -> Palette {
             dim: Color::Rgb(120, 128, 150),
             text: Color::Rgb(236, 230, 220),
             border: Color::Rgb(92, 84, 110),
+            focus_bg: Color::Rgb(70, 58, 84),
         }
     }
 }
@@ -188,14 +192,23 @@ pub fn draw(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer) {
         }
         LayoutMode::Mini => {
             let roster_rows = (app.agents.len() as u16).min(body.height);
-            let [roster, chips, log] = Layout::default()
+            // The inspected agent's latest news, on one line under its highlighted row.
+            let card = app
+                .focus
+                .and_then(|i| agent_card(app, i, &p).pop())
+                .filter(|_| body.height > roster_rows + 2);
+            let [roster, card_row, chips, log] = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(roster_rows),
+                    Constraint::Length(card.is_some().into()),
                     Constraint::Length(1),
                     Constraint::Min(0),
                 ])
                 .areas(body);
+            if let Some(line) = card {
+                f.render_widget(Paragraph::new(line), card_row);
+            }
             let lines: Vec<Line> = app
                 .agents
                 .iter()
@@ -240,6 +253,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, p: &Palette, mode: LayoutMo
     let room = (area.width as usize).saturating_sub(used + 1);
     let keys = hotkey_hint(app);
     let hints = [
+        format!("{keys} move  [Tab] inspect  [g] gate  [c] coffee  [t] theme  [p] mode  [z] zoom  [q] quit "),
         format!("{keys} move  [g] gate  [c] coffee  [t] theme  [p] mode  [z] zoom  [q] quit "),
         format!("{keys} move  [g] gate  [c] coffee  [t] theme  [z] zoom  [q] quit "),
         format!("{keys} move  [g] gate  [t] theme  [z] zoom  [q] quit "),
@@ -337,8 +351,13 @@ fn roster_line<'a>(
     width: u16,
 ) -> Line<'a> {
     let (status, scol) = agent_status(a);
+    let marker = if a.focused { "›" } else { " " };
     let mut spans = vec![
-        Span::styled(" ▐█▌", Style::default().fg(swatch(a))),
+        Span::styled(
+            marker,
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("▐█▌", Style::default().fg(swatch(a))),
         Span::styled(
             format!(" {:<5}", a.name),
             Style::default().fg(p.text).add_modifier(Modifier::BOLD),
@@ -379,7 +398,12 @@ fn roster_line<'a>(
             Style::default().fg(p.dim),
         ));
     }
-    Line::from(spans)
+    let line = Line::from(spans);
+    if a.focused {
+        line.style(Style::default().bg(p.focus_bg))
+    } else {
+        line
+    }
 }
 
 fn draw_roster(f: &mut Frame, area: Rect, app: &App, p: &Palette, wide: bool) {
@@ -437,39 +461,183 @@ fn draw_pipeline_chips(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn log_line<'a>(l: &'a str, p: &Palette) -> Line<'a> {
+fn log_line<'a>(e: &'a LogEntry, p: &Palette, time: bool) -> Line<'a> {
+    let mut spans = Vec::new();
+    if time {
+        spans.push(Span::styled(
+            format!("{} ", e.at),
+            Style::default().fg(p.dim),
+        ));
+    }
     // "[Name] message" → coloured name tag.
-    if let Some(rest) = l.strip_prefix('[') {
-        if let Some((tag, msg)) = rest.split_once(']') {
+    let tagged = e
+        .text
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'));
+    match tagged {
+        Some((tag, msg)) => {
             let col = match tag {
                 "APPROVED" => Color::Rgb(56, 183, 100),
                 "REJECTED" => Color::Rgb(177, 62, 83),
                 _ => p.accent,
             };
-            return Line::from(vec![
-                Span::styled(
-                    format!("{tag:>8} "),
-                    Style::default().fg(col).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(msg.trim_start(), Style::default().fg(p.text)),
-            ]);
+            spans.push(Span::styled(
+                format!("{tag:>8} "),
+                Style::default().fg(col).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(msg.trim_start(), Style::default().fg(p.text)));
+        }
+        None => spans.push(Span::styled(e.text.as_str(), Style::default().fg(p.dim))),
+    }
+    Line::from(spans)
+}
+
+/// "45s", "3m12s", "1h04m".
+fn short_duration(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m{:02}s", s / 60, s % 60),
+        _ => format!("{}h{:02}m", s / 3600, s / 60 % 60),
+    }
+}
+
+/// The inspector card for agent `i`: who, where and for how long, branch, and its work.
+fn agent_card<'a>(app: &'a App, i: usize, p: &Palette) -> Vec<Line<'a>> {
+    let a = &app.agents[i];
+    let info = &app.info[i];
+    let bold = Style::default().fg(p.text).add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(p.dim);
+
+    let mut who = vec![Span::styled(a.name.as_str(), bold)];
+    if !a.role.is_empty() {
+        who.push(Span::styled(format!(" · {}", a.role), dim));
+    }
+    if let Some(h) = a.harness {
+        who.push(Span::styled(format!(" · {}", h.as_str()), dim));
+    }
+
+    let (status, scol) = agent_status(a);
+    let mut place = vec![
+        Span::styled(status, Style::default().fg(scol)),
+        Span::styled(format!(" at {}", station_label(a.station)), dim),
+    ];
+    if let Some(d) = app.station_duration(i) {
+        place.push(Span::styled(format!(" for {}", short_duration(d)), dim));
+    }
+
+    let mut lines = vec![Line::from(who), Line::from(place)];
+    match (&info.branch, &info.worktree) {
+        (None, None) => {}
+        (branch, worktree) => {
+            let mut s = String::new();
+            if let Some(b) = branch {
+                s.push_str(&format!("branch {b}"));
+            }
+            if let Some(w) = worktree {
+                if !s.is_empty() {
+                    s.push_str(" · ");
+                }
+                s.push_str(&format!("worktree {}", w.display()));
+            }
+            lines.push(Line::from(Span::styled(s, dim)));
         }
     }
-    Line::from(Span::styled(l, Style::default().fg(p.dim)))
+
+    let run = app.run_status.get(i).copied().unwrap_or((false, 0));
+    let green = Style::default().fg(Color::Rgb(56, 183, 100));
+    let red = Style::default().fg(Color::Rgb(177, 62, 83));
+    let work = match (run, &info.last_run) {
+        ((true, queued), _) => {
+            let more = if queued > 0 {
+                format!(" (+{queued} queued)")
+            } else {
+                String::new()
+            };
+            Some(Line::from(Span::styled(format!("▶ running{more}"), green)))
+        }
+        (_, Some(rec)) if rec.cancelled => {
+            Some(Line::from(Span::styled("■ last run cancelled", dim)))
+        }
+        (_, Some(rec)) if rec.ok => {
+            let text = rec
+                .result
+                .as_deref()
+                .and_then(|r| r.lines().find(|l| !l.trim().is_empty()));
+            Some(Line::from(vec![
+                Span::styled("✓ ", green),
+                Span::styled(
+                    text.unwrap_or("last run done").trim().to_string(),
+                    Style::default().fg(p.text),
+                ),
+            ]))
+        }
+        (_, Some(rec)) => {
+            let code = rec
+                .exit_code
+                .map_or(String::new(), |c| format!(" (exit {c})"));
+            Some(Line::from(Span::styled(
+                format!("✗ last run failed{code}"),
+                red,
+            )))
+        }
+        _ => None,
+    };
+    lines.extend(work);
+    lines
 }
 
 fn draw_log(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
-    let block = panel("ACTIVITY", p);
+    let mut title = match app.focus {
+        Some(i) => format!("ACTIVITY · {}", app.agents[i].name),
+        None => "ACTIVITY".to_string(),
+    };
+    if app.log_scroll > 0 {
+        title.push_str(&format!(" ↑{}", app.log_scroll));
+    }
+    let block = panel(&title, p);
     let inner = block.inner(area);
     f.render_widget(block, area);
-    draw_log_lines(f, inner, app, p);
+
+    let Some(i) = app.focus else {
+        return draw_log_lines(f, inner, app, p);
+    };
+    // The card first, leaving at least two rows for the agent's log.
+    let card = agent_card(app, i, p);
+    let card_rows = (card.len() as u16).min(inner.height.saturating_sub(3));
+    if card_rows == 0 {
+        return draw_log_lines(f, inner, app, p);
+    }
+    let [card_area, rule, log] = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(card_rows),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .areas(inner);
+    f.render_widget(Paragraph::new(card), card_area);
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(rule.width as usize),
+            Style::default().fg(p.border),
+        ))),
+        rule,
+    );
+    draw_log_lines(f, log, app, p);
 }
 
-/// Shows the newest entries that fit, oldest at the top, clipped to the width.
+/// Shows the log entries in view (all, or the focused agent's) that fit, oldest at the top,
+/// ending `log_scroll` entries above the newest. Times show when there is room.
 fn draw_log_lines(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
-    let n = area.height as usize;
-    let start = app.logs.len().saturating_sub(n);
-    let lines: Vec<Line> = app.logs[start..].iter().map(|l| log_line(l, p)).collect();
+    let entries = app.visible_logs();
+    let end = entries.len().saturating_sub(app.log_scroll);
+    let start = end.saturating_sub(area.height as usize);
+    let time = area.width >= 40;
+    let lines: Vec<Line> = entries[start..end]
+        .iter()
+        .map(|e| log_line(e, p, time))
+        .collect();
     f.render_widget(Paragraph::new(lines), area);
 }
 
@@ -660,6 +828,99 @@ mod tests {
         );
     }
 
+    fn screen(app: &App, r: &mut IsometricStudioRenderer, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app, r)).unwrap();
+        let buf = term.backend().buffer();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    fn inspected_team() -> App {
+        let cfg = crate::config::StudioConfig::parse_toml(
+            "[[agents]]\nid = \"sora\"\nname = \"Sora\"\nrole = \"dev\"\nharness = \"claude\"\n\n[[agents]]\nid = \"ren\"\nname = \"Ren\"\n",
+        )
+        .unwrap();
+        let mut app = App::from_config(&cfg);
+        app.push_log("[Ren] unrelated work".into());
+        app.push_log("[Sora] wrote the parser".into());
+        app.apply_run_update(&crate::dispatch::RunUpdate::Finished(
+            crate::dispatch::RunRecord {
+                v: 1,
+                agent: "sora".into(),
+                run_id: None,
+                prompt: "p".into(),
+                ok: true,
+                cancelled: false,
+                session_id: None,
+                exit_code: Some(0),
+                result: Some("\nParser shipped".into()),
+                cost_usd: None,
+                error: None,
+            },
+        ));
+        app.set_focus(Some(0));
+        app
+    }
+
+    #[test]
+    fn the_inspector_shows_the_agents_card_and_only_its_log() {
+        let app = inspected_team();
+        let mut r = renderer();
+        let s = screen(&app, &mut r, 160, 48);
+        assert!(s.contains("ACTIVITY · Sora"), "{s}");
+        assert!(s.contains("Sora · dev · claude"), "card heading");
+        assert!(s.contains("✓ Parser shipped"), "last run result");
+        assert!(s.contains("wrote the parser"));
+        assert!(
+            !s.contains("unrelated work"),
+            "other agents' lines are hidden"
+        );
+        assert!(s.contains("›▐█▌"), "the TEAM row is marked");
+    }
+
+    #[test]
+    fn the_log_shows_times_and_a_scroll_marker() {
+        let mut app = inspected_team();
+        app.set_focus(None);
+        let mut r = renderer();
+        let s = screen(&app, &mut r, 160, 48);
+        let at = app.logs.back().unwrap().at.clone();
+        assert!(s.contains(&format!("{at} ")), "time column");
+        assert!(!s.contains('↑'));
+        app.scroll_log(2);
+        let s = screen(&app, &mut r, 160, 48);
+        assert!(s.contains("ACTIVITY ↑2"), "{s}");
+    }
+
+    #[test]
+    fn the_inspector_fits_every_layout() {
+        let app = inspected_team();
+        let mut r = renderer();
+        for (w, h) in [
+            (1, 1),
+            (20, 8),
+            (40, 14),
+            (80, 24),
+            (80, 50),
+            (130, 40),
+            (160, 48),
+        ] {
+            screen(&app, &mut r, w, h);
+        }
+        let mini = screen(&app, &mut r, 80, 24);
+        assert!(
+            mini.contains("✓ Parser shipped"),
+            "Mini's one-line card: {mini}"
+        );
+    }
+
     #[test]
     fn the_approval_bar_counts_queued_requests() {
         let mut app = App::from_config(&StudioConfig::default());
@@ -783,6 +1044,7 @@ mod snapshots {
                     front: false,
                     flip: true,
                     alert: false,
+                    focused: false,
                 },
                 AgentSprite {
                     look: AgentLook::for_id("mina"),
@@ -791,6 +1053,7 @@ mod snapshots {
                     front: false,
                     flip: false,
                     alert: false,
+                    focused: false,
                 },
                 AgentSprite {
                     look: AgentLook::for_id("ren"),
@@ -799,6 +1062,7 @@ mod snapshots {
                     front: false,
                     flip: false,
                     alert: false,
+                    focused: false,
                 },
                 AgentSprite {
                     look: AgentLook::for_id("claude"),
@@ -807,6 +1071,7 @@ mod snapshots {
                     front: true,
                     flip: false,
                     alert: true,
+                    focused: false,
                 },
                 AgentSprite {
                     look: AgentLook::for_id("gemini"),
@@ -815,6 +1080,7 @@ mod snapshots {
                     front: true,
                     flip: false,
                     alert: false,
+                    focused: false,
                 },
                 AgentSprite {
                     look: AgentLook::for_id("qa-bot"),
@@ -823,6 +1089,7 @@ mod snapshots {
                     front: true,
                     flip: true,
                     alert: false,
+                    focused: false,
                 },
             ];
             let img = scene.compose(&agents, 10);

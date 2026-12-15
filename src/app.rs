@@ -1,7 +1,8 @@
 //! Pure studio state machine driven by keyboard commands and external `StudioEvent`s.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
     config::{AgentConfig, StageStatus, Station, StudioConfig},
@@ -37,6 +38,28 @@ pub enum RunAction {
     Cancel { agent: String },
 }
 
+/// One line of the activity log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogEntry {
+    /// Local wall-clock time, `HH:MM:SS`.
+    pub at: String,
+    /// The agent the line is about (same order as `agents`), for the focused view.
+    pub agent: Option<usize>,
+    pub text: String,
+}
+
+/// What the inspector card shows about an agent, beyond its character.
+#[derive(Clone, Debug, Default)]
+pub struct AgentInfo {
+    /// The station the agent is at or walking to, and since when.
+    pub station_since: Option<(Station, Instant)>,
+    /// The latest branch an event named (an approval) or the agent's worktree is on.
+    pub branch: Option<String>,
+    pub worktree: Option<PathBuf>,
+    /// The agent's last finished run (`/run`).
+    pub last_run: Option<crate::dispatch::RunRecord>,
+}
+
 pub struct App {
     pub title: String,
     pub tick: usize,
@@ -45,7 +68,15 @@ pub struct App {
     pub pipeline: Vec<PipelineStage>,
     /// Approval requests waiting for Y/N, oldest first. Y/N answers the front one.
     approvals: VecDeque<ApprovalRequest>,
-    pub logs: Vec<String>,
+    /// Activity log, oldest first, at most `log_limit` entries.
+    pub logs: VecDeque<LogEntry>,
+    log_limit: usize,
+    /// How far the log view is scrolled up, in entries; 0 follows new entries.
+    pub log_scroll: usize,
+    /// The agent being inspected (`Tab`); `None` shows all agents.
+    pub focus: Option<usize>,
+    /// Per agent (same order as `agents`): what the inspector card shows.
+    pub info: Vec<AgentInfo>,
     pub input: String,
     pub midnight_mode: bool,
     pub hide_sidebar: bool,
@@ -71,7 +102,7 @@ impl App {
             .map(|(idx, a)| IsometricAgent::from_config(a, idx))
             .collect();
 
-        let logs: Vec<String> = agents
+        let ready: Vec<String> = agents
             .iter()
             .map(|a| format!("[{}] Ready at {} ({})", a.name, a.station.as_str(), a.role))
             .collect();
@@ -87,14 +118,29 @@ impl App {
 
         let clock = Instant::now();
         let last_active = vec![clock; agents.len()];
-        Self {
+        let info = cfg
+            .agents
+            .iter()
+            .zip(&agents)
+            .map(|(c, a)| AgentInfo {
+                station_since: Some((a.station, clock)),
+                worktree: c.worktree.clone(),
+                branch: c.worktree.as_deref().and_then(crate::gate::git_branch),
+                last_run: None,
+            })
+            .collect();
+        let mut app = Self {
             title: cfg.title.clone(),
             tick: 0,
             should_quit: false,
             agents,
             pipeline,
             approvals: VecDeque::new(),
-            logs,
+            logs: VecDeque::new(),
+            log_limit: cfg.log_history.max(1),
+            log_scroll: 0,
+            focus: None,
+            info,
             input: String::new(),
             midnight_mode: cfg.midnight_mode,
             hide_sidebar: false,
@@ -105,7 +151,11 @@ impl App {
             last_active,
             run_actions: Vec::new(),
             run_status: Vec::new(),
+        };
+        for line in ready {
+            app.push_log(line);
         }
+        app
     }
 
     pub fn on_tick(&mut self) {
@@ -119,6 +169,11 @@ impl App {
         self.tick = self.tick.wrapping_add(1);
         for agent in &mut self.agents {
             agent.tick_walk(WALK_SPEED);
+        }
+        for (agent, info) in self.agents.iter().zip(&mut self.info) {
+            if info.station_since.is_none_or(|(st, _)| st != agent.station) {
+                info.station_since = Some((agent.station, now));
+            }
         }
         let Some(timeout) = self.idle_timeout else {
             return;
@@ -145,9 +200,14 @@ impl App {
     fn spawn_agent(&mut self, id: &str) -> usize {
         let idx = self.agents.len();
         let agent = IsometricAgent::from_config(&AgentConfig::spawned(id), idx);
-        self.push_log(format!("[{}] joined the office", agent.name));
+        let line = format!("[{}] joined the office", agent.name);
+        self.info.push(AgentInfo {
+            station_since: Some((agent.station, self.clock)),
+            ..AgentInfo::default()
+        });
         self.agents.push(agent);
         self.last_active.push(self.clock);
+        self.push_log(line);
         idx
     }
 
@@ -185,11 +245,83 @@ impl App {
         }
     }
 
+    /// Adds a log line. A line that starts with `[Name]` (an agent's name or id) belongs
+    /// to that agent, so it shows when the agent is focused.
     pub fn push_log(&mut self, msg: String) {
-        self.logs.push(msg);
-        while self.logs.len() > 8 {
-            self.logs.remove(0);
+        let agent = msg
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once(']'))
+            .and_then(|(tag, _)| self.find_agent_index(tag));
+        self.push_log_for(agent, msg);
+    }
+
+    /// Adds a log line about `agent`.
+    pub fn push_log_for(&mut self, agent: Option<usize>, msg: String) {
+        let entry = LogEntry {
+            at: wall_clock(),
+            agent,
+            text: msg,
+        };
+        // Scrolled up: keep the same lines in view as new ones arrive below.
+        if self.log_scroll > 0 && self.shows(&entry) {
+            self.log_scroll += 1;
         }
+        self.logs.push_back(entry);
+        while self.logs.len() > self.log_limit {
+            self.logs.pop_front();
+        }
+        self.log_scroll = self
+            .log_scroll
+            .min(self.visible_logs().len().saturating_sub(1));
+    }
+
+    fn shows(&self, entry: &LogEntry) -> bool {
+        self.focus.is_none() || entry.agent == self.focus
+    }
+
+    /// The log entries in view: all of them, or the focused agent's.
+    pub fn visible_logs(&self) -> Vec<&LogEntry> {
+        self.logs.iter().filter(|e| self.shows(e)).collect()
+    }
+
+    /// The newest log line's text.
+    #[cfg(test)]
+    pub fn last_log(&self) -> &str {
+        self.logs.back().map_or("", |e| e.text.as_str())
+    }
+
+    /// Scrolls the log up (positive) or down (negative) by `lines`; it stops at the oldest
+    /// entry, and at the newest it follows new entries again.
+    pub fn scroll_log(&mut self, lines: isize) {
+        let max = self.visible_logs().len().saturating_sub(1);
+        self.log_scroll = self.log_scroll.saturating_add_signed(lines).min(max);
+    }
+
+    /// How long agent `i` has been at (or walking to) its current station.
+    pub fn station_duration(&self, i: usize) -> Option<Duration> {
+        let (_, since) = self.info.get(i)?.station_since?;
+        Some(self.clock.saturating_duration_since(since))
+    }
+
+    /// Inspects the next agent: none → first → … → last → none. `back` goes the other way.
+    pub fn cycle_focus(&mut self, back: bool) {
+        let n = self.agents.len();
+        let next = match (self.focus, back) {
+            _ if n == 0 => None,
+            (None, false) => Some(0),
+            (None, true) => Some(n - 1),
+            (Some(i), false) => (i + 1 < n).then_some(i + 1),
+            (Some(i), true) => i.checked_sub(1),
+        };
+        self.set_focus(next);
+    }
+
+    pub fn set_focus(&mut self, focus: Option<usize>) {
+        self.focus = focus.filter(|&i| i < self.agents.len());
+        for (i, a) in self.agents.iter_mut().enumerate() {
+            a.focused = Some(i) == self.focus;
+        }
+        self.log_scroll = 0;
     }
 
     pub fn send_agent_to(&mut self, agent_idx: usize, station: Station) {
@@ -283,7 +415,10 @@ impl App {
                     self.agents[idx].walk_to_station(Station::ApprovalGate, idx);
                 }
             }
-            self.push_log(format!("[GATE] {summary} ({branch})"));
+            if let (Some(idx), true) = (agent_idx, branch != "-") {
+                self.info[idx].branch = Some(branch.clone());
+            }
+            self.push_log_for(agent_idx, format!("[GATE] {summary} ({branch})"));
             self.approvals.push_back(ApprovalRequest {
                 summary,
                 branch,
@@ -455,8 +590,22 @@ impl App {
         };
         if let Some(i) = idx {
             self.touch(i);
+            match update {
+                // The worktree exists now (a run creates it); show the branch it is on.
+                RunUpdate::Started { .. } => {
+                    if let Some(b) = self.info[i]
+                        .worktree
+                        .as_deref()
+                        .and_then(crate::gate::git_branch)
+                    {
+                        self.info[i].branch = Some(b);
+                    }
+                }
+                RunUpdate::Finished(rec) => self.info[i].last_run = Some(rec.clone()),
+                _ => {}
+            }
         }
-        self.push_log(line);
+        self.push_log_for(idx, line);
 
         // A run that ended can't be waiting for Y/N any more. Its hook was stopped along
         // with it (on /cancel or quit) before it could withdraw, so drop what it left.
@@ -502,7 +651,7 @@ impl App {
             return;
         };
         let req = self.approvals.remove(pos).expect("position is in range");
-        self.push_log(format!("[GATE] withdrawn: {}", req.summary));
+        self.push_log_for(req.agent_idx, format!("[GATE] withdrawn: {}", req.summary));
         if let Some(idx) = req.agent_idx.filter(|&i| !self.waiting_at_gate(i)) {
             if idx < self.agents.len() {
                 self.agents[idx].is_alert = false;
@@ -515,7 +664,7 @@ impl App {
     pub fn approve(&mut self, accepted: bool) -> Option<WireDecision> {
         let req = self.approvals.pop_front()?;
         let verb = if accepted { "APPROVED" } else { "REJECTED" };
-        self.push_log(format!("[{verb}] {}", req.summary));
+        self.push_log_for(req.agent_idx, format!("[{verb}] {}", req.summary));
 
         let idx = req
             .agent_idx
@@ -538,6 +687,24 @@ impl App {
             request_id: req.request_id,
         })
     }
+}
+
+/// The local time of day, `HH:MM:SS` (UTC where the local zone can't be read).
+fn wall_clock() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    #[cfg(unix)]
+    {
+        let t = secs as libc::time_t;
+        // SAFETY: `localtime_r` only writes into the `tm` we pass; a zeroed `tm` is valid.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            return format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+        }
+    }
+    let s = secs % 86_400;
+    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
 /// The first line of `text`, cut to fit one activity-log line.
@@ -619,6 +786,148 @@ role = "reviewer"
         }
     }
 
+    fn texts(app: &App) -> Vec<&str> {
+        app.visible_logs().iter().map(|e| e.text.as_str()).collect()
+    }
+
+    #[test]
+    fn the_log_keeps_its_configured_history_with_times() {
+        let cfg = StudioConfig::parse_toml("[studio]\nlog_history = 3\n").unwrap();
+        let mut app = App::from_config(&cfg);
+        for n in 0..5 {
+            app.push_log(format!("line {n}"));
+        }
+        assert_eq!(texts(&app), ["line 2", "line 3", "line 4"]);
+        let at = &app.logs.back().unwrap().at;
+        let b = at.as_bytes();
+        assert!(
+            at.len() == 8 && b[2] == b':' && b[5] == b':',
+            "HH:MM:SS, got {at:?}"
+        );
+    }
+
+    #[test]
+    fn a_line_belongs_to_the_agent_it_is_tagged_with() {
+        let mut app = team();
+        app.push_log("[Ren] tests pass".into());
+        app.push_log("[qa-gemini] by id".into());
+        app.push_log("[warn] nobody".into());
+        app.push_log_for(Some(0), "[GATE] Mina asks".into());
+        let owners: Vec<_> = app.logs.iter().rev().take(4).map(|e| e.agent).collect();
+        assert_eq!(owners, [Some(0), None, Some(1), Some(1)]);
+    }
+
+    #[test]
+    fn focusing_shows_only_that_agents_lines_and_cycles_back_to_all() {
+        let mut app = team();
+        app.push_log("[Mina] one".into());
+        app.push_log("[Ren] two".into());
+        app.push_log("[Mina] three".into());
+
+        app.cycle_focus(false);
+        assert_eq!(app.focus, Some(0));
+        assert!(app.agents[0].focused && !app.agents[1].focused);
+        assert!(texts(&app).iter().all(|t| t.starts_with("[Mina]")));
+        assert!(texts(&app).ends_with(&["[Mina] one", "[Mina] three"]));
+
+        app.cycle_focus(false);
+        assert_eq!(app.focus, Some(1));
+        assert_eq!(*texts(&app).last().unwrap(), "[Ren] two");
+
+        app.cycle_focus(true);
+        app.cycle_focus(true);
+        assert_eq!(app.focus, None, "back past the first agent is everyone");
+        assert!(app.agents.iter().all(|a| !a.focused));
+        app.cycle_focus(true);
+        assert_eq!(app.focus, Some(3), "and back again wraps to the last");
+        app.cycle_focus(false);
+        assert_eq!(app.focus, None, "forward past the last agent is everyone");
+    }
+
+    #[test]
+    fn a_scrolled_log_stays_put_as_lines_arrive_and_end_follows_again() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let start = app.logs.len();
+        for n in 0..10 {
+            app.push_log(format!("line {n}"));
+        }
+        app.scroll_log(3);
+        assert_eq!(app.log_scroll, 3);
+        app.push_log("line 10".into());
+        assert_eq!(app.log_scroll, 4, "the same lines stay in view");
+
+        app.scroll_log(1000);
+        assert_eq!(app.log_scroll, start + 10, "stops at the oldest line");
+        app.scroll_log(-2);
+        assert_eq!(app.log_scroll, start + 8);
+        app.scroll_log(isize::MIN);
+        assert_eq!(app.log_scroll, 0, "End follows the newest again");
+        app.push_log("line 11".into());
+        assert_eq!(app.log_scroll, 0);
+
+        app.scroll_log(5);
+        app.cycle_focus(false);
+        assert_eq!(app.log_scroll, 0, "changing focus jumps to the newest");
+    }
+
+    #[test]
+    fn a_scrolled_log_ignores_lines_it_does_not_show() {
+        let mut app = team();
+        for n in 0..4 {
+            app.push_log(format!("[Mina] {n}"));
+        }
+        app.set_focus(Some(0));
+        app.scroll_log(2);
+        app.push_log("[Ren] elsewhere".into());
+        assert_eq!(app.log_scroll, 2);
+        app.push_log("[Mina] more".into());
+        assert_eq!(app.log_scroll, 3);
+    }
+
+    #[test]
+    fn the_inspector_knows_how_long_an_agent_has_been_at_its_station() {
+        let mut app = team();
+        let t0 = Instant::now();
+        settle(&mut app, t0);
+        let before = app.station_duration(0).unwrap();
+        settle(&mut app, secs(t0, 30));
+        assert!(app.station_duration(0).unwrap() >= before + Duration::from_secs(30));
+
+        app.send_agent_to(0, Station::ApprovalGate);
+        settle(&mut app, secs(t0, 31));
+        assert_eq!(app.info[0].station_since.unwrap().0, Station::ApprovalGate);
+        settle(&mut app, secs(t0, 40));
+        let at_gate = app.station_duration(0).unwrap();
+        assert!(at_gate <= Duration::from_secs(9), "{at_gate:?}");
+    }
+
+    #[test]
+    fn the_inspector_keeps_the_branch_and_the_last_run() {
+        use crate::dispatch::{RunRecord, RunUpdate};
+        let mut app = team();
+        app.apply_event(event(
+            r#"{"request_id":"req_a","agent":"dev-claude","approval":"Run ls","branch":"feat/x"}"#,
+        ));
+        assert_eq!(app.info[0].branch.as_deref(), Some("feat/x"));
+
+        let rec = RunRecord {
+            v: 1,
+            agent: "dev-claude".into(),
+            run_id: None,
+            prompt: "p".into(),
+            ok: true,
+            cancelled: false,
+            session_id: Some("s1".into()),
+            exit_code: Some(0),
+            result: Some("All done".into()),
+            cost_usd: None,
+            error: None,
+        };
+        app.apply_run_update(&RunUpdate::Finished(rec.clone()));
+        assert_eq!(app.info[0].last_run, Some(rec));
+        assert_eq!(app.logs.back().unwrap().agent, Some(0));
+    }
+
     #[test]
     fn run_resume_and_cancel_commands_dispatch_to_the_named_agent() {
         let mut app = team();
@@ -638,13 +947,9 @@ role = "reviewer"
         assert!(app.take_run_actions().is_empty());
 
         command(&mut app, "/run @dev");
-        assert!(app
-            .logs
-            .last()
-            .unwrap()
-            .contains("usage: /run @agent <prompt>"));
+        assert!(app.last_log().contains("usage: /run @agent <prompt>"));
         command(&mut app, "/run @reviewer go");
-        assert!(app.logs.last().unwrap().contains("@reviewer"));
+        assert!(app.last_log().contains("@reviewer"));
         assert!(app.take_run_actions().is_empty());
     }
 
@@ -744,7 +1049,7 @@ harness = "claude"
         };
         let mut log = |u: RunUpdate| {
             app.apply_run_update(&u);
-            app.logs.last().unwrap().clone()
+            app.last_log().to_string()
         };
         assert_eq!(
             log(RunUpdate::Started {
@@ -798,7 +1103,7 @@ harness = "claude"
     fn an_ambiguous_role_is_reported_not_guessed() {
         let mut app = team();
         command(&mut app, "/move @reviewer Lounge");
-        let last = app.logs.last().unwrap();
+        let last = app.last_log();
         assert!(
             last.contains("@reviewer") && last.contains("Kai") && last.contains("Aki"),
             "{last}"
@@ -806,7 +1111,7 @@ harness = "claude"
         assert!(app.agents.iter().all(|a| a.station != Station::Lounge));
 
         command(&mut app, "/gate @nobody");
-        assert!(app.logs.last().unwrap().contains("Unknown agent '@nobody'"));
+        assert!(app.last_log().contains("Unknown agent '@nobody'"));
     }
 
     #[test]
@@ -852,7 +1157,7 @@ harness = "claude"
         assert_eq!(app.approval_count(), 1);
         assert_eq!(app.current_approval().unwrap().summary, "Push");
         assert!(!app.agents[1].is_alert);
-        assert!(app.logs.last().unwrap().contains("withdrawn"));
+        assert!(app.last_log().contains("withdrawn"));
         // Withdrawing an unknown request changes nothing.
         app.apply_event(event(r#"{"request_id":"req_zzz","withdraw":true}"#));
         assert_eq!(app.approval_count(), 1);
@@ -947,13 +1252,9 @@ harness = "claude"
         assert!(app
             .logs
             .iter()
-            .any(|l| l.contains("[Claude-review] joined the office")));
-        assert!(app
-            .logs
-            .last()
-            .unwrap()
-            .contains("[Claude-review] Read lib.rs"));
-        assert!(!app.logs.iter().any(|l| l.contains("[warn]")));
+            .any(|l| l.text.contains("[Claude-review] joined the office")));
+        assert!(app.last_log().contains("[Claude-review] Read lib.rs"));
+        assert!(!app.logs.iter().any(|l| l.text.contains("[warn]")));
 
         // Later events find the same agent instead of adding another.
         app.apply_event(event(r#"{"agent":"claude-review","station":"Lounge"}"#));
@@ -969,7 +1270,7 @@ harness = "claude"
         assert!(app
             .logs
             .iter()
-            .any(|l| l.contains("[warn] Unknown agent 'stranger'")));
+            .any(|l| l.text.contains("[warn] Unknown agent 'stranger'")));
     }
 
     #[test]
@@ -1013,7 +1314,7 @@ harness = "claude"
         .unwrap();
         assert!(app.apply_event(ev1).is_none());
         assert_eq!(app.agents[1].station, Station::DevDesk);
-        assert!(app.logs.last().unwrap().contains("[Mina] Writing red test"));
+        assert!(app.last_log().contains("[Mina] Writing red test"));
 
         // 2. Agent requests human sign-off -> automatically walks to ApprovalGate with alert
         let ev2 = parse_jsonl_line(

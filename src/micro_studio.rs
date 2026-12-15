@@ -886,6 +886,24 @@ fn draw_agent(
     let (u, v) = agent_uv(agent);
     let (fx, fy) = room.project(u, v, 0.0);
 
+    // Being inspected: a light ring on the floor around the shadow — a short back arc,
+    // the two ends, and a longer front arc.
+    if agent.focused {
+        const LIGHT: Rgb = [255, 231, 168];
+        for dx in (-3 * s)..=(3 * s) {
+            grid.blend(fx + dx, fy - s - 1, LIGHT, 0.5);
+        }
+        for dx in (4 * s)..=(5 * s) {
+            for dy in -s..=s {
+                grid.blend(fx + dx, fy + dy, LIGHT, 0.55);
+                grid.blend(fx - dx, fy + dy, LIGHT, 0.55);
+            }
+        }
+        for dx in (-4 * s)..=(4 * s) {
+            grid.blend(fx + dx, fy + s + 1, LIGHT, 0.6);
+        }
+    }
+
     // Soft elliptical contact shadow scaled by `s`
     for dx in (-3 * s)..=(3 * s) {
         grid.blend(fx + dx, fy, [12, 14, 22], 0.45);
@@ -1022,6 +1040,9 @@ fn draw_agent(
 
     let (fg, bg) = if agent.is_alert && (tick / 5).is_multiple_of(2) {
         (Color::Black, Color::LightRed)
+    } else if agent.focused {
+        // Being inspected: the badge takes the floor ring's light.
+        (Color::Black, Color::Rgb(255, 231, 168))
     } else {
         (badge_fg, Color::Rgb(22, 26, 40))
     };
