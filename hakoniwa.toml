@@ -62,8 +62,9 @@ sprite = "assets/chars/ren.png"
 harness = "antigravity"
 
 # Pipeline stages. `/pipeline <what to do>` runs them in turn: each stage's agent (role)
-# gets its skill on the input plus what the previous stage handed on. `gate = true` waits
-# for Y/N before the next stage; `reviewers` check the stage's result first.
+# gets its skill on the input, then the stage's `prompt`, plus what the previous stage
+# handed on. `gate = true` waits for Y/N before the next stage; `reviewers` check the
+# stage's result first.
 [[pipeline]]
 name = "spec"
 role = "sora"
@@ -83,3 +84,4 @@ skill = "code-review"
 [[pipeline]]
 name = "qa"
 role = "ren"
+prompt = "Check what the earlier stages built against the goal: run the tests and try it out. Don't change the code; report what fails."

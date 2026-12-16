@@ -286,12 +286,15 @@ station = "DevDesk"          # where the agent works during the stage (default: 
 
 [[pipeline]]
 name = "test"
-role = "qa"                  # no skill: the agent gets the input as it is
+role = "qa"
+prompt = "Run the tests and try it out. Don't change the code; report what fails."
 ```
 
 Then type `/pipeline fix the login timeout` in the prompt bar. Each stage runs in turn:
 
 1. The stage's agent walks to its station and gets the stage's skill on your input (`/to-spec fix the login timeout`), followed by what the previous stage handed on: its result, and its reviewers' findings.
+   - A stage's `prompt` says what its agent should do. It follows the skill, or, with no skill, it is the agent's task and your input is given as the chain's goal.
+   - A later stage with neither is told which stage it does and that the earlier stages have done theirs. Without that, a `test` stage told only "fix the login timeout" would fix it all over again.
 2. Its `reviewers` then each review that result.
 3. At a `gate` stage, the approval bar asks whether to go on: `Y` starts the next stage, `N` stops the chain.
 

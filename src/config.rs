@@ -242,6 +242,10 @@ impl StageStatus {
     }
 }
 
+/// The demo QA stage's instruction: check the work, leave the code alone.
+const QA_PROMPT: &str = "Check what the earlier stages built against the goal: run the tests and \
+try it out. Don't change the code; report what fails.";
+
 #[derive(Clone, Debug)]
 pub struct PipelineStageConfig {
     pub name: String,
@@ -250,6 +254,8 @@ pub struct PipelineStageConfig {
     pub role: Option<String>,
     /// The skill the stage runs (`tdd` sends `/tdd <input>`).
     pub skill: Option<String>,
+    /// What the stage's agent should do, in its own words (after the skill, if any).
+    pub prompt: Option<String>,
     /// Where the agent works during the stage; its own station when unset.
     pub station: Option<Station>,
     /// Wait for Y/N in the approval bar before the next stage.
@@ -266,6 +272,7 @@ impl PipelineStageConfig {
             status,
             role: None,
             skill: None,
+            prompt: None,
             station: None,
             gate: false,
             reviewers: Vec::new(),
@@ -484,6 +491,7 @@ impl Default for StudioConfig {
                 },
                 PipelineStageConfig {
                     role: Some("ren".into()),
+                    prompt: Some(QA_PROMPT.into()),
                     ..PipelineStageConfig::named("/qa", StageStatus::Pending)
                 },
             ],
@@ -639,6 +647,14 @@ impl StudioConfig {
                     status,
                     role: nonempty("role")?,
                     skill: nonempty("skill")?,
+                    prompt: match opt_str(tbl, "prompt")? {
+                        Some(p) if p.trim().is_empty() => {
+                            return Err(ConfigError::new(format!(
+                                "{scope}.prompt is empty; give a value or leave it out"
+                            )))
+                        }
+                        p => p.map(|p| p.trim().to_string()),
+                    },
                     station: opt_str(tbl, "station")?
                         .map(|s| Station::parse(&s))
                         .transpose()?,
@@ -822,6 +838,9 @@ mod tests {
 name = "spec"
 role = "@qa"
 skill = "/to-spec"
+prompt = """
+  Keep it short.
+"""
 station = "Whiteboard"
 gate = true
 reviewers = ["@security", "Kai"]
@@ -835,6 +854,7 @@ status = "failed"
         let spec = &cfg.pipeline[0];
         assert_eq!(spec.role.as_deref(), Some("qa"));
         assert_eq!(spec.skill.as_deref(), Some("to-spec"));
+        assert_eq!(spec.prompt.as_deref(), Some("Keep it short."));
         assert_eq!(spec.station, Some(Station::Whiteboard));
         assert!(spec.gate);
         assert_eq!(spec.reviewers, ["security", "Kai"]);
@@ -850,6 +870,7 @@ status = "failed"
         assert!(err("reviewers = \"security\"").contains("reviewers must be a list"));
         assert!(err("gate = \"yes\"").contains("'gate' to be a boolean"));
         assert!(err("role = \" \"").contains("pipeline[0].role is empty"));
+        assert!(err("prompt = \"\"").contains("pipeline[0].prompt is empty"));
         assert!(err("station = \"Roof\"").to_lowercase().contains("roof"));
     }
 
@@ -949,6 +970,13 @@ id = "plain"
         assert_eq!(cfg.agents[1].style, AgentStyle::Ponytail);
         assert_eq!(cfg.agents[2].station, Station::ServerRack);
         assert_eq!(cfg.pipeline.len(), 4);
+        // Ren checks the work; without a prompt the QA stage would redo it.
+        let qa = &cfg.pipeline[3];
+        assert_eq!(qa.role.as_deref(), Some("ren"));
+        assert!(qa
+            .prompt
+            .as_deref()
+            .is_some_and(|p| p.contains("Don't change the code")));
     }
 
     #[test]

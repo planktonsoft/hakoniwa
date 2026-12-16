@@ -462,6 +462,7 @@ fn pipeline_example(role: &str) -> String {
 # [[pipeline]]
 # name = "check"
 # role = {role}
+# prompt = "Run the tests. Don't change the code; report what fails."
 # gate = true        # ask before finishing
 "#
     )

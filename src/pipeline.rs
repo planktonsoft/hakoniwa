@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ConfigError, Harness};
+use crate::config::{ConfigError, Harness, PipelineStageConfig};
 use crate::skills::{Skill, SkillIndex, Source};
 
 pub const STATE_VERSION: u32 = 1;
@@ -91,17 +91,25 @@ impl PipelineState {
     }
 }
 
-/// The prompt for a stage's agent: its skill (worded for the harness) on the chain's input,
-/// followed by what the previous stage handed on.
+/// The prompt for a stage's agent.
+///
+/// - A `skill` runs on the chain's input (`/tdd <input>`), and the stage's `prompt` follows.
+/// - A `prompt` alone is the agent's task, with the input given as the chain's goal.
+/// - With neither, the first stage gets the input as it is. A later stage is told which
+///   stage it does, so it doesn't redo the earlier stages' work (a `qa` stage told only
+///   "implement issue 33" would write the code).
+///
+/// What the previous stage handed on comes last. `previous` is `None` only for the first stage.
 pub fn stage_prompt(
     skills: &SkillIndex,
-    skill: Option<&str>,
+    stage: &PipelineStageConfig,
     harness: Harness,
     input: &str,
     previous: Option<(&str, &str)>,
 ) -> String {
-    let mut prompt = match skill {
-        Some(name) => {
+    let input = input.trim();
+    let mut prompt = match (stage.skill.as_deref(), stage.prompt.as_deref()) {
+        (Some(name), own) => {
             // A skill Hakoniwa didn't find is still asked for by name.
             let found = skills.find(name).cloned().unwrap_or_else(|| Skill {
                 name: name.to_string(),
@@ -110,13 +118,23 @@ pub fn stage_prompt(
                 claude: true,
                 gemini: true,
             });
-            found.prompt_for(harness, input)
+            let mut p = found.prompt_for(harness, input);
+            if let Some(own) = own {
+                p.push_str(&format!("\n\n{own}"));
+            }
+            p
         }
-        None => input.trim().to_string(),
+        (None, Some(own)) => format!("{own}\n\nThe pipeline's goal: {input}"),
+        (None, None) if previous.is_some() => format!(
+            "You do the {name} stage of a pipeline. Its goal: {input}\n\
+             The earlier stages have done their part; do only the {name} stage's.",
+            name = stage.name
+        ),
+        (None, None) => input.to_string(),
     };
-    if let Some((stage, output)) = previous.filter(|(_, o)| !o.trim().is_empty()) {
+    if let Some((name, output)) = previous.filter(|(_, o)| !o.trim().is_empty()) {
         prompt.push_str(&format!(
-            "\n\nThe previous stage ({stage}) handed on:\n{}",
+            "\n\nThe previous stage ({name}) handed on:\n{}",
             output.trim()
         ));
     }
@@ -183,32 +201,81 @@ pub fn load(path: &Path) -> Result<Option<PipelineState>, ConfigError> {
 mod tests {
     use super::*;
 
+    fn stage(name: &str, skill: Option<&str>, prompt: Option<&str>) -> PipelineStageConfig {
+        PipelineStageConfig {
+            skill: skill.map(String::from),
+            prompt: prompt.map(String::from),
+            ..PipelineStageConfig::named(name, crate::config::StageStatus::Pending)
+        }
+    }
+
     #[test]
     fn a_stage_prompt_runs_its_skill_on_the_input_and_passes_the_last_result_on() {
         let skills = SkillIndex::default();
+        let tdd = stage("tdd", Some("tdd"), None);
         assert_eq!(
-            stage_prompt(&skills, Some("tdd"), Harness::Claude, "fix login", None),
+            stage_prompt(&skills, &tdd, Harness::Claude, "fix login", None),
             "/tdd fix login"
         );
         assert_eq!(
             stage_prompt(
                 &skills,
-                Some("tdd"),
+                &tdd,
                 Harness::Gemini,
                 "fix login",
                 Some(("spec", "Spec in docs/login.md"))
             ),
             "Use the `tdd` skill: fix login\n\nThe previous stage (spec) handed on:\nSpec in docs/login.md"
         );
+        // The first stage without a skill or prompt gets the input as it is.
         assert_eq!(
             stage_prompt(
                 &skills,
-                None,
+                &stage("do", None, None),
                 Harness::Claude,
                 " fix login ",
-                Some(("x", "  "))
+                None
             ),
             "fix login"
+        );
+    }
+
+    #[test]
+    fn a_later_stage_without_a_skill_is_told_which_stage_it_does() {
+        // Told only "implement issue 33", a QA stage would write the code itself.
+        let skills = SkillIndex::default();
+        assert_eq!(
+            stage_prompt(
+                &skills,
+                &stage("qa", None, None),
+                Harness::Antigravity,
+                "implement issue 33",
+                Some(("review", "  "))
+            ),
+            "You do the qa stage of a pipeline. Its goal: implement issue 33\n\
+             The earlier stages have done their part; do only the qa stage's."
+        );
+    }
+
+    #[test]
+    fn a_stage_prompt_is_the_agents_task_and_follows_a_skill() {
+        let skills = SkillIndex::default();
+        let qa = stage("qa", None, Some("Run the tests; don't change the code."));
+        assert_eq!(
+            stage_prompt(
+                &skills,
+                &qa,
+                Harness::Claude,
+                "implement issue 33",
+                Some(("review", "Looks good."))
+            ),
+            "Run the tests; don't change the code.\n\nThe pipeline's goal: implement issue 33\n\n\
+             The previous stage (review) handed on:\nLooks good."
+        );
+        let spec = stage("spec", Some("to-spec"), Some("Keep it short."));
+        assert_eq!(
+            stage_prompt(&skills, &spec, Harness::Claude, "fix login", None),
+            "/to-spec fix login\n\nKeep it short."
         );
     }
 
