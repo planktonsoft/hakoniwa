@@ -50,6 +50,8 @@ hakoniwa connect claude --gate
 
 **You should see:** when Claude asks to run a tool, it walks to the torii gate and the approval bar shows what it wants to do. `Y` allows it, `N` rejects it, and Claude carries on. If Hakoniwa is closed, or you don't answer within 120 seconds, Claude asks in its own terminal as usual.
 
+`hakoniwa connect gemini --gate` and `hakoniwa connect antigravity --gate` work too. They ask about every edit and shell command, because neither tool tells Hakoniwa when it would ask you itself. For Gemini, `N` blocks the call, but `Y` only lets it go on to Gemini's own rules. Start `gemini --yolo` so Hakoniwa is the only place it asks; `N` still blocks the call. With `--approval-mode auto_edit`, Gemini still asks again in its terminal before shell commands.
+
 ## 4. Watch Gemini CLI or Antigravity
 
 ```bash

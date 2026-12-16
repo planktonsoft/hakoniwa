@@ -86,15 +86,26 @@ const ANTIGRAVITY_HOOK_TIMEOUT_SECS: u64 = 10;
 /// Each command names its harness and event: agy before 1.5.4 sends no event name, and the
 /// reply to `PreToolUse` has to be `{"decision":"allow"}` even when the payload can't be read.
 /// The agent goes on the command line, since hooks may not see the user's environment.
-fn install_antigravity(existing: &str, agent: &str) -> Result<String, ConfigError> {
+///
+/// With `gate`, `PreToolUse` waits for Y/N in Hakoniwa on edits and shell commands.
+fn install_antigravity(existing: &str, agent: &str, gate: bool) -> Result<String, ConfigError> {
     let mut root = parse_settings(existing)?;
     let mut group = Map::new();
     for (event, matcher) in Target::Antigravity.events() {
-        let hook = json!({
-            "type": "command",
-            "command": format!("hakoniwa hook --harness antigravity --agent {agent} --event {event}"),
-            "timeout": ANTIGRAVITY_HOOK_TIMEOUT_SECS,
-        });
+        let base = format!("hakoniwa hook --harness antigravity --agent {agent} --event {event}");
+        let hook = if gate && *event == "PreToolUse" {
+            json!({
+                "type": "command",
+                "command": format!("{base} --gate"),
+                "timeout": GATE_HOOK_TIMEOUT_SECS,
+            })
+        } else {
+            json!({
+                "type": "command",
+                "command": base,
+                "timeout": ANTIGRAVITY_HOOK_TIMEOUT_SECS,
+            })
+        };
         // Tool events take matcher groups; the others a flat list of handlers.
         let handlers = match matcher {
             Some(m) => json!([{ "matcher": m, "hooks": [hook] }]),
@@ -116,13 +127,15 @@ fn remove_antigravity(existing: &str) -> Result<Option<String>, ConfigError> {
     write_settings(&root).map(Some)
 }
 
-/// How long Claude lets a gated `PermissionRequest` hook run, in seconds. Longer than the
-/// gate's own wait (`hook --gate`, 120 s), so the gate answers or gives up first.
+/// How long the harness lets a gated hook run, in seconds (Gemini CLI takes it in
+/// milliseconds). Longer than the gate's own wait (`hook --gate`, 120 s), so the gate
+/// answers or gives up first.
 pub const GATE_HOOK_TIMEOUT_SECS: u64 = 180;
 
 /// Returns `existing` settings JSON with Hakoniwa's hook entries for `agent` added.
 /// Everything already in the file is kept, in its order; our entries go last.
-/// With `gate`, Claude's `PermissionRequest` hook waits for Y/N in Hakoniwa's approval gate.
+/// With `gate`, Claude's `PermissionRequest` hook and Gemini's `BeforeTool` hook wait for
+/// Y/N in Hakoniwa's approval gate.
 pub fn install_hooks(
     target: Target,
     existing: &str,
@@ -151,6 +164,12 @@ pub fn install_hooks(
                 "type": "command",
                 "command": format!("hakoniwa hook --agent {agent} --gate"),
                 "timeout": GATE_HOOK_TIMEOUT_SECS,
+            })
+        } else if gate && target == Target::Gemini && *event == "BeforeTool" {
+            json!({
+                "type": "command",
+                "command": format!("hakoniwa hook --agent {agent} --gate"),
+                "timeout": GATE_HOOK_TIMEOUT_SECS * 1000,
             })
         } else {
             json!({ "type": "command", "command": format!("hakoniwa hook --agent {agent}") })
@@ -240,7 +259,7 @@ pub fn run(
             },
             (true, Some(text), _) => remove_hooks(text)?,
             (false, text, Target::Antigravity) => {
-                install_antigravity(text.as_deref().unwrap_or(""), agent)?
+                install_antigravity(text.as_deref().unwrap_or(""), agent, opts.gate)?
             }
             (false, text, _) => {
                 install_hooks(*target, text.as_deref().unwrap_or(""), agent, opts.gate)?
@@ -421,9 +440,9 @@ pub fn parse_args(remove: bool, args: &[String]) -> Result<ConnectOptions, Confi
             "--local is only for claude (.claude/settings.local.json) and antigravity (.agents/hooks.json)",
         ));
     }
-    if opts.gate && (opts.remove || opts.targets != [Target::Claude]) {
+    if opts.gate && opts.remove {
         return Err(ConfigError::new(
-            "--gate is only for 'connect claude' (gemini and antigravity can't be gated yet)",
+            "--gate is for connect; disconnect removes the gated hooks too",
         ));
     }
     if opts.local && opts.global {
@@ -698,6 +717,41 @@ mod tests {
     }
 
     #[test]
+    fn gemini_and_antigravity_gate_their_tool_hook() {
+        // Gemini's hook timeout is in milliseconds.
+        let out = parse(&install_hooks(Target::Gemini, "", "ren", true).unwrap());
+        assert_eq!(
+            out["hooks"]["BeforeTool"],
+            json!([{ "matcher": ".*", "hooks": [{
+                "type": "command",
+                "command": "hakoniwa hook --agent ren --gate",
+                "timeout": GATE_HOOK_TIMEOUT_SECS * 1000,
+            }]}])
+        );
+        assert_eq!(
+            out["hooks"]["AfterAgent"][0]["hooks"][0]["command"],
+            "hakoniwa hook --agent ren"
+        );
+        let plain = parse(&install_hooks(Target::Gemini, &out.to_string(), "ren", false).unwrap());
+        assert_eq!(
+            plain["hooks"]["BeforeTool"][0]["hooks"],
+            json!([{ "type": "command", "command": "hakoniwa hook --agent ren" }])
+        );
+
+        let out = parse(&install_antigravity("", "agy", true).unwrap());
+        assert_eq!(
+            out["hakoniwa"]["PreToolUse"],
+            json!([{ "matcher": ".*", "hooks": [{
+                "type": "command",
+                "command": "hakoniwa hook --harness antigravity --agent agy --event PreToolUse --gate",
+                "timeout": GATE_HOOK_TIMEOUT_SECS,
+            }]}])
+        );
+        assert_eq!(out["hakoniwa"]["Stop"][0]["timeout"], 10);
+        assert_eq!(remove_antigravity(&out.to_string()).unwrap(), None);
+    }
+
+    #[test]
     fn connecting_gemini_registers_its_own_events() {
         let out = parse(&install_hooks(Target::Gemini, "", "ren", false).unwrap());
         let cmd = json!([{ "type": "command", "command": "hakoniwa hook --agent ren" }]);
@@ -723,7 +777,7 @@ mod tests {
 
     #[test]
     fn connecting_antigravity_writes_one_group_of_its_own() {
-        let out = parse(&install_antigravity("", "agy").unwrap());
+        let out = parse(&install_antigravity("", "agy", false).unwrap());
         let cmd = |event: &str| {
             json!({
                 "type": "command",
@@ -744,7 +798,7 @@ mod tests {
 
     #[test]
     fn antigravity_connect_keeps_other_groups_and_is_idempotent() {
-        let once = install_antigravity(AGY_HOOKS, "agy").unwrap();
+        let once = install_antigravity(AGY_HOOKS, "agy", false).unwrap();
         let out = parse(&once);
         let keys: Vec<&str> = out
             .as_object()
@@ -754,11 +808,11 @@ mod tests {
             .collect();
         assert_eq!(keys, ["safety-gate", "notify", "hakoniwa"]);
         assert_eq!(out["safety-gate"], parse(AGY_HOOKS)["safety-gate"]);
-        assert_eq!(install_antigravity(&once, "agy").unwrap(), once);
+        assert_eq!(install_antigravity(&once, "agy", false).unwrap(), once);
 
         // Another agent replaces our group where it stands.
         let moved = r#"{"hakoniwa":{"Stop":[]},"notify":{}}"#;
-        let out = parse(&install_antigravity(moved, "ren").unwrap());
+        let out = parse(&install_antigravity(moved, "ren", false).unwrap());
         let keys: Vec<&str> = out
             .as_object()
             .unwrap()
@@ -777,7 +831,7 @@ mod tests {
         let keys: Vec<String> = parse(&back).as_object().unwrap().keys().cloned().collect();
         assert_eq!(keys, ["safety-gate", "notify"]);
         // A file that held only our group can go.
-        let ours = install_antigravity("", "agy").unwrap();
+        let ours = install_antigravity("", "agy", false).unwrap();
         assert_eq!(remove_antigravity(&ours).unwrap(), None);
     }
 

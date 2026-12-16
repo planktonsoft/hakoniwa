@@ -39,7 +39,8 @@ impl Harness {
 pub struct HookReply {
     pub event: Option<WireEvent>,
     pub stdout: String,
-    /// For a permission request: what the agent asks to do, for the approval gate.
+    /// What to ask at the approval gate under `--gate`: a Claude permission request, or a
+    /// Gemini or Antigravity edit or shell command (they have no permission event).
     pub ask: Option<String>,
 }
 
@@ -191,8 +192,8 @@ pub fn run_hook(stdin: &str, opts: &HookOptions) -> String {
                 opts.config_path.as_deref(),
             )
         };
-        // Claude permission requests wait for Y/N when the gate is on and Hakoniwa is open.
-        if let (Some(timeout), Some(ask), Harness::Claude) = (opts.gate, &reply.ask, harness) {
+        // A request waits for Y/N when the gate is on and Hakoniwa is open.
+        if let (Some(timeout), Some(ask)) = (opts.gate, &reply.ask) {
             let events = events()?;
             if crate::gate::is_alive(&crate::gate::alive_file(&events)) {
                 let decisions = crate::events::resolve_decisions_path(
@@ -202,8 +203,14 @@ pub fn run_hook(stdin: &str, opts: &HookOptions) -> String {
                 let branch = branch_of(stdin);
                 let outcome =
                     crate::gate::request(&events, &decisions, &agent, ask, &branch, timeout)?;
+                // An approved tool call goes on to its station, as an ungated one would.
+                if outcome == crate::gate::Outcome::Approved && harness != Harness::Claude {
+                    if let Some(event) = &reply.event {
+                        crate::events::append_wire_event(&events, event)?;
+                    }
+                }
                 return Ok(HookReply {
-                    stdout: claude_permission_reply(outcome),
+                    stdout: gate_reply(harness, outcome),
                     ..reply
                 });
             }
@@ -231,6 +238,30 @@ fn event_name(payload: &Value) -> Option<&str> {
     field(payload, &["hookEventName", "hook_event_name"]).and_then(Value::as_str)
 }
 
+/// Why a gated tool call was blocked, as the agent sees it.
+const REJECTED: &str = "Rejected in the Hakoniwa approval gate";
+
+/// The harness's answer to the gate's outcome. With no answer, each falls back to asking in
+/// its own terminal.
+///
+/// - Claude Code (`PermissionRequest`): allow or deny; `{}` makes no decision.
+/// - Gemini CLI (`BeforeTool`): only `deny` blocks. A `Y` lets the call go on to Gemini's own
+///   approval rules, which may still ask in its terminal (they don't under `--yolo`;
+///   under `--approval-mode auto_edit` they still ask before shell commands).
+/// - Antigravity (`PreToolUse`): `auto_approve` runs it without agy's own prompt, `deny`
+///   blocks it, and `allow` keeps agy's normal checks.
+fn gate_reply(harness: Harness, outcome: crate::gate::Outcome) -> String {
+    use crate::gate::Outcome;
+    let deny = || serde_json::json!({ "decision": "deny", "reason": REJECTED }).to_string();
+    match (harness, outcome) {
+        (Harness::Gemini, Outcome::Rejected) | (Harness::Antigravity, Outcome::Rejected) => deny(),
+        (Harness::Gemini, _) => "{}".to_string(),
+        (Harness::Antigravity, Outcome::Approved) => r#"{"decision":"auto_approve"}"#.to_string(),
+        (Harness::Antigravity, Outcome::NoAnswer) => r#"{"decision":"allow"}"#.to_string(),
+        _ => claude_permission_reply(outcome),
+    }
+}
+
 /// Claude Code's answer to a `PermissionRequest` hook. `{}` makes no decision, so Claude
 /// shows its own prompt.
 fn claude_permission_reply(outcome: crate::gate::Outcome) -> String {
@@ -239,7 +270,7 @@ fn claude_permission_reply(outcome: crate::gate::Outcome) -> String {
         Outcome::Approved => serde_json::json!({ "behavior": "allow" }),
         Outcome::Rejected => serde_json::json!({
             "behavior": "deny",
-            "message": "Rejected in the Hakoniwa approval gate",
+            "message": REJECTED,
         }),
         Outcome::NoAnswer => return "{}".to_string(),
     };
@@ -353,8 +384,20 @@ pub fn classify(
         _ => None,
     };
 
+    // Gemini and Antigravity tell no hook when they would ask, so their edits and shell
+    // commands are what the gate asks about. Claude asks through `PermissionRequest`.
+    let gated_harness = match harness {
+        Harness::Auto => detect_harness(&v),
+        h => h,
+    };
     let ask = match (name, &classified) {
         ("PermissionRequest", Some((_, _, log))) => Some(clean_log(log)),
+        ("PreToolUse" | "BeforeTool", Some(_))
+            if matches!(gated_harness, Harness::Gemini | Harness::Antigravity) =>
+        {
+            tool.filter(|t| changes_things(t))
+                .map(|t| clean_log(&permission_log(t, &input)))
+        }
         _ => None,
     };
     let event = classified.map(|(station, alert, log)| WireEvent {
@@ -458,6 +501,12 @@ fn kind(tool: &str) -> Option<Station> {
     } else {
         None
     }
+}
+
+/// A tool that edits files or runs commands: what the gate asks about for Gemini and
+/// Antigravity. Reads, searches and tools Hakoniwa doesn't know go straight through.
+fn changes_things(tool: &str) -> bool {
+    matches!(kind(tool), Some(Station::DevDesk | Station::ServerRack))
 }
 
 fn tool_event(tool: &str, input: &Value) -> (Station, bool, String) {
@@ -1041,6 +1090,94 @@ mod tests {
         assert_eq!(run_hook(ask, &opts), "{}");
         assert!(start.elapsed() < Duration::from_secs(2));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_gate_asks_about_gemini_and_antigravity_edits_and_commands() {
+        use crate::gate::{alive_file, clear_alive, mark_alive, tests::answer_next_request};
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("hakoniwa_gate_tools_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (events, decisions) = (dir.join("events.jsonl"), dir.join("decisions.jsonl"));
+        mark_alive(&alive_file(&events)).unwrap();
+        let gemini = HookOptions {
+            agent: Some("ren".to_string()),
+            env_agent: None,
+            harness: Harness::Auto,
+            event: None,
+            problems: Vec::new(),
+            events_path: Some(events.clone()),
+            config_path: None,
+            verbose: false,
+            gate: Some(Duration::from_secs(10)),
+            decisions_path: Some(decisions.clone()),
+            from_run: false,
+            env_run: false,
+        };
+        // As `connect antigravity --gate` writes it: harness and event on the command line.
+        let agy = HookOptions {
+            harness: Harness::Antigravity,
+            event: Some("PreToolUse".to_string()),
+            ..gemini.clone()
+        };
+        let reply = |out: String| serde_json::from_str::<Value>(&out).unwrap();
+        let shell = r#"{"hook_event_name":"BeforeTool","tool_name":"run_shell_command","tool_input":{"command":"git push"},"cwd":"/nowhere"}"#;
+        let write = r#"{"conversationId":"c1","toolCall":{"name":"write_to_file","args":{"TargetFile":"/w/src/main.rs"}}}"#;
+
+        // Gemini: Y lets the call go on (`{}`), N blocks it with a reason.
+        let human = answer_next_request(events.clone(), decisions.clone(), true);
+        assert_eq!(run_hook(shell, &gemini), "{}");
+        human.join().unwrap();
+        let human = answer_next_request(events.clone(), decisions.clone(), false);
+        let out = reply(run_hook(shell, &gemini));
+        human.join().unwrap();
+        assert_eq!(out["decision"], "deny");
+        assert_eq!(out["reason"], REJECTED);
+
+        // Antigravity: Y runs it without agy's own prompt, N blocks it.
+        let human = answer_next_request(events.clone(), decisions.clone(), true);
+        assert_eq!(reply(run_hook(write, &agy))["decision"], "auto_approve");
+        human.join().unwrap();
+        let human = answer_next_request(events.clone(), decisions.clone(), false);
+        assert_eq!(reply(run_hook(write, &agy))["decision"], "deny");
+        human.join().unwrap();
+
+        // The gate showed what each wanted; an approved call then went to its station.
+        let posted = std::fs::read_to_string(&events).unwrap();
+        assert!(posted.contains("Wants to run git push"), "{posted}");
+        assert!(posted.contains("Wants to edit main.rs"), "{posted}");
+        assert_eq!(posted.matches("Ran git push").count(), 1, "{posted}");
+        assert_eq!(posted.matches("Edited main.rs").count(), 1, "{posted}");
+
+        // Reads go straight through, with no request.
+        let read = r#"{"hook_event_name":"BeforeTool","tool_name":"read_file","tool_input":{"absolute_path":"/w/a.rs"}}"#;
+        assert_eq!(run_hook(read, &gemini), "{}");
+        let agy_read = r#"{"conversationId":"c1","toolCall":{"name":"view_file","args":{"AbsolutePath":"/w/a.rs"}}}"#;
+        assert_eq!(run_hook(agy_read, &agy), r#"{"decision":"allow"}"#);
+        assert_eq!(
+            std::fs::read_to_string(&decisions).unwrap().lines().count(),
+            4
+        );
+
+        // With Hakoniwa closed, each asks in its own terminal at once.
+        clear_alive(&alive_file(&events));
+        let start = std::time::Instant::now();
+        assert_eq!(run_hook(shell, &gemini), "{}");
+        assert_eq!(run_hook(write, &agy), r#"{"decision":"allow"}"#);
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // Without --gate nothing waits, and a Claude tool call is never asked about here:
+        // Claude asks through PermissionRequest.
+        mark_alive(&alive_file(&events)).unwrap();
+        let plain = HookOptions {
+            gate: None,
+            ..gemini.clone()
+        };
+        assert_eq!(run_hook(shell, &plain), "{}");
+        let claude = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push"}}"#;
+        assert_eq!(run_hook(claude, &gemini), "{}");
+        clear_alive(&alive_file(&events));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

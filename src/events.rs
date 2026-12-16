@@ -377,8 +377,9 @@ HOOK OPTIONS (register as a Claude Code / Gemini CLI / Antigravity hook command)
   --config <path>       Read events_file path from specified hakoniwa.toml
   --verbose             Explain skipped payloads on stderr (stdout is always valid JSON;
                         a bad flag is reported on stderr and the hook still answers)
-  --gate                Claude permission requests wait for Y/N in Hakoniwa (if it's open)
-  --gate-timeout <secs> How long --gate waits before Claude asks itself (default: 120)
+  --gate                Wait for Y/N in Hakoniwa (if it's open): Claude permission requests,
+                        Gemini/Antigravity edits and shell commands
+  --gate-timeout <secs> How long --gate waits before the agent asks itself (default: 120)
   --decisions <path>    Override JSONL decisions file
 
 GATE OPTIONS (wait for Y/N in the running TUI; exit 0 approved, 2 rejected, 3 no answer):
@@ -392,7 +393,8 @@ CONNECT / DISCONNECT OPTIONS (install or remove the hook in .claude/ or .gemini/
   --agent <id>          Agent id for the hook and hakoniwa.toml (default: claude / gemini)
   --global              Edit ~/.claude or ~/.gemini settings instead of the project's
   --local               Claude only: edit .claude/settings.local.json (not committed)
-  --gate                Claude only: permission prompts wait for Y/N in Hakoniwa
+  --gate                Permission prompts (Claude) or edits and shell commands (Gemini,
+                        Antigravity) wait for Y/N in Hakoniwa
   --dry-run             Show what would change without writing anything
   --config <path>       hakoniwa.toml to add the agent to (default: ./hakoniwa.toml)
 
@@ -885,7 +887,10 @@ mod tests {
             CliCommand::Connect(ConnectOptions { local: true, ref targets, .. })
                 if targets == &[Target::Antigravity]
         ));
-        assert!(err(&["hakoniwa", "connect", "antigravity", "--gate"]).contains("only for"));
+        assert!(matches!(
+            parse(&["hakoniwa", "connect", "antigravity", "--gate"]).unwrap(),
+            CliCommand::Connect(ConnectOptions { gate: true, .. })
+        ));
         assert!(matches!(
             parse(&["hakoniwa", "skills", "list"]).unwrap(),
             CliCommand::Skills(_)
@@ -904,9 +909,13 @@ mod tests {
             parse(&["hakoniwa", "connect", "claude", "--gate"]).unwrap(),
             CliCommand::Connect(ConnectOptions { gate: true, .. })
         ));
-        assert!(err(&["hakoniwa", "connect", "gemini", "--gate"]).contains("only for"));
-        assert!(err(&["hakoniwa", "connect", "all", "--gate"]).contains("only for"));
-        assert!(err(&["hakoniwa", "disconnect", "claude", "--gate"]).contains("only for"));
+        assert!(matches!(
+            parse(&["hakoniwa", "connect", "all", "--gate"]).unwrap(),
+            CliCommand::Connect(ConnectOptions { gate: true, ref targets, .. }) if targets.len() == 3
+        ));
+        assert!(
+            err(&["hakoniwa", "disconnect", "claude", "--gate"]).contains("--gate is for connect")
+        );
     }
 
     #[test]

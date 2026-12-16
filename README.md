@@ -219,7 +219,22 @@ It is opt-in, and Claude always keeps its own prompt as a fallback. When Hakoniw
 "PermissionRequest": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "hakoniwa hook --agent mina --gate", "timeout": 180 }] }]
 ```
 
-Only Claude Code can be gated so far. Gemini CLI and Antigravity still show their requests at the gate without waiting for your answer.
+Gemini CLI and Antigravity can be gated too:
+
+```bash
+hakoniwa connect gemini --gate
+hakoniwa connect antigravity --gate
+```
+
+Neither tells a hook when it would ask you, so the gate asks about their **edits and shell commands** instead (`write_file`, `replace`, `run_shell_command`, `write_to_file`, `run_command`, …). Reads, searches and tools Hakoniwa doesn't know go straight through. `connect --gate` puts `--gate` on their tool hook (`BeforeTool` or `PreToolUse`), with a timeout longer than the gate's wait.
+
+| Your answer | Gemini CLI | Antigravity |
+| --- | --- | --- |
+| `Y` | The call goes on to Gemini's own approval rules. In its default mode Gemini still asks in its terminal for edits and commands; with `--approval-mode auto_edit`, for shell commands only. With `--yolo`, Hakoniwa's `Y` is the only question, and `N` still blocks. | Runs it without agy asking again (`auto_approve`, agy 1.5.7 or later). |
+| `N` | Blocked, with "Rejected in the Hakoniwa approval gate". | Blocked, with the same reason. |
+| No answer, or Hakoniwa closed | Gemini's own rules decide, as without the gate. | agy's normal checks, as without the gate. |
+
+Agents that Hakoniwa starts itself (`/run`, `/pipeline`) aren't gated this way: their connected hooks stand down, and headless runs follow each tool's own rules (see above).
 
 Scripts can ask too. `hakoniwa gate` waits for your answer and reports it in its exit code:
 
