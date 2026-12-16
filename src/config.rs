@@ -303,6 +303,8 @@ pub struct AgentConfig {
     pub harness: Option<Harness>,
     /// Model name passed to the harness when Hakoniwa starts the agent.
     pub model: Option<String>,
+    /// Claude Code's effort level (`--effort`) when Hakoniwa starts the agent.
+    pub effort: Option<String>,
     /// Folder the agent works in, usually a git worktree; created when missing.
     pub worktree: Option<PathBuf>,
     /// Skills the agent should have installed.
@@ -310,6 +312,9 @@ pub struct AgentConfig {
     #[allow(dead_code)]
     pub skills: Vec<String>,
 }
+
+/// The levels Claude Code's `--effort` takes.
+pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// Outfit and hair colours for agents that join without an `[[agents]]` entry.
 const SPAWN_OUTFITS: [HexColor; 8] = [
@@ -378,6 +383,7 @@ impl AgentConfig {
             alert: false,
             harness: None,
             model: None,
+            effort: None,
             worktree: None,
             skills: Vec::new(),
         }
@@ -430,6 +436,7 @@ impl Default for StudioConfig {
                     alert: false,
                     harness: None,
                     model: None,
+                    effort: None,
                     worktree: None,
                     skills: Vec::new(),
                 },
@@ -450,6 +457,7 @@ impl Default for StudioConfig {
                     alert: false,
                     harness: None,
                     model: None,
+                    effort: None,
                     worktree: None,
                     skills: Vec::new(),
                 },
@@ -470,6 +478,7 @@ impl Default for StudioConfig {
                     alert: false,
                     harness: None,
                     model: None,
+                    effort: None,
                     worktree: None,
                     skills: Vec::new(),
                 },
@@ -725,6 +734,26 @@ fn parse_agent_table(idx: usize, tbl: &Table) -> Result<AgentConfig, ConfigError
         .transpose()
         .map_err(|e| ConfigError::new(format!("{scope}.harness: {}", e.context)))?;
     let model = opt_str(tbl, "model")?;
+    let effort = match opt_str(tbl, "effort")? {
+        None => None,
+        Some(e) => {
+            let level = e.trim().to_ascii_lowercase();
+            if !EFFORT_LEVELS.contains(&level.as_str()) {
+                return Err(ConfigError::new(format!(
+                    "{scope}.effort '{e}' isn't a level (expected {})",
+                    EFFORT_LEVELS.join(", ")
+                )));
+            }
+            if harness != Some(Harness::Claude) {
+                return Err(ConfigError::new(format!(
+                    "{scope}.effort is only for harness = \"claude\": Gemini CLI sets its \
+                     thinking in its own settings, and Antigravity's model name carries the \
+                     level (pick one from `agy models`)"
+                )));
+            }
+            Some(level)
+        }
+    };
     let worktree = match opt_str(tbl, "worktree")? {
         Some(w) if w.trim().is_empty() => {
             return Err(ConfigError::new(format!(
@@ -766,6 +795,7 @@ fn parse_agent_table(idx: usize, tbl: &Table) -> Result<AgentConfig, ConfigError
         alert,
         harness,
         model,
+        effort,
         worktree,
         skills,
     })
@@ -892,6 +922,7 @@ id = "dev-claude"
 harness = "claude"
 role = "dev"
 model = "opus"
+effort = "High"
 worktree = ".worktrees/dev"
 skills = ["tdd", "diagnosing-bugs"]
 home_station = "DevDesk"
@@ -912,6 +943,8 @@ id = "plain"
         assert_eq!(dev.harness, Some(Harness::Claude));
         assert_eq!(dev.role, "dev");
         assert_eq!(dev.model.as_deref(), Some("opus"));
+        assert_eq!(dev.effort.as_deref(), Some("high"));
+        assert_eq!(qa.effort, None);
         assert_eq!(dev.worktree, Some(PathBuf::from(".worktrees/dev")));
         assert_eq!(dev.skills, ["tdd", "diagnosing-bugs"]);
         assert_eq!(dev.station, Station::DevDesk);
@@ -935,6 +968,16 @@ id = "plain"
             "{e}"
         );
         assert!(err(r#"worktree = """#).contains("agents[0].worktree"));
+        let e = err("harness = \"claude\"\neffort = \"extreme\"");
+        assert!(
+            e.contains("'extreme'") && e.contains("low, medium, high, xhigh, max"),
+            "{e}"
+        );
+        // Only Claude Code takes an effort level; the others say where theirs lives.
+        let e = err("harness = \"gemini\"\neffort = \"high\"");
+        assert!(e.contains("only for harness = \"claude\""), "{e}");
+        assert!(err("harness = \"antigravity\"\neffort = \"low\"").contains("agy models"));
+        assert!(err("effort = \"low\"").contains("only for harness"));
         assert!(err(r#"skills = "tdd""#).contains("skills"));
         assert!(err(r#"skills = ["tdd", 3]"#).contains("skills"));
         let e = err("station = \"Lounge\"\nhome_station = \"DevDesk\"");

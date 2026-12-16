@@ -85,6 +85,7 @@ prop = "notebook"            # none | notebook | headphones | tablet | mug
 sprite = "assets/chars/sora.png"
 harness = "claude"           # optional: claude | gemini | antigravity (shown in the TEAM panel)
 model = "opus"               # optional: model to use when Hakoniwa starts the agent
+effort = "high"              # optional, Claude only: low | medium | high | xhigh | max
 worktree = ".worktrees/sora" # optional: folder the agent works in (created by /run if missing)
 skills = ["tdd"]             # optional: skills the agent should have
 ```
@@ -261,7 +262,7 @@ Hakoniwa can also give agents work. Type a prompt for an agent in the prompt bar
 /tdd #2 @dev                                  # an agent's own `command`, sent as a prompt
 ```
 
-Hakoniwa starts the agent's harness headless (`claude -p … --output-format stream-json`) in its `worktree`, or in the project folder when it has none. A missing worktree is created with `git worktree add` on a branch `hakoniwa/<id>` from the current branch. The agent's `model` is passed on. The TEAM panel marks a running agent with `▶` and its queued prompts with `+n`, and the activity log shows each run start and finish with its result.
+Hakoniwa starts the agent's harness headless (`claude -p … --output-format stream-json`) in its `worktree`, or in the project folder when it has none. A missing worktree is created with `git worktree add` on a branch `hakoniwa/<id>` from the current branch. The agent's `model` is passed on, and so is `effort` for a Claude agent (`--effort`). Gemini CLI sets its thinking in its own settings, and an Antigravity model name already carries the level (pick one from `agy models`), so Hakoniwa refuses `effort` for those harnesses when it loads the config. The TEAM panel marks a running agent with `▶` and its queued prompts with `+n`, and the activity log shows each run start and finish with its result.
 
 - **Approvals:** the run gets Hakoniwa's hooks, permission requests included, so you answer every tool permission with `Y`/`N` in the approval bar. A request nobody answers in 120 seconds is denied, and Claude carries on without that tool. You don't need `hakoniwa connect` for this. If the project is connected too, its hooks stand down inside a run, so nothing shows up twice.
 - **One run per agent:** a prompt for a busy agent waits in its queue and starts when the current run ends.

@@ -63,6 +63,8 @@ pub struct RunSpec {
     pub agent_id: String,
     pub harness: Option<Harness>,
     pub model: Option<String>,
+    /// Claude Code's `--effort`.
+    pub effort: Option<String>,
     /// Folder to run in; created as a git worktree when missing. `None` runs in the project.
     pub worktree: Option<PathBuf>,
     pub prompt: String,
@@ -82,6 +84,7 @@ pub fn spec_for(cfg: &StudioConfig, agent_id: &str, prompt: String, resume: Resu
         agent_id: agent_id.to_string(),
         harness: agent.and_then(|a| a.harness),
         model: agent.and_then(|a| a.model.clone()),
+        effort: agent.and_then(|a| a.effort.clone()),
         worktree: agent.and_then(|a| a.worktree.clone()),
         prompt,
         resume,
@@ -186,6 +189,9 @@ pub fn claude_args(spec: &RunSpec, session: Option<&str>, settings: &str) -> Vec
     .to_vec();
     if let Some(model) = &spec.model {
         args.extend(["--model".to_string(), model.clone()]);
+    }
+    if let Some(effort) = &spec.effort {
+        args.extend(["--effort".to_string(), effort.clone()]);
     }
     if let Some(session) = session {
         args.extend(["--resume".to_string(), session.to_string()]);
@@ -1250,6 +1256,7 @@ echo '{"event":"result","result":{"conversation_id":"'"$c"'","status":"SUCCESS",
             agent_id: agent.to_string(),
             harness: Some(Harness::Claude),
             model: None,
+            effort: None,
             worktree: None,
             prompt: prompt.to_string(),
             resume: Resume::New,
@@ -1565,6 +1572,7 @@ prompt = "Run the tests."
             ]
         );
         s.model = Some("opus".into());
+        s.effort = Some("high".into());
         s.prompt = "-x looks like a flag".into();
         let args = claude_args(&s, Some("sess-1"), "{}");
         assert_eq!(
@@ -1572,6 +1580,8 @@ prompt = "Run the tests."
             [
                 "--model",
                 "opus",
+                "--effort",
+                "high",
                 "--resume",
                 "sess-1",
                 "--",
