@@ -140,6 +140,8 @@ Then, in the prompt bar:
 /pipeline fix the login timeout
 ```
 
+To work through your GitHub backlog, add `per_ticket = true` to a stage. It then runs once for each open issue labelled `ready-for-agent`, oldest first, and is done when they all are. It needs the GitHub CLI (`gh`), logged in, in the project folder.
+
 Every stage gets your input as the chain's goal. Give a stage a `skill` or a `prompt` that says what its part is; otherwise the `check` agent above might do the whole job again.
 
 **You should see:** the PIPELINE panel step through `▶ build`, then `▶ check`. Each stage hands its result to the next. At a `gate` stage the approval bar asks whether to go on: `Y` continues, `N` stops. `/pipeline` on its own shows where it is, and `/pipeline stop` stops it. If you quit, it picks up at the same stage next time.
@@ -183,6 +185,7 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | The agent never moves | Run `hakoniwa` and the agent in the **same folder**. Check that `hakoniwa` is on the `PATH` the agent sees (`which hakoniwa`). |
 | A second, unexpected character appears | The hook's id doesn't match an `id` in `hakoniwa.toml`. Connect again with the id you want (`hakoniwa connect claude --agent <id>`), and remove the extra `[[agents]]` entry from `hakoniwa.toml`. |
 | `has no harness` in the log | Add `harness = "claude"`, `"gemini"` or `"antigravity"` to that agent (recipe 6). |
+| A `per_ticket` stage fails with `couldn't list tickets` | Check `gh issue list --label ready-for-agent` works in the project folder (`gh auth login` first). |
 | A Gemini run says the folder isn't trusted | Open `gemini` in that folder once and trust it, or set `GEMINI_CLI_TRUST_WORKSPACE=true`. |
 | A Gemini run couldn't write or run a command | Headless Gemini denies tools that need approval. Allow them in Gemini's settings or policies. |
 | Antigravity's agent never moves | Trust the folder in Antigravity, then start a new session. (Runs Hakoniwa starts move without this.) |

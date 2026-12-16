@@ -12,6 +12,7 @@ mod pipeline;
 mod scene;
 mod skills;
 mod studio_renderer;
+mod tickets;
 mod ui;
 
 use std::{io, process, time::Duration};
@@ -150,6 +151,7 @@ fn run_tui(
     let project = paths.project.clone();
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let mut dispatcher = dispatch::Dispatcher::new(paths, true);
+    let lister = tickets::Lister::new(tickets::gh_bin(), project.clone());
     let decisions_file = cfg.decisions_file.clone();
     let record = |app: &mut App, decision: Option<events::WireDecision>| {
         if let (true, Some(decision)) = (live, decision) {
@@ -239,10 +241,14 @@ fn run_tui(
                             app.push_log(format!("[{agent}] nothing to cancel"));
                         }
                     }
+                    app::RunAction::ListTickets { tag } => lister.request(tag),
                 }
             }
             for update in dispatcher.poll() {
                 app.apply_run_update(&update);
+            }
+            for (tag, list) in lister.poll() {
+                app.apply_ticket_list(&tag, list);
             }
             app.run_status = app
                 .agents

@@ -75,6 +75,7 @@ gate = true
 name = "tdd"
 role = "mina"
 skill = "tdd"
+per_ticket = true   # once per open issue labelled ready-for-agent
 
 [[pipeline]]
 name = "review"

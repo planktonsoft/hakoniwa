@@ -260,6 +260,8 @@ pub struct PipelineStageConfig {
     pub station: Option<Station>,
     /// Wait for Y/N in the approval bar before the next stage.
     pub gate: bool,
+    /// Run the stage once per open `ready-for-agent` issue.
+    pub per_ticket: bool,
     /// Agents (ids, names or roles) that review the stage's result before it moves on.
     pub reviewers: Vec<String>,
 }
@@ -275,6 +277,7 @@ impl PipelineStageConfig {
             prompt: None,
             station: None,
             gate: false,
+            per_ticket: false,
             reviewers: Vec::new(),
         }
     }
@@ -659,6 +662,7 @@ impl StudioConfig {
                         .map(|s| Station::parse(&s))
                         .transpose()?,
                     gate: opt_bool(tbl, "gate")?.unwrap_or(false),
+                    per_ticket: opt_bool(tbl, "per_ticket")?.unwrap_or(false),
                     reviewers,
                 });
             }
@@ -843,6 +847,7 @@ prompt = """
 """
 station = "Whiteboard"
 gate = true
+per_ticket = true
 reviewers = ["@security", "Kai"]
 
 [[pipeline]]
@@ -856,10 +861,13 @@ status = "failed"
         assert_eq!(spec.skill.as_deref(), Some("to-spec"));
         assert_eq!(spec.prompt.as_deref(), Some("Keep it short."));
         assert_eq!(spec.station, Some(Station::Whiteboard));
-        assert!(spec.gate);
+        assert!(spec.gate && spec.per_ticket);
         assert_eq!(spec.reviewers, ["security", "Kai"]);
         let shown = &cfg.pipeline[1];
-        assert_eq!((shown.role.as_ref(), shown.gate), (None, false));
+        assert_eq!(
+            (shown.role.as_ref(), shown.gate, shown.per_ticket),
+            (None, false, false)
+        );
         assert_eq!(shown.status, StageStatus::Failed);
 
         let err = |body: &str| {
@@ -869,6 +877,7 @@ status = "failed"
         };
         assert!(err("reviewers = \"security\"").contains("reviewers must be a list"));
         assert!(err("gate = \"yes\"").contains("'gate' to be a boolean"));
+        assert!(err("per_ticket = 1").contains("'per_ticket' to be a boolean"));
         assert!(err("role = \" \"").contains("pipeline[0].role is empty"));
         assert!(err("prompt = \"\"").contains("pipeline[0].prompt is empty"));
         assert!(err("station = \"Roof\"").to_lowercase().contains("roof"));
@@ -970,6 +979,10 @@ id = "plain"
         assert_eq!(cfg.agents[1].style, AgentStyle::Ponytail);
         assert_eq!(cfg.agents[2].station, Station::ServerRack);
         assert_eq!(cfg.pipeline.len(), 4);
+        assert!(
+            cfg.pipeline[1].per_ticket,
+            "Mina's tdd works through the tickets"
+        );
         // Ren checks the work; without a prompt the QA stage would redo it.
         let qa = &cfg.pipeline[3];
         assert_eq!(qa.role.as_deref(), Some("ren"));

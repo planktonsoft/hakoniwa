@@ -1308,6 +1308,10 @@ echo '{"event":"result","result":{"conversation_id":"'"$c"'","status":"SUCCESS",
                     RunAction::Cancel { agent } => {
                         d.cancel(&agent);
                     }
+                    RunAction::ListTickets { tag } => {
+                        let list = crate::tickets::list_ready(&dir.join("fake-gh"), dir);
+                        app.apply_ticket_list(&tag, list);
+                    }
                 }
             }
             for update in d.poll() {
@@ -1418,6 +1422,85 @@ skill = "tdd"
             why.text
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_per_ticket_stage_runs_each_ticket_through_a_fake_harness_and_gh() {
+        use crate::config::StageStatus::{Done, Failed};
+        const TICKETS: &str = r#"
+[[agents]]
+id = "dev"
+name = "Mina"
+role = "dev"
+harness = "claude"
+
+[[pipeline]]
+name = "tdd"
+role = "dev"
+skill = "tdd"
+per_ticket = true
+
+[[pipeline]]
+name = "check"
+role = "dev"
+prompt = "Run the tests."
+"#;
+        let gh = |dir: &Path, body: &str| crate::tickets::tests::fake_gh(dir, body);
+        let statuses =
+            |app: &crate::app::App| app.pipeline.iter().map(|s| s.status).collect::<Vec<_>>();
+
+        // Several tickets: one run each, oldest first, then the next stage.
+        let dir = temp_dir("tickets-some");
+        gh(
+            &dir,
+            r#"echo '[{"number":21,"title":"Add a parser"},{"number":20,"title":"Fix login"}]'"#,
+        );
+        let (app, prompts) = drive_pipeline(&dir, TICKETS, "work the backlog", true);
+        assert_eq!(statuses(&app), [Done, Done]);
+        assert_eq!(prompts.len(), 3, "{prompts:?}");
+        assert_eq!(prompts[0], "/tdd #20 Fix login");
+        assert_eq!(prompts[1], "/tdd #21 Add a parser");
+        assert!(
+            prompts[2].contains(
+                "## #20 Fix login\nDid: /tdd #20 Fix login\n\n## #21 Add a parser\nDid: /tdd #21 Add a parser"
+            ),
+            "{}",
+            prompts[2]
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // None: the stage says so and the chain moves on.
+        let dir = temp_dir("tickets-none");
+        gh(&dir, "echo '[]'");
+        let (app, prompts) = drive_pipeline(&dir, TICKETS, "work the backlog", true);
+        assert_eq!(statuses(&app), [Done, Done]);
+        assert_eq!(prompts.len(), 1, "only the check stage runs: {prompts:?}");
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.text.contains("tdd: no ready-for-agent tickets")));
+        let _ = fs::remove_dir_all(&dir);
+
+        // One failing (the fake harness fails a prompt that mentions "fail").
+        let dir = temp_dir("tickets-fail");
+        gh(
+            &dir,
+            r#"echo '[{"number":5,"title":"Make it fail"},{"number":6,"title":"Fine"}]'"#,
+        );
+        let (app, _) = drive_pipeline(&dir, TICKETS, "work the backlog", true);
+        assert_eq!(statuses(&app)[0], Failed);
+        let why = app
+            .logs
+            .iter()
+            .find(|l| l.text.contains("tdd failed"))
+            .unwrap();
+        assert!(
+            why.text
+                .contains("#5 Make it fail: Mina's run failed: boom: no credit"),
+            "{}",
+            why.text
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn finished(updates: &[RunUpdate]) -> Vec<&RunRecord> {
