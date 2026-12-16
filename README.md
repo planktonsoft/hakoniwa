@@ -300,6 +300,8 @@ role = "dev"
 skill = "tdd"
 station = "DevDesk"          # where the agent works during the stage (default: its own station)
 per_ticket = true            # run once per open issue labelled ready-for-agent
+reviewers = ["qa"]           # a review that blocks sends the work back to dev
+max_fix_rounds = 2           # how often (default 2), then you decide
 
 [[pipeline]]
 name = "test"
@@ -313,7 +315,10 @@ Then type `/pipeline fix the login timeout` in the prompt bar. Each stage runs i
    - A stage's `prompt` says what its agent should do. It follows the skill, or, with no skill, it is the agent's task and your input is given as the chain's goal.
    - A later stage with neither is told which stage it does and that the earlier stages have done theirs. Without that, a `test` stage told only "fix the login timeout" would fix it all over again.
    - A `per_ticket` stage first lists the project's open GitHub issues labelled `ready-for-agent` (with `gh`), and runs once per issue, oldest first: `/tdd #12 Add a parser`. The runs go to its agent one at a time. The stage is done when every issue's run has finished, and it hands on each issue's result under a `## #12 Add a parser` heading. One failed run fails the stage, naming the issue. With no ready issues, the stage says so and is done. The list is saved with the chain, so a restart reruns only the issues that weren't finished.
-2. Its `reviewers` then each review that result (for a `per_ticket` stage, once, after every issue).
+2. Its `reviewers` then each review that result; on a `per_ticket` stage, each issue's, as soon as its run ends. A reviewer lists what must be fixed, then any nits, and ends with `Verdict: block` or `Verdict: pass`.
+   - When every reviewer passes it, the work goes on, and the nits are handed on with it.
+   - When one blocks it, the stage's agent gets the blocking reviews to fix (only that issue, on a `per_ticket` stage), and then the reviewers look again. The log says `blocked by Ren; back to Mina (fix round 1/2)`.
+   - When it is still blocked after `max_fix_rounds` rounds (2 unless set; 0 asks you at the first block), or a reviewer's reply has no `Verdict:` line, the work waits for you. Once the stage's other work is done, the approval bar asks `the tdd review needs you … Go on anyway?`, and the log shows each held piece with the first line of each review. `Y` goes on with the reviews handed on (it answers the stage's own gate too), and `N` stops the chain.
 3. At a `gate` stage, the approval bar asks whether to go on: `Y` starts the next stage, `N` stops the chain.
 
 Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending, `▶` active, `✓` done or `✗` failed. A failed run fails its stage and stops the chain. `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs. The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.

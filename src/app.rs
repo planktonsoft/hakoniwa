@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::{
     config::{AgentConfig, PipelineStageConfig, StageStatus, Station, StudioConfig},
     events::{StudioEvent, WireDecision, WIRE_VERSION},
-    pipeline::{Pending, Phase, PipelineState, Ticket, TicketRun},
+    pipeline::{Judgement, Pending, Phase, PipelineState, Review, RunKind, Ticket, TicketRun},
     skills::{Skill, SkillIndex},
     studio_renderer::{IsometricAgent, WALK_SPEED},
 };
@@ -1106,21 +1106,20 @@ impl App {
         match phase {
             Phase::Main if rerun.is_empty() => self.begin_stage(),
             Phase::Gate => self.open_gate(),
+            Phase::Hold => self.open_hold(),
             // Runs that were out when Hakoniwa stopped were stopped with it: start them again.
             _ => {
                 for run in rerun {
+                    let (kind, ticket) = self.run_role(&run);
                     let tag = match self.resolve_agent(&run.agent) {
-                        Ok(idx) => self.dispatch_stage_run(idx, run.prompt),
+                        Ok(idx) => self.dispatch_stage_run(idx, run.prompt, kind, ticket),
                         Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
                     };
-                    // A ticket's run gets a new tag; the ticket follows it.
-                    let ticket = self
-                        .chain
-                        .as_mut()
-                        .and_then(|c| c.tickets.as_mut())
-                        .and_then(|ts| ts.iter_mut().find(|t| t.tag == Some(run.tag.clone())));
-                    if let Some(t) = ticket {
-                        t.tag = tag;
+                    // A ticket's own run gets a new tag; the ticket follows it.
+                    if kind == RunKind::Work {
+                        if let Some(t) = self.ticket_mut(ticket) {
+                            t.tag = tag;
+                        }
                     }
                 }
             }
@@ -1145,7 +1144,7 @@ impl App {
         let Some(chain) = &mut self.chain else { return };
         chain.phase = Phase::Main;
         chain.result = None;
-        chain.findings.clear();
+        chain.review = Review::default();
         chain.tickets = None;
         chain.listing = None;
         self.chain_changed = true;
@@ -1164,7 +1163,7 @@ impl App {
             );
         }
         let prompt = self.stage_prompt_for(idx, &input);
-        self.dispatch_stage_run(idx, prompt);
+        self.dispatch_stage_run(idx, prompt, RunKind::Work, None);
     }
 
     /// The current stage's prompt for agent `idx`, on `input`.
@@ -1211,7 +1210,7 @@ impl App {
                 chain.tickets = Some(Vec::new());
                 chain.result = Some(none);
             }
-            return self.main_done();
+            return self.check_settled();
         }
         let n = tickets.len();
         let s = if n == 1 { "" } else { "s" };
@@ -1221,12 +1220,13 @@ impl App {
         for ticket in tickets {
             let heading = ticket.heading();
             let prompt = self.stage_prompt_for(idx, &heading);
-            let tag = self.dispatch_stage_run(idx, prompt);
+            let tag = self.dispatch_stage_run(idx, prompt, RunKind::Work, Some(ticket.number));
             self.pipeline_log(Some(idx), format!("{heading} → {name}"));
             runs.push(TicketRun {
                 ticket,
                 tag,
                 result: None,
+                review: Review::default(),
             });
         }
         if let Some(chain) = &mut self.chain {
@@ -1235,17 +1235,86 @@ impl App {
     }
 
     /// Starts a run for the chain and returns its tag.
-    fn dispatch_stage_run(&mut self, idx: usize, prompt: String) -> Option<String> {
+    fn dispatch_stage_run(
+        &mut self,
+        idx: usize,
+        prompt: String,
+        kind: RunKind,
+        ticket: Option<u64>,
+    ) -> Option<String> {
         let chain = self.chain.as_mut()?;
         let tag = chain.next_tag();
         chain.waiting.push(Pending {
             tag: tag.clone(),
             agent: self.agents[idx].id.clone(),
             prompt: prompt.clone(),
+            kind: Some(kind),
+            ticket,
         });
         self.chain_changed = true;
         self.request_tagged_run(idx, prompt, false, Some(tag.clone()));
         Some(tag)
+    }
+
+    /// What a run of the chain does, and for which ticket. A state saved before fix rounds
+    /// doesn't say: its phase and its tickets' tags do.
+    fn run_role(&self, run: &Pending) -> (RunKind, Option<u64>) {
+        let Some(chain) = &self.chain else {
+            return (RunKind::Work, run.ticket);
+        };
+        let kind = run.kind.unwrap_or(match chain.phase {
+            Phase::Review => RunKind::Review,
+            _ => RunKind::Work,
+        });
+        let ticket = run.ticket.or_else(|| {
+            chain
+                .tickets
+                .as_ref()?
+                .iter()
+                .find(|t| t.tag.as_deref() == Some(run.tag.as_str()))
+                .map(|t| t.ticket.number)
+        });
+        (kind, ticket)
+    }
+
+    fn ticket_mut(&mut self, ticket: Option<u64>) -> Option<&mut TicketRun> {
+        let n = ticket?;
+        self.chain
+            .as_mut()?
+            .tickets
+            .as_mut()?
+            .iter_mut()
+            .find(|t| t.ticket.number == n)
+    }
+
+    /// The ticket's heading, or `None` for the whole stage's work.
+    fn ticket_heading(&self, ticket: Option<u64>) -> Option<String> {
+        let n = ticket?;
+        let chain = self.chain.as_ref()?;
+        let t = chain
+            .tickets
+            .as_ref()?
+            .iter()
+            .find(|t| t.ticket.number == n)?;
+        Some(t.ticket.heading())
+    }
+
+    /// A piece of the stage's work in the log: the ticket, or the stage.
+    fn unit_label(&self, ticket: Option<u64>) -> String {
+        self.ticket_heading(ticket).unwrap_or_else(|| {
+            self.chain
+                .as_ref()
+                .map_or(String::new(), |c| self.stages[c.stage].name.clone())
+        })
+    }
+
+    /// What a piece of the stage's work is for, in prompts: the goal, or a ticket of it.
+    fn unit_what(&self, ticket: Option<u64>) -> String {
+        let input = self.chain.as_ref().map_or("", |c| c.input.as_str());
+        match self.ticket_heading(ticket) {
+            Some(heading) => format!("{heading} (part of: {input})"),
+            None => input.to_string(),
+        }
     }
 
     /// A run the chain started ended.
@@ -1256,91 +1325,248 @@ impl App {
         };
         let run = chain.waiting.remove(pos);
         self.chain_changed = true;
+        let (kind, ticket) = self.run_role(&run);
         let who = self
             .find_agent_index(&run.agent)
             .map_or(run.agent.clone(), |i| self.agents[i].name.clone());
-        // A `per_ticket` stage's run is for one of its tickets.
-        let ticket = match &mut self.chain {
-            Some(c) if c.phase == Phase::Main => c
-                .tickets
-                .as_mut()
-                .and_then(|ts| ts.iter_mut().find(|t| t.tag.as_deref() == Some(tag))),
-            _ => None,
-        };
-        let heading = ticket.as_ref().map(|t| t.ticket.heading());
         if !ok {
             let why = text
                 .as_deref()
                 .map_or("no reason given", first_line)
                 .to_string();
-            let about = heading.map_or(String::new(), |h| format!("{h}: "));
+            let about = self
+                .ticket_heading(ticket)
+                .map_or(String::new(), |h| format!("{h}: "));
             return self.fail_stage(format!("{about}{who}'s run failed: {why}"));
         }
         let text = text.unwrap_or_default();
-        if let Some(t) = ticket {
-            t.tag = None;
-            t.result = Some(text);
-            let Some(chain) = &mut self.chain else { return };
-            let tickets = chain.tickets.as_deref().unwrap_or_default();
-            if tickets.iter().any(|t| t.result.is_none()) {
-                return;
-            }
-            chain.result = Some(chain.tickets_result());
-            return self.main_done();
-        }
         let Some(chain) = &mut self.chain else { return };
-        match chain.phase {
-            Phase::Main => {
-                chain.result = Some(text);
-                self.main_done();
+        let Some((result, review)) = chain.unit_mut(ticket) else {
+            return;
+        };
+        match kind {
+            RunKind::Work => {
+                *result = Some(text);
+                if let Some(t) = self.ticket_mut(ticket) {
+                    t.tag = None;
+                }
+                self.work_done(ticket);
             }
-            Phase::Review => {
-                chain.findings.push((who, text));
-                if chain.waiting.is_empty() {
-                    self.finish_stage();
+            RunKind::Fix => {
+                let round = review.rounds;
+                let done = result.take().unwrap_or_default();
+                *result = Some(format!(
+                    "{}\n\nAfter fix round {round}:\n{}",
+                    done.trim(),
+                    text.trim()
+                ));
+                self.start_review(ticket);
+            }
+            RunKind::Review => {
+                review.findings.push((who, text));
+                let more = chain
+                    .waiting
+                    .iter()
+                    .any(|p| p.kind == Some(RunKind::Review) && p.ticket == ticket);
+                if !more {
+                    self.review_done(ticket);
                 }
             }
-            Phase::Gate => {}
         }
     }
 
-    /// The stage's own work is done (its result is set): its reviewers go next, or it finishes.
-    fn main_done(&mut self) {
+    /// A piece of the stage's own work is done: its reviewers look at it next.
+    fn work_done(&mut self, ticket: Option<u64>) {
+        let Some(chain) = &self.chain else { return };
+        if self.stages[chain.stage].reviewers.is_empty() {
+            return self.check_settled();
+        }
+        self.start_review(ticket);
+    }
+
+    /// Asks the stage's reviewers about a piece of its work.
+    fn start_review(&mut self, ticket: Option<u64>) {
+        let what = self.unit_what(ticket);
+        let label = self.unit_label(ticket);
         let Some(chain) = &mut self.chain else { return };
         let stage = self.stages[chain.stage].clone();
-        if stage.reviewers.is_empty() {
-            return self.finish_stage();
+        if ticket.is_none() {
+            chain.phase = Phase::Review;
         }
-        chain.phase = Phase::Review;
+        let Some((result, review)) = chain.unit_mut(ticket) else {
+            return;
+        };
+        review.findings.clear();
+        let result = result.clone().unwrap_or_default();
+        let rounds = review.rounds;
         self.chain_changed = true;
-        let result = chain.result.clone().unwrap_or_default();
-        let input = chain.input.clone();
         for r in &stage.reviewers {
             match self.resolve_agent(r) {
                 Ok(idx) => {
                     let name = self.agents[idx].name.clone();
-                    self.pipeline_log(Some(idx), format!("{} review → {name}", stage.name));
-                    let prompt = crate::pipeline::review_prompt(&stage.name, &input, &result);
-                    self.dispatch_stage_run(idx, prompt);
+                    self.pipeline_log(Some(idx), format!("{label} review → {name}"));
+                    let prompt =
+                        crate::pipeline::review_prompt(&stage.name, &what, &result, rounds);
+                    self.dispatch_stage_run(idx, prompt, RunKind::Review, ticket);
                 }
                 Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
             }
         }
     }
 
-    /// The stage's runs are done: ask at its gate, or move on.
-    fn finish_stage(&mut self) {
+    /// Every reviewer answered about a piece of the stage's work: it passes, goes back to
+    /// the stage's agent to fix what they block, or waits for you.
+    fn review_done(&mut self, ticket: Option<u64>) {
+        let what = self.unit_what(ticket);
+        let label = self.unit_label(ticket);
+        let Some(chain) = &self.chain else { return };
+        let i = chain.stage;
+        let stage = self.stages[i].clone();
+        let max = stage.max_fix_rounds;
+        let worker = self.stage_agent(i);
+        let Some(chain) = &mut self.chain else { return };
+        let Some((_, review)) = chain.unit_mut(ticket) else {
+            return;
+        };
+        let names = |reviews: &[(String, String)]| {
+            reviews
+                .iter()
+                .map(|(who, _)| who.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let note = match review.judge() {
+            Judgement::Pass => {
+                review.passed = true;
+                format!("{label}: review passed")
+            }
+            Judgement::Unclear(who) => {
+                let why = format!("no verdict from {}", who.join(", "));
+                review.held = Some(why.clone());
+                format!("{label}: {why}; you decide")
+            }
+            Judgement::Block(blocking) if review.rounds < max => {
+                review.rounds += 1;
+                let round = review.rounds;
+                if ticket.is_none() {
+                    chain.phase = Phase::Main;
+                }
+                let idx = match worker {
+                    Ok(idx) => idx,
+                    Err(why) => return self.fail_stage(why),
+                };
+                let name = self.agents[idx].name.clone();
+                self.pipeline_log(
+                    Some(idx),
+                    format!(
+                        "{label}: blocked by {}; back to {name} (fix round {round}/{max})",
+                        names(&blocking)
+                    ),
+                );
+                let prompt = crate::pipeline::fix_prompt(&stage.name, &what, &blocking, round, max);
+                self.dispatch_stage_run(idx, prompt, RunKind::Fix, ticket);
+                return;
+            }
+            Judgement::Block(blocking) => {
+                let why = match max {
+                    0 => format!("blocked by {}", names(&blocking)),
+                    1 => format!("still blocked by {} after 1 fix round", names(&blocking)),
+                    n => format!("still blocked by {} after {n} fix rounds", names(&blocking)),
+                };
+                review.held = Some(why.clone());
+                format!("{label}: {why}; you decide")
+            }
+        };
+        self.chain_changed = true;
+        self.pipeline_log(worker.ok(), note);
+        self.check_settled();
+    }
+
+    /// Moves the stage on once all its work is in and reviewed: to the stage's gate or the
+    /// next stage, or to you, when the review loop left some of it held.
+    fn check_settled(&mut self) {
+        let Some(chain) = &mut self.chain else { return };
+        if !chain.waiting.is_empty() || chain.listing.is_some() {
+            return;
+        }
+        let reviewed = !self.stages[chain.stage].reviewers.is_empty();
+        let done = |result: &Option<String>, review: &Review| {
+            result.is_some() && (!reviewed || review.settled())
+        };
+        match &chain.tickets {
+            Some(ts) if !ts.is_empty() => {
+                if !ts.iter().all(|t| done(&t.result, &t.review)) {
+                    return;
+                }
+                chain.result = Some(chain.tickets_result());
+            }
+            // No tickets: nothing to review.
+            Some(_) => {}
+            None if !done(&chain.result, &chain.review) => return,
+            None => {}
+        }
+        if chain.held().is_empty() {
+            self.finish_stage();
+        } else {
+            self.open_hold();
+        }
+    }
+
+    /// Records what the current stage hands on.
+    fn record_output(&mut self) {
         let Some(chain) = &mut self.chain else { return };
         let output = chain.stage_output();
         let i = chain.stage;
         chain.outputs.truncate(i);
         chain.outputs.push(output);
         self.chain_changed = true;
+    }
+
+    /// The stage's runs are done: ask at its gate, or move on.
+    fn finish_stage(&mut self) {
+        let Some(chain) = &self.chain else { return };
+        let i = chain.stage;
+        self.record_output();
         if self.stages[i].gate {
             self.open_gate();
         } else {
             self.advance();
         }
+    }
+
+    /// The review loop left work held: you decide whether the chain goes on with it.
+    fn open_hold(&mut self) {
+        let Some(chain) = &mut self.chain else { return };
+        chain.phase = Phase::Hold;
+        self.chain_changed = true;
+        let stage = self.stages[chain.stage].name.clone();
+        let mut lines = Vec::new();
+        let mut items = Vec::new();
+        for (ticket, why) in chain.held() {
+            let label = ticket.map_or(stage.clone(), Ticket::heading);
+            items.push(format!("{label}: {why}"));
+            lines.push(format!("held: {label}: {why}"));
+            let review = match ticket {
+                Some(t) => chain
+                    .tickets
+                    .iter()
+                    .flatten()
+                    .find(|r| r.ticket.number == t.number)
+                    .map(|r| &r.review),
+                None => Some(&chain.review),
+            };
+            for (who, reply) in review.map_or(&[][..], |r| &r.findings[..]) {
+                lines.push(format!("  {who}: {}", first_line(first_finding(reply))));
+            }
+        }
+        for line in lines {
+            self.pipeline_log(None, line);
+        }
+        let summary = format!(
+            "Pipeline: the {stage} review needs you. {}. Go on anyway?",
+            items.join("; ")
+        );
+        self.ask_at_gate(summary);
     }
 
     fn open_gate(&mut self) {
@@ -1358,6 +1584,13 @@ impl App {
                 self.stages[i].name
             ),
         };
+        self.ask_at_gate(summary);
+    }
+
+    /// Puts the chain's Y/N in the approval bar, with the stage's agent at the gate.
+    fn ask_at_gate(&mut self, summary: String) {
+        let Some(chain) = &self.chain else { return };
+        let i = chain.stage;
         let agent_idx = self.stage_agent(i).ok();
         if let Some(idx) = agent_idx {
             self.agents[idx].is_alert = true;
@@ -1376,16 +1609,27 @@ impl App {
 
     fn gate_answered(&mut self, accepted: bool) {
         let Some(chain) = &self.chain else { return };
-        if chain.phase != Phase::Gate {
-            return;
-        }
-        if accepted {
-            self.advance();
-        } else {
-            let name = self.stages[chain.stage].name.clone();
-            self.set_stage_status(chain.stage, StageStatus::Done);
-            self.pipeline_log(None, format!("stopped: {name} was rejected at the gate"));
-            self.end_chain();
+        let name = self.stages[chain.stage].name.clone();
+        let i = chain.stage;
+        match (chain.phase, accepted) {
+            (Phase::Gate, true) => self.advance(),
+            // Your Y on held work is the stage's gate too: it goes on.
+            (Phase::Hold, true) => {
+                self.pipeline_log(None, format!("{name}: going on with the held review"));
+                self.record_output();
+                self.advance();
+            }
+            (Phase::Gate | Phase::Hold, false) => {
+                let what = if chain.phase == Phase::Hold {
+                    format!("{name}'s review")
+                } else {
+                    name
+                };
+                self.set_stage_status(i, StageStatus::Done);
+                self.pipeline_log(None, format!("stopped: {what} was rejected at the gate"));
+                self.end_chain();
+            }
+            _ => {}
         }
     }
 
@@ -1432,16 +1676,23 @@ impl App {
         let msg = match &self.chain {
             Some(chain) => {
                 let stage = &self.stages[chain.stage].name;
+                let reviewed = !self.stages[chain.stage].reviewers.is_empty();
                 let doing = match (chain.phase, &chain.tickets) {
                     (Phase::Main, _) if chain.listing.is_some() => "listing tickets".to_string(),
                     (Phase::Main, Some(ts)) => format!(
                         "working ({}/{} tickets done)",
-                        ts.iter().filter(|t| t.result.is_some()).count(),
+                        ts.iter()
+                            .filter(|t| t.result.is_some() && (!reviewed || t.review.settled()))
+                            .count(),
                         ts.len()
                     ),
+                    (Phase::Main, None) if chain.review.rounds > 0 => {
+                        format!("fixing (round {})", chain.review.rounds)
+                    }
                     (Phase::Main, None) => "working".to_string(),
                     (Phase::Review, _) => "in review".to_string(),
                     (Phase::Gate, _) => "waiting at the gate".to_string(),
+                    (Phase::Hold, _) => "waiting for you on its review".to_string(),
                 };
                 format!(
                     "{stage} ({}/{}) is {doing}: {}",
@@ -1523,6 +1774,15 @@ fn wall_clock() -> String {
 }
 
 /// The first line of `text`, cut to fit one activity-log line.
+/// A review's first line worth showing: not blank, and not its verdict.
+fn first_finding(reply: &str) -> &str {
+    reply
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && crate::pipeline::verdict(l).is_none())
+        .unwrap_or("(no findings)")
+}
+
 fn first_line(text: &str) -> &str {
     let line = text
         .lines()
@@ -2161,6 +2421,9 @@ role = "Ren"
         ));
     }
 
+    /// A review that passes.
+    const PASS: &str = "Fine.\nVerdict: pass";
+
     fn statuses(app: &App) -> Vec<StageStatus> {
         app.pipeline.iter().map(|s| s.status).collect()
     }
@@ -2197,7 +2460,7 @@ role = "Ren"
             "sec",
             &runs[0].2,
             true,
-            "Rate-limit the endpoint.",
+            "Nit: rate-limit the endpoint.\nVerdict: pass",
         );
         assert!(runs_asked(&mut app).is_empty());
         let gate = app.current_approval().unwrap();
@@ -2215,7 +2478,7 @@ role = "Ren"
         assert_eq!(runs[0].0, "dev");
         assert_eq!(
             runs[0].1,
-            "/tdd fix login timeouts\n\nThe previous stage (spec) handed on:\nSpec in docs/login.md\n\nReview by Kai:\nRate-limit the endpoint."
+            "/tdd fix login timeouts\n\nThe previous stage (spec) handed on:\nSpec in docs/login.md\n\nReview by Kai:\nNit: rate-limit the endpoint.\nVerdict: pass"
         );
         settle(&mut app, Instant::now());
         assert_eq!(
@@ -2250,7 +2513,7 @@ role = "Ren"
         let tag = runs_asked(&mut app)[0].2.clone();
         finish(&mut app, "dev", &tag, true, "Spec.");
         let tag = runs_asked(&mut app)[0].2.clone();
-        finish(&mut app, "sec", &tag, true, "Fine.");
+        finish(&mut app, "sec", &tag, true, PASS);
         assert_eq!(app.approve(false), None);
         assert!(app.chain.is_none());
         assert!(runs_asked(&mut app).is_empty(), "no next stage");
@@ -2344,7 +2607,7 @@ role = "Ren"
         let tag = runs_asked(&mut app)[0].2.clone();
         finish(&mut app, "dev", &tag, true, "Spec.");
         let tag = runs_asked(&mut app)[0].2.clone();
-        finish(&mut app, "sec", &tag, true, "Fine.");
+        finish(&mut app, "sec", &tag, true, PASS);
         assert_eq!(app.approval_count(), 1);
         command(&mut app, "/pipeline stop");
         assert_eq!(app.approval_count(), 0);
@@ -2400,7 +2663,7 @@ role = "Ren"
             (review.0.as_str(), review.1.as_str())
         );
         assert_ne!(runs[0].2, review.2, "a new tag");
-        finish(&mut app, "sec", &runs[0].2, true, "Fine.");
+        finish(&mut app, "sec", &runs[0].2, true, PASS);
         assert_eq!(app.approval_count(), 1, "on to the gate as before");
 
         // Saved at the gate: the gate opens again.
@@ -2532,12 +2795,36 @@ role = "qa"
         );
         assert!(log.contains(&"[Pipeline] #9 Fix login → Mina"), "{log:?}");
 
+        // Each ticket is reviewed as soon as it is done.
         finish(&mut app, "dev", &runs[0].2, true, "Login fixed.");
+        let review = runs_asked(&mut app);
+        assert_eq!(review.len(), 1);
+        assert_eq!(review[0].0, "sec");
+        assert!(
+            review[0].1.starts_with(
+                "Review the result of the tdd stage, for: #9 Fix login (part of: build the parser)"
+            ),
+            "{}",
+            review[0].1
+        );
+        assert!(review[0].1.contains("`Verdict: block`"));
+        assert!(review[0].1.ends_with("Result:\nLogin fixed."));
+        assert_eq!(statuses(&app), [Done, Active, Pending]);
+        command(&mut app, "/pipeline");
+        assert!(
+            app.last_log().contains("(0/2 tickets done)"),
+            "in review isn't done: {}",
+            app.last_log()
+        );
+        finish(&mut app, "sec", &review[0].2, true, PASS);
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.text == "[Pipeline] #9 Fix login: review passed"));
         assert!(
             runs_asked(&mut app).is_empty(),
             "the stage waits for every ticket"
         );
-        assert_eq!(statuses(&app), [Done, Active, Pending]);
         command(&mut app, "/pipeline");
         assert!(
             app.last_log().contains("(1/2 tickets done)"),
@@ -2546,18 +2833,10 @@ role = "qa"
         );
 
         finish(&mut app, "dev", &runs[1].2, true, "Parser added.");
-        // One review of every ticket's result, then one gate.
         let review = runs_asked(&mut app);
-        assert_eq!(review.len(), 1);
-        assert_eq!(review[0].0, "sec");
-        assert!(
-            review[0]
-                .1
-                .contains("## #9 Fix login\nLogin fixed.\n\n## #12 Add a parser\nParser added."),
-            "{}",
-            review[0].1
-        );
-        finish(&mut app, "sec", &review[0].2, true, "Fine.");
+        assert!(review[0].1.contains("for: #12 Add a parser"));
+        finish(&mut app, "sec", &review[0].2, true, PASS);
+        // Every ticket passed: one gate for the stage.
         assert_eq!(app.approval_count(), 1);
         app.approve(true);
         let test = runs_asked(&mut app);
@@ -2565,7 +2844,7 @@ role = "qa"
         assert!(
             test[0]
                 .1
-                .contains("The previous stage (tdd) handed on:\n## #9 Fix login"),
+                .contains("The previous stage (tdd) handed on:\n## #9 Fix login\nLogin fixed.\n\nReview by Kai:\nFine."),
             "{}",
             test[0].1
         );
@@ -2580,10 +2859,12 @@ role = "qa"
             .logs
             .iter()
             .any(|l| l.text == "[Pipeline] tdd: no ready-for-agent tickets"));
-        // Its reviewer still looks, as on any stage.
-        let review = runs_asked(&mut app);
-        assert_eq!(review[0].0, "sec");
-        assert!(review[0].1.contains("no ready-for-agent tickets"));
+        // Nothing to review: on to the stage's gate.
+        assert!(runs_asked(&mut app).is_empty());
+        assert_eq!(app.approval_count(), 1);
+        app.approve(true);
+        let test = runs_asked(&mut app);
+        assert!(test[0].1.contains("handed on:\nno ready-for-agent tickets"));
     }
 
     #[test]
@@ -2662,18 +2943,19 @@ role = "qa"
         let mut app = ticket_app();
         app.resume_pipeline(saved);
         assert_eq!(list_asked(&mut app), None, "the saved list is used");
+        // #2's work and the reviews of #1 and #3 were out: they run again.
         let rerun = runs_asked(&mut app);
-        assert_eq!(rerun.len(), 1);
-        assert_eq!(rerun[0].1, runs[1].1, "only #2 B runs again");
+        assert_eq!(rerun.len(), 3);
+        assert_eq!(rerun[0].1, runs[1].1, "#2 B's own run");
+        assert!(rerun[1].1.contains("for: #1 A") && rerun[1].0 == "sec");
+        assert!(rerun[2].1.contains("for: #3 C") && rerun[2].0 == "sec");
+        finish(&mut app, "sec", &rerun[1].2, true, PASS);
+        finish(&mut app, "sec", &rerun[2].2, true, PASS);
         finish(&mut app, "dev", &rerun[0].2, true, "B done.");
         let review = runs_asked(&mut app);
-        assert!(
-            review[0]
-                .1
-                .contains("## #1 A\nA done.\n\n## #2 B\nB done.\n\n## #3 C\nC done."),
-            "{}",
-            review[0].1
-        );
+        assert!(review[0].1.contains("for: #2 B"));
+        finish(&mut app, "sec", &review[0].2, true, PASS);
+        assert_eq!(app.approval_count(), 1, "all three reviewed");
 
         // Saved while the list was being made: it is asked for again.
         let mut app = ticket_app();
@@ -2685,6 +2967,291 @@ role = "qa"
         let again = list_asked(&mut app).expect("listed again");
         app.apply_ticket_list(&again, Ok(vec![ticket(5, "E")]));
         assert_eq!(runs_asked(&mut app).len(), 1);
+    }
+
+    /// A chain whose `build` stage Mina does, reviewed by `reviewers`, then Ren tests it.
+    fn loop_app(reviewers: &str, extra: &str) -> App {
+        let cfg = StudioConfig::parse_toml(&format!(
+            r#"
+[[agents]]
+id = "dev"
+name = "Mina"
+role = "dev"
+harness = "claude"
+
+[[agents]]
+id = "sec"
+name = "Kai"
+role = "security"
+harness = "gemini"
+
+[[agents]]
+id = "qa"
+name = "Ren"
+role = "qa"
+harness = "antigravity"
+
+[[pipeline]]
+name = "build"
+role = "dev"
+reviewers = {reviewers}
+{extra}
+
+[[pipeline]]
+name = "test"
+role = "qa"
+"#
+        ))
+        .unwrap();
+        App::from_config(&cfg)
+    }
+
+    /// Finishes the one run the app asked for last, by `agent`, with `text`.
+    fn step(app: &mut App, agent: &str, text: &str) {
+        let runs = runs_asked(app);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(runs[0].0, agent);
+        finish(app, agent, &runs[0].2, true, text);
+    }
+
+    fn has_log(app: &App, text: &str) -> bool {
+        app.logs.iter().any(|l| l.text == text)
+    }
+
+    #[test]
+    fn a_blocking_review_sends_the_work_back_until_it_passes() {
+        let mut app = loop_app(r#"["security", "qa"]"#, "");
+        command(&mut app, "/pipeline add login");
+        let work = runs_asked(&mut app);
+        finish(&mut app, "dev", &work[0].2, true, "Login added.");
+        let reviews = runs_asked(&mut app);
+        assert_eq!(reviews.len(), 2);
+        finish(
+            &mut app,
+            "sec",
+            &reviews[0].2,
+            true,
+            "Nit: name.\nVerdict: pass",
+        );
+        assert!(runs_asked(&mut app).is_empty(), "Ren hasn't answered yet");
+        finish(
+            &mut app,
+            "qa",
+            &reviews[1].2,
+            true,
+            "1. No test for a wrong password.\nVerdict: block",
+        );
+
+        // Back to Mina, with only the review that blocks.
+        let fix = runs_asked(&mut app);
+        assert_eq!(fix.len(), 1);
+        assert_eq!(fix[0].0, "dev");
+        assert!(fix[0].1.starts_with(
+            "The review of your build work on add login found problems that must be fixed \
+             before it goes on (fix round 1 of 2)."
+        ));
+        assert!(fix[0]
+            .1
+            .contains("Review by Ren:\n1. No test for a wrong password."));
+        assert!(!fix[0].1.contains("Nit: name."), "{}", fix[0].1);
+        assert!(has_log(
+            &app,
+            "[Pipeline] build: blocked by Ren; back to Mina (fix round 1/2)"
+        ));
+        command(&mut app, "/pipeline");
+        assert!(
+            app.last_log().contains("is fixing (round 1)"),
+            "{}",
+            app.last_log()
+        );
+
+        // The fix is reviewed again, by both, with what Mina changed.
+        finish(&mut app, "dev", &fix[0].2, true, "Added the test.");
+        let again = runs_asked(&mut app);
+        assert_eq!(again.len(), 2);
+        assert!(again[0].1.contains("sent back once"));
+        assert!(again[0]
+            .1
+            .ends_with("Result:\nLogin added.\n\nAfter fix round 1:\nAdded the test."));
+        finish(&mut app, "sec", &again[0].2, true, PASS);
+        finish(
+            &mut app,
+            "qa",
+            &again[1].2,
+            true,
+            "Good now.\nVerdict: pass",
+        );
+        assert!(has_log(&app, "[Pipeline] build: review passed"));
+
+        // No gate on this stage: on to the next, with the last round's reviews.
+        let test = runs_asked(&mut app);
+        assert_eq!(test[0].0, "qa");
+        assert!(
+            test[0].1.contains(
+                "handed on:\nLogin added.\n\nAfter fix round 1:\nAdded the test.\n\n\
+             Review by Kai:\nFine.\nVerdict: pass\n\nReview by Ren:\nGood now.\nVerdict: pass"
+            ),
+            "{}",
+            test[0].1
+        );
+    }
+
+    #[test]
+    fn work_still_blocked_after_the_last_round_waits_for_you() {
+        let mut app = loop_app(r#"["security"]"#, "max_fix_rounds = 1\ngate = true");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        let block = "Passwords are logged.\nVerdict: block";
+        step(&mut app, "sec", block);
+        step(&mut app, "dev", "Fixed.");
+        step(&mut app, "sec", block);
+
+        assert!(runs_asked(&mut app).is_empty(), "no third round");
+        let gate = app.current_approval().unwrap();
+        assert_eq!(
+            gate.summary,
+            "Pipeline: the build review needs you. build: still blocked by Kai after 1 fix round. Go on anyway?"
+        );
+        assert!(has_log(&app, "[Pipeline]   Kai: Passwords are logged."));
+        assert!(app.agents[0].is_alert, "Mina waits at the gate");
+        command(&mut app, "/pipeline");
+        assert!(app.last_log().contains("waiting for you on its review"));
+
+        // Y goes on, past the stage's own gate, with the findings handed on.
+        app.approve(true);
+        assert!(has_log(
+            &app,
+            "[Pipeline] build: going on with the held review"
+        ));
+        let test = runs_asked(&mut app);
+        assert_eq!(test[0].0, "qa");
+        assert!(test[0].1.contains("Review by Kai:\nPasswords are logged."));
+        assert_eq!(app.approval_count(), 0);
+
+        // N stops the chain.
+        let mut app = loop_app(r#"["security"]"#, "max_fix_rounds = 0");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        step(&mut app, "sec", block);
+        assert!(app
+            .current_approval()
+            .unwrap()
+            .summary
+            .contains("build: blocked by Kai."));
+        app.approve(false);
+        assert!(app.chain.is_none());
+        assert!(app
+            .last_log()
+            .contains("stopped: build's review was rejected at the gate"));
+    }
+
+    #[test]
+    fn a_review_without_a_verdict_waits_for_you_at_once() {
+        let mut app = loop_app(r#"["security"]"#, "");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        step(&mut app, "sec", "Hmm, not sure.");
+        assert!(
+            runs_asked(&mut app).is_empty(),
+            "no fix round for an unclear review"
+        );
+        assert!(app
+            .current_approval()
+            .unwrap()
+            .summary
+            .contains("build: no verdict from Kai."));
+        assert!(has_log(&app, "[Pipeline]   Kai: Hmm, not sure."));
+    }
+
+    #[test]
+    fn on_a_per_ticket_stage_only_the_blocked_ticket_goes_back() {
+        let mut app = ticket_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(
+            &list,
+            Ok(vec![ticket(9, "Fix login"), ticket(12, "Add a parser")]),
+        );
+        let runs = runs_asked(&mut app);
+        finish(&mut app, "dev", &runs[0].2, true, "Login fixed.");
+        finish(&mut app, "dev", &runs[1].2, true, "Parser added.");
+        let reviews = runs_asked(&mut app);
+        assert!(reviews[0].1.contains("for: #9 Fix login"));
+        finish(
+            &mut app,
+            "sec",
+            &reviews[0].2,
+            true,
+            "Session leaks.\nVerdict: block",
+        );
+        finish(&mut app, "sec", &reviews[1].2, true, PASS);
+
+        let fix = runs_asked(&mut app);
+        assert_eq!(fix.len(), 1, "only #9");
+        assert!(fix[0]
+            .1
+            .contains("your tdd work on #9 Fix login (part of: build the parser)"));
+        assert!(has_log(
+            &app,
+            "[Pipeline] #9 Fix login: blocked by Kai; back to Mina (fix round 1/2)"
+        ));
+        assert_eq!(app.approval_count(), 0, "the stage waits for #9");
+
+        // Saved mid-fix: the fix runs again as a fix.
+        let saved = app.take_chain_change().unwrap().unwrap();
+        let mut app = ticket_app();
+        app.resume_pipeline(saved);
+        let fix = runs_asked(&mut app);
+        assert_eq!(fix.len(), 1);
+        finish(&mut app, "dev", &fix[0].2, true, "Closed the session.");
+        let review = runs_asked(&mut app);
+        assert!(
+            review[0].1.contains("for: #9 Fix login") && review[0].1.contains("sent back once")
+        );
+        finish(&mut app, "sec", &review[0].2, true, PASS);
+        assert_eq!(
+            app.current_approval().unwrap().summary,
+            "Pipeline: tdd is done. Go on to test?"
+        );
+    }
+
+    #[test]
+    fn a_restart_at_a_held_review_asks_again_and_old_saved_runs_still_load() {
+        let mut app = loop_app(r#"["security"]"#, "");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        step(&mut app, "sec", "Unsure.");
+        let held = app.take_chain_change().unwrap().unwrap();
+        assert_eq!(held.phase, Phase::Hold);
+        let mut app = loop_app(r#"["security"]"#, "");
+        app.resume_pipeline(held);
+        assert!(app
+            .current_approval()
+            .unwrap()
+            .summary
+            .contains("no verdict from Kai"));
+        app.approve(true);
+        assert_eq!(runs_asked(&mut app)[0].0, "qa");
+
+        // A review saved before runs said what they do: the phase tells.
+        let mut old = PipelineState::new("add login");
+        old.phase = Phase::Review;
+        old.result = Some("Done.".into());
+        old.waiting.push(crate::pipeline::Pending {
+            tag: "pipeline:0:2".into(),
+            agent: "sec".into(),
+            prompt: "Review …".into(),
+            kind: None,
+            ticket: None,
+        });
+        let mut app = loop_app(r#"["security"]"#, "");
+        app.resume_pipeline(old);
+        let review = runs_asked(&mut app);
+        finish(&mut app, "sec", &review[0].2, true, PASS);
+        assert_eq!(
+            runs_asked(&mut app)[0].0,
+            "qa",
+            "read as a review that passed"
+        );
     }
 
     #[test]

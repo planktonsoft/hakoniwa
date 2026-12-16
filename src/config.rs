@@ -264,7 +264,15 @@ pub struct PipelineStageConfig {
     pub per_ticket: bool,
     /// Agents (ids, names or roles) that review the stage's result before it moves on.
     pub reviewers: Vec<String>,
+    /// How often a reviewer's `Verdict: block` sends the work back to the stage's agent
+    /// before you decide at a gate.
+    pub max_fix_rounds: u32,
 }
+
+/// Fix rounds a reviewed stage gets when `max_fix_rounds` isn't set.
+pub const DEFAULT_FIX_ROUNDS: u32 = 2;
+/// The most fix rounds a stage can ask for.
+pub const MAX_FIX_ROUNDS: u32 = 10;
 
 impl PipelineStageConfig {
     /// A display-only stage, as `hakoniwa emit --stage` adds them.
@@ -279,6 +287,7 @@ impl PipelineStageConfig {
             gate: false,
             per_ticket: false,
             reviewers: Vec::new(),
+            max_fix_rounds: DEFAULT_FIX_ROUNDS,
         }
     }
 }
@@ -654,6 +663,23 @@ impl StudioConfig {
                             ))
                         })?,
                 };
+                let max_fix_rounds = match tbl.get("max_fix_rounds") {
+                    None => DEFAULT_FIX_ROUNDS,
+                    Some(_) if reviewers.is_empty() => {
+                        return Err(ConfigError::new(format!(
+                            "{scope}.max_fix_rounds is for a stage with reviewers; add reviewers or leave it out"
+                        )))
+                    }
+                    Some(item) => item
+                        .as_integer()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&n| n <= MAX_FIX_ROUNDS)
+                        .ok_or_else(|| {
+                            ConfigError::new(format!(
+                                "{scope}.max_fix_rounds must be a number from 0 to {MAX_FIX_ROUNDS}"
+                            ))
+                        })?,
+                };
                 stages.push(PipelineStageConfig {
                     name,
                     status,
@@ -673,6 +699,7 @@ impl StudioConfig {
                     gate: opt_bool(tbl, "gate")?.unwrap_or(false),
                     per_ticket: opt_bool(tbl, "per_ticket")?.unwrap_or(false),
                     reviewers,
+                    max_fix_rounds,
                 });
             }
             cfg.pipeline = stages;
@@ -879,6 +906,7 @@ station = "Whiteboard"
 gate = true
 per_ticket = true
 reviewers = ["@security", "Kai"]
+max_fix_rounds = 3
 
 [[pipeline]]
 name = "shown only"
@@ -893,7 +921,9 @@ status = "failed"
         assert_eq!(spec.station, Some(Station::Whiteboard));
         assert!(spec.gate && spec.per_ticket);
         assert_eq!(spec.reviewers, ["security", "Kai"]);
+        assert_eq!(spec.max_fix_rounds, 3);
         let shown = &cfg.pipeline[1];
+        assert_eq!(shown.max_fix_rounds, DEFAULT_FIX_ROUNDS);
         assert_eq!(
             (shown.role.as_ref(), shown.gate, shown.per_ticket),
             (None, false, false)
@@ -911,6 +941,14 @@ status = "failed"
         assert!(err("role = \" \"").contains("pipeline[0].role is empty"));
         assert!(err("prompt = \"\"").contains("pipeline[0].prompt is empty"));
         assert!(err("station = \"Roof\"").to_lowercase().contains("roof"));
+        let reviewed = |n: &str| err(&format!("reviewers = [\"kai\"]\nmax_fix_rounds = {n}"));
+        for bad in ["-1", "11", "\"two\""] {
+            assert!(
+                reviewed(bad).contains("max_fix_rounds must be a number from 0 to 10"),
+                "{bad}"
+            );
+        }
+        assert!(err("max_fix_rounds = 1").contains("is for a stage with reviewers"));
     }
 
     #[test]
@@ -1022,17 +1060,19 @@ id = "plain"
         assert_eq!(cfg.agents[1].style, AgentStyle::Ponytail);
         assert_eq!(cfg.agents[2].station, Station::ServerRack);
         let stages: Vec<_> = cfg.pipeline.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(stages, ["spec", "tickets", "tdd", "review", "qa"]);
+        assert_eq!(stages, ["spec", "tickets", "tdd", "qa"]);
         assert!(cfg.pipeline[0].gate, "you approve the spec");
         assert!(
             cfg.pipeline[2].per_ticket,
             "Mina's tdd works through the tickets"
         );
-        // Review runs on another harness than the code was written with.
-        assert_eq!(cfg.pipeline[3].role.as_deref(), Some("ren"));
+        // Ren reviews each ticket, on another harness than the code was written with, and
+        // a block goes back to Mina.
+        assert_eq!(cfg.pipeline[2].reviewers, ["ren"]);
+        assert_eq!(cfg.pipeline[2].max_fix_rounds, 2);
         assert_eq!(cfg.agents[2].harness, Some(Harness::Antigravity));
         // Ren checks the work; without a prompt the QA stage would redo it.
-        let qa = &cfg.pipeline[4];
+        let qa = &cfg.pipeline[3];
         assert!(qa.gate, "you read the QA report before merging");
         assert_eq!(qa.role.as_deref(), Some("ren"));
         assert!(qa
