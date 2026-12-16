@@ -37,6 +37,33 @@ pub struct Pending {
     pub prompt: String,
 }
 
+/// An open issue labelled `ready-for-agent`, for a `per_ticket` stage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ticket {
+    pub number: u64,
+    pub title: String,
+}
+
+impl Ticket {
+    /// `#12 Add a parser`: the ticket in prompts, logs and the stage's hand-on.
+    pub fn heading(&self) -> String {
+        format!("#{} {}", self.number, self.title.trim())
+    }
+}
+
+/// A `per_ticket` stage's ticket and how far it got.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketRun {
+    #[serde(flatten)]
+    pub ticket: Ticket,
+    /// The tag of its run while that is out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// What its run handed back; set once it is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipelineState {
     pub v: u32,
@@ -56,6 +83,12 @@ pub struct PipelineState {
     /// Runs still out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting: Vec<Pending>,
+    /// A `per_ticket` stage's tickets, once listed (oldest first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tickets: Option<Vec<TicketRun>>,
+    /// The tag of the ticket list a `per_ticket` stage is waiting for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<String>,
     /// Makes each run's tag unique.
     pub serial: u64,
 }
@@ -71,6 +104,8 @@ impl PipelineState {
             result: None,
             findings: Vec::new(),
             waiting: Vec::new(),
+            tickets: None,
+            listing: None,
             serial: 0,
         }
     }
@@ -79,6 +114,22 @@ impl PipelineState {
     pub fn next_tag(&mut self) -> String {
         self.serial += 1;
         format!("{TAG_PREFIX}{}:{}", self.stage, self.serial)
+    }
+
+    /// A `per_ticket` stage's result: each ticket's, under its heading.
+    pub fn tickets_result(&self) -> String {
+        self.tickets
+            .iter()
+            .flatten()
+            .map(|t| {
+                format!(
+                    "## {}\n{}",
+                    t.ticket.heading(),
+                    t.result.as_deref().unwrap_or("").trim()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     /// What the current stage hands on: its result and the reviewers' findings.
@@ -320,6 +371,50 @@ mod tests {
         )
         .unwrap();
         assert!(load(&path).unwrap_err().to_string().contains("version 9"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_per_ticket_stage_keeps_its_tickets_in_the_saved_state() {
+        let dir = std::env::temp_dir().join(format!("hakoniwa-pipeline-t-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = state_file(&dir.join(".hakoniwa/events.jsonl"));
+        let mut s = PipelineState::new("build it");
+        s.tickets = Some(vec![
+            TicketRun {
+                ticket: Ticket {
+                    number: 9,
+                    title: "Fix login".into(),
+                },
+                tag: None,
+                result: Some("Done.".into()),
+            },
+            TicketRun {
+                ticket: Ticket {
+                    number: 12,
+                    title: "Add a parser".into(),
+                },
+                tag: Some("pipeline:1:3".into()),
+                result: None,
+            },
+        ]);
+        save(&path, Some(&s)).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""number": 12"#), "{text}");
+        assert_eq!(load(&path).unwrap(), Some(s.clone()));
+        assert_eq!(
+            s.tickets_result(),
+            "## #9 Fix login\nDone.\n\n## #12 Add a parser\n"
+        );
+
+        // A state saved before per-ticket stages existed still loads.
+        fs::write(
+            &path,
+            r#"{"v":1,"input":"x","stage":1,"phase":"main","outputs":["a"],"serial":3}"#,
+        )
+        .unwrap();
+        let old = load(&path).unwrap().unwrap();
+        assert_eq!((old.tickets, old.listing), (None, None));
         let _ = fs::remove_dir_all(dir);
     }
 }

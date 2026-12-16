@@ -283,6 +283,7 @@ name = "tdd"
 role = "dev"
 skill = "tdd"
 station = "DevDesk"          # where the agent works during the stage (default: its own station)
+per_ticket = true            # run once per open issue labelled ready-for-agent
 
 [[pipeline]]
 name = "test"
@@ -295,10 +296,11 @@ Then type `/pipeline fix the login timeout` in the prompt bar. Each stage runs i
 1. The stage's agent walks to its station and gets the stage's skill on your input (`/to-spec fix the login timeout`), followed by what the previous stage handed on: its result, and its reviewers' findings.
    - A stage's `prompt` says what its agent should do. It follows the skill, or, with no skill, it is the agent's task and your input is given as the chain's goal.
    - A later stage with neither is told which stage it does and that the earlier stages have done theirs. Without that, a `test` stage told only "fix the login timeout" would fix it all over again.
-2. Its `reviewers` then each review that result.
+   - A `per_ticket` stage first lists the project's open GitHub issues labelled `ready-for-agent` (with `gh`), and runs once per issue, oldest first: `/tdd #12 Add a parser`. The runs go to its agent one at a time. The stage is done when every issue's run has finished, and it hands on each issue's result under a `## #12 Add a parser` heading. One failed run fails the stage, naming the issue. With no ready issues, the stage says so and is done. The list is saved with the chain, so a restart reruns only the issues that weren't finished.
+2. Its `reviewers` then each review that result (for a `per_ticket` stage, once, after every issue).
 3. At a `gate` stage, the approval bar asks whether to go on: `Y` starts the next stage, `N` stops the chain.
 
-The PIPELINE panel shows each stage as `·` pending, `▶` active, `✓` done or `✗` failed. A failed run fails its stage and stops the chain. `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs. The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
+Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending, `▶` active, `✓` done or `✗` failed. A failed run fails its stage and stops the chain. `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs. The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
 
 A `hakoniwa.toml` with its own `[[agents]]` and no `[[pipeline]]` has no stages: the PIPELINE panel is hidden and `/pipeline` says how to add some. Only the demo team, with no `[[agents]]` in the file, comes with the demo chain. Stages run through `/run` (see above), so every stage's agent needs a `harness` that Hakoniwa can start. Stages without a `role` are only shown, and `hakoniwa emit --stage` still updates them.
 

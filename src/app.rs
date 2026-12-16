@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::{
     config::{AgentConfig, PipelineStageConfig, StageStatus, Station, StudioConfig},
     events::{StudioEvent, WireDecision, WIRE_VERSION},
-    pipeline::{Pending, Phase, PipelineState},
+    pipeline::{Pending, Phase, PipelineState, Ticket, TicketRun},
     skills::{Skill, SkillIndex},
     studio_renderer::{IsometricAgent, WALK_SPEED},
 };
@@ -42,6 +42,9 @@ pub enum RunAction {
     },
     /// Stop the agent's run and drop its queued prompts.
     Cancel { agent: String },
+    /// List the open `ready-for-agent` issues for a `per_ticket` stage, and hand the list
+    /// back with [`App::apply_ticket_list`] and this tag.
+    ListTickets { tag: String },
 }
 
 /// The request id of a `/pipeline` gate in the approval queue.
@@ -1106,9 +1109,18 @@ impl App {
             // Runs that were out when Hakoniwa stopped were stopped with it: start them again.
             _ => {
                 for run in rerun {
-                    match self.resolve_agent(&run.agent) {
+                    let tag = match self.resolve_agent(&run.agent) {
                         Ok(idx) => self.dispatch_stage_run(idx, run.prompt),
                         Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
+                    };
+                    // A ticket's run gets a new tag; the ticket follows it.
+                    let ticket = self
+                        .chain
+                        .as_mut()
+                        .and_then(|c| c.tickets.as_mut())
+                        .and_then(|ts| ts.iter_mut().find(|t| t.tag == Some(run.tag.clone())));
+                    if let Some(t) = ticket {
+                        t.tag = tag;
                     }
                 }
             }
@@ -1124,35 +1136,107 @@ impl App {
             Err(why) => return self.fail_stage(why),
         };
         let stage = self.stages[i].clone();
-        let harness = self.agents[idx].harness.expect("checked by stage_agent");
-        let previous = i.checked_sub(1).map(|p| {
-            (
-                self.stages[p].name.clone(),
-                chain.outputs.get(p).cloned().unwrap_or_default(),
-            )
-        });
-        let prompt = crate::pipeline::stage_prompt(
-            &self.skills,
-            &stage,
-            harness,
-            &chain.input,
-            previous.as_ref().map(|(n, o)| (n.as_str(), o.as_str())),
-        );
+        let input = chain.input.clone();
         self.set_stage_status(i, StageStatus::Active);
         let name = self.agents[idx].name.clone();
         self.pipeline_log(Some(idx), format!("{} → {name}", stage.name));
         let station = stage.station.unwrap_or(self.agents[idx].home_station);
         self.send_agent_to(idx, station);
-        if let Some(chain) = &mut self.chain {
-            chain.phase = Phase::Main;
-            chain.result = None;
-            chain.findings.clear();
+        let Some(chain) = &mut self.chain else { return };
+        chain.phase = Phase::Main;
+        chain.result = None;
+        chain.findings.clear();
+        chain.tickets = None;
+        chain.listing = None;
+        self.chain_changed = true;
+        if stage.per_ticket {
+            // The tickets are listed now, so ones an earlier stage just filed are in.
+            let tag = chain.next_tag();
+            chain.listing = Some(tag.clone());
+            self.run_actions.push(RunAction::ListTickets { tag });
+            return self.pipeline_log(
+                Some(idx),
+                format!(
+                    "{}: listing {} tickets",
+                    stage.name,
+                    crate::tickets::READY_LABEL
+                ),
+            );
         }
+        let prompt = self.stage_prompt_for(idx, &input);
         self.dispatch_stage_run(idx, prompt);
     }
 
-    fn dispatch_stage_run(&mut self, idx: usize, prompt: String) {
+    /// The current stage's prompt for agent `idx`, on `input`.
+    fn stage_prompt_for(&self, idx: usize, input: &str) -> String {
+        let Some(chain) = &self.chain else {
+            return String::new();
+        };
+        let i = chain.stage;
+        let harness = self.agents[idx].harness.expect("checked by stage_agent");
+        let previous = i.checked_sub(1).map(|p| {
+            (
+                self.stages[p].name.as_str(),
+                chain.outputs.get(p).map_or("", String::as_str),
+            )
+        });
+        crate::pipeline::stage_prompt(&self.skills, &self.stages[i], harness, input, previous)
+    }
+
+    /// The ticket list a `per_ticket` stage asked for, tagged as it was asked.
+    pub fn apply_ticket_list(&mut self, tag: &str, list: Result<Vec<Ticket>, String>) {
         let Some(chain) = &mut self.chain else { return };
+        if chain.listing.as_deref() != Some(tag) {
+            return; // for a chain that stopped, or a stage that moved on
+        }
+        chain.listing = None;
+        self.chain_changed = true;
+        let mut tickets = match list {
+            Ok(t) => t,
+            Err(e) => return self.fail_stage(format!("couldn't list tickets: {}", first_line(&e))),
+        };
+        tickets.sort_by_key(|t| t.number);
+        tickets.dedup_by_key(|t| t.number);
+        let i = chain.stage;
+        let stage = self.stages[i].name.clone();
+        let idx = match self.stage_agent(i) {
+            Ok(idx) => idx,
+            Err(why) => return self.fail_stage(why),
+        };
+        let label = crate::tickets::READY_LABEL;
+        if tickets.is_empty() {
+            let none = format!("no {label} tickets");
+            self.pipeline_log(Some(idx), format!("{stage}: {none}"));
+            if let Some(chain) = &mut self.chain {
+                chain.tickets = Some(Vec::new());
+                chain.result = Some(none);
+            }
+            return self.main_done();
+        }
+        let n = tickets.len();
+        let s = if n == 1 { "" } else { "s" };
+        self.pipeline_log(Some(idx), format!("{stage}: {n} {label} ticket{s}"));
+        let name = self.agents[idx].name.clone();
+        let mut runs = Vec::with_capacity(n);
+        for ticket in tickets {
+            let heading = ticket.heading();
+            let prompt = self.stage_prompt_for(idx, &heading);
+            let tag = self.dispatch_stage_run(idx, prompt);
+            self.pipeline_log(Some(idx), format!("{heading} → {name}"));
+            runs.push(TicketRun {
+                ticket,
+                tag,
+                result: None,
+            });
+        }
+        if let Some(chain) = &mut self.chain {
+            chain.tickets = Some(runs);
+        }
+    }
+
+    /// Starts a run for the chain and returns its tag.
+    fn dispatch_stage_run(&mut self, idx: usize, prompt: String) -> Option<String> {
+        let chain = self.chain.as_mut()?;
         let tag = chain.next_tag();
         chain.waiting.push(Pending {
             tag: tag.clone(),
@@ -1160,7 +1244,8 @@ impl App {
             prompt: prompt.clone(),
         });
         self.chain_changed = true;
-        self.request_tagged_run(idx, prompt, false, Some(tag));
+        self.request_tagged_run(idx, prompt, false, Some(tag.clone()));
+        Some(tag)
     }
 
     /// A run the chain started ended.
@@ -1174,37 +1259,40 @@ impl App {
         let who = self
             .find_agent_index(&run.agent)
             .map_or(run.agent.clone(), |i| self.agents[i].name.clone());
+        // A `per_ticket` stage's run is for one of its tickets.
+        let ticket = match &mut self.chain {
+            Some(c) if c.phase == Phase::Main => c
+                .tickets
+                .as_mut()
+                .and_then(|ts| ts.iter_mut().find(|t| t.tag.as_deref() == Some(tag))),
+            _ => None,
+        };
+        let heading = ticket.as_ref().map(|t| t.ticket.heading());
         if !ok {
             let why = text
                 .as_deref()
                 .map_or("no reason given", first_line)
                 .to_string();
-            return self.fail_stage(format!("{who}'s run failed: {why}"));
+            let about = heading.map_or(String::new(), |h| format!("{h}: "));
+            return self.fail_stage(format!("{about}{who}'s run failed: {why}"));
         }
         let text = text.unwrap_or_default();
+        if let Some(t) = ticket {
+            t.tag = None;
+            t.result = Some(text);
+            let Some(chain) = &mut self.chain else { return };
+            let tickets = chain.tickets.as_deref().unwrap_or_default();
+            if tickets.iter().any(|t| t.result.is_none()) {
+                return;
+            }
+            chain.result = Some(chain.tickets_result());
+            return self.main_done();
+        }
         let Some(chain) = &mut self.chain else { return };
         match chain.phase {
             Phase::Main => {
                 chain.result = Some(text);
-                let stage = self.stages[chain.stage].clone();
-                if stage.reviewers.is_empty() {
-                    return self.finish_stage();
-                }
-                chain.phase = Phase::Review;
-                let result = chain.result.clone().unwrap_or_default();
-                let input = chain.input.clone();
-                for r in &stage.reviewers {
-                    match self.resolve_agent(r) {
-                        Ok(idx) => {
-                            let name = self.agents[idx].name.clone();
-                            self.pipeline_log(Some(idx), format!("{} review → {name}", stage.name));
-                            let prompt =
-                                crate::pipeline::review_prompt(&stage.name, &input, &result);
-                            self.dispatch_stage_run(idx, prompt);
-                        }
-                        Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
-                    }
-                }
+                self.main_done();
             }
             Phase::Review => {
                 chain.findings.push((who, text));
@@ -1213,6 +1301,30 @@ impl App {
                 }
             }
             Phase::Gate => {}
+        }
+    }
+
+    /// The stage's own work is done (its result is set): its reviewers go next, or it finishes.
+    fn main_done(&mut self) {
+        let Some(chain) = &mut self.chain else { return };
+        let stage = self.stages[chain.stage].clone();
+        if stage.reviewers.is_empty() {
+            return self.finish_stage();
+        }
+        chain.phase = Phase::Review;
+        self.chain_changed = true;
+        let result = chain.result.clone().unwrap_or_default();
+        let input = chain.input.clone();
+        for r in &stage.reviewers {
+            match self.resolve_agent(r) {
+                Ok(idx) => {
+                    let name = self.agents[idx].name.clone();
+                    self.pipeline_log(Some(idx), format!("{} review → {name}", stage.name));
+                    let prompt = crate::pipeline::review_prompt(&stage.name, &input, &result);
+                    self.dispatch_stage_run(idx, prompt);
+                }
+                Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
+            }
         }
     }
 
@@ -1320,10 +1432,16 @@ impl App {
         let msg = match &self.chain {
             Some(chain) => {
                 let stage = &self.stages[chain.stage].name;
-                let doing = match chain.phase {
-                    Phase::Main => "working",
-                    Phase::Review => "in review",
-                    Phase::Gate => "waiting at the gate",
+                let doing = match (chain.phase, &chain.tickets) {
+                    (Phase::Main, _) if chain.listing.is_some() => "listing tickets".to_string(),
+                    (Phase::Main, Some(ts)) => format!(
+                        "working ({}/{} tickets done)",
+                        ts.iter().filter(|t| t.result.is_some()).count(),
+                        ts.len()
+                    ),
+                    (Phase::Main, None) => "working".to_string(),
+                    (Phase::Review, _) => "in review".to_string(),
+                    (Phase::Gate, _) => "waiting at the gate".to_string(),
                 };
                 format!(
                     "{stage} ({}/{}) is {doing}: {}",
@@ -2019,7 +2137,7 @@ role = "Ren"
                 RunAction::Run {
                     agent, prompt, tag, ..
                 } => Some((agent, prompt, tag?)),
-                RunAction::Cancel { .. } => None,
+                RunAction::Cancel { .. } | RunAction::ListTickets { .. } => None,
             })
             .collect()
     }
@@ -2301,6 +2419,272 @@ role = "Ren"
         app.resume_pipeline(PipelineState { stage: 7, ..saved });
         assert!(app.chain.is_none());
         assert!(app.last_log().contains("doesn't fit"));
+    }
+
+    /// A chain whose `tdd` stage runs once per ready ticket, reviewed and gated.
+    fn ticket_app() -> App {
+        let cfg = StudioConfig::parse_toml(
+            r#"
+[[agents]]
+id = "dev"
+name = "Mina"
+role = "dev"
+harness = "claude"
+
+[[agents]]
+id = "sec"
+name = "Kai"
+role = "security"
+harness = "gemini"
+
+[[agents]]
+id = "qa"
+name = "Ren"
+role = "qa"
+harness = "claude"
+
+[[pipeline]]
+name = "spec"
+role = "dev"
+skill = "to-spec"
+
+[[pipeline]]
+name = "tdd"
+role = "dev"
+skill = "tdd"
+per_ticket = true
+reviewers = ["security"]
+gate = true
+
+[[pipeline]]
+name = "test"
+role = "qa"
+"#,
+        )
+        .unwrap();
+        App::from_config(&cfg)
+    }
+
+    /// The tag of the ticket list the app asked for, if it asked.
+    fn list_asked(app: &mut App) -> Option<String> {
+        let actions = app.take_run_actions();
+        let mut tags = actions.iter().filter_map(|a| match a {
+            RunAction::ListTickets { tag } => Some(tag.clone()),
+            _ => None,
+        });
+        let tag = tags.next();
+        assert!(tags.next().is_none(), "{actions:?}");
+        // Put back the runs asked for meanwhile, for `runs_asked`.
+        app.run_actions = actions
+            .into_iter()
+            .filter(|a| !matches!(a, RunAction::ListTickets { .. }))
+            .collect();
+        tag
+    }
+
+    fn ticket(number: u64, title: &str) -> Ticket {
+        Ticket {
+            number,
+            title: title.into(),
+        }
+    }
+
+    /// Runs `/pipeline` up to the `tdd` stage asking for its tickets; returns the list's tag.
+    fn up_to_tickets(app: &mut App) -> String {
+        command(app, "/pipeline build the parser");
+        let spec = runs_asked(app);
+        finish(app, "dev", &spec[0].2, true, "Filed #12 and #9.");
+        list_asked(app).expect("the tdd stage lists its tickets")
+    }
+
+    #[test]
+    fn a_per_ticket_stage_runs_once_per_ready_ticket_then_reviews_and_gates_once() {
+        let mut app = ticket_app();
+        let list = up_to_tickets(&mut app);
+        assert!(runs_asked(&mut app).is_empty(), "no run before the list");
+        assert!(app
+            .last_log()
+            .contains("tdd: listing ready-for-agent tickets"));
+        command(&mut app, "/pipeline");
+        assert!(
+            app.last_log().contains("listing tickets"),
+            "{}",
+            app.last_log()
+        );
+
+        app.apply_ticket_list(
+            &list,
+            Ok(vec![ticket(12, "Add a parser"), ticket(9, "Fix login")]),
+        );
+        let runs = runs_asked(&mut app);
+        // Oldest first, each on its own ticket, with what the spec stage handed on.
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|r| r.0 == "dev"));
+        assert_eq!(
+            runs[0].1,
+            "/tdd #9 Fix login\n\nThe previous stage (spec) handed on:\nFiled #12 and #9."
+        );
+        assert!(runs[1].1.starts_with("/tdd #12 Add a parser\n\n"));
+        let log: Vec<&str> = app.logs.iter().map(|l| l.text.as_str()).collect();
+        assert!(
+            log.contains(&"[Pipeline] tdd: 2 ready-for-agent tickets"),
+            "{log:?}"
+        );
+        assert!(log.contains(&"[Pipeline] #9 Fix login → Mina"), "{log:?}");
+
+        finish(&mut app, "dev", &runs[0].2, true, "Login fixed.");
+        assert!(
+            runs_asked(&mut app).is_empty(),
+            "the stage waits for every ticket"
+        );
+        assert_eq!(statuses(&app), [Done, Active, Pending]);
+        command(&mut app, "/pipeline");
+        assert!(
+            app.last_log().contains("(1/2 tickets done)"),
+            "{}",
+            app.last_log()
+        );
+
+        finish(&mut app, "dev", &runs[1].2, true, "Parser added.");
+        // One review of every ticket's result, then one gate.
+        let review = runs_asked(&mut app);
+        assert_eq!(review.len(), 1);
+        assert_eq!(review[0].0, "sec");
+        assert!(
+            review[0]
+                .1
+                .contains("## #9 Fix login\nLogin fixed.\n\n## #12 Add a parser\nParser added."),
+            "{}",
+            review[0].1
+        );
+        finish(&mut app, "sec", &review[0].2, true, "Fine.");
+        assert_eq!(app.approval_count(), 1);
+        app.approve(true);
+        let test = runs_asked(&mut app);
+        assert_eq!(test[0].0, "qa");
+        assert!(
+            test[0]
+                .1
+                .contains("The previous stage (tdd) handed on:\n## #9 Fix login"),
+            "{}",
+            test[0].1
+        );
+    }
+
+    #[test]
+    fn a_per_ticket_stage_with_no_ready_tickets_is_done() {
+        let mut app = ticket_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(Vec::new()));
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.text == "[Pipeline] tdd: no ready-for-agent tickets"));
+        // Its reviewer still looks, as on any stage.
+        let review = runs_asked(&mut app);
+        assert_eq!(review[0].0, "sec");
+        assert!(review[0].1.contains("no ready-for-agent tickets"));
+    }
+
+    #[test]
+    fn a_failed_ticket_fails_the_stage_and_names_the_ticket() {
+        let mut app = ticket_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(3, "Parse dates"), ticket(4, "Docs")]));
+        let runs = runs_asked(&mut app);
+        finish(&mut app, "dev", &runs[0].2, false, "tests still fail\nmore");
+        assert_eq!(statuses(&app), [Done, Failed, Pending]);
+        assert!(app.chain.is_none());
+        assert!(
+            app.logs.iter().any(|l| l.text
+                == "[Pipeline] tdd failed: #3 Parse dates: Mina's run failed: tests still fail"),
+            "{:?}",
+            app.logs
+        );
+        // The other ticket's run is cancelled.
+        assert_eq!(
+            app.take_run_actions(),
+            [RunAction::Cancel {
+                agent: "dev".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_ticket_list_that_fails_fails_the_stage_and_stale_answers_are_ignored() {
+        let mut app = ticket_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list("pipeline:1:99", Ok(vec![ticket(1, "Stale")]));
+        assert!(runs_asked(&mut app).is_empty(), "not the list it asked for");
+        app.apply_ticket_list(&list, Err("gh: not logged in\nrun gh auth login".into()));
+        assert_eq!(statuses(&app), [Done, Failed, Pending]);
+        assert!(app
+            .last_log()
+            .contains("tdd failed: couldn't list tickets: gh: not logged in"));
+        // A late answer for the stopped chain changes nothing.
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "Late")]));
+        assert!(runs_asked(&mut app).is_empty());
+
+        // Stopping mid-stage cancels the tickets' runs.
+        let mut app = ticket_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        let runs = runs_asked(&mut app);
+        command(&mut app, "/pipeline stop");
+        assert_eq!(
+            app.take_run_actions(),
+            [
+                RunAction::Cancel {
+                    agent: "dev".into()
+                },
+                RunAction::Cancel {
+                    agent: "dev".into()
+                }
+            ]
+        );
+        finish(&mut app, "dev", &runs[0].2, true, "Late.");
+        assert!(app.chain.is_none());
+    }
+
+    #[test]
+    fn a_restart_reruns_only_the_tickets_still_out() {
+        let mut app = ticket_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(
+            &list,
+            Ok(vec![ticket(1, "A"), ticket(2, "B"), ticket(3, "C")]),
+        );
+        let runs = runs_asked(&mut app);
+        finish(&mut app, "dev", &runs[0].2, true, "A done.");
+        finish(&mut app, "dev", &runs[2].2, true, "C done.");
+        let saved = app.take_chain_change().unwrap().unwrap();
+
+        let mut app = ticket_app();
+        app.resume_pipeline(saved);
+        assert_eq!(list_asked(&mut app), None, "the saved list is used");
+        let rerun = runs_asked(&mut app);
+        assert_eq!(rerun.len(), 1);
+        assert_eq!(rerun[0].1, runs[1].1, "only #2 B runs again");
+        finish(&mut app, "dev", &rerun[0].2, true, "B done.");
+        let review = runs_asked(&mut app);
+        assert!(
+            review[0]
+                .1
+                .contains("## #1 A\nA done.\n\n## #2 B\nB done.\n\n## #3 C\nC done."),
+            "{}",
+            review[0].1
+        );
+
+        // Saved while the list was being made: it is asked for again.
+        let mut app = ticket_app();
+        up_to_tickets(&mut app);
+        let saved = app.take_chain_change().unwrap().unwrap();
+        assert!(saved.listing.is_some());
+        let mut app = ticket_app();
+        app.resume_pipeline(saved);
+        let again = list_asked(&mut app).expect("listed again");
+        app.apply_ticket_list(&again, Ok(vec![ticket(5, "E")]));
+        assert_eq!(runs_asked(&mut app).len(), 1);
     }
 
     #[test]
