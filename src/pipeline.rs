@@ -27,6 +27,20 @@ pub enum Phase {
     Review,
     /// Waiting for Y/N in the approval bar.
     Gate,
+    /// Waiting for Y/N on work the review loop couldn't settle.
+    Hold,
+}
+
+/// What a run of the chain does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunKind {
+    /// The stage's own work (on the whole goal, or one ticket).
+    Work,
+    /// A reviewer's look at that work.
+    Review,
+    /// The stage's agent fixing what a reviewer blocked.
+    Fix,
 }
 
 /// A run the chain is waiting for.
@@ -35,6 +49,112 @@ pub struct Pending {
     pub tag: String,
     pub agent: String,
     pub prompt: String,
+    /// What the run does; `None` in a state saved before fix rounds, read from the phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RunKind>,
+    /// The ticket it is for, on a `per_ticket` stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<u64>,
+}
+
+/// A reviewer's call, from the `Verdict:` line that ends its reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Only nits are left: the work goes on, with them.
+    Pass,
+    /// Something must be fixed first.
+    Block,
+}
+
+/// The verdict in a reviewer's reply: its last line that starts with `Verdict:`, in any
+/// case and markdown (`**Verdict:** block`). `None` when there is none, or it names
+/// neither verdict.
+pub fn verdict(reply: &str) -> Option<Verdict> {
+    let line = reply.lines().rev().find_map(|line| {
+        let line = line.trim_matches(|c: char| c.is_whitespace() || "*_`#>-".contains(c));
+        let rest = line
+            .get(..7)?
+            .eq_ignore_ascii_case("verdict")
+            .then(|| &line[7..])?;
+        Some(rest.to_ascii_lowercase())
+    })?;
+    let word = line
+        .trim_start_matches(|c: char| c.is_whitespace() || ":*_`".contains(c))
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    match word {
+        "pass" | "passed" | "passes" => Some(Verdict::Pass),
+        "block" | "blocked" | "blocks" | "blocking" => Some(Verdict::Block),
+        _ => None,
+    }
+}
+
+/// What a round of reviews comes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Judgement {
+    /// Every reviewer passed it.
+    Pass,
+    /// These reviews `(reviewer, reply)` block it.
+    Block(Vec<(String, String)>),
+    /// These reviewers gave no verdict, so you decide.
+    Unclear(Vec<String>),
+}
+
+/// How a reviewed piece of work (the whole stage's, or one ticket's) stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Review {
+    /// This round's reviews: `(reviewer, reply)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<(String, String)>,
+    /// Fix rounds done.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rounds: u32,
+    /// Why the work waits for you: the loop couldn't settle it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// Every reviewer passed it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub passed: bool,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl Review {
+    /// No reviewer still has to answer for it.
+    pub fn settled(&self) -> bool {
+        self.passed || self.held.is_some()
+    }
+
+    /// The round's verdict. A review without a verdict outweighs a block: you decide.
+    pub fn judge(&self) -> Judgement {
+        let unclear: Vec<String> = self
+            .findings
+            .iter()
+            .filter(|(_, reply)| verdict(reply).is_none())
+            .map(|(who, _)| who.clone())
+            .collect();
+        if !unclear.is_empty() {
+            return Judgement::Unclear(unclear);
+        }
+        let blocking: Vec<(String, String)> = self
+            .findings
+            .iter()
+            .filter(|(_, reply)| verdict(reply) == Some(Verdict::Block))
+            .cloned()
+            .collect();
+        if blocking.is_empty() {
+            Judgement::Pass
+        } else {
+            Judgement::Block(blocking)
+        }
+    }
 }
 
 /// An open issue labelled `ready-for-agent`, for a `per_ticket` stage.
@@ -62,6 +182,9 @@ pub struct TicketRun {
     /// What its run handed back; set once it is done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
+    /// How its review stands, on a stage with reviewers.
+    #[serde(flatten)]
+    pub review: Review,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,9 +200,10 @@ pub struct PipelineState {
     /// The current stage's own result, once its agent finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
-    /// The current stage's review findings so far: `(reviewer, findings)`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub findings: Vec<(String, String)>,
+    /// How the review of the current stage's result stands (a `per_ticket` stage's
+    /// tickets are reviewed one by one, each in its own).
+    #[serde(flatten)]
+    pub review: Review,
     /// Runs still out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting: Vec<Pending>,
@@ -102,7 +226,7 @@ impl PipelineState {
             phase: Phase::Main,
             outputs: Vec::new(),
             result: None,
-            findings: Vec::new(),
+            review: Review::default(),
             waiting: Vec::new(),
             tickets: None,
             listing: None,
@@ -122,11 +246,13 @@ impl PipelineState {
             .iter()
             .flatten()
             .map(|t| {
-                format!(
+                let mut out = format!(
                     "## {}\n{}",
                     t.ticket.heading(),
                     t.result.as_deref().unwrap_or("").trim()
-                )
+                );
+                push_reviews(&mut out, &t.review.findings);
+                out
             })
             .collect::<Vec<_>>()
             .join("\n\n")
@@ -135,10 +261,45 @@ impl PipelineState {
     /// What the current stage hands on: its result and the reviewers' findings.
     pub fn stage_output(&self) -> String {
         let mut out = self.result.clone().unwrap_or_default().trim().to_string();
-        for (who, text) in &self.findings {
-            out.push_str(&format!("\n\nReview by {who}:\n{}", text.trim()));
+        push_reviews(&mut out, &self.review.findings);
+        out
+    }
+
+    /// The result and review of a piece of the current stage's work: the whole stage's
+    /// (`None`), or a ticket's.
+    pub fn unit_mut(&mut self, ticket: Option<u64>) -> Option<(&mut Option<String>, &mut Review)> {
+        match ticket {
+            None => Some((&mut self.result, &mut self.review)),
+            Some(n) => self
+                .tickets
+                .as_mut()?
+                .iter_mut()
+                .find(|t| t.ticket.number == n)
+                .map(|t| (&mut t.result, &mut t.review)),
+        }
+    }
+
+    /// Why each held piece of the current stage's work waits for you: `(what, why)`.
+    pub fn held(&self) -> Vec<(Option<&Ticket>, &str)> {
+        let mut out: Vec<_> = self
+            .review
+            .held
+            .as_deref()
+            .map(|why| (None, why))
+            .into_iter()
+            .collect();
+        for t in self.tickets.iter().flatten() {
+            if let Some(why) = t.review.held.as_deref() {
+                out.push((Some(&t.ticket), why));
+            }
         }
         out
+    }
+}
+
+fn push_reviews(out: &mut String, findings: &[(String, String)]) {
+    for (who, text) in findings {
+        out.push_str(&format!("\n\nReview by {who}:\n{}", text.trim()));
     }
 }
 
@@ -192,13 +353,46 @@ pub fn stage_prompt(
     prompt
 }
 
-/// The prompt for a reviewer of `stage`.
-pub fn review_prompt(stage: &str, input: &str, result: &str) -> String {
+/// The prompt for a reviewer of `stage`'s work on `what` (the goal, or a ticket), after
+/// `rounds` fix rounds.
+pub fn review_prompt(stage: &str, what: &str, result: &str, rounds: u32) -> String {
+    let again = match rounds {
+        0 => String::new(),
+        1 => " It was sent back once to fix what a review blocked: check the fixes too.".into(),
+        n => {
+            format!(" It was sent back {n} times to fix what reviews blocked: check the fixes too.")
+        }
+    };
     format!(
-        "Review the result of the {stage} stage, for: {}\n\nReply with your findings, most important first.\n\nResult:\n{}",
-        input.trim(),
+        "Review the result of the {stage} stage, for: {}\n\
+         Look at the work itself (for code, the changes in this folder), not only the summary below.{again}\n\n\
+         List what must be fixed before it goes on first, then any nits. End your reply with one line: \
+         `Verdict: block` if anything must be fixed, or `Verdict: pass` if only nits are left.\n\n\
+         Result:\n{}",
+        what.trim(),
         result.trim()
     )
+}
+
+/// The prompt that sends `stage`'s work on `what` back to its agent, with the reviews that
+/// blocked it, for fix round `round` of `max`.
+pub fn fix_prompt(
+    stage: &str,
+    what: &str,
+    blocking: &[(String, String)],
+    round: u32,
+    max: u32,
+) -> String {
+    let mut prompt = format!(
+        "The review of your {stage} work on {} found problems that must be fixed before it goes on \
+         (fix round {round} of {max}).",
+        what.trim()
+    );
+    push_reviews(&mut prompt, blocking);
+    prompt.push_str(
+        "\n\nFix what they block and keep the tests passing; the nits can wait. Reply with what you changed.",
+    );
+    prompt
 }
 
 /// `.hakoniwa/pipeline.json`, next to the events file.
@@ -331,10 +525,73 @@ mod tests {
     }
 
     #[test]
+    fn a_reviews_last_verdict_line_decides() {
+        for (reply, want) in [
+            ("Looks fine.\nVerdict: pass", Some(Verdict::Pass)),
+            ("1. Off by one.\n\nVERDICT: BLOCK\n", Some(Verdict::Block)),
+            ("**Verdict:** blocked — tests fail", Some(Verdict::Block)),
+            ("`Verdict: pass`", Some(Verdict::Pass)),
+            ("## Verdict: Passed", Some(Verdict::Pass)),
+            // The last verdict line counts, not one quoted earlier.
+            (
+                "You said `Verdict: block` last time.\nVerdict: pass",
+                Some(Verdict::Pass),
+            ),
+            ("Nothing to add.", None),
+            ("Verdict: it depends", None),
+            ("The verdict is in: pass", None),
+        ] {
+            assert_eq!(verdict(reply), want, "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_round_without_a_verdict_goes_to_you_before_any_block() {
+        let review = |findings: &[(&str, &str)]| Review {
+            findings: findings
+                .iter()
+                .map(|(w, r)| (w.to_string(), r.to_string()))
+                .collect(),
+            ..Review::default()
+        };
+        assert_eq!(
+            review(&[("Kai", "ok\nVerdict: pass")]).judge(),
+            Judgement::Pass
+        );
+        assert_eq!(
+            review(&[("Kai", "ok\nVerdict: pass"), ("Ren", "bug\nVerdict: block")]).judge(),
+            Judgement::Block(vec![("Ren".into(), "bug\nVerdict: block".into())])
+        );
+        assert_eq!(
+            review(&[("Kai", "hmm"), ("Ren", "bug\nVerdict: block")]).judge(),
+            Judgement::Unclear(vec!["Kai".into()])
+        );
+    }
+
+    #[test]
+    fn a_fix_prompt_carries_the_blocking_reviews() {
+        let p = fix_prompt(
+            "tdd",
+            "#9 Fix login (part of: auth)",
+            &[("Ren".into(), "Off by one.\nVerdict: block".into())],
+            1,
+            2,
+        );
+        assert_eq!(
+            p,
+            "The review of your tdd work on #9 Fix login (part of: auth) found problems that must be \
+             fixed before it goes on (fix round 1 of 2).\n\nReview by Ren:\nOff by one.\nVerdict: block\n\n\
+             Fix what they block and keep the tests passing; the nits can wait. Reply with what you changed."
+        );
+        assert!(review_prompt("tdd", "x", "r", 2).contains("sent back 2 times"));
+        assert!(!review_prompt("tdd", "x", "r", 0).contains("sent back"));
+    }
+
+    #[test]
     fn a_stage_hands_on_its_result_and_its_reviews() {
         let mut s = PipelineState::new("fix login");
         s.result = Some("Spec written.\n".into());
-        s.findings = vec![("Kai".into(), "Check rate limits.".into())];
+        s.review.findings = vec![("Kai".into(), "Check rate limits.".into())];
         assert_eq!(
             s.stage_output(),
             "Spec written.\n\nReview by Kai:\nCheck rate limits."
@@ -357,6 +614,8 @@ mod tests {
             tag: "pipeline:2:5".into(),
             agent: "kai".into(),
             prompt: "Review …".into(),
+            kind: Some(RunKind::Review),
+            ticket: None,
         });
         save(&path, Some(&s)).unwrap();
         assert_eq!(load(&path).unwrap(), Some(s));
@@ -388,6 +647,12 @@ mod tests {
                 },
                 tag: None,
                 result: Some("Done.".into()),
+                review: Review {
+                    findings: vec![("Ren".into(), "Nit: rename x.\nVerdict: pass".into())],
+                    rounds: 1,
+                    held: None,
+                    passed: true,
+                },
             },
             TicketRun {
                 ticket: Ticket {
@@ -396,6 +661,7 @@ mod tests {
                 },
                 tag: Some("pipeline:1:3".into()),
                 result: None,
+                review: Review::default(),
             },
         ]);
         save(&path, Some(&s)).unwrap();
@@ -404,7 +670,7 @@ mod tests {
         assert_eq!(load(&path).unwrap(), Some(s.clone()));
         assert_eq!(
             s.tickets_result(),
-            "## #9 Fix login\nDone.\n\n## #12 Add a parser\n"
+            "## #9 Fix login\nDone.\n\nReview by Ren:\nNit: rename x.\nVerdict: pass\n\n## #12 Add a parser\n"
         );
 
         // A state saved before per-ticket stages existed still loads.

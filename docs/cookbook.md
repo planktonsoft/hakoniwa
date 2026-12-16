@@ -144,6 +144,8 @@ Then, in the prompt bar:
 
 To work through your GitHub backlog, add `per_ticket = true` to a stage. It then runs once for each open issue labelled `ready-for-agent`, oldest first, and is done when they all are. It needs the GitHub CLI (`gh`), logged in, in the project folder.
 
+To have another agent review a stage's work and send it back until it is right, add `reviewers = ["qa"]` to the stage. Each reviewer ends its reply with `Verdict: block` or `Verdict: pass`. A block sends the work back to the stage's agent with the review, up to `max_fix_rounds` times (2 unless you set it). If it is still blocked after that, or a review has no verdict, the approval bar asks you whether to go on. A reviewer on a different harness from the stage's agent gives the most independent check.
+
 Every stage gets your input as the chain's goal. Give a stage a `skill` or a `prompt` that says what its part is; otherwise the `check` agent above might do the whole job again.
 
 **You should see:** the PIPELINE panel step through `▶ build`, then `▶ check`. Each stage hands its result to the next. At a `gate` stage the approval bar asks whether to go on: `Y` continues, `N` stops. `/pipeline` on its own shows where it is, and `/pipeline stop` stops it. If you quit, it picks up at the same stage next time.
