@@ -30,6 +30,8 @@ style = "glasses"
 prop = "notebook"
 sprite = "assets/chars/sora.png"
 harness = "claude"
+effort = "high"                # a wrong spec is the most expensive mistake
+worktree = ".worktrees/team"   # the whole team shares one checkout, apart from yours
 
 [[agents]]
 id = "mina"
@@ -45,6 +47,8 @@ style = "ponytail"
 prop = "headphones"
 sprite = "assets/chars/mina.png"
 harness = "claude"
+effort = "medium"              # one small ticket per run
+worktree = ".worktrees/team"
 
 [[agents]]
 id = "ren"
@@ -59,17 +63,28 @@ hair = "#242830"
 style = "plain"
 prop = "tablet"
 sprite = "assets/chars/ren.png"
-harness = "antigravity"
+harness = "antigravity"        # a second harness for an independent check
+worktree = ".worktrees/team"   # gate it with `hakoniwa connect antigravity --gate --global`
 
 # Pipeline stages. `/pipeline <what to do>` runs them in turn: each stage's agent (role)
 # gets its skill on the input, then the stage's `prompt`, plus what the previous stage
 # handed on. `gate = true` waits for Y/N before the next stage; `reviewers` check the
 # stage's result first.
+#
+# The lifecycle: you triage, Sora writes the spec (you approve it), Sora splits it into
+# tickets, Mina builds each ticket test-first, Ren reviews it against the spec and checks it
+# (you read the report). Ren runs on another harness, so the review is independent of Mina's. Then you merge once CI is green, and you release.
 [[pipeline]]
 name = "spec"
 role = "sora"
 skill = "to-spec"
-gate = true
+prompt = "Leave the spec issue without the ready-for-agent label: the tickets stage files the work."
+gate = true   # you approve the spec before any code is written
+
+[[pipeline]]
+name = "tickets"
+role = "sora"
+skill = "to-tickets"
 
 [[pipeline]]
 name = "tdd"
@@ -79,10 +94,12 @@ per_ticket = true   # once per open issue labelled ready-for-agent
 
 [[pipeline]]
 name = "review"
-role = "sora"
+role = "ren"
 skill = "code-review"
+prompt = "Review the changes since main, committed or not. Report findings; don't change the code."
 
 [[pipeline]]
 name = "qa"
 role = "ren"
 prompt = "Check what the earlier stages built against the goal: run the tests and try it out. Don't change the code; report what fails."
+gate = true   # you read the QA report before anything is merged
