@@ -192,6 +192,7 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | A Gemini run couldn't write or run a command | Headless Gemini denies tools that need approval. Allow them in Gemini's settings or policies. |
 | Antigravity's agent never moves | Trust the folder in Antigravity, then start a new session. (Runs Hakoniwa starts move without this.) |
 | An Antigravity run fails with `invalid model selection` | Set `model` to a name from `agy models`, or leave it out. |
+| Config error: `effort is only for harness = "claude"` | Only Claude Code takes `effort`. Take it out of a Gemini or Antigravity agent; for Antigravity pick a model from `agy models` that carries the level you want. |
 | You want to know why a hook skipped something | Add `--verbose` to the hook command in the settings file; it explains on stderr. |
 | The room looks blurry or blocky | Press `p` to switch render mode, or `z` to give the office more room. |
 

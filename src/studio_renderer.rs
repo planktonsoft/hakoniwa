@@ -145,6 +145,7 @@ impl IsometricAgent {
                 alert: false,
                 harness: None,
                 model: None,
+                effort: None,
                 worktree: None,
                 skills: Vec::new(),
             });
