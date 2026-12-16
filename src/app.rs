@@ -1133,7 +1133,7 @@ impl App {
         });
         let prompt = crate::pipeline::stage_prompt(
             &self.skills,
-            stage.skill.as_deref(),
+            &stage,
             harness,
             &chain.input,
             previous.as_ref().map(|(n, o)| (n.as_str(), o.as_str())),
@@ -2111,7 +2111,9 @@ role = "Ren"
         assert_eq!(runs[0].0, "qa");
         assert_eq!(
             runs[0].1,
-            "fix login timeouts\n\nThe previous stage (tdd) handed on:\nTests pass."
+            "You do the test stage of a pipeline. Its goal: fix login timeouts\n\
+             The earlier stages have done their part; do only the test stage's.\n\n\
+             The previous stage (tdd) handed on:\nTests pass."
         );
         finish(&mut app, "qa", &runs[0].2, true, "Works.");
         assert_eq!(statuses(&app), [Done, Done, Done]);

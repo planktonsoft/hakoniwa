@@ -130,6 +130,7 @@ role = "dev"
 [[pipeline]]
 name = "check"
 role = "qa"
+prompt = "Run the tests and try it out. Don't change the code; report what fails."
 gate = true                # ask before finishing
 ```
 
@@ -138,6 +139,8 @@ Then, in the prompt bar:
 ```text
 /pipeline fix the login timeout
 ```
+
+Every stage gets your input as the chain's goal. Give a stage a `skill` or a `prompt` that says what its part is; otherwise the `check` agent above might do the whole job again.
 
 **You should see:** the PIPELINE panel step through `▶ build`, then `▶ check`. Each stage hands its result to the next. At a `gate` stage the approval bar asks whether to go on: `Y` continues, `N` stops. `/pipeline` on its own shows where it is, and `/pipeline stop` stops it. If you quit, it picks up at the same stage next time.
 
