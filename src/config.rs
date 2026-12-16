@@ -1021,13 +1021,19 @@ id = "plain"
         assert_eq!(cfg.agents[0].id, "sora");
         assert_eq!(cfg.agents[1].style, AgentStyle::Ponytail);
         assert_eq!(cfg.agents[2].station, Station::ServerRack);
-        assert_eq!(cfg.pipeline.len(), 4);
+        let stages: Vec<_> = cfg.pipeline.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(stages, ["spec", "tickets", "tdd", "review", "qa"]);
+        assert!(cfg.pipeline[0].gate, "you approve the spec");
         assert!(
-            cfg.pipeline[1].per_ticket,
+            cfg.pipeline[2].per_ticket,
             "Mina's tdd works through the tickets"
         );
+        // Review runs on another harness than the code was written with.
+        assert_eq!(cfg.pipeline[3].role.as_deref(), Some("ren"));
+        assert_eq!(cfg.agents[2].harness, Some(Harness::Antigravity));
         // Ren checks the work; without a prompt the QA stage would redo it.
-        let qa = &cfg.pipeline[3];
+        let qa = &cfg.pipeline[4];
+        assert!(qa.gate, "you read the QA report before merging");
         assert_eq!(qa.role.as_deref(), Some("ren"));
         assert!(qa
             .prompt
