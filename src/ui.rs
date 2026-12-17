@@ -811,8 +811,8 @@ fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
             1 => " ⚠ APPROVAL ".to_string(),
             n => format!(" ⚠ APPROVAL 1/{n} "),
         };
-        // [A] only for a request that names its tool: that is what it would always allow.
-        let keys = if req.pipeline || req.tool.is_none() {
+        // [A] only for a request that can be a rule: a tool, and a shell tool's command.
+        let keys = if !app.can_always_allow(req) {
             if w >= 70 {
                 "  [Y] approve  [N] reject  [d] diff "
             } else {
@@ -1384,6 +1384,19 @@ mod tests {
         app.apply_event(
             crate::events::parse_jsonl_line(
                 r#"{"request_id":"r1","agent":"mina","approval":"Approve Bash: cargo test","tool":"Bash"}"#,
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        assert!(
+            !screen_of(&app, &mut r, 160, 48).contains("[A]"),
+            "no [A] for a shell request that names no command"
+        );
+
+        let mut app = App::from_config(&StudioConfig::default());
+        app.apply_event(
+            crate::events::parse_jsonl_line(
+                r#"{"request_id":"r1","agent":"mina","approval":"Approve Bash: cargo test","tool":"Bash","command":"cargo test"}"#,
             )
             .unwrap()
             .unwrap(),

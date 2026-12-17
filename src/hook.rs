@@ -48,6 +48,8 @@ pub struct HookReply {
     pub ask: Option<String>,
     /// The tool name being gated, so `[A]` Always Allow can remember it for the session.
     pub tool: Option<String>,
+    /// For a shell tool: the whole command being gated. `[A]` remembers that exact command.
+    pub command: Option<String>,
 }
 
 /// How long `--gate` waits for Y/N before the agent asks in its own terminal.
@@ -222,6 +224,7 @@ pub fn run_hook(stdin: &str, opts: &HookOptions) -> String {
                     ask,
                     &branch,
                     reply.tool.as_deref(),
+                    reply.command.as_deref(),
                     timeout,
                 )?;
                 // An approved tool call goes on to its station, as an ungated one would.
@@ -439,6 +442,9 @@ pub fn classify(
         stdout: "{}".to_string(),
         ask,
         tool: tool.map(str::to_string),
+        command: tool
+            .filter(|t| is_shell_tool(t))
+            .and_then(|_| full_command(&input)),
     })
 }
 
@@ -507,6 +513,32 @@ fn query_arg(input: &Value) -> Option<&str> {
 
 fn command_arg(input: &Value) -> Option<&str> {
     arg(input, &["command", "CommandLine", "cmd"]).map(|c| c.lines().next().unwrap_or(c).trim())
+}
+
+/// The whole command a shell tool runs, every line of it, trimmed: what `[A]` remembers.
+/// Codex can send the command as an argument list, joined here with spaces.
+fn full_command(input: &Value) -> Option<String> {
+    match field(input, &["command", "CommandLine", "cmd"])? {
+        Value::String(s) => Some(s.trim().to_string()),
+        Value::Array(parts) => Some(
+            parts
+                .iter()
+                .map(|p| {
+                    p.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| p.to_string())
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    }
+    .filter(|c| !c.is_empty())
+}
+
+/// A tool that runs shell commands, whose Always Allow rule is one exact command.
+pub fn is_shell_tool(tool: &str) -> bool {
+    kind(tool) == Some(Station::ServerRack)
 }
 
 fn basename(path: &str) -> &str {
@@ -700,6 +732,31 @@ mod tests {
         );
         assert_eq!(station(&idle), Station::Lounge);
         assert_eq!(idle.alert, Some(false));
+    }
+
+    #[test]
+    fn a_gated_shell_tool_names_its_whole_command() {
+        let reply = |payload: &str| classify(payload, "mina", Harness::Auto, None).unwrap();
+        let multi = reply(
+            r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash",
+                "tool_input":{"command":"  cargo test\nrm -rf ~  "}}"#,
+        );
+        assert_eq!(multi.tool.as_deref(), Some("Bash"));
+        assert_eq!(
+            multi.command.as_deref(),
+            Some("cargo test\nrm -rf ~"),
+            "every line, not just the first one the log shows"
+        );
+        let argv = reply(
+            r#"{"hook_event_name":"PermissionRequest","tool_name":"exec_command",
+                "tool_input":{"command":["bash","-lc","cargo test"]}}"#,
+        );
+        assert_eq!(argv.command.as_deref(), Some("bash -lc cargo test"));
+        let edit = reply(
+            r#"{"hook_event_name":"PermissionRequest","tool_name":"Edit",
+                "tool_input":{"file_path":"a.rs","command":"x"}}"#,
+        );
+        assert_eq!(edit.command, None, "only shell tools carry a command");
     }
 
     #[test]
@@ -1141,6 +1198,11 @@ mod tests {
             .contains("Hakoniwa"));
         let posted = std::fs::read_to_string(&events).unwrap();
         assert!(posted.contains("Wants to run rm -rf target"), "{posted}");
+        let asked = crate::events::parse_jsonl_line(posted.lines().next().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(asked.tool.as_deref(), Some("Bash"));
+        assert_eq!(asked.command.as_deref(), Some("rm -rf target"));
 
         // Only permission requests wait; other events answer at once.
         let read =

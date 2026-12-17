@@ -24,6 +24,10 @@ pub struct PipelineStage {
     pub status: StageStatus,
 }
 
+/// An `[A]` Always Allow rule for this session: `(agent, tool, command)`, agent and tool
+/// lowercased. A shell tool's rule names one exact command; any other tool's names none.
+pub type AllowRule = (String, String, Option<String>);
+
 pub struct ApprovalRequest {
     pub summary: String,
     pub branch: String,
@@ -34,6 +38,8 @@ pub struct ApprovalRequest {
     pub run_id: Option<String>,
     /// Tool name that triggered this permission request, used by `[A]` Always Allow.
     pub tool: Option<String>,
+    /// For a shell tool: the whole command. `[A]` allows only that exact command again.
+    pub command: Option<String>,
     /// A `/pipeline` gate: answered inside Hakoniwa, not written to the decisions file.
     pub pipeline: bool,
 }
@@ -142,7 +148,7 @@ pub struct App {
     /// Whether to emit terminal notifications (OSC 9 / BEL) on gates & pipeline events.
     pub notify: bool,
     /// Session-scoped `(agent_id_lower, tool_lower)` rules granted via `[A]` Always Allow.
-    pub session_allow: HashSet<(String, String)>,
+    pub session_allow: HashSet<AllowRule>,
     /// Terminal notification messages queued since the last `take_notifications`.
     pending_notifications: Vec<String>,
     /// Active modal overlay (`[o]` Output drawer or `[d]` Diff inspector).
@@ -723,10 +729,11 @@ impl App {
         if let (Some((summary, branch)), false) = (ev.approval, already_queued) {
             // Only a tool the event names: a summary says nothing reliable about the tool.
             let tool = ev.tool.clone();
+            let command = ev.command.clone();
             if let (Some(idx), true) = (agent_idx, branch != "-") {
                 self.info[idx].branch = Some(branch.clone());
             }
-            if let Some(key) = self.allow_rule_key(agent_idx, tool.as_deref()) {
+            if let Some(key) = self.allow_rule_key(agent_idx, tool.as_deref(), command.as_deref()) {
                 if self.session_allow.contains(&key) {
                     self.push_log_for(agent_idx, format!("[AUTO-APPROVED] {summary}"));
                     if let Some(idx) = agent_idx {
@@ -757,6 +764,7 @@ impl App {
                         request_id: ev.request_id.clone(),
                         run_id: ev.run_id.clone(),
                         tool,
+                        command,
                         pipeline: false,
                     });
                 }
@@ -777,6 +785,7 @@ impl App {
                     request_id: ev.request_id.clone(),
                     run_id: ev.run_id.clone(),
                     tool,
+                    command,
                     pipeline: false,
                 });
             }
@@ -1981,6 +1990,7 @@ impl App {
             request_id: Some(PIPELINE_GATE.into()),
             run_id: None,
             tool: None,
+            command: None,
             pipeline: true,
         });
     }
@@ -2100,20 +2110,42 @@ impl App {
         self.chain_changed = true;
     }
 
+    /// The Always Allow rule a request would make, or `None` when it can't make one: no tool,
+    /// or a shell tool without its command. A rule for `Bash: cargo test` must not allow
+    /// `Bash: rm -rf ~`, so a shell tool's rule is its exact command.
     fn allow_rule_key(
         &self,
         agent_idx: Option<usize>,
         tool: Option<&str>,
-    ) -> Option<(String, String)> {
+        command: Option<&str>,
+    ) -> Option<AllowRule> {
         let tool = tool?.trim();
         if tool.is_empty() {
             return None;
         }
+        let command = if crate::hook::is_shell_tool(tool) {
+            Some(
+                command
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())?
+                    .to_string(),
+            )
+        } else {
+            None
+        };
         let agent = agent_idx
             .and_then(|i| self.agents.get(i))
             .map(|a| a.id.to_ascii_lowercase())
             .unwrap_or_else(|| "*".to_string());
-        Some((agent, tool.to_ascii_lowercase()))
+        Some((agent, tool.to_ascii_lowercase(), command))
+    }
+
+    /// Whether `[A]` on this request would make a rule, rather than approve it once.
+    pub fn can_always_allow(&self, req: &ApprovalRequest) -> bool {
+        !req.pipeline
+            && self
+                .allow_rule_key(req.agent_idx, req.tool.as_deref(), req.command.as_deref())
+                .is_some()
     }
 
     pub fn approve(&mut self, accepted: bool) -> Option<WireDecision> {
@@ -2161,24 +2193,33 @@ impl App {
             return self.approve(true).into_iter().collect();
         }
         // A request that doesn't name its tool (`hakoniwa gate`, older hooks) can't be the
-        // rule: "Deploy to staging" must not allow "Deploy to production". Approve it once.
-        let Some(tool_name) = front.tool.clone() else {
+        // rule: "Deploy to staging" must not allow "Deploy to production". Nor can a shell
+        // tool without its command. Approve it once.
+        let Some(rule_key) = self.allow_rule_key(
+            front.agent_idx,
+            front.tool.as_deref(),
+            front.command.as_deref(),
+        ) else {
             let agent = front.agent_idx;
-            self.push_log_for(
-                agent,
-                "[A] approves this request only: it names no tool to always allow".into(),
-            );
+            let why = if front.tool.is_some() {
+                "it names no command to always allow"
+            } else {
+                "it names no tool to always allow"
+            };
+            self.push_log_for(agent, format!("[A] approves this request only: {why}"));
             return self.approve(true).into_iter().collect();
         };
         let req = self.approvals.pop_front().expect("checked front");
-        let key = self.allow_rule_key(req.agent_idx, Some(&tool_name));
-        if let Some(k) = &key {
-            self.session_allow.insert(k.clone());
-        }
+        self.session_allow.insert(rule_key.clone());
+        let tool_name = req.tool.clone().unwrap_or_default();
+        let what = match &rule_key.2 {
+            Some(command) => format!("{tool_name}: {command}"),
+            None => tool_name,
+        };
         self.push_log_for(
             req.agent_idx,
             format!(
-                "[APPROVED] {} (always allow {tool_name} this session)",
+                "[APPROVED] {} (always allow {what} this session)",
                 req.summary
             ),
         );
@@ -2193,12 +2234,15 @@ impl App {
         }];
         let mut release_agents: Vec<usize> = req.agent_idx.into_iter().collect();
 
-        if let Some(rule_key) = key {
+        {
             let mut keep = VecDeque::with_capacity(self.approvals.len());
             while let Some(other) = self.approvals.pop_front() {
                 let matches = !other.pipeline
-                    && self.allow_rule_key(other.agent_idx, other.tool.as_deref())
-                        == Some(rule_key.clone());
+                    && self.allow_rule_key(
+                        other.agent_idx,
+                        other.tool.as_deref(),
+                        other.command.as_deref(),
+                    ) == Some(rule_key.clone());
                 if matches {
                     self.push_log_for(
                         other.agent_idx,
@@ -4173,46 +4217,83 @@ harness = "claude"
     }
 
     #[test]
-    fn always_allow_remembers_agent_and_tool_for_the_session() {
+    fn always_allow_remembers_an_exact_shell_command_for_the_agent() {
         let mut app = App::from_config(&StudioConfig::default());
-        app.apply_event(event(
-            r#"{"request_id":"r1","agent":"mina","approval":"Approve Bash: cargo test","tool":"Bash","branch":"main"}"#,
-        ));
-        app.apply_event(event(
-            r#"{"request_id":"r2","agent":"mina","approval":"Approve Bash: cargo fmt","tool":"Bash","branch":"main"}"#,
-        ));
-        app.apply_event(event(
-            r#"{"request_id":"r3","agent":"ren","approval":"Approve Bash: ls","tool":"Bash","branch":"main"}"#,
-        ));
-        assert_eq!(app.approval_count(), 3);
+        let bash = |id: &str, agent: &str, command: &str| {
+            event(&format!(
+                r#"{{"request_id":"{id}","agent":"{agent}","approval":"Wants to run {command}","tool":"Bash","command":"{command}","branch":"main"}}"#
+            ))
+        };
+        app.apply_event(bash("r1", "mina", "cargo test"));
+        app.apply_event(bash("r2", "mina", "cargo test"));
+        app.apply_event(bash("r3", "mina", "cargo fmt"));
+        app.apply_event(bash("r4", "ren", "cargo test"));
+        assert_eq!(app.approval_count(), 4);
         assert!(!app.take_notifications().is_empty());
 
         let decisions = app.approve_always();
-        assert_eq!(
-            decisions.len(),
-            2,
-            "both queued Bash requests for mina approved"
-        );
+        let ids: Vec<_> = decisions
+            .iter()
+            .map(|d| d.request_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(ids, ["r1", "r2"], "only mina's same command is approved");
         assert!(decisions
             .iter()
             .all(|d| d.accepted && d.always == Some(true)));
-        assert_eq!(app.approval_count(), 1);
-        assert_eq!(
-            app.current_approval().unwrap().request_id.as_deref(),
-            Some("r3"),
-            "other agent's request stays queued"
-        );
+        assert_eq!(app.approval_count(), 2, "cargo fmt and ren's request wait");
+        assert!(app.logs.iter().any(|l| l
+            .text
+            .contains("always allow Bash: cargo test this session")));
 
-        // Subsequent Bash request from Mina auto-approves immediately without queuing.
+        // The same command again is allowed at once.
         let auto = app
-            .apply_event(event(
-                r#"{"request_id":"r4","agent":"mina","approval":"Approve Bash: cargo clippy","tool":"Bash","branch":"main"}"#,
-            ))
-            .expect("should auto-approve");
+            .apply_event(bash("r5", "mina", "cargo test"))
+            .expect("same command auto-approves");
         assert!(auto.accepted);
         assert_eq!(auto.always, Some(true));
-        assert_eq!(app.approval_count(), 1);
         assert!(app.take_notifications().is_empty());
+
+        // Another command of the same tool, or one that only starts the same, is asked about.
+        for (id, command) in [("r6", "cargo clippy"), ("r7", "cargo test && rm -rf ~")] {
+            assert!(
+                app.apply_event(bash(id, "mina", command)).is_none(),
+                "{command} must not ride on the cargo test rule"
+            );
+        }
+        assert_eq!(app.approval_count(), 4);
+    }
+
+    #[test]
+    fn always_allow_keys_other_tools_on_agent_and_tool() {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.apply_event(event(
+            r#"{"request_id":"e1","agent":"mina","approval":"Wants to edit a.rs","tool":"Edit","branch":"main"}"#,
+        ));
+        assert_eq!(app.approve_always().len(), 1);
+        let auto = app.apply_event(event(
+            r#"{"request_id":"e2","agent":"mina","approval":"Wants to edit b.rs","tool":"Edit","branch":"main"}"#,
+        ));
+        assert!(auto.is_some(), "an Edit rule covers every edit by mina");
+    }
+
+    #[test]
+    fn always_allow_approves_a_shell_request_without_its_command_once() {
+        let mut app = App::from_config(&StudioConfig::default());
+        // An older hook names the tool but not the command.
+        app.apply_event(event(
+            r#"{"request_id":"b1","agent":"mina","approval":"Wants to run cargo test","tool":"Bash","branch":"main"}"#,
+        ));
+        assert!(!app.can_always_allow(app.current_approval().unwrap()));
+        let decisions = app.approve_always();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].always, None, "approved once, not always");
+        assert!(app.session_allow.is_empty());
+        assert!(app.logs.iter().any(|l| l.text.contains("names no command")));
+
+        let next = app.apply_event(event(
+            r#"{"request_id":"b2","agent":"mina","approval":"Wants to run rm -rf ~","tool":"Bash","branch":"main"}"#,
+        ));
+        assert!(next.is_none(), "not auto-approved");
     }
 
     #[test]
