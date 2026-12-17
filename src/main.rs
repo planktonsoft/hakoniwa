@@ -3,6 +3,7 @@ mod assets;
 mod config;
 mod connect;
 mod demo;
+mod diff;
 mod dispatch;
 mod events;
 mod gate;
@@ -15,12 +16,19 @@ mod studio_renderer;
 mod tickets;
 mod ui;
 
-use std::{io, process, time::Duration};
+use std::{
+    io::{self, Write},
+    process,
+    time::Duration,
+};
 
-use app::App;
+use app::{App, Overlay};
 use config::{Station, StudioConfig};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
+        MouseEventKind,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -152,6 +160,7 @@ fn run_tui(
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let mut dispatcher = dispatch::Dispatcher::new(paths, true);
     let lister = tickets::Lister::new(tickets::gh_bin(), project.clone());
+    let diff_worker = diff::DiffWorker::new();
     let decisions_file = cfg.decisions_file.clone();
     let record = |app: &mut App, decision: Option<events::WireDecision>| {
         if let (true, Some(decision)) = (live, decision) {
@@ -162,13 +171,14 @@ fn run_tui(
     };
 
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let mut renderer = IsometricStudioRenderer::from_config(&cfg);
     enable_raw_mode()?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::from_config(&cfg);
+    app.set_project_dir(project.clone());
     // Tells `hakoniwa gate` / `hook --gate` that someone can answer approval requests.
     let alive = gate::alive_file(&cfg.events_file);
     let mut last_beat: Option<std::time::Instant> = None;
@@ -256,67 +266,177 @@ fn run_tui(
                 .map(|a| dispatcher.status(&a.id))
                 .collect();
 
+            for path in app.take_diff_requests() {
+                diff_worker.request(path);
+            }
+            for res in diff_worker.poll() {
+                app.apply_diff_result(res);
+            }
+            if live {
+                for note in app.take_notifications() {
+                    emit_terminal_notification(terminal.backend_mut(), &note);
+                }
+            } else {
+                let _ = app.take_notifications();
+            }
+
             if let Some(state) = app.take_chain_change().filter(|_| live) {
                 if let Err(e) = pipeline::save(&chain_file, state.as_ref()) {
                     app.push_log(format!("[warn] {e}"));
                 }
             }
 
-            terminal.draw(|f| ui::draw(f, &app, &mut renderer))?;
+            let mut hit_targets = ui::UiHitTargets::default();
+            terminal.draw(|f| {
+                hit_targets = ui::draw_with_hits(f, &app, &mut renderer);
+            })?;
 
             if event::poll(Duration::from_millis(33))? {
-                if let Event::Key(key) = event::read()? {
-                    if key.kind != KeyEventKind::Press {
-                        continue;
-                    }
-                    match key.code {
-                        KeyCode::Tab if app.accept_completion() => {}
-                        KeyCode::Up if !app.completions().is_empty() => app.move_completion(-1),
-                        KeyCode::Down if !app.completions().is_empty() => app.move_completion(1),
-                        KeyCode::Tab => app.cycle_focus(false),
-                        KeyCode::BackTab => app.cycle_focus(true),
-                        KeyCode::Esc if !app.input.is_empty() => app.input.clear(),
-                        KeyCode::Esc => app.set_focus(None),
-                        KeyCode::PageUp => app.scroll_log(LOG_PAGE),
-                        KeyCode::PageDown => app.scroll_log(-LOG_PAGE),
-                        KeyCode::End => app.scroll_log(isize::MIN),
-                        KeyCode::Enter => app.submit_command(),
-                        KeyCode::Backspace => app.backspace(),
-                        KeyCode::Char(c) if !app.input.is_empty() => app.type_char(c),
-                        KeyCode::Char('/') => app.type_char('/'),
-                        KeyCode::Char(c) if app.trigger_hotkey(c) => {}
-                        KeyCode::Char('[') => app.scroll_log(LOG_PAGE),
-                        KeyCode::Char(']') => app.scroll_log(-LOG_PAGE),
-                        KeyCode::Char('g') => {
-                            let idx = if app.agents.len() > 1 { 1 } else { 0 };
-                            app.send_agent_to(idx, Station::ApprovalGate);
-                        }
-                        KeyCode::Char('c') => {
-                            for idx in 0..app.agents.len() {
-                                app.send_agent_to(idx, Station::Lounge);
+                match event::read()? {
+                    Event::Mouse(m) => match m.kind {
+                        MouseEventKind::ScrollUp => {
+                            if app.has_overlay() {
+                                app.scroll_overlay(3);
+                            } else {
+                                app.scroll_log(3);
                             }
                         }
-                        KeyCode::Char('y') | KeyCode::Char('Y')
-                            if app.current_approval().is_some() =>
-                        {
-                            let decision = app.approve(true);
-                            record(&mut app, decision);
+                        MouseEventKind::ScrollDown => {
+                            if app.has_overlay() {
+                                app.scroll_overlay(-3);
+                            } else {
+                                app.scroll_log(-3);
+                            }
                         }
-                        KeyCode::Char('n') | KeyCode::Char('N')
-                            if app.current_approval().is_some() =>
-                        {
-                            let decision = app.approve(false);
-                            record(&mut app, decision);
+                        MouseEventKind::Down(MouseButton::Left) if !app.has_overlay() => {
+                            for (rect, idx) in &hit_targets.team_rows {
+                                let in_x = m.column >= rect.x
+                                    && m.column < rect.x.saturating_add(rect.width);
+                                let in_y =
+                                    m.row >= rect.y && m.row < rect.y.saturating_add(rect.height);
+                                if in_x && in_y {
+                                    if app.focus == Some(*idx) {
+                                        app.set_focus(None);
+                                    } else {
+                                        app.set_focus(Some(*idx));
+                                    }
+                                    break;
+                                }
+                            }
                         }
-                        KeyCode::Char('b') | KeyCode::Char('z') => {
-                            app.hide_sidebar = !app.hide_sidebar
-                        }
-                        KeyCode::Char('p') => renderer.cycle_protocol(),
-                        KeyCode::Char('t') => app.midnight_mode = !app.midnight_mode,
-                        KeyCode::Char('q') => app.should_quit = true,
-                        KeyCode::Char(c) => app.type_char(c),
                         _ => {}
+                    },
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if app.has_overlay() {
+                            match key.code {
+                                KeyCode::Esc | KeyCode::Char('q') => app.close_overlay(),
+                                KeyCode::Char('d')
+                                    if matches!(app.overlay, Overlay::Diff { .. }) =>
+                                {
+                                    app.close_overlay()
+                                }
+                                KeyCode::Char('o')
+                                    if matches!(app.overlay, Overlay::Output { .. }) =>
+                                {
+                                    app.close_overlay()
+                                }
+                                KeyCode::Char('r')
+                                    if matches!(app.overlay, Overlay::Diff { .. }) =>
+                                {
+                                    app.refresh_diff()
+                                }
+                                KeyCode::Up | KeyCode::Char('k') => app.scroll_overlay(1),
+                                KeyCode::Down | KeyCode::Char('j') => app.scroll_overlay(-1),
+                                KeyCode::PageUp | KeyCode::Char('[') => app.scroll_overlay(10),
+                                KeyCode::PageDown | KeyCode::Char(']') => app.scroll_overlay(-10),
+                                KeyCode::End | KeyCode::Char('G') => app.scroll_overlay(isize::MIN),
+                                KeyCode::Char('y' | 'Y') if app.current_approval().is_some() => {
+                                    let decision = app.approve(true);
+                                    record(&mut app, decision);
+                                }
+                                KeyCode::Char('n' | 'N') if app.current_approval().is_some() => {
+                                    let decision = app.approve(false);
+                                    record(&mut app, decision);
+                                }
+                                KeyCode::Char('a' | 'A') if app.current_approval().is_some() => {
+                                    for decision in app.approve_always() {
+                                        record(&mut app, Some(decision));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            match key.code {
+                                KeyCode::Tab if app.accept_completion() => {}
+                                KeyCode::Up if !app.completions().is_empty() => {
+                                    app.move_completion(-1)
+                                }
+                                KeyCode::Down if !app.completions().is_empty() => {
+                                    app.move_completion(1)
+                                }
+                                KeyCode::Tab => app.cycle_focus(false),
+                                KeyCode::BackTab => app.cycle_focus(true),
+                                KeyCode::Esc if !app.input.is_empty() => app.input.clear(),
+                                KeyCode::Esc => app.set_focus(None),
+                                KeyCode::PageUp => app.scroll_log(LOG_PAGE),
+                                KeyCode::PageDown => app.scroll_log(-LOG_PAGE),
+                                KeyCode::End => app.scroll_log(isize::MIN),
+                                KeyCode::Enter => app.submit_command(),
+                                KeyCode::Backspace => app.backspace(),
+                                KeyCode::Char(c) if !app.input.is_empty() => app.type_char(c),
+                                KeyCode::Char('/') => app.type_char('/'),
+                                KeyCode::Char(c) if app.trigger_hotkey(c) => {}
+                                KeyCode::Char('[') => app.scroll_log(LOG_PAGE),
+                                KeyCode::Char(']') => app.scroll_log(-LOG_PAGE),
+                                KeyCode::Char('d') => {
+                                    let idx = app.default_inspect_agent();
+                                    app.open_diff_for(idx);
+                                }
+                                KeyCode::Char('o') => {
+                                    if let Some(idx) = app.default_inspect_agent() {
+                                        app.open_output_for(idx);
+                                    }
+                                }
+                                KeyCode::Char('g') => {
+                                    let idx = if app.agents.len() > 1 { 1 } else { 0 };
+                                    app.send_agent_to(idx, Station::ApprovalGate);
+                                }
+                                KeyCode::Char('c') => {
+                                    for idx in 0..app.agents.len() {
+                                        app.send_agent_to(idx, Station::Lounge);
+                                    }
+                                }
+                                KeyCode::Char('y') | KeyCode::Char('Y')
+                                    if app.current_approval().is_some() =>
+                                {
+                                    let decision = app.approve(true);
+                                    record(&mut app, decision);
+                                }
+                                KeyCode::Char('n') | KeyCode::Char('N')
+                                    if app.current_approval().is_some() =>
+                                {
+                                    let decision = app.approve(false);
+                                    record(&mut app, decision);
+                                }
+                                KeyCode::Char('a') | KeyCode::Char('A')
+                                    if app.current_approval().is_some() =>
+                                {
+                                    for decision in app.approve_always() {
+                                        record(&mut app, Some(decision));
+                                    }
+                                }
+                                KeyCode::Char('b') | KeyCode::Char('z') => {
+                                    app.hide_sidebar = !app.hide_sidebar
+                                }
+                                KeyCode::Char('p') => renderer.cycle_protocol(),
+                                KeyCode::Char('t') => app.midnight_mode = !app.midnight_mode,
+                                KeyCode::Char('q') => app.should_quit = true,
+                                KeyCode::Char(c) => app.type_char(c),
+                                _ => {}
+                            }
+                        }
                     }
+                    _ => {}
                 }
             }
             app.on_tick();
@@ -329,8 +449,21 @@ fn run_tui(
     }
     dispatcher.shutdown();
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    );
     let _ = terminal.show_cursor();
     loop_res?;
     Ok(())
+}
+
+/// Sends a standard OSC 9 desktop notification sequence (terminated by BEL) to the terminal.
+fn emit_terminal_notification(backend: &mut CrosstermBackend<io::Stdout>, msg: &str) {
+    let clean: String = msg.chars().filter(|&c| !c.is_control()).take(120).collect();
+    if !clean.is_empty() {
+        let _ = write!(backend, "\x1b]9;Hakoniwa: {clean}\x07");
+        let _ = backend.flush();
+    }
 }

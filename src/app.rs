@@ -1,16 +1,23 @@
 //! Pure studio state machine driven by keyboard commands and external `StudioEvent`s.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
     config::{AgentConfig, PipelineStageConfig, StageStatus, Station, StudioConfig},
+    diff::{DiffLine, DiffResult},
+    dispatch::UsageStats,
     events::{StudioEvent, WireDecision, WIRE_VERSION},
     pipeline::{Judgement, Pending, Phase, PipelineState, Review, RunKind, Ticket, TicketRun},
     skills::{Skill, SkillIndex},
     studio_renderer::{IsometricAgent, WALK_SPEED},
 };
+
+/// Maximum number of live stream output lines kept per agent.
+const OUTPUT_HISTORY_LIMIT: usize = 500;
+/// How long an active speech bubble stays visible above an agent.
+const SPEECH_BUBBLE_TTL: Duration = Duration::from_secs(6);
 
 pub struct PipelineStage {
     pub name: String,
@@ -25,8 +32,40 @@ pub struct ApprovalRequest {
     pub request_id: Option<String>,
     /// The run Hakoniwa started that asked, if any.
     pub run_id: Option<String>,
+    /// Tool name that triggered this permission request, used by `[A]` Always Allow.
+    pub tool: Option<String>,
     /// A `/pipeline` gate: answered inside Hakoniwa, not written to the decisions file.
     pub pipeline: bool,
+}
+
+/// A short transient speech bubble shown for an active agent.
+#[derive(Clone, Debug)]
+pub struct SpeechBubble {
+    pub text: String,
+    pub expires_at: Instant,
+}
+
+/// Interactive full-screen modal overlay (Output drawer or Worktree Diff viewer).
+#[derive(Clone, Debug, Default)]
+pub enum Overlay {
+    #[default]
+    None,
+    Output {
+        agent_idx: usize,
+        /// Lines scrolled up from the bottom; 0 follows live output.
+        scroll: usize,
+        follow: bool,
+    },
+    Diff {
+        title: String,
+        worktree: PathBuf,
+        loading: bool,
+        branch: String,
+        lines: Vec<DiffLine>,
+        /// First visible line index from the top.
+        scroll: usize,
+        error: Option<String>,
+    },
 }
 
 /// Work for the agent dispatcher, produced by commands such as `/run @dev <prompt>`.
@@ -70,6 +109,12 @@ pub struct AgentInfo {
     pub worktree: Option<PathBuf>,
     /// The agent's last finished run (`/run`).
     pub last_run: Option<crate::dispatch::RunRecord>,
+    /// Cumulative token and cost telemetry for this agent in the current session.
+    pub usage: UsageStats,
+    /// Bounded ring buffer of live stream output lines for `[o]` / `/output`.
+    pub output: VecDeque<String>,
+    /// Transient speech bubble shown in the office while working.
+    pub bubble: Option<SpeechBubble>,
 }
 
 pub struct App {
@@ -78,7 +123,7 @@ pub struct App {
     pub should_quit: bool,
     pub agents: Vec<IsometricAgent>,
     pub pipeline: Vec<PipelineStage>,
-    /// Approval requests waiting for Y/N, oldest first. Y/N answers the front one.
+    /// Approval requests waiting for Y/N/A, oldest first.
     approvals: VecDeque<ApprovalRequest>,
     /// Activity log, oldest first, at most `log_limit` entries.
     pub logs: VecDeque<LogEntry>,
@@ -92,6 +137,20 @@ pub struct App {
     pub input: String,
     pub midnight_mode: bool,
     pub hide_sidebar: bool,
+    /// Optional studio session cost budget in USD (warns in header at 80% / 100%).
+    pub budget_usd: Option<f64>,
+    /// Whether to emit terminal notifications (OSC 9 / BEL) on gates & pipeline events.
+    pub notify: bool,
+    /// Session-scoped `(agent_id_lower, tool_lower)` rules granted via `[A]` Always Allow.
+    pub session_allow: HashSet<(String, String)>,
+    /// Terminal notification messages queued since the last `take_notifications`.
+    pending_notifications: Vec<String>,
+    /// Active modal overlay (`[o]` Output drawer or `[d]` Diff inspector).
+    pub overlay: Overlay,
+    /// Worktree diff paths requested since the last `take_diff_requests`.
+    diff_requests: Vec<PathBuf>,
+    /// Project root used to resolve relative worktree paths.
+    project_dir: PathBuf,
     auto_spawn_agents: bool,
     /// `None` when `idle_lounge_secs = 0`.
     idle_timeout: Option<Duration>,
@@ -117,7 +176,7 @@ pub struct App {
 
 /// Hakoniwa's own commands as `(name, arguments, what it does)`. Each also works as
 /// `/hk:name`, which is the only way to reach it when a skill has the same name.
-pub const BUILTINS: [(&str, &str, &str); 8] = [
+pub const BUILTINS: [(&str, &str, &str); 10] = [
     ("run", "@agent <prompt>", "start an agent's work"),
     ("resume", "@agent <prompt>", "continue its last session"),
     ("cancel", "@agent", "stop its run"),
@@ -126,6 +185,12 @@ pub const BUILTINS: [(&str, &str, &str); 8] = [
         "<input> | stop",
         "run the pipeline's stages in turn",
     ),
+    (
+        "diff",
+        "[@agent]",
+        "inspect git diff in the agent's worktree",
+    ),
+    ("output", "[@agent]", "open the agent's live output stream"),
     ("move", "<agent> <station>", "walk an agent to a station"),
     ("gate", "[agent]", "send an agent to the approval gate"),
     ("coffee", "", "send everyone to the lounge"),
@@ -173,7 +238,7 @@ impl App {
                 station_since: Some((a.station, clock)),
                 worktree: c.worktree.clone(),
                 branch: c.worktree.as_deref().and_then(crate::gate::git_branch),
-                last_run: None,
+                ..AgentInfo::default()
             })
             .collect();
         let mut app = Self {
@@ -191,6 +256,13 @@ impl App {
             input: String::new(),
             midnight_mode: cfg.midnight_mode,
             hide_sidebar: false,
+            budget_usd: cfg.budget_usd,
+            notify: cfg.notify,
+            session_allow: HashSet::new(),
+            pending_notifications: Vec::new(),
+            overlay: Overlay::None,
+            diff_requests: Vec::new(),
+            project_dir: PathBuf::from("."),
             auto_spawn_agents: cfg.auto_spawn_agents,
             idle_timeout: (cfg.idle_lounge_secs > 0)
                 .then(|| Duration::from_secs(cfg.idle_lounge_secs)),
@@ -210,12 +282,16 @@ impl App {
         app
     }
 
+    pub fn set_project_dir(&mut self, dir: PathBuf) {
+        self.project_dir = dir;
+    }
+
     pub fn on_tick(&mut self) {
         self.on_tick_at(Instant::now());
     }
 
-    /// Advances one frame at time `now`: moves walking agents and sends agents that have
-    /// been quiet for `idle_lounge_secs` to the Lounge.
+    /// Advances one frame at time `now`: moves walking agents, expires speech bubbles, and
+    /// sends agents that have been quiet for `idle_lounge_secs` to the Lounge.
     pub fn on_tick_at(&mut self, now: Instant) {
         self.clock = now;
         self.tick = self.tick.wrapping_add(1);
@@ -225,6 +301,9 @@ impl App {
         for (agent, info) in self.agents.iter().zip(&mut self.info) {
             if info.station_since.is_none_or(|(st, _)| st != agent.station) {
                 info.station_since = Some((agent.station, now));
+            }
+            if info.bubble.as_ref().is_some_and(|b| now >= b.expires_at) {
+                info.bubble = None;
             }
         }
         let Some(timeout) = self.idle_timeout else {
@@ -236,7 +315,166 @@ impl App {
             if quiet && !agent.is_alert && agent.station != Station::Lounge {
                 let name = agent.name.clone();
                 self.walk_agent(idx, Station::Lounge);
+                if let Some(info) = self.info.get_mut(idx) {
+                    info.bubble = None;
+                }
                 self.push_log(format!("[{name}] Idle, resting in the Lounge"));
+            }
+        }
+    }
+
+    /// Sums token and cost usage across all agents in the current session.
+    pub fn total_usage(&self) -> UsageStats {
+        let mut total = UsageStats::default();
+        for info in &self.info {
+            total.add(info.usage);
+        }
+        total
+    }
+
+    /// Drains queued terminal notification strings (emitted as OSC 9 / BEL by the TUI loop).
+    pub fn take_notifications(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_notifications)
+    }
+
+    fn push_notification(&mut self, msg: String) {
+        if self.notify && !msg.trim().is_empty() {
+            self.pending_notifications.push(msg);
+        }
+    }
+
+    fn set_bubble(&mut self, idx: usize, raw: &str) {
+        let snippet = short_bubble_text(raw);
+        if snippet.is_empty() {
+            return;
+        }
+        if let Some(info) = self.info.get_mut(idx) {
+            info.bubble = Some(SpeechBubble {
+                text: snippet,
+                expires_at: self.clock + SPEECH_BUBBLE_TTL,
+            });
+        }
+    }
+
+    pub fn has_overlay(&self) -> bool {
+        !matches!(self.overlay, Overlay::None)
+    }
+
+    pub fn close_overlay(&mut self) {
+        self.overlay = Overlay::None;
+    }
+
+    /// Picks the best agent to inspect for `[d]` / `[o]`: the agent currently waiting at the
+    /// approval gate, else the focused agent, else the first agent.
+    pub fn default_inspect_agent(&self) -> Option<usize> {
+        self.current_approval()
+            .and_then(|r| r.agent_idx)
+            .or(self.focus)
+            .or_else(|| (!self.agents.is_empty()).then_some(0))
+    }
+
+    pub fn open_output_for(&mut self, agent_idx: usize) {
+        if agent_idx < self.agents.len() {
+            self.overlay = Overlay::Output {
+                agent_idx,
+                scroll: 0,
+                follow: true,
+            };
+        }
+    }
+
+    pub fn open_diff_for(&mut self, agent_idx: Option<usize>) {
+        let (title, path) = match agent_idx.filter(|&i| i < self.agents.len()) {
+            Some(i) => {
+                let name = self.agents[i].name.clone();
+                let dir = match self.info[i].worktree.as_deref() {
+                    Some(w) if w.is_absolute() => w.to_path_buf(),
+                    Some(w) => self.project_dir.join(w),
+                    None => self.project_dir.clone(),
+                };
+                (format!("DIFF · {name}"), dir)
+            }
+            None => ("DIFF · project".to_string(), self.project_dir.clone()),
+        };
+        self.overlay = Overlay::Diff {
+            title,
+            worktree: path.clone(),
+            loading: true,
+            branch: String::new(),
+            lines: Vec::new(),
+            scroll: 0,
+            error: None,
+        };
+        self.diff_requests.push(path);
+    }
+
+    pub fn refresh_diff(&mut self) {
+        if let Overlay::Diff {
+            worktree, loading, ..
+        } = &mut self.overlay
+        {
+            *loading = true;
+            self.diff_requests.push(worktree.clone());
+        }
+    }
+
+    pub fn take_diff_requests(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.diff_requests)
+    }
+
+    pub fn apply_diff_result(&mut self, res: DiffResult) {
+        if let Overlay::Diff {
+            worktree,
+            loading,
+            branch,
+            lines,
+            scroll,
+            error,
+            ..
+        } = &mut self.overlay
+        {
+            if *worktree == res.worktree {
+                *loading = false;
+                *branch = res.branch;
+                *lines = res.lines;
+                *error = res.error;
+                *scroll = (*scroll).min(lines.len().saturating_sub(1));
+            }
+        }
+    }
+
+    /// Scrolls the active overlay up (negative for Diff, positive for Output) or down.
+    /// `delta > 0` means "up / earlier lines"; `delta < 0` means "down / later lines".
+    pub fn scroll_overlay(&mut self, delta: isize) {
+        match &mut self.overlay {
+            Overlay::None => {}
+            Overlay::Output {
+                agent_idx,
+                scroll,
+                follow,
+            } => {
+                let total = self
+                    .info
+                    .get(*agent_idx)
+                    .map_or(0, |info| info.output.len());
+                let max = total.saturating_sub(1);
+                if delta == isize::MIN {
+                    *scroll = 0;
+                    *follow = true;
+                } else {
+                    *scroll = scroll.saturating_add_signed(delta).min(max);
+                    *follow = *scroll == 0;
+                }
+            }
+            Overlay::Diff { lines, scroll, .. } => {
+                let max = lines.len().saturating_sub(1);
+                if delta == isize::MIN {
+                    *scroll = max;
+                } else {
+                    // For Diff (top-anchored), scrolling up decreases `scroll`, down increases it.
+                    let step = delta.saturating_neg();
+                    *scroll = scroll.saturating_add_signed(step).min(max);
+                }
             }
         }
     }
@@ -476,49 +714,109 @@ impl App {
             }
         }
 
+        let mut auto_decision: Option<WireDecision> = None;
         let already_queued = ev.request_id.as_deref().is_some_and(|id| {
             self.approvals
                 .iter()
                 .any(|r| r.request_id.as_deref() == Some(id))
         });
         if let (Some((summary, branch)), false) = (ev.approval, already_queued) {
-            if let Some(idx) = agent_idx {
-                if ev.station.is_none() {
-                    self.agents[idx].is_alert = true;
-                    self.walk_agent(idx, Station::ApprovalGate);
-                }
-            }
+            let tool = ev
+                .tool
+                .clone()
+                .or_else(|| infer_tool_from_summary(&summary));
             if let (Some(idx), true) = (agent_idx, branch != "-") {
                 self.info[idx].branch = Some(branch.clone());
             }
-            self.push_log_for(agent_idx, format!("[GATE] {summary} ({branch})"));
-            self.approvals.push_back(ApprovalRequest {
-                summary,
-                branch,
-                agent_idx,
-                request_id: ev.request_id.clone(),
-                run_id: ev.run_id.clone(),
-                pipeline: false,
-            });
+            if let Some(key) = self.allow_rule_key(agent_idx, tool.as_deref()) {
+                if self.session_allow.contains(&key) {
+                    self.push_log_for(agent_idx, format!("[AUTO-APPROVED] {summary}"));
+                    if let Some(idx) = agent_idx {
+                        self.set_bubble(idx, &format!("Auto-allowed: {summary}"));
+                    }
+                    auto_decision = Some(WireDecision {
+                        v: WIRE_VERSION,
+                        accepted: true,
+                        summary,
+                        branch,
+                        request_id: ev.request_id.clone(),
+                        always: Some(true),
+                    });
+                } else {
+                    if let Some(idx) = agent_idx {
+                        if ev.station.is_none() {
+                            self.agents[idx].is_alert = true;
+                            self.walk_agent(idx, Station::ApprovalGate);
+                        }
+                        self.set_bubble(idx, &summary);
+                    }
+                    self.push_log_for(agent_idx, format!("[GATE] {summary} ({branch})"));
+                    self.push_notification(format!("Approval needed: {summary}"));
+                    self.approvals.push_back(ApprovalRequest {
+                        summary,
+                        branch,
+                        agent_idx,
+                        request_id: ev.request_id.clone(),
+                        run_id: ev.run_id.clone(),
+                        tool,
+                        pipeline: false,
+                    });
+                }
+            } else {
+                if let Some(idx) = agent_idx {
+                    if ev.station.is_none() {
+                        self.agents[idx].is_alert = true;
+                        self.walk_agent(idx, Station::ApprovalGate);
+                    }
+                    self.set_bubble(idx, &summary);
+                }
+                self.push_log_for(agent_idx, format!("[GATE] {summary} ({branch})"));
+                self.push_notification(format!("Approval needed: {summary}"));
+                self.approvals.push_back(ApprovalRequest {
+                    summary,
+                    branch,
+                    agent_idx,
+                    request_id: ev.request_id.clone(),
+                    run_id: ev.run_id.clone(),
+                    tool,
+                    pipeline: false,
+                });
+            }
         }
 
         if let (Some(idx), Some(station)) = (agent_idx, ev.station) {
-            self.agents[idx].is_alert = ev.alert.unwrap_or(station == Station::ApprovalGate);
-            self.walk_agent(idx, station);
+            if auto_decision.is_none() || station != Station::ApprovalGate {
+                self.agents[idx].is_alert = ev.alert.unwrap_or(station == Station::ApprovalGate);
+                self.walk_agent(idx, station);
+                if station == Station::Lounge {
+                    self.info[idx].bubble = None;
+                }
+            }
             if ev.log.is_none() {
                 let name = self.agents[idx].name.clone();
                 self.push_log(format!("[{name}] -> {}", station.as_str()));
             }
         } else if let (Some(idx), Some(alert)) = (agent_idx, ev.alert) {
-            self.agents[idx].is_alert = alert;
+            if auto_decision.is_none() {
+                self.agents[idx].is_alert = alert;
+            }
         }
 
         if let Some(msg) = ev.log {
+            if let Some(idx) = agent_idx {
+                if self.agents[idx].station != Station::Lounge {
+                    self.set_bubble(idx, &msg);
+                }
+            }
             let formatted = match agent_idx {
                 Some(idx) => format!("[{}] {msg}", self.agents[idx].name),
                 None => msg,
             };
             self.push_log(formatted);
+        }
+
+        if let Some(decision) = auto_decision {
+            return Some(decision);
         }
 
         if let Some(accepted) = ev.resolve {
@@ -655,6 +953,22 @@ impl App {
                     self.send_agent_to(idx, Station::Lounge);
                 }
             }
+            ["/diff"] => {
+                let idx = self.default_inspect_agent();
+                self.open_diff_for(idx);
+            }
+            ["/diff", agent_q] => match self.resolve_agent(agent_q) {
+                Ok(idx) => self.open_diff_for(Some(idx)),
+                Err(msg) => self.push_log(msg),
+            },
+            ["/output"] => match self.default_inspect_agent() {
+                Some(idx) => self.open_output_for(idx),
+                None => self.push_log("[warn] No agent to inspect".into()),
+            },
+            ["/output", agent_q] => match self.resolve_agent(agent_q) {
+                Ok(idx) => self.open_output_for(idx),
+                Err(msg) => self.push_log(msg),
+            },
             ["/quit"] => self.should_quit = true,
             ["/pipeline"] => self.pipeline_status(),
             ["/pipeline", "stop"] => self.stop_pipeline(),
@@ -863,14 +1177,52 @@ impl App {
         std::mem::take(&mut self.run_actions)
     }
 
-    /// Logs what happened to a run.
+    /// Logs what happened to a run, records live output, and updates token/cost telemetry.
     pub fn apply_run_update(&mut self, update: &crate::dispatch::RunUpdate) {
         use crate::dispatch::{RunRecord, RunUpdate};
+        match update {
+            RunUpdate::Output { agent, line } => {
+                if let Some(i) = self.find_agent_index(agent) {
+                    self.touch(i);
+                    let out = &mut self.info[i].output;
+                    out.push_back(line.clone());
+                    while out.len() > OUTPUT_HISTORY_LIMIT {
+                        out.pop_front();
+                    }
+                    if let Overlay::Output {
+                        agent_idx,
+                        scroll,
+                        follow,
+                    } = &mut self.overlay
+                    {
+                        if *agent_idx == i {
+                            if *follow {
+                                *scroll = 0;
+                            } else {
+                                *scroll = (*scroll + 1).min(out.len().saturating_sub(1));
+                            }
+                        }
+                    }
+                    if self.agents[i].station != Station::Lounge {
+                        self.set_bubble(i, line);
+                    }
+                }
+                return;
+            }
+            RunUpdate::Usage { agent, usage } => {
+                if let Some(i) = self.find_agent_index(agent) {
+                    self.info[i].usage.add(*usage);
+                }
+                return;
+            }
+            _ => {}
+        }
         let agent = match update {
             RunUpdate::Queued { agent, .. }
             | RunUpdate::Started { agent, .. }
             | RunUpdate::Failed { agent, .. } => agent,
             RunUpdate::Finished(rec) => &rec.agent,
+            RunUpdate::Output { .. } | RunUpdate::Usage { .. } => unreachable!(),
         };
         let idx = self.find_agent_index(agent);
         let name = idx.map_or(agent.as_str(), |i| self.agents[i].name.as_str());
@@ -904,12 +1256,13 @@ impl App {
                     None => format!("[{name}] ✗ failed{code}"),
                 }
             }
+            RunUpdate::Output { .. } | RunUpdate::Usage { .. } => unreachable!(),
         };
         if let Some(i) = idx {
             self.touch(i);
             match update {
                 // The worktree exists now (a run creates it); show the branch it is on.
-                RunUpdate::Started { .. } => {
+                RunUpdate::Started { prompt, .. } => {
                     if let Some(b) = self.info[i]
                         .worktree
                         .as_deref()
@@ -917,8 +1270,24 @@ impl App {
                     {
                         self.info[i].branch = Some(b);
                     }
+                    self.info[i]
+                        .output
+                        .push_back(format!("─── ▶ {} ───", first_line(prompt)));
+                    while self.info[i].output.len() > OUTPUT_HISTORY_LIMIT {
+                        self.info[i].output.pop_front();
+                    }
                 }
-                RunUpdate::Finished(rec) => self.info[i].last_run = Some(rec.clone()),
+                RunUpdate::Finished(rec) => {
+                    self.info[i].last_run = Some(rec.clone());
+                    if let Some(cost) = rec.cost_usd.filter(|&c| c > 0.0) {
+                        if self.info[i].usage.cost_usd <= 0.0 {
+                            self.info[i].usage.add(UsageStats {
+                                cost_usd: cost,
+                                ..UsageStats::default()
+                            });
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1606,12 +1975,14 @@ impl App {
             self.walk_agent(idx, Station::ApprovalGate);
         }
         self.push_log_for(agent_idx, format!("[GATE] {summary}"));
+        self.push_notification(summary.clone());
         self.approvals.push_back(ApprovalRequest {
             summary,
             branch: "pipeline".into(),
             agent_idx,
             request_id: Some(PIPELINE_GATE.into()),
             run_id: None,
+            tool: None,
             pipeline: true,
         });
     }
@@ -1650,6 +2021,7 @@ impl App {
         if done + 1 >= self.stages.len() {
             let n = self.stages.len();
             self.pipeline_log(None, format!("done: all {n} stages finished"));
+            self.push_notification(format!("Pipeline finished ({n} stages)"));
             return self.end_chain();
         }
         if let Some(chain) = &mut self.chain {
@@ -1664,6 +2036,7 @@ impl App {
         self.set_stage_status(i, StageStatus::Failed);
         let name = self.stages.get(i).map_or("?".into(), |s| s.name.clone());
         self.pipeline_log(None, format!("{name} failed: {why}"));
+        self.push_notification(format!("Pipeline {name} failed: {}", first_line(&why)));
         self.cancel_chain_runs();
         self.end_chain();
     }
@@ -1729,6 +2102,22 @@ impl App {
         self.chain_changed = true;
     }
 
+    fn allow_rule_key(
+        &self,
+        agent_idx: Option<usize>,
+        tool: Option<&str>,
+    ) -> Option<(String, String)> {
+        let tool = tool?.trim();
+        if tool.is_empty() {
+            return None;
+        }
+        let agent = agent_idx
+            .and_then(|i| self.agents.get(i))
+            .map(|a| a.id.to_ascii_lowercase())
+            .unwrap_or_else(|| "*".to_string());
+        Some((agent, tool.to_ascii_lowercase()))
+    }
+
     pub fn approve(&mut self, accepted: bool) -> Option<WireDecision> {
         let req = self.approvals.pop_front()?;
         let verb = if accepted { "APPROVED" } else { "REJECTED" };
@@ -1760,7 +2149,121 @@ impl App {
             summary: req.summary,
             branch: req.branch,
             request_id: req.request_id,
+            always: None,
         })
+    }
+
+    /// Approves the current permission request and remembers `(agent, tool)` for this session,
+    /// auto-approving any matching requests already waiting in the queue as well.
+    pub fn approve_always(&mut self) -> Vec<WireDecision> {
+        let Some(front) = self.approvals.front() else {
+            return Vec::new();
+        };
+        if front.pipeline {
+            return self.approve(true).into_iter().collect();
+        }
+        let req = self.approvals.pop_front().expect("checked front");
+        let tool_name = req
+            .tool
+            .clone()
+            .or_else(|| infer_tool_from_summary(&req.summary))
+            .unwrap_or_else(|| req.summary.clone());
+        let key = self.allow_rule_key(req.agent_idx, Some(&tool_name));
+        if let Some(k) = &key {
+            self.session_allow.insert(k.clone());
+        }
+        self.push_log_for(
+            req.agent_idx,
+            format!(
+                "[APPROVED] {} (always allow {tool_name} this session)",
+                req.summary
+            ),
+        );
+
+        let mut decisions = vec![WireDecision {
+            v: WIRE_VERSION,
+            accepted: true,
+            summary: req.summary,
+            branch: req.branch,
+            request_id: req.request_id,
+            always: Some(true),
+        }];
+        let mut release_agents: Vec<usize> = req.agent_idx.into_iter().collect();
+
+        if let Some(rule_key) = key {
+            let mut keep = VecDeque::with_capacity(self.approvals.len());
+            while let Some(other) = self.approvals.pop_front() {
+                let other_tool = other
+                    .tool
+                    .clone()
+                    .or_else(|| infer_tool_from_summary(&other.summary));
+                let matches = !other.pipeline
+                    && self.allow_rule_key(other.agent_idx, other_tool.as_deref())
+                        == Some(rule_key.clone());
+                if matches {
+                    self.push_log_for(
+                        other.agent_idx,
+                        format!("[AUTO-APPROVED] {}", other.summary),
+                    );
+                    if let Some(i) = other.agent_idx {
+                        release_agents.push(i);
+                    }
+                    decisions.push(WireDecision {
+                        v: WIRE_VERSION,
+                        accepted: true,
+                        summary: other.summary,
+                        branch: other.branch,
+                        request_id: other.request_id,
+                        always: Some(true),
+                    });
+                } else {
+                    keep.push_back(other);
+                }
+            }
+            self.approvals = keep;
+        }
+
+        for idx in release_agents {
+            if idx < self.agents.len() && !self.waiting_at_gate(idx) {
+                self.agents[idx].is_alert = false;
+                self.send_agent_to(idx, Station::ServerRack);
+            }
+        }
+        decisions
+    }
+}
+
+/// Best-effort tool name extraction when a hook/gate event only sent an approval summary.
+fn infer_tool_from_summary(summary: &str) -> Option<String> {
+    let s = summary.trim();
+    if let Some(rest) = s.strip_prefix("Approve ") {
+        let tool = rest.split(':').next()?.trim();
+        if !tool.is_empty() {
+            return Some(tool.to_string());
+        }
+    }
+    let first = s.split_whitespace().next()?;
+    if !first.is_empty() {
+        Some(first.trim_end_matches(':').to_string())
+    } else {
+        None
+    }
+}
+
+fn short_bubble_text(raw: &str) -> String {
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let cleaned = line.trim_start_matches("[tool] ");
+    const MAX_CHARS: usize = 32;
+    if cleaned.chars().count() <= MAX_CHARS {
+        cleaned.to_string()
+    } else {
+        let mut s: String = cleaned.chars().take(MAX_CHARS - 1).collect();
+        s.push('…');
+        s
     }
 }
 
@@ -3685,5 +4188,113 @@ harness = "claude"
         assert!(app.current_approval().is_none());
         assert!(!app.agents[1].is_alert);
         assert_eq!(app.agents[1].station, Station::ServerRack);
+    }
+
+    #[test]
+    fn always_allow_remembers_agent_and_tool_for_the_session() {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.apply_event(event(
+            r#"{"request_id":"r1","agent":"mina","approval":"Approve Bash: cargo test","tool":"Bash","branch":"main"}"#,
+        ));
+        app.apply_event(event(
+            r#"{"request_id":"r2","agent":"mina","approval":"Approve Bash: cargo fmt","tool":"Bash","branch":"main"}"#,
+        ));
+        app.apply_event(event(
+            r#"{"request_id":"r3","agent":"ren","approval":"Approve Bash: ls","tool":"Bash","branch":"main"}"#,
+        ));
+        assert_eq!(app.approval_count(), 3);
+        assert!(!app.take_notifications().is_empty());
+
+        let decisions = app.approve_always();
+        assert_eq!(
+            decisions.len(),
+            2,
+            "both queued Bash requests for mina approved"
+        );
+        assert!(decisions
+            .iter()
+            .all(|d| d.accepted && d.always == Some(true)));
+        assert_eq!(app.approval_count(), 1);
+        assert_eq!(
+            app.current_approval().unwrap().request_id.as_deref(),
+            Some("r3"),
+            "other agent's request stays queued"
+        );
+
+        // Subsequent Bash request from Mina auto-approves immediately without queuing.
+        let auto = app
+            .apply_event(event(
+                r#"{"request_id":"r4","agent":"mina","approval":"Approve Bash: cargo clippy","tool":"Bash","branch":"main"}"#,
+            ))
+            .expect("should auto-approve");
+        assert!(auto.accepted);
+        assert_eq!(auto.always, Some(true));
+        assert_eq!(app.approval_count(), 1);
+        assert!(app.take_notifications().is_empty());
+    }
+
+    #[test]
+    fn live_output_usage_bubbles_and_diff_overlay_update_state() {
+        use crate::diff::{DiffLine, DiffLineKind, DiffResult};
+        use crate::dispatch::{RunUpdate, UsageStats};
+
+        let mut app = App::from_config(&StudioConfig::default());
+        let t0 = Instant::now();
+        app.on_tick_at(t0);
+
+        app.apply_run_update(&RunUpdate::Output {
+            agent: "mina".into(),
+            line: "[tool] Bash: cargo test".into(),
+        });
+        app.apply_run_update(&RunUpdate::Usage {
+            agent: "mina".into(),
+            usage: UsageStats {
+                input_tokens: 1500,
+                output_tokens: 300,
+                cached_tokens: 200,
+                cost_usd: 0.12,
+            },
+        });
+        assert_eq!(app.info[1].output.len(), 1);
+        assert_eq!(app.total_usage().total_tokens(), 2000);
+        assert!((app.total_usage().cost_usd - 0.12).abs() < 1e-9);
+        assert!(app.info[1].bubble.is_some());
+
+        // Bubble expires after TTL.
+        app.on_tick_at(t0 + Duration::from_secs(7));
+        assert!(app.info[1].bubble.is_none());
+
+        // Output and diff overlays open, receive results, scroll, and close cleanly.
+        app.open_output_for(1);
+        assert!(matches!(app.overlay, Overlay::Output { agent_idx: 1, .. }));
+        app.open_diff_for(Some(1));
+        let reqs = app.take_diff_requests();
+        assert_eq!(reqs.len(), 1);
+        app.apply_diff_result(DiffResult {
+            worktree: reqs[0].clone(),
+            branch: "main".into(),
+            lines: vec![
+                DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: "+hello".into(),
+                },
+                DiffLine {
+                    kind: DiffLineKind::Removed,
+                    text: "-bye".into(),
+                },
+            ],
+            error: None,
+        });
+        app.scroll_overlay(-1);
+        assert!(matches!(
+            app.overlay,
+            Overlay::Diff {
+                loading: false,
+                scroll: 1,
+                ..
+            }
+        ));
+        app.close_overlay();
+        assert!(!app.has_overlay());
     }
 }

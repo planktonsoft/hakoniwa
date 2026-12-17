@@ -139,6 +139,8 @@ pub enum Harness {
     Claude,
     Gemini,
     Antigravity,
+    Codex,
+    OpenCode,
 }
 
 impl Harness {
@@ -147,8 +149,10 @@ impl Harness {
             "claude" | "claude-code" => Ok(Self::Claude),
             "gemini" | "gemini-cli" => Ok(Self::Gemini),
             "antigravity" | "agy" => Ok(Self::Antigravity),
+            "codex" | "codex-cli" => Ok(Self::Codex),
+            "opencode" | "open-code" => Ok(Self::OpenCode),
             _ => Err(ConfigError::new(format!(
-                "unknown harness '{raw}' (expected claude, gemini, antigravity)"
+                "unknown harness '{raw}' (expected claude, gemini, antigravity, codex, opencode)"
             ))),
         }
     }
@@ -158,6 +162,8 @@ impl Harness {
             Self::Claude => "claude",
             Self::Gemini => "gemini",
             Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
         }
     }
 }
@@ -411,6 +417,10 @@ pub struct StudioConfig {
     pub idle_lounge_secs: u64,
     /// Activity log entries kept for scrolling back (at least 1).
     pub log_history: usize,
+    /// Optional soft USD spend limit for the studio session (warns in the header when approached/exceeded).
+    pub budget_usd: Option<f64>,
+    /// Emit terminal notifications (OSC 9 / bell) when approvals arrive or pipelines finish.
+    pub notify: bool,
     pub agents: Vec<AgentConfig>,
     pub pipeline: Vec<PipelineStageConfig>,
 }
@@ -426,6 +436,8 @@ impl Default for StudioConfig {
             auto_spawn_agents: true,
             idle_lounge_secs: 120,
             log_history: DEFAULT_LOG_HISTORY,
+            budget_usd: None,
+            notify: true,
             agents: vec![
                 AgentConfig {
                     id: "sora".to_string(),
@@ -593,6 +605,21 @@ impl StudioConfig {
                             "expected 'log_history' to be a number of log entries (1 or more)",
                         )
                     })?;
+            }
+            if let Some(item) = studio.get("budget_usd") {
+                let val = item
+                    .as_float()
+                    .or_else(|| item.as_integer().map(|n| n as f64))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| {
+                        ConfigError::new(
+                            "expected 'budget_usd' to be a positive USD amount (e.g. 5.0)",
+                        )
+                    })?;
+                cfg.budget_usd = Some(val);
+            }
+            if let Some(notify) = opt_bool(studio, "notify")? {
+                cfg.notify = notify;
             }
         }
 
@@ -990,6 +1017,10 @@ id = "plain"
         assert_eq!(plain.harness, None);
         assert!(plain.skills.is_empty());
         assert_eq!(Harness::Antigravity.as_str(), "antigravity");
+        assert_eq!(Harness::parse("codex").unwrap(), Harness::Codex);
+        assert_eq!(Harness::Codex.as_str(), "codex");
+        assert_eq!(Harness::parse("opencode").unwrap(), Harness::OpenCode);
+        assert_eq!(Harness::OpenCode.as_str(), "opencode");
     }
 
     #[test]
@@ -999,9 +1030,9 @@ id = "plain"
                 .unwrap_err()
                 .to_string()
         };
-        let e = err(r#"harness = "codex""#);
+        let e = err(r#"harness = "unknown-cli""#);
         assert!(
-            e.contains("codex") && e.contains("claude, gemini, antigravity"),
+            e.contains("unknown-cli") && e.contains("claude, gemini, antigravity, codex, opencode"),
             "{e}"
         );
         assert!(err(r#"worktree = """#).contains("agents[0].worktree"));
@@ -1019,6 +1050,27 @@ id = "plain"
         assert!(err(r#"skills = ["tdd", 3]"#).contains("skills"));
         let e = err("station = \"Lounge\"\nhome_station = \"DevDesk\"");
         assert!(e.contains("station") && e.contains("home_station"), "{e}");
+    }
+
+    #[test]
+    fn studio_budget_and_notify_settings() {
+        let d = StudioConfig::default();
+        assert_eq!(d.budget_usd, None);
+        assert!(d.notify);
+
+        let cfg =
+            StudioConfig::parse_toml("[studio]\nbudget_usd = 12.5\nnotify = false\n").unwrap();
+        assert_eq!(cfg.budget_usd, Some(12.5));
+        assert!(!cfg.notify);
+
+        let cfg_int = StudioConfig::parse_toml("[studio]\nbudget_usd = 5\n").unwrap();
+        assert_eq!(cfg_int.budget_usd, Some(5.0));
+
+        for bad in ["0", "-2.5", "\"lots\""] {
+            let err =
+                StudioConfig::parse_toml(&format!("[studio]\nbudget_usd = {bad}\n")).unwrap_err();
+            assert!(err.to_string().contains("budget_usd"), "{bad}: {err}");
+        }
     }
 
     #[test]

@@ -18,6 +18,8 @@ pub enum Harness {
     Claude,
     Gemini,
     Antigravity,
+    Codex,
+    OpenCode,
 }
 
 impl Harness {
@@ -26,9 +28,11 @@ impl Harness {
             "auto" => Ok(Self::Auto),
             "claude" | "claude-code" => Ok(Self::Claude),
             "gemini" | "gemini-cli" => Ok(Self::Gemini),
-            "antigravity" => Ok(Self::Antigravity),
+            "antigravity" | "agy" => Ok(Self::Antigravity),
+            "codex" | "codex-cli" => Ok(Self::Codex),
+            "opencode" | "open-code" => Ok(Self::OpenCode),
             _ => Err(ConfigError::new(format!(
-                "invalid --harness '{raw}' (expected auto, claude, gemini, or antigravity)"
+                "invalid --harness '{raw}' (expected auto, claude, gemini, antigravity, codex, or opencode)"
             ))),
         }
     }
@@ -39,9 +43,11 @@ impl Harness {
 pub struct HookReply {
     pub event: Option<WireEvent>,
     pub stdout: String,
-    /// What to ask at the approval gate under `--gate`: a Claude permission request, or a
-    /// Gemini or Antigravity edit or shell command (they have no permission event).
+    /// What to ask at the approval gate under `--gate`: a Claude/Codex permission request,
+    /// or a Gemini/Antigravity/OpenCode edit or shell command.
     pub ask: Option<String>,
+    /// The tool name being gated, so `[A]` Always Allow can remember it for the session.
+    pub tool: Option<String>,
 }
 
 /// How long `--gate` waits for Y/N before the agent asks in its own terminal.
@@ -60,12 +66,14 @@ const GEMINI_EVENTS: [&str; 8] = [
 ];
 
 /// Tools that read or search: the agent stands at the whiteboard.
-const READ_TOOLS: [&str; 27] = [
+const READ_TOOLS: [&str; 29] = [
     "read",
     "grep",
     "glob",
     "ls",
+    "list",
     "websearch",
+    "web_search",
     "webfetch",
     "notebookread",
     "read_file",
@@ -91,7 +99,7 @@ const READ_TOOLS: [&str; 27] = [
 ];
 
 /// Tools that change files: the agent sits at the desk.
-const EDIT_TOOLS: [&str; 11] = [
+const EDIT_TOOLS: [&str; 14] = [
     "edit",
     "multiedit",
     "write",
@@ -103,16 +111,22 @@ const EDIT_TOOLS: [&str; 11] = [
     "replace_file_content",
     "multi_replace_file_content",
     "notebook_edit",
+    "apply_patch",
+    "patch",
+    "file_change",
 ];
 
 /// Tools that run commands: the agent goes to the server rack.
-const SHELL_TOOLS: [&str; 6] = [
+const SHELL_TOOLS: [&str; 9] = [
     "bash",
     "bashoutput",
     "killshell",
     "run_shell_command",
     "run_command",
     "shell",
+    "command_execution",
+    "exec_command",
+    "local_shell",
 ];
 
 /// Longest log line the hook writes, in characters.
@@ -201,10 +215,19 @@ pub fn run_hook(stdin: &str, opts: &HookOptions) -> String {
                     opts.config_path.as_deref(),
                 )?;
                 let branch = branch_of(stdin);
-                let outcome =
-                    crate::gate::request(&events, &decisions, &agent, ask, &branch, timeout)?;
+                let outcome = crate::gate::request_with_tool(
+                    &events,
+                    &decisions,
+                    &agent,
+                    ask,
+                    &branch,
+                    reply.tool.as_deref(),
+                    timeout,
+                )?;
                 // An approved tool call goes on to its station, as an ungated one would.
-                if outcome == crate::gate::Outcome::Approved && harness != Harness::Claude {
+                if outcome == crate::gate::Outcome::Approved
+                    && !matches!(harness, Harness::Claude | Harness::Codex)
+                {
                     if let Some(event) = &reply.event {
                         crate::events::append_wire_event(&events, event)?;
                     }
@@ -254,8 +277,8 @@ fn gate_reply(harness: Harness, outcome: crate::gate::Outcome) -> String {
     use crate::gate::Outcome;
     let deny = || serde_json::json!({ "decision": "deny", "reason": REJECTED }).to_string();
     match (harness, outcome) {
-        (Harness::Gemini, Outcome::Rejected) | (Harness::Antigravity, Outcome::Rejected) => deny(),
-        (Harness::Gemini, _) => "{}".to_string(),
+        (Harness::Gemini | Harness::Antigravity | Harness::OpenCode, Outcome::Rejected) => deny(),
+        (Harness::Gemini | Harness::OpenCode, _) => "{}".to_string(),
         (Harness::Antigravity, Outcome::Approved) => r#"{"decision":"auto_approve"}"#.to_string(),
         (Harness::Antigravity, Outcome::NoAnswer) => r#"{"decision":"allow"}"#.to_string(),
         _ => claude_permission_reply(outcome),
@@ -372,7 +395,12 @@ pub fn classify(
                 )
             })
         }
-        "SessionStart" if antigravity => {
+        "SessionStart"
+            if matches!(
+                harness,
+                Harness::Antigravity | Harness::Codex | Harness::OpenCode
+            ) =>
+        {
             Some((Station::Lounge, false, "Session started".to_string()))
         }
         "SessionEnd" => Some((Station::Lounge, false, "Session ended".to_string())),
@@ -384,8 +412,8 @@ pub fn classify(
         _ => None,
     };
 
-    // Gemini and Antigravity tell no hook when they would ask, so their edits and shell
-    // commands are what the gate asks about. Claude asks through `PermissionRequest`.
+    // Gemini, Antigravity, and OpenCode tell no hook when they would ask, so their edits and
+    // shell commands are what the gate asks about. Claude and Codex ask through `PermissionRequest`.
     let gated_harness = match harness {
         Harness::Auto => detect_harness(&v),
         h => h,
@@ -393,7 +421,10 @@ pub fn classify(
     let ask = match (name, &classified) {
         ("PermissionRequest", Some((_, _, log))) => Some(clean_log(log)),
         ("PreToolUse" | "BeforeTool", Some(_))
-            if matches!(gated_harness, Harness::Gemini | Harness::Antigravity) =>
+            if matches!(
+                gated_harness,
+                Harness::Gemini | Harness::Antigravity | Harness::OpenCode
+            ) =>
         {
             tool.filter(|t| changes_things(t))
                 .map(|t| clean_log(&permission_log(t, &input)))
@@ -411,6 +442,7 @@ pub fn classify(
         event,
         stdout: "{}".to_string(),
         ask,
+        tool: tool.map(str::to_string),
     })
 }
 
@@ -589,6 +621,8 @@ pub fn resolve_agent_id(env_id: Option<&str>, flag: Option<&str>, harness: Harne
             Harness::Claude => "claude",
             Harness::Gemini => "gemini",
             Harness::Antigravity => "antigravity",
+            Harness::Codex => "codex",
+            Harness::OpenCode => "opencode",
             Harness::Auto => "agent",
         }
         .to_string()
@@ -964,7 +998,36 @@ mod tests {
         assert_eq!(h(r#"{"hook_event_name":"BeforeTool"}"#), Harness::Gemini);
         assert_eq!(h(r#"{"hookEventName":"Stop"}"#), Harness::Antigravity);
         assert_eq!(Harness::parse("gemini-cli").unwrap(), Harness::Gemini);
-        assert!(Harness::parse("codex").is_err());
+        assert_eq!(Harness::parse("codex").unwrap(), Harness::Codex);
+        assert_eq!(Harness::parse("opencode").unwrap(), Harness::OpenCode);
+        assert!(Harness::parse("unknown-agent").is_err());
+
+        // Codex and OpenCode tool payloads classify into the right stations.
+        let codex_edit = classify(
+            r#"{"hook_event_name":"PreToolUse","tool_name":"apply_patch","tool_input":{"path":"src/lib.rs"}}"#,
+            "codex",
+            Harness::Codex,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            codex_edit.event.as_ref().and_then(|e| e.station.as_deref()),
+            Some("DevDesk")
+        );
+        assert_eq!(codex_edit.tool.as_deref(), Some("apply_patch"));
+
+        let oc_shell = classify(
+            r#"{"tool_name":"bash","tool_input":{"command":"cargo test"}}"#,
+            "opencode",
+            Harness::OpenCode,
+            Some("PreToolUse"),
+        )
+        .unwrap();
+        assert_eq!(
+            oc_shell.event.as_ref().and_then(|e| e.station.as_deref()),
+            Some("ServerRack")
+        );
+        assert!(oc_shell.ask.is_some());
     }
 
     #[test]

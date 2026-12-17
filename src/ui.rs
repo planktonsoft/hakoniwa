@@ -7,11 +7,19 @@ use ratatui::{
 };
 
 use crate::{
-    app::{App, LogEntry},
+    app::{App, LogEntry, Overlay},
     config::{StageStatus, Station},
+    diff::DiffLineKind,
+    dispatch::UsageStats,
     scene::Theme,
     studio_renderer::{AnimState, IsometricAgent, IsometricStudioRenderer},
 };
+
+/// Clickable screen regions recorded during rendering for mouse interaction.
+#[derive(Clone, Debug, Default)]
+pub struct UiHitTargets {
+    pub team_rows: Vec<(Rect, usize)>,
+}
 
 /// Responsive layout tiers, chosen from the terminal size and how big the office can be drawn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,18 +107,38 @@ fn panel<'a>(title: &'a str, p: &Palette) -> Block<'a> {
         ))
 }
 
+#[cfg(test)]
 pub fn draw(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer) {
-    draw_screen(f, app, renderer);
+    let _ = draw_with_hits(f, app, renderer);
+}
+
+pub fn draw_with_hits(
+    f: &mut Frame,
+    app: &App,
+    renderer: &mut IsometricStudioRenderer,
+) -> UiHitTargets {
+    let mut hits = UiHitTargets::default();
+    let p = palette(app);
+    draw_screen(f, app, renderer, &mut hits);
+    draw_overlay(f, f.area(), app, &p);
     // On top of everything, just above the prompt bar (its last 3 rows).
     let area = f.area();
     let above = Rect {
         height: area.height.saturating_sub(3),
         ..area
     };
-    draw_completions(f, above, app, &palette(app));
+    if !app.has_overlay() {
+        draw_completions(f, above, app, &p);
+    }
+    hits
 }
 
-fn draw_screen(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer) {
+fn draw_screen(
+    f: &mut Frame,
+    app: &App,
+    renderer: &mut IsometricStudioRenderer,
+    hits: &mut UiHitTargets,
+) {
     renderer.set_theme(if app.midnight_mode {
         Theme::Night
     } else {
@@ -167,7 +195,7 @@ fn draw_screen(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer)
                     Constraint::Min(3),
                 ])
                 .areas(side);
-            draw_roster(f, roster, app, &p, mode == LayoutMode::Wide);
+            draw_roster(f, roster, app, &p, mode == LayoutMode::Wide, hits);
             draw_pipeline_list(f, pipe, app, &p);
             draw_log(f, log, app, &p);
         }
@@ -193,7 +221,7 @@ fn draw_screen(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer)
                     .direction(Direction::Horizontal)
                     .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
                     .areas(lower);
-                draw_roster(f, roster, app, &p, false);
+                draw_roster(f, roster, app, &p, false, hits);
                 draw_log(f, log, app, &p);
             } else {
                 let roster_rows = (app.agents.len() as u16 + 2).min(lower.height);
@@ -201,7 +229,7 @@ fn draw_screen(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer)
                     .direction(Direction::Vertical)
                     .constraints([Constraint::Length(roster_rows), Constraint::Min(0)])
                     .areas(lower);
-                draw_roster(f, roster, app, &p, false);
+                draw_roster(f, roster, app, &p, false, hits);
                 draw_log(f, log, app, &p);
             }
         }
@@ -224,6 +252,10 @@ fn draw_screen(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer)
             if let Some(line) = card {
                 f.render_widget(Paragraph::new(line), card_row);
             }
+            for i in 0..(roster.height as usize).min(app.agents.len()) {
+                hits.team_rows
+                    .push((Rect::new(roster.x, roster.y + i as u16, roster.width, 1), i));
+            }
             let lines: Vec<Line> = app
                 .agents
                 .iter()
@@ -240,39 +272,73 @@ fn draw_screen(f: &mut Frame, app: &App, renderer: &mut IsometricStudioRenderer)
     }
 }
 
+fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_usage_summary(u: &UsageStats) -> Option<String> {
+    if u.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if u.cost_usd > 0.0 {
+        parts.push(format!("${:.2}", u.cost_usd));
+    }
+    let total = u.total_tokens();
+    if total > 0 {
+        parts.push(format!("{} tok", format_tokens(total)));
+    }
+    Some(parts.join(" · "))
+}
+
 fn draw_header(f: &mut Frame, area: Rect, app: &App, p: &Palette, mode: LayoutMode) {
     let waiting = app.agents.iter().filter(|a| a.is_alert).count();
+    let title_text = format!(" ✦ {} ", app.title);
+    let agents_text = format!("{} agents", app.agents.len());
     let mut left = vec![
         Span::styled(
-            format!(" ✦ {} ", app.title),
+            title_text.clone(),
             Style::default()
                 .fg(Color::Black)
                 .bg(p.accent)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        Span::styled(
-            format!("{} agents", app.agents.len()),
-            Style::default().fg(p.text),
-        ),
+        Span::styled(agents_text.clone(), Style::default().fg(p.text)),
     ];
+    let mut used = title_text.chars().count() + 1 + agents_text.chars().count();
     if waiting > 0 {
-        left.push(Span::styled(
-            format!(" · {waiting} waiting"),
-            Style::default().fg(Color::Yellow),
-        ));
+        let w_text = format!(" · {waiting} waiting");
+        used += w_text.chars().count();
+        left.push(Span::styled(w_text, Style::default().fg(Color::Yellow)));
+    }
+    let usage = app.total_usage();
+    if let Some(summary) = format_usage_summary(&usage) {
+        let u_text = format!(" · {summary}");
+        let color = match app.budget_usd {
+            Some(b) if usage.cost_usd >= b => Color::Rgb(235, 95, 110),
+            Some(b) if usage.cost_usd >= b * 0.8 => Color::Yellow,
+            _ => p.dim,
+        };
+        used += u_text.chars().count();
+        left.push(Span::styled(u_text, Style::default().fg(color)));
     }
     f.render_widget(Paragraph::new(Line::from(left)), area);
 
-    let used: usize = app.title.chars().count() + 5 + 10 + if waiting > 0 { 12 } else { 0 };
     let room = (area.width as usize).saturating_sub(used + 1);
     let keys = hotkey_hint(app);
     let hints = [
-        format!("{keys} move  [Tab] inspect  [g] gate  [c] coffee  [t] theme  [p] mode  [z] zoom  [q] quit "),
-        format!("{keys} move  [g] gate  [c] coffee  [t] theme  [p] mode  [z] zoom  [q] quit "),
-        format!("{keys} move  [g] gate  [c] coffee  [t] theme  [z] zoom  [q] quit "),
+        format!("{keys} move  [Tab] inspect  [o] out  [d] diff  [g] gate  [c] coffee  [t] theme  [p] mode  [z] zoom  [q] quit "),
+        format!("{keys} move  [Tab] inspect  [o] out  [d] diff  [t] theme  [p] mode  [z] zoom  [q] quit "),
+        format!("{keys} move  [o] out  [d] diff  [g] gate  [t] theme  [z] zoom  [q] quit "),
         format!("{keys} move  [g] gate  [t] theme  [z] zoom  [q] quit "),
-        format!("{keys} [g] [c] [t] theme [p] [z] [q] quit "),
+        format!("{keys} [o] [d] [t] theme [z] [q] quit "),
         "[t] theme [q] quit ".to_string(),
         "[q] ".to_string(),
     ];
@@ -319,7 +385,39 @@ fn draw_office(
     } else {
         format!("OFFICE · {mode}")
     };
-    let block = panel(&title, p);
+    let mut block = panel(&title, p);
+    // Render active agents' speech bubbles on the OFFICE bottom border so graphics-protocol
+    // cells (Kitty/Sixel/iTerm2) inside the diorama are never overwritten or corrupted.
+    let bubbles: Vec<(&IsometricAgent, &str)> = app
+        .agents
+        .iter()
+        .zip(&app.info)
+        .filter(|(a, _)| a.station != Station::Lounge)
+        .filter_map(|(a, info)| info.bubble.as_ref().map(|b| (a, b.text.as_str())))
+        .take(2)
+        .collect();
+    if !bubbles.is_empty() && area.width >= 20 {
+        let max_budget = area.width.saturating_sub(4) as usize;
+        let per = (max_budget / bubbles.len()).saturating_sub(2);
+        let mut spans = vec![Span::raw(" ")];
+        for (idx, (a, text)) in bubbles.iter().enumerate() {
+            if idx > 0 {
+                spans.push(Span::styled(" · ", Style::default().fg(p.border)));
+            }
+            spans.push(Span::styled("● ", Style::default().fg(swatch(a))));
+            spans.push(Span::styled(
+                format!("{}: ", a.name),
+                Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+            ));
+            let text_room = per.saturating_sub(a.name.chars().count() + 4);
+            spans.push(Span::styled(
+                truncate(text, text_room.max(6)),
+                Style::default().fg(p.dim),
+            ));
+        }
+        spans.push(Span::raw(" "));
+        block = block.title_bottom(Line::from(spans));
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
     renderer.render(
@@ -421,16 +519,27 @@ fn roster_line<'a>(
     }
 }
 
-fn draw_roster(f: &mut Frame, area: Rect, app: &App, p: &Palette, wide: bool) {
+fn draw_roster(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    p: &Palette,
+    wide: bool,
+    hits: &mut UiHitTargets,
+) {
     let block = panel("TEAM", p);
-    let inner_w = block.inner(area).width;
+    let inner = block.inner(area);
+    for i in 0..(inner.height as usize).min(app.agents.len()) {
+        hits.team_rows
+            .push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+    }
     let lines: Vec<Line> = app
         .agents
         .iter()
         .enumerate()
         .map(|(i, a)| {
             let run = app.run_status.get(i).copied().unwrap_or((false, 0));
-            roster_line(a, run, p, wide, inner_w)
+            roster_line(a, run, p, wide, inner.width)
         })
         .collect();
     f.render_widget(Paragraph::new(lines).block(block), area);
@@ -493,7 +602,7 @@ fn log_line<'a>(e: &'a LogEntry, p: &Palette, time: bool) -> Line<'a> {
     match tagged {
         Some((tag, msg)) => {
             let col = match tag {
-                "APPROVED" => Color::Rgb(56, 183, 100),
+                "APPROVED" | "AUTO-APPROVED" => Color::Rgb(56, 183, 100),
                 "REJECTED" => Color::Rgb(177, 62, 83),
                 _ => p.accent,
             };
@@ -560,6 +669,23 @@ fn agent_card<'a>(app: &'a App, i: usize, p: &Palette) -> Vec<Line<'a>> {
         }
     }
 
+    if !info.usage.is_empty() {
+        let mut parts = Vec::new();
+        if info.usage.input_tokens > 0 || info.usage.output_tokens > 0 {
+            parts.push(format!(
+                "{} in · {} out",
+                format_tokens(info.usage.input_tokens),
+                format_tokens(info.usage.output_tokens)
+            ));
+        }
+        if info.usage.cost_usd > 0.0 {
+            parts.push(format!("${:.2}", info.usage.cost_usd));
+        }
+        if !parts.is_empty() {
+            lines.push(Line::from(Span::styled(parts.join(" · "), dim)));
+        }
+    }
+
     let run = app.run_status.get(i).copied().unwrap_or((false, 0));
     let green = Style::default().fg(Color::Rgb(56, 183, 100));
     let red = Style::default().fg(Color::Rgb(177, 62, 83));
@@ -611,7 +737,16 @@ fn draw_log(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     if app.log_scroll > 0 {
         title.push_str(&format!(" ↑{}", app.log_scroll));
     }
-    let block = panel(&title, p);
+    let mut block = panel(&title, p);
+    if app.focus.is_some() && area.width >= 24 {
+        block = block.title_bottom(
+            Line::from(Span::styled(
+                " [o] output · [d] diff ",
+                Style::default().fg(p.dim),
+            ))
+            .right_aligned(),
+        );
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -676,10 +811,18 @@ fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
             1 => " ⚠ APPROVAL ".to_string(),
             n => format!(" ⚠ APPROVAL 1/{n} "),
         };
-        let keys = if w >= 60 {
-            "  [Y] approve  [N] reject "
+        let keys = if req.pipeline {
+            if w >= 70 {
+                "  [Y] approve  [N] reject  [d] diff "
+            } else {
+                " [Y]/[N]/[d] "
+            }
+        } else if w >= 86 {
+            "  [Y] approve  [N] reject  [A] always  [d] diff "
+        } else if w >= 68 {
+            "  [Y] ok  [N] no  [A] always  [d] diff "
         } else {
-            " [Y]/[N] "
+            " [Y]/[N]/[A]/[d] "
         };
         let budget = w.saturating_sub(badge.chars().count() + keys.chars().count() + 1);
         let detail = if budget > req.summary.chars().count() + req.branch.chars().count() + 4 {
@@ -706,7 +849,7 @@ fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
             .filter_map(|a| a.command.as_deref())
             .collect();
         if app.agents.iter().any(|a| a.harness.is_some()) {
-            cmds.extend(["/run", "/cancel"]);
+            cmds.extend(["/run", "/diff", "/output"]);
         }
         cmds.extend(["/move", "/gate", "/coffee"]);
         Line::from(Span::styled(
@@ -721,6 +864,164 @@ fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
         ))
     };
     f.render_widget(Paragraph::new(line), area);
+}
+
+fn centered_modal(area: Rect, pct_w: u16, pct_h: u16) -> Rect {
+    let w = ((area.width as u32 * pct_w as u32 / 100) as u16)
+        .clamp(24, area.width)
+        .min(area.width);
+    let h = ((area.height as u32 * pct_h as u32 / 100) as u16)
+        .clamp(8, area.height)
+        .min(area.height);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
+fn draw_overlay(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    if area.width < 12 || area.height < 6 {
+        return;
+    }
+    match &app.overlay {
+        Overlay::None => {}
+        Overlay::Output {
+            agent_idx,
+            scroll,
+            follow,
+        } => {
+            let Some(agent) = app.agents.get(*agent_idx) else {
+                return;
+            };
+            let output = &app.info[*agent_idx].output;
+            let modal = centered_modal(area, 86, 80);
+            let title = if *scroll > 0 {
+                format!(
+                    " OUTPUT · {} ({} lines, ↑{}) ",
+                    agent.name,
+                    output.len(),
+                    scroll
+                )
+            } else if *follow {
+                format!(" OUTPUT · {} ({} lines · live) ", agent.name, output.len())
+            } else {
+                format!(" OUTPUT · {} ({} lines) ", agent.name, output.len())
+            };
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(p.accent))
+                .title(Span::styled(
+                    title,
+                    Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(
+                    Line::from(Span::styled(
+                        " ↑↓/PgUp/PgDn scroll · End live · [o]/[Esc] close ",
+                        Style::default().fg(p.dim),
+                    ))
+                    .right_aligned(),
+                );
+            let inner = block.inner(modal);
+            let lines: Vec<Line> = if output.is_empty() {
+                vec![Line::from(Span::styled(
+                    format!(
+                        "No live stream output captured yet for {}. Start a run with /run @{} <prompt>.",
+                        agent.name, agent.id
+                    ),
+                    Style::default().fg(p.dim),
+                ))]
+            } else {
+                let end = output.len().saturating_sub(*scroll);
+                let start = end.saturating_sub(inner.height as usize);
+                output
+                    .iter()
+                    .skip(start)
+                    .take(end.saturating_sub(start))
+                    .map(|l| {
+                        let style = if l.starts_with("─── ▶") {
+                            Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
+                        } else if l.starts_with("[tool]") {
+                            Style::default().fg(Color::Rgb(115, 239, 247))
+                        } else {
+                            Style::default().fg(p.text)
+                        };
+                        Line::from(Span::styled(l.as_str(), style))
+                    })
+                    .collect()
+            };
+            f.render_widget(Clear, modal);
+            f.render_widget(block, modal);
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+        Overlay::Diff {
+            title,
+            loading,
+            branch,
+            lines,
+            scroll,
+            error,
+            ..
+        } => {
+            let modal = centered_modal(area, 88, 84);
+            let heading = if *loading {
+                format!(" {title} · loading… ")
+            } else if !branch.is_empty() {
+                format!(" {title} ({branch}) ")
+            } else {
+                format!(" {title} ")
+            };
+            let hint = if app.current_approval().is_some() {
+                " ↑↓/PgUp/PgDn scroll · [r] refresh · [Y]/[N]/[A] gate · [d]/[Esc] close "
+            } else {
+                " ↑↓/PgUp/PgDn scroll · [r] refresh · [d]/[Esc] close "
+            };
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(p.accent))
+                .title(Span::styled(
+                    heading,
+                    Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(
+                    Line::from(Span::styled(hint, Style::default().fg(p.dim))).right_aligned(),
+                );
+            let inner = block.inner(modal);
+            let rendered: Vec<Line> = if *loading {
+                vec![Line::from(Span::styled(
+                    "Running git status & git diff…",
+                    Style::default().fg(p.dim),
+                ))]
+            } else if let Some(err) = error {
+                vec![Line::from(Span::styled(
+                    err.as_str(),
+                    Style::default().fg(Color::Rgb(215, 85, 100)),
+                ))]
+            } else {
+                lines
+                    .iter()
+                    .skip(*scroll)
+                    .take(inner.height as usize)
+                    .map(|l| {
+                        let style = match l.kind {
+                            DiffLineKind::FileHeader => {
+                                Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
+                            }
+                            DiffLineKind::Hunk => Style::default().fg(Color::Rgb(115, 239, 247)),
+                            DiffLineKind::Added => Style::default().fg(Color::Rgb(56, 183, 100)),
+                            DiffLineKind::Removed => Style::default().fg(Color::Rgb(215, 85, 100)),
+                            DiffLineKind::Meta => Style::default().fg(Color::Yellow),
+                            DiffLineKind::Context => Style::default().fg(p.text),
+                        };
+                        Line::from(Span::styled(l.text.as_str(), style))
+                    })
+                    .collect()
+            };
+            f.render_widget(Clear, modal);
+            f.render_widget(block, modal);
+            f.render_widget(Paragraph::new(rendered), inner);
+        }
+    }
 }
 
 /// The most completions shown at once; the list scrolls to keep the highlight in view.
@@ -1097,6 +1398,71 @@ mod tests {
                 app.on_tick();
             }
         }
+    }
+
+    #[test]
+    fn usage_meters_bubbles_hit_targets_and_modals_render_cleanly() {
+        use crate::diff::{DiffLine, DiffLineKind, DiffResult};
+        use crate::dispatch::{RunUpdate, UsageStats};
+
+        let mut app = App::from_config(&StudioConfig::default());
+        app.apply_run_update(&RunUpdate::Output {
+            agent: "mina".into(),
+            line: "[tool] Bash: cargo test".into(),
+        });
+        app.apply_run_update(&RunUpdate::Usage {
+            agent: "mina".into(),
+            usage: UsageStats {
+                input_tokens: 12_000,
+                output_tokens: 3_000,
+                cached_tokens: 0,
+                cost_usd: 0.42,
+            },
+        });
+        let mut r = renderer();
+        let mut hits = UiHitTargets::default();
+        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        term.draw(|f| {
+            hits = draw_with_hits(f, &app, &mut r);
+        })
+        .unwrap();
+        assert_eq!(hits.team_rows.len(), app.agents.len());
+        let s: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(s.contains("$0.42"), "header cost missing");
+        assert!(s.contains("15.0k tok"), "header token count missing");
+        assert!(s.contains("Mina:"), "speech bubble missing");
+
+        app.open_output_for(1);
+        let out_screen = screen(&app, &mut r, 120, 36);
+        assert!(out_screen.contains("OUTPUT · Mina"), "{out_screen}");
+        assert!(out_screen.contains("cargo test"), "{out_screen}");
+
+        app.open_diff_for(Some(1));
+        let reqs = app.take_diff_requests();
+        app.apply_diff_result(DiffResult {
+            worktree: reqs[0].clone(),
+            branch: "hakoniwa/mina".into(),
+            lines: vec![
+                DiffLine {
+                    kind: DiffLineKind::FileHeader,
+                    text: "diff --git a/src/lib.rs b/src/lib.rs".into(),
+                },
+                DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: "+fn added() {}".into(),
+                },
+            ],
+            error: None,
+        });
+        let diff_screen = screen(&app, &mut r, 120, 36);
+        assert!(diff_screen.contains("DIFF · Mina"), "{diff_screen}");
+        assert!(diff_screen.contains("+fn added() {}"), "{diff_screen}");
     }
 }
 

@@ -41,6 +41,10 @@ pub const CLAUDE_BIN_ENV: &str = "HAKONIWA_CLAUDE_BIN";
 pub const GEMINI_BIN_ENV: &str = "HAKONIWA_GEMINI_BIN";
 /// Overrides the `agy` program Hakoniwa starts.
 pub const AGY_BIN_ENV: &str = "HAKONIWA_AGY_BIN";
+/// Overrides the `codex` program Hakoniwa starts.
+pub const CODEX_BIN_ENV: &str = "HAKONIWA_CODEX_BIN";
+/// Overrides the `opencode` program Hakoniwa starts.
+pub const OPENCODE_BIN_ENV: &str = "HAKONIWA_OPENCODE_BIN";
 const RUN_VERSION: u32 = 1;
 /// How long a cancelled run gets to exit after SIGTERM before it is killed.
 const KILL_GRACE: Duration = Duration::from_secs(3);
@@ -108,6 +112,8 @@ pub struct RunPaths {
     pub claude_bin: PathBuf,
     pub gemini_bin: PathBuf,
     pub agy_bin: PathBuf,
+    pub codex_bin: PathBuf,
+    pub opencode_bin: PathBuf,
     /// Your home folder, for user and plugin skills an agent's `skills` name.
     pub home: Option<PathBuf>,
 }
@@ -131,6 +137,8 @@ impl RunPaths {
             claude_bin: bin_from_env(CLAUDE_BIN_ENV, "claude"),
             gemini_bin: bin_from_env(GEMINI_BIN_ENV, "gemini"),
             agy_bin: bin_from_env(AGY_BIN_ENV, "agy"),
+            codex_bin: bin_from_env(CODEX_BIN_ENV, "codex"),
+            opencode_bin: bin_from_env(OPENCODE_BIN_ENV, "opencode"),
             home: std::env::var_os("HOME").map(PathBuf::from),
             events,
             project,
@@ -238,6 +246,70 @@ pub fn agy_args(spec: &RunSpec, session: Option<&str>) -> Vec<String> {
     args
 }
 
+/// Arguments for a headless Codex CLI run (`codex exec --json`, or `codex exec resume`).
+pub fn codex_args(spec: &RunSpec, session: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = vec!["exec".into()];
+    if let Some(session) = session {
+        args.push("resume".into());
+        args.push(session.to_string());
+    }
+    args.push("--json".into());
+    if let Some(model) = &spec.model {
+        args.extend(["--model".to_string(), model.clone()]);
+    }
+    if spec.prompt.starts_with('-') {
+        args.push("--".to_string());
+    }
+    args.push(spec.prompt.clone());
+    args
+}
+
+/// Arguments for a headless OpenCode run (`opencode run --format json`).
+pub fn opencode_args(spec: &RunSpec, session: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = vec!["run".into(), "--format".into(), "json".into()];
+    if let Some(model) = &spec.model {
+        args.extend(["--model".to_string(), model.clone()]);
+    }
+    if let Some(session) = session {
+        args.extend(["--session".to_string(), session.to_string()]);
+    }
+    if spec.prompt.starts_with('-') {
+        args.push("--".to_string());
+    }
+    args.push(spec.prompt.clone());
+    args
+}
+
+/// Token and cost counters emitted by a run stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UsageStats {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub cost_usd: f64,
+}
+
+impl UsageStats {
+    pub fn add(&mut self, other: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        if other.cost_usd.is_finite() && other.cost_usd > 0.0 {
+            self.cost_usd += other.cost_usd;
+        }
+    }
+
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.cached_tokens)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total_tokens() == 0 && self.cost_usd <= 0.0
+    }
+}
+
 /// What a run's final `result` line says.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunResult {
@@ -247,17 +319,20 @@ pub struct RunResult {
     pub cost_usd: Option<f64>,
 }
 
-/// The stream-json lines Hakoniwa reads. For Claude everything else is left to the hooks.
+/// The stream-json lines Hakoniwa reads. For Claude most activity is left to the hooks.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamItem {
-    /// `system`/`init` (Claude) or `init` (Gemini, Antigravity): the run's session id.
+    /// `system`/`init` (Claude), `init` (Gemini, Antigravity), `thread.started` (Codex),
+    /// or `step_start` (OpenCode): the run's session id.
     Session(String),
-    /// The final `result`.
+    /// The final `result` (or terminal error event).
     Result(RunResult),
-    /// Gemini, Antigravity: a piece of the answer.
+    /// A piece of the assistant's answer.
     Text(String),
-    /// Gemini, Antigravity: the agent calls a tool.
+    /// The agent calls a tool.
     Tool { name: String, input: Value },
+    /// Token and/or cost telemetry from a turn or step.
+    Usage(UsageStats),
 }
 
 /// Reads one line of a run's stream-json, in its harness's format.
@@ -265,7 +340,69 @@ pub fn parse_stream_line(harness: Harness, line: &str) -> Option<StreamItem> {
     match harness {
         Harness::Gemini => parse_gemini_line(line),
         Harness::Antigravity => parse_agy_line(line),
-        _ => parse_claude_line(line),
+        Harness::Codex => parse_codex_line(line),
+        Harness::OpenCode => parse_opencode_line(line),
+        Harness::Claude => parse_claude_line(line),
+    }
+}
+
+/// Extracts token/cost telemetry carried on a Claude or Gemini `result` line.
+fn parse_result_usage(harness: Harness, line: &str) -> Option<UsageStats> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    match harness {
+        Harness::Claude if v.get("type").and_then(Value::as_str) == Some("result") => {
+            let u = v.get("usage");
+            let stats = UsageStats {
+                input_tokens: u
+                    .and_then(|x| x.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                output_tokens: u
+                    .and_then(|x| x.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                cached_tokens: u
+                    .and_then(|x| x.get("cache_read_input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                cost_usd: v
+                    .get("total_cost_usd")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+            };
+            (!stats.is_empty()).then_some(stats)
+        }
+        Harness::Gemini if v.get("type").and_then(Value::as_str) == Some("result") => {
+            let s = v.get("stats")?;
+            let input_tokens = s
+                .get("input_tokens")
+                .or_else(|| s.get("input"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output_tokens = s
+                .get("output_tokens")
+                .or_else(|| s.get("output"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cached_tokens = s
+                .get("cached")
+                .or_else(|| s.get("cached_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let total_only = s.get("total_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let stats = UsageStats {
+                input_tokens: if input_tokens == 0 && output_tokens == 0 {
+                    total_only
+                } else {
+                    input_tokens
+                },
+                output_tokens,
+                cached_tokens,
+                cost_usd: 0.0,
+            };
+            (!stats.is_empty()).then_some(stats)
+        }
+        _ => None,
     }
 }
 
@@ -295,6 +432,23 @@ fn parse_claude_line(line: &str) -> Option<StreamItem> {
         })),
         "system" if v.get("subtype").and_then(Value::as_str) == Some("init") => {
             text("session_id").map(StreamItem::Session)
+        }
+        "assistant" => {
+            let content = v.get("message")?.get("content")?.as_array()?;
+            let mut out = String::new();
+            for block in content {
+                if block.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(t) = block.get("text").and_then(Value::as_str) {
+                        if !t.is_empty() {
+                            if !out.is_empty() {
+                                out.push('\n');
+                            }
+                            out.push_str(t);
+                        }
+                    }
+                }
+            }
+            (!out.is_empty()).then_some(StreamItem::Text(out))
         }
         _ => None,
     }
@@ -380,8 +534,156 @@ fn parse_agy_line(line: &str) -> Option<StreamItem> {
     }
 }
 
-/// What a Gemini or Antigravity run's stream item shows in the office: the same stations and
-/// log lines that harness's hooks would give. Claude runs have real hooks, so they get none.
+/// Codex CLI's JSONL (`codex exec --json`): `thread.started`, `item.started`, `item.completed`,
+/// `turn.completed`, and `turn.failed` / `error`.
+fn parse_codex_line(line: &str) -> Option<StreamItem> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    let text = |v: &Value, key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    match v.get("type").and_then(Value::as_str)? {
+        "thread.started" => text(&v, "thread_id").map(StreamItem::Session),
+        "item.started" => {
+            let item = v.get("item")?;
+            match item.get("type").and_then(Value::as_str)? {
+                "command_execution" => Some(StreamItem::Tool {
+                    name: "command_execution".into(),
+                    input: json!({
+                        "command": item.get("command").and_then(Value::as_str).unwrap_or("")
+                    }),
+                }),
+                "file_change" => Some(StreamItem::Tool {
+                    name: "file_change".into(),
+                    input: item.clone(),
+                }),
+                "mcp_tool_call" => Some(StreamItem::Tool {
+                    name: text(item, "tool").unwrap_or_else(|| "mcp_tool_call".into()),
+                    input: item.get("arguments").cloned().unwrap_or(Value::Null),
+                }),
+                "web_search" => Some(StreamItem::Tool {
+                    name: "web_search".into(),
+                    input: item.clone(),
+                }),
+                _ => None,
+            }
+        }
+        "item.completed" => {
+            let item = v.get("item")?;
+            match item.get("type").and_then(Value::as_str)? {
+                "agent_message" => text(item, "text").map(StreamItem::Text),
+                "error" => Some(StreamItem::Result(RunResult {
+                    text: text(item, "message"),
+                    is_error: true,
+                    ..RunResult::default()
+                })),
+                _ => None,
+            }
+        }
+        "turn.completed" => {
+            let u = v.get("usage")?;
+            let stats = UsageStats {
+                input_tokens: u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                output_tokens: u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+                cached_tokens: u
+                    .get("cached_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                cost_usd: 0.0,
+            };
+            (!stats.is_empty()).then_some(StreamItem::Usage(stats))
+        }
+        "turn.failed" => Some(StreamItem::Result(RunResult {
+            text: v
+                .get("error")
+                .and_then(|e| text(e, "message"))
+                .or_else(|| text(&v, "message")),
+            is_error: true,
+            ..RunResult::default()
+        })),
+        "error" => Some(StreamItem::Result(RunResult {
+            text: text(&v, "message"),
+            is_error: true,
+            ..RunResult::default()
+        })),
+        _ => None,
+    }
+}
+
+/// OpenCode's JSONL (`opencode run --format json`): `step_start`, `text`, `tool_use`,
+/// `step_finish`, and `error`.
+fn parse_opencode_line(line: &str) -> Option<StreamItem> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    let text = |v: &Value, key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    match v.get("type").and_then(Value::as_str)? {
+        "step_start" => text(&v, "sessionID")
+            .or_else(|| text(&v, "sessionId"))
+            .or_else(|| text(&v, "session_id"))
+            .map(StreamItem::Session),
+        "text" => v
+            .get("part")
+            .and_then(|p| text(p, "text"))
+            .map(StreamItem::Text),
+        "tool_use" => {
+            let part = v.get("part")?;
+            let name = text(part, "tool").or_else(|| text(part, "name"))?;
+            let input = part
+                .get("state")
+                .and_then(|s| s.get("input"))
+                .or_else(|| part.get("input"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            Some(StreamItem::Tool { name, input })
+        }
+        "step_finish" => {
+            let part = v.get("part")?;
+            let tokens = part.get("tokens");
+            let stats = UsageStats {
+                input_tokens: tokens
+                    .and_then(|t| t.get("input"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                output_tokens: tokens
+                    .and_then(|t| t.get("output"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                cached_tokens: tokens
+                    .and_then(|t| t.get("cache"))
+                    .and_then(|c| c.get("read"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                cost_usd: part.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+            };
+            (!stats.is_empty()).then_some(StreamItem::Usage(stats))
+        }
+        "error" => {
+            let msg = v
+                .get("error")
+                .and_then(|e| {
+                    e.get("data")
+                        .and_then(|d| text(d, "message"))
+                        .or_else(|| text(e, "message"))
+                })
+                .or_else(|| text(&v, "message"));
+            Some(StreamItem::Result(RunResult {
+                text: msg,
+                is_error: true,
+                ..RunResult::default()
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// What a stream-driven run's item shows in the office: the same stations and log lines that
+/// harness's hooks would give. Claude runs have real hooks, so they get none.
 fn stream_wire_event(
     harness: Harness,
     agent: &str,
@@ -390,7 +692,9 @@ fn stream_wire_event(
     match harness {
         Harness::Gemini => gemini_wire_event(agent, item),
         Harness::Antigravity => agy_wire_event(agent, item),
-        _ => None,
+        Harness::Codex => codex_wire_event(agent, item),
+        Harness::OpenCode => opencode_wire_event(agent, item),
+        Harness::Claude => None,
     }
 }
 
@@ -404,7 +708,7 @@ fn agy_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::WireE
         ),
         StreamItem::Result(r) if r.is_error => ("Stop", json!({ "terminationReason": "ERROR" })),
         StreamItem::Result(_) => ("Stop", json!({})),
-        StreamItem::Text(_) => return None,
+        StreamItem::Text(_) | StreamItem::Usage(_) => return None,
     };
     classify(
         &payload.to_string(),
@@ -435,11 +739,78 @@ fn gemini_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::Wi
             })
         }
         StreamItem::Result(_) => json!({ "hook_event_name": "AfterAgent" }),
-        StreamItem::Text(_) => return None,
+        StreamItem::Text(_) | StreamItem::Usage(_) => return None,
     };
     classify(&payload.to_string(), agent, HookHarness::Gemini, None)
         .ok()?
         .event
+}
+
+fn codex_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::WireEvent> {
+    use crate::hook::{classify, Harness as HookHarness};
+    let payload = match item {
+        StreamItem::Session(_) => json!({ "hook_event_name": "UserPromptSubmit" }),
+        StreamItem::Tool { name, input } => json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": name,
+            "tool_input": input,
+        }),
+        StreamItem::Result(r) if r.is_error => {
+            return Some(crate::events::WireEvent {
+                agent: Some(agent.to_string()),
+                station: Some(crate::config::Station::Lounge.as_str().to_string()),
+                alert: Some(false),
+                log: Some("Turn failed".to_string()),
+                ..Default::default()
+            })
+        }
+        StreamItem::Result(_) => json!({ "hook_event_name": "Stop" }),
+        StreamItem::Text(_) | StreamItem::Usage(_) => return None,
+    };
+    classify(&payload.to_string(), agent, HookHarness::Codex, None)
+        .ok()?
+        .event
+}
+
+fn opencode_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::WireEvent> {
+    use crate::hook::{classify, Harness as HookHarness};
+    let payload = match item {
+        StreamItem::Session(_) => json!({ "hook_event_name": "UserPromptSubmit" }),
+        StreamItem::Tool { name, input } => json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": name,
+            "tool_input": input,
+        }),
+        StreamItem::Result(r) if r.is_error => {
+            return Some(crate::events::WireEvent {
+                agent: Some(agent.to_string()),
+                station: Some(crate::config::Station::Lounge.as_str().to_string()),
+                alert: Some(false),
+                log: Some("Turn failed".to_string()),
+                ..Default::default()
+            })
+        }
+        StreamItem::Result(_) => json!({ "hook_event_name": "Stop" }),
+        StreamItem::Text(_) | StreamItem::Usage(_) => return None,
+    };
+    classify(&payload.to_string(), agent, HookHarness::OpenCode, None)
+        .ok()?
+        .event
+}
+
+fn format_tool_output(name: &str, input: &Value) -> String {
+    let detail = input
+        .get("command")
+        .or_else(|| input.get("CommandLine"))
+        .or_else(|| input.get("file_path"))
+        .or_else(|| input.get("path"))
+        .or_else(|| input.get("absolute_path"))
+        .or_else(|| input.get("pattern"))
+        .and_then(Value::as_str);
+    match detail {
+        Some(d) if !d.is_empty() => format!("[tool] {name}: {d}"),
+        _ => format!("[tool] {name}"),
+    }
 }
 
 /// One finished run, as kept in `.hakoniwa/runs.jsonl`.
@@ -618,6 +989,16 @@ pub enum RunUpdate {
         /// What happened before the harness started, for the log (`installed skills: tdd`).
         notes: Vec<String>,
     },
+    /// Live text or tool line from a running agent's stream.
+    Output {
+        agent: String,
+        line: String,
+    },
+    /// Token/cost usage delta from a running agent's stream.
+    Usage {
+        agent: String,
+        usage: UsageStats,
+    },
     Finished(RunRecord),
     /// The run couldn't start.
     Failed {
@@ -640,8 +1021,14 @@ struct Active {
     child: Child,
     session_id: Option<String>,
     result: Option<RunResult>,
-    /// Gemini, Antigravity: the answer so far, since the last tool call.
+    /// The answer so far, since the last tool call.
     answer: String,
+    /// Accumulated token/cost usage for this run.
+    usage: UsageStats,
+    /// Whether any live assistant text line was already emitted to the output stream.
+    emitted_text: bool,
+    /// Whether a terminal Stop/Turn wire event was already written for stream-driven harnesses.
+    emitted_stop: bool,
     stderr: Arc<Mutex<VecDeque<String>>>,
     cancelled_at: Option<Instant>,
     killed: bool,
@@ -726,16 +1113,20 @@ impl Dispatcher {
                         continue;
                     };
                     let harness = a.spec.harness.unwrap_or(Harness::Claude);
+                    let agent_id = a.spec.agent_id.clone();
                     let Some(item) = parse_stream_line(harness, &line) else {
                         continue;
                     };
-                    if let Some(event) = stream_wire_event(harness, &a.spec.agent_id, &item) {
+                    if let Some(event) = stream_wire_event(harness, &agent_id, &item) {
                         // Like a hook, a run never stalls because the office can't hear it.
                         let _ = crate::events::append_wire_event(&self.paths.events, &event);
                     }
+                    let mut out_lines: Vec<String> = Vec::new();
+                    let mut usage_delta: Option<UsageStats> = None;
                     match item {
                         StreamItem::Session(s) => a.session_id = Some(s),
                         StreamItem::Result(mut r) => {
+                            a.emitted_stop = true;
                             if r.session_id.is_some() {
                                 a.session_id = r.session_id.clone();
                             }
@@ -743,10 +1134,57 @@ impl Dispatcher {
                             if r.text.is_none() && !answer.is_empty() {
                                 r.text = Some(answer.to_string());
                             }
+                            if !a.emitted_text {
+                                if let Some(text) = &r.text {
+                                    for l in text.lines() {
+                                        if !l.trim().is_empty() {
+                                            out_lines.push(l.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(u) = parse_result_usage(harness, &line) {
+                                a.usage.add(u);
+                                usage_delta = Some(u);
+                            } else if let Some(cost) = r.cost_usd.filter(|&c| c > 0.0) {
+                                let u = UsageStats {
+                                    cost_usd: cost,
+                                    ..UsageStats::default()
+                                };
+                                a.usage.add(u);
+                                usage_delta = Some(u);
+                            }
                             a.result = Some(r);
                         }
-                        StreamItem::Text(t) => a.answer.push_str(&t),
-                        StreamItem::Tool { .. } => a.answer.clear(),
+                        StreamItem::Text(t) => {
+                            a.answer.push_str(&t);
+                            a.emitted_text = true;
+                            for l in t.lines() {
+                                if !l.trim().is_empty() {
+                                    out_lines.push(l.to_string());
+                                }
+                            }
+                        }
+                        StreamItem::Tool { name, input } => {
+                            a.answer.clear();
+                            out_lines.push(format_tool_output(&name, &input));
+                        }
+                        StreamItem::Usage(u) => {
+                            a.usage.add(u);
+                            usage_delta = Some(u);
+                        }
+                    }
+                    for l in out_lines {
+                        self.updates.push(RunUpdate::Output {
+                            agent: agent_id.clone(),
+                            line: l,
+                        });
+                    }
+                    if let Some(usage) = usage_delta {
+                        self.updates.push(RunUpdate::Usage {
+                            agent: agent_id,
+                            usage,
+                        });
                     }
                 }
                 Msg::Eof(serial) => {
@@ -826,8 +1264,8 @@ impl Dispatcher {
             Some(h) => h,
             None => {
                 return Err(format!(
-                    "{} has no harness; set harness = \"claude\", \"gemini\" or \"antigravity\" \
-                     in hakoniwa.toml",
+                    "{} has no harness; set harness = \"claude\", \"gemini\", \"antigravity\", \
+                     \"codex\" or \"opencode\" in hakoniwa.toml",
                     spec.agent_id
                 ))
             }
@@ -866,6 +1304,18 @@ impl Dispatcher {
                 agy_args(spec, session.as_deref()),
                 "the Antigravity CLI",
                 AGY_BIN_ENV,
+            ),
+            Harness::Codex => (
+                &self.paths.codex_bin,
+                codex_args(spec, session.as_deref()),
+                "Codex CLI",
+                CODEX_BIN_ENV,
+            ),
+            Harness::OpenCode => (
+                &self.paths.opencode_bin,
+                opencode_args(spec, session.as_deref()),
+                "OpenCode",
+                OPENCODE_BIN_ENV,
             ),
             Harness::Claude => (
                 &self.paths.claude_bin,
@@ -914,6 +1364,9 @@ impl Dispatcher {
                 session_id: session,
                 result: None,
                 answer: String::new(),
+                usage: UsageStats::default(),
+                emitted_text: false,
+                emitted_stop: false,
                 stderr: tail,
                 cancelled_at: None,
                 killed: false,
@@ -965,7 +1418,23 @@ impl Dispatcher {
             return;
         };
         let status = wait_or_kill(&mut a.child, self.own_group, Duration::from_secs(5));
+        let harness = a.spec.harness.unwrap_or(Harness::Claude);
+        let emitted_stop = a.emitted_stop;
         let rec = self.record(a, status);
+        if matches!(harness, Harness::Codex | Harness::OpenCode) && !emitted_stop {
+            let ev = crate::events::WireEvent {
+                agent: Some(rec.agent.clone()),
+                station: Some(crate::config::Station::Lounge.as_str().to_string()),
+                alert: Some(false),
+                log: Some(if rec.ok {
+                    "Turn complete".to_string()
+                } else {
+                    "Turn failed".to_string()
+                }),
+                ..Default::default()
+            };
+            let _ = crate::events::append_wire_event(&self.paths.events, &ev);
+        }
         if let Err(e) = append_record(&self.paths.runs_log, &rec) {
             self.updates.push(RunUpdate::Failed {
                 agent: rec.agent.clone(),
@@ -983,7 +1452,14 @@ impl Dispatcher {
 
     fn record(&self, a: Active, status: Option<ExitStatus>) -> RunRecord {
         let exit_code = status.and_then(|s| s.code());
-        let result = a.result.unwrap_or_default();
+        let mut result = a.result.unwrap_or_default();
+        let answer = a.answer.trim();
+        if result.text.is_none() && !answer.is_empty() {
+            result.text = Some(answer.to_string());
+        }
+        if result.cost_usd.is_none() && a.usage.cost_usd > 0.0 {
+            result.cost_usd = Some(a.usage.cost_usd);
+        }
         let cancelled = a.cancelled_at.is_some();
         let ok = !cancelled && exit_code == Some(0) && !result.is_error;
         let error = if ok || cancelled {
@@ -1175,6 +1651,12 @@ pub fn run_cli(opts: &RunOptions) -> Result<i32, ConfigError> {
             "hakoniwa run: Antigravity runs headless without asking: its tools run as its own \
              permission settings allow, and the gate isn't used"
         ),
+        Some(Harness::Codex) => eprintln!(
+            "hakoniwa run: Codex CLI runs headless via `codex exec --json` using its configured sandbox policy"
+        ),
+        Some(Harness::OpenCode) => eprintln!(
+            "hakoniwa run: OpenCode runs headless via `opencode run --format json`"
+        ),
         Some(Harness::Claude)
             if !crate::gate::is_alive(&crate::gate::alive_file(&paths.events)) =>
         {
@@ -1221,7 +1703,7 @@ pub fn run_cli(opts: &RunOptions) -> Result<i32, ConfigError> {
                         rec.exit_code.filter(|&c| c != 0).unwrap_or(1)
                     });
                 }
-                RunUpdate::Queued { .. } => {}
+                RunUpdate::Queued { .. } | RunUpdate::Output { .. } | RunUpdate::Usage { .. } => {}
             }
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1331,6 +1813,41 @@ echo '{"event":"result","result":{"conversation_id":"'"$c"'","status":"SUCCESS",
         bin
     }
 
+    /// A stand-in for `codex` (`codex exec --json`).
+    fn fake_codex(dir: &Path) -> PathBuf {
+        let script = r#"#!/bin/sh
+[ "$1" = "--probe" ] && exit 0
+log="$(dirname "$0")/calls.log"
+{ printf 'agent=%s run=%s cwd=%s\n' "$HAKONIWA_AGENT_ID" "$HAKONIWA_RUN_ID" "$(pwd)"; for a in "$@"; do printf 'arg=%s\n' "$a"; done; echo end; } >> "$log"
+echo '{"type":"thread.started","thread_id":"th-'"$$"'"}'
+echo '{"type":"turn.started"}'
+echo '{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"cargo test"}}'
+case "$*" in
+  *fail*) echo '{"type":"turn.failed","error":{"message":"rate limit"}}'; exit 1 ;;
+esac
+echo '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"Tests pass."}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":400,"output_tokens":180}}'
+"#;
+        fake_bin(dir, "fake-codex", script)
+    }
+
+    /// A stand-in for `opencode` (`opencode run --format json`).
+    fn fake_opencode(dir: &Path) -> PathBuf {
+        let script = r#"#!/bin/sh
+[ "$1" = "--probe" ] && exit 0
+log="$(dirname "$0")/calls.log"
+{ printf 'agent=%s run=%s cwd=%s\n' "$HAKONIWA_AGENT_ID" "$HAKONIWA_RUN_ID" "$(pwd)"; for a in "$@"; do printf 'arg=%s\n' "$a"; done; echo end; } >> "$log"
+echo '{"type":"step_start","sessionID":"ses-'"$$"'"}'
+echo '{"type":"tool_use","part":{"tool":"edit","state":{"input":{"file_path":"src/lib.rs"}}}}'
+case "$*" in
+  *fail*) echo '{"type":"error","error":{"data":{"message":"provider timeout"}}}'; exit 1 ;;
+esac
+echo '{"type":"text","part":{"text":"Patched src/lib.rs."}}'
+echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{"read":100}},"cost":0.04}}'
+"#;
+        fake_bin(dir, "fake-opencode", script)
+    }
+
     fn paths(dir: &Path) -> RunPaths {
         RunPaths {
             project: dir.to_path_buf(),
@@ -1341,6 +1858,8 @@ echo '{"event":"result","result":{"conversation_id":"'"$c"'","status":"SUCCESS",
             claude_bin: fake_claude(dir),
             gemini_bin: fake_gemini(dir),
             agy_bin: fake_agy(dir),
+            codex_bin: fake_codex(dir),
+            opencode_bin: fake_opencode(dir),
             home: None,
         }
     }
@@ -1634,6 +2153,8 @@ prompt = "Run the tests."
             claude_bin: PathBuf::from("claude"),
             gemini_bin: PathBuf::from("gemini"),
             agy_bin: PathBuf::from("agy"),
+            codex_bin: PathBuf::from("codex"),
+            opencode_bin: PathBuf::from("opencode"),
             home: None,
         };
         let v: Value = serde_json::from_str(&hook_settings(&p, "mina")).unwrap();
@@ -2436,5 +2957,74 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
         assert!(err(&["fix"]).contains("--agent"));
         assert!(err(&["-a", "mina"]).contains("needs a prompt"));
         assert!(err(&["-a", "mina", "--bogus", "x"]).contains("--bogus"));
+    }
+
+    #[test]
+    fn codex_and_opencode_args_and_streams_work() {
+        let mut s = spec("dev", "-v check");
+        s.harness = Some(Harness::Codex);
+        s.model = Some("o3".into());
+        assert_eq!(
+            codex_args(&s, None),
+            ["exec", "--json", "--model", "o3", "--", "-v check"]
+        );
+        assert_eq!(
+            codex_args(&s, Some("th-1")),
+            ["exec", "resume", "th-1", "--json", "--model", "o3", "--", "-v check"]
+        );
+
+        s.harness = Some(Harness::OpenCode);
+        s.model = Some("anthropic/claude-sonnet-4".into());
+        assert_eq!(
+            opencode_args(&s, Some("ses-9")),
+            [
+                "run",
+                "--format",
+                "json",
+                "--model",
+                "anthropic/claude-sonnet-4",
+                "--session",
+                "ses-9",
+                "--",
+                "-v check"
+            ]
+        );
+
+        let dir = temp_dir("codex-opencode");
+        let mut d = Dispatcher::new(paths(&dir), true);
+
+        let mut c = spec("dev", "run tests");
+        c.harness = Some(Harness::Codex);
+        d.submit(c);
+        let updates = settle(&mut d, 1);
+        let rec = finished(&updates)[0].clone();
+        assert!(rec.ok, "{rec:?}");
+        assert_eq!(rec.result.as_deref(), Some("Tests pass."));
+        assert!(rec.session_id.as_deref().unwrap().starts_with("th-"));
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            RunUpdate::Usage { usage, .. }
+                if usage.input_tokens == 1200 && usage.output_tokens == 180 && usage.cached_tokens == 400
+        )));
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            RunUpdate::Output { line, .. } if line.contains("Tests pass.")
+        )));
+
+        let mut o = spec("qa", "patch lib");
+        o.harness = Some(Harness::OpenCode);
+        d.submit(o);
+        let updates = settle(&mut d, 1);
+        let rec = finished(&updates)[0].clone();
+        assert!(rec.ok, "{rec:?}");
+        assert_eq!(rec.result.as_deref(), Some("Patched src/lib.rs."));
+        assert_eq!(rec.cost_usd, Some(0.04));
+        assert!(rec.session_id.as_deref().unwrap().starts_with("ses-"));
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            RunUpdate::Usage { usage, .. }
+                if usage.input_tokens == 800 && usage.output_tokens == 200 && usage.cached_tokens == 100
+        )));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

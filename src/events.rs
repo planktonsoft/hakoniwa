@@ -54,6 +54,9 @@ pub struct WireEvent {
     /// run ends, a request it left behind is dropped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// With `approval`: the tool name being approved, so `[A]` Always Allow can remember it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
 }
 
 impl Default for WireEvent {
@@ -73,6 +76,7 @@ impl Default for WireEvent {
             request_id: None,
             withdraw: None,
             run_id: None,
+            tool: None,
         }
     }
 }
@@ -92,6 +96,7 @@ pub struct StudioEvent {
     /// Drop the queued request `request_id`.
     pub withdraw: bool,
     pub run_id: Option<String>,
+    pub tool: Option<String>,
 }
 
 /// Versioned human sign-off decision written to `.hakoniwa/decisions.jsonl`.
@@ -104,6 +109,9 @@ pub struct WireDecision {
     /// The `request_id` of the approval this answers; absent for requests without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// True when approved with `[A]` Always Allow for the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always: Option<bool>,
 }
 
 impl StudioEvent {
@@ -186,6 +194,7 @@ impl StudioEvent {
             request_id,
             withdraw,
             run_id: wire.run_id.filter(|s| !s.trim().is_empty()),
+            tool: wire.tool.filter(|s| !s.trim().is_empty()),
         })
     }
 }
@@ -345,8 +354,8 @@ USAGE:
   hakoniwa hook [OPTIONS] < payload.json
   hakoniwa gate --agent <id> --summary <text> [OPTIONS]
   hakoniwa run --agent <id|@role> [--resume <session|last>] [-c <config>] <prompt>
-  hakoniwa connect <claude|gemini|all> [OPTIONS]
-  hakoniwa disconnect <claude|gemini|all> [OPTIONS]
+  hakoniwa connect <claude|gemini|antigravity|codex|opencode|all> [OPTIONS]
+  hakoniwa disconnect <claude|gemini|antigravity|codex|opencode|all> [OPTIONS]
   hakoniwa skills add <git-url|path> | list | remove <name> [OPTIONS]
 
 TUI OPTIONS:
@@ -369,16 +378,16 @@ EMIT OPTIONS (drive live agents from hooks, scripts, or Claude Code / Codex):
   --events <path>       Override JSONL events file (default: from hakoniwa.toml or .hakoniwa/events.jsonl)
   --config <path>       Read events_file path from specified hakoniwa.toml
 
-HOOK OPTIONS (register as a Claude Code / Gemini CLI / Antigravity hook command):
+HOOK OPTIONS (register as a Claude / Gemini / Antigravity / Codex / OpenCode hook command):
   --agent <id>          Agent id in hakoniwa.toml (HAKONIWA_AGENT_ID wins; default: harness name)
-  --harness <name>      auto | claude | gemini | antigravity (default: auto-detect)
+  --harness <name>      auto | claude | gemini | antigravity | codex | opencode (default: auto)
   --event <name>        The hook event, for payloads that don't name it (older Antigravity)
   --events <path>       Override JSONL events file
   --config <path>       Read events_file path from specified hakoniwa.toml
   --verbose             Explain skipped payloads on stderr (stdout is always valid JSON;
                         a bad flag is reported on stderr and the hook still answers)
-  --gate                Wait for Y/N in Hakoniwa (if it's open): Claude permission requests,
-                        Gemini/Antigravity edits and shell commands
+  --gate                Wait for Y/N/A in Hakoniwa (if it's open): Claude/Codex permission
+                        requests, Gemini/Antigravity/OpenCode edits and shell commands
   --gate-timeout <secs> How long --gate waits before the agent asks itself (default: 120)
   --decisions <path>    Override JSONL decisions file
 
@@ -389,16 +398,16 @@ GATE OPTIONS (wait for Y/N in the running TUI; exit 0 approved, 2 rejected, 3 no
   --timeout <secs>      Give up after this long (default: 120)
   --events / --decisions / --config <path>   Override files, as for emit
 
-CONNECT / DISCONNECT OPTIONS (install or remove the hook in .claude/ or .gemini/settings.json):
-  --agent <id>          Agent id for the hook and hakoniwa.toml (default: claude / gemini)
-  --global              Edit ~/.claude or ~/.gemini settings instead of the project's
+CONNECT / DISCONNECT OPTIONS (install or remove hooks/plugins for supported harnesses):
+  --agent <id>          Agent id for the hook and hakoniwa.toml (default: harness name)
+  --global              Edit user-level settings/plugins in ~ instead of the project's
   --local               Claude only: edit .claude/settings.local.json (not committed)
-  --gate                Permission prompts (Claude) or edits and shell commands (Gemini,
-                        Antigravity) wait for Y/N in Hakoniwa
+  --gate                Permission prompts (Claude, Codex) or edits and shell commands
+                        (Gemini, Antigravity, OpenCode) wait for Y/N/A in Hakoniwa
   --dry-run             Show what would change without writing anything
   --config <path>       hakoniwa.toml to add the agent to (default: ./hakoniwa.toml)
 
-SKILLS OPTIONS (one copy in .agents/skills/ for Gemini, linked into .claude/skills/ for Claude):
+SKILLS OPTIONS (one copy in .agents/skills/ for Gemini/Codex/OpenCode, linked into .claude/skills/):
   --skill <name>        add: install only this skill from the source (repeatable)
   --global              Use ~/.agents and ~/.claude instead of the project's
   --force               Replace or remove a skill Hakoniwa didn't install
@@ -719,6 +728,7 @@ mod tests {
             request_id: Some("req-42".into()),
             withdraw: Some(true),
             run_id: Some("dev-1f-3".into()),
+            tool: Some("Bash".into()),
         };
         let line = serde_json::to_string(&full).unwrap();
         assert_eq!(serde_json::from_str::<WireEvent>(&line).unwrap(), full);
@@ -739,6 +749,7 @@ mod tests {
             summary: "Push to main".into(),
             branch: "feat/login".into(),
             request_id: Some("req-42".into()),
+            always: None,
         };
         let line = serde_json::to_string(&decision).unwrap();
         assert_eq!(
@@ -857,7 +868,13 @@ mod tests {
             parse(&["hakoniwa", "disconnect", "all", "--global"]).unwrap(),
             CliCommand::Connect(ConnectOptions {
                 remove: true,
-                targets: vec![Target::Claude, Target::Gemini, Target::Antigravity],
+                targets: vec![
+                    Target::Claude,
+                    Target::Gemini,
+                    Target::Antigravity,
+                    Target::Codex,
+                    Target::OpenCode,
+                ],
                 agent: None,
                 global: true,
                 local: false,
@@ -881,7 +898,7 @@ mod tests {
         );
 
         let err = |v: &[&str]| parse(v).unwrap_err().to_string();
-        assert!(err(&["hakoniwa", "connect"]).contains("antigravity, or all"));
+        assert!(err(&["hakoniwa", "connect"]).contains("opencode, or all"));
         assert!(matches!(
             parse(&["hakoniwa", "connect", "antigravity", "--local"]).unwrap(),
             CliCommand::Connect(ConnectOptions { local: true, ref targets, .. })
@@ -911,7 +928,7 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["hakoniwa", "connect", "all", "--gate"]).unwrap(),
-            CliCommand::Connect(ConnectOptions { gate: true, ref targets, .. }) if targets.len() == 3
+            CliCommand::Connect(ConnectOptions { gate: true, ref targets, .. }) if targets.len() == 5
         ));
         assert!(
             err(&["hakoniwa", "disconnect", "claude", "--gate"]).contains("--gate is for connect")
@@ -1000,7 +1017,11 @@ mod tests {
         assert_eq!(o.harness, Harness::Antigravity);
         assert_eq!(o.event.as_deref(), Some("PreToolUse"));
         assert_eq!(o.problems.len(), 2, "{:?}", o.problems);
-        let o = hook(&["hakoniwa", "hook", "--harness", "codex", "--agent"]);
+        let o = hook(&["hakoniwa", "hook", "--harness", "codex"]);
+        assert_eq!(o.harness, Harness::Codex);
+        let o = hook(&["hakoniwa", "hook", "--harness", "opencode"]);
+        assert_eq!(o.harness, Harness::OpenCode);
+        let o = hook(&["hakoniwa", "hook", "--harness", "unknown-cli", "--agent"]);
         assert_eq!(o.harness, Harness::Auto);
         assert_eq!(o.problems.len(), 2, "{:?}", o.problems);
     }

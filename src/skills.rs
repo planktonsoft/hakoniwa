@@ -54,18 +54,19 @@ impl Skill {
     pub fn usable_by(&self, harness: Harness) -> bool {
         match harness {
             Harness::Claude => self.claude,
-            Harness::Gemini => self.gemini,
-            // agy reads the same folders Gemini does (checked with agy 1.5.31).
-            Harness::Antigravity => self.gemini,
+            // Gemini, Antigravity, Codex, and OpenCode all read `.agents/skills/`.
+            Harness::Gemini | Harness::Antigravity | Harness::Codex | Harness::OpenCode => {
+                self.gemini
+            }
         }
     }
 
-    /// The prompt that runs this skill: Claude and Antigravity take `/name args`; Gemini
-    /// chooses skills itself, so it is asked for this one by name.
+    /// The prompt that runs this skill: Claude, Antigravity, and OpenCode take `/name args`;
+    /// Gemini and Codex pick skills by name from `.agents/skills/`.
     pub fn prompt_for(&self, harness: Harness, args: &str) -> String {
         let args = args.trim();
         match harness {
-            Harness::Gemini => {
+            Harness::Gemini | Harness::Codex => {
                 let ask = format!("Use the `{}` skill", self.short_name());
                 if args.is_empty() {
                     format!("{ask}.")
@@ -542,8 +543,10 @@ pub struct RunSkills {
 pub fn run_skills_dir(harness: Harness) -> &'static str {
     match harness {
         Harness::Claude => ".claude/skills",
-        // Gemini CLI and agy both read `.agents/skills/` (agy 1.5.31).
-        Harness::Gemini | Harness::Antigravity => ".agents/skills",
+        // Gemini CLI, Antigravity, Codex, and OpenCode read `.agents/skills/`.
+        Harness::Gemini | Harness::Antigravity | Harness::Codex | Harness::OpenCode => {
+            ".agents/skills"
+        }
     }
 }
 

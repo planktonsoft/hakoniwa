@@ -141,6 +141,19 @@ pub fn request(
     branch: &str,
     timeout: Duration,
 ) -> Result<Outcome, ConfigError> {
+    request_with_tool(events, decisions, agent, summary, branch, None, timeout)
+}
+
+/// Like [`request`], also attaching the `tool` name so `[A]` Always Allow can remember it.
+pub fn request_with_tool(
+    events: &Path,
+    decisions: &Path,
+    agent: &str,
+    summary: &str,
+    branch: &str,
+    tool: Option<&str>,
+    timeout: Duration,
+) -> Result<Outcome, ConfigError> {
     let alive = alive_file(events);
     if !is_alive(&alive) {
         return Ok(Outcome::NoAnswer);
@@ -156,6 +169,7 @@ pub fn request(
             run_id: std::env::var(crate::dispatch::RUN_ENV)
                 .ok()
                 .filter(|r| !r.is_empty()),
+            tool: tool.map(str::to_string),
             ..WireEvent::default()
         },
     )?;
@@ -479,6 +493,7 @@ pub(crate) mod tests {
                         summary: "s".into(),
                         branch: "b".into(),
                         request_id: Some(id),
+                        always: None,
                     };
                     crate::events::append_decision(&decisions, &d).unwrap();
                     return;
