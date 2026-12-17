@@ -333,6 +333,9 @@ pub enum StreamItem {
     Tool { name: String, input: Value },
     /// Token and/or cost telemetry from a turn or step.
     Usage(UsageStats),
+    /// A problem the harness reports and gets past (Codex's `error` item): shown in the run's
+    /// output, but it neither ends the run nor fails it.
+    Notice(String),
 }
 
 /// Reads one line of a run's stream-json, in its harness's format.
@@ -574,11 +577,9 @@ fn parse_codex_line(line: &str) -> Option<StreamItem> {
             let item = v.get("item")?;
             match item.get("type").and_then(Value::as_str)? {
                 "agent_message" => text(item, "text").map(StreamItem::Text),
-                "error" => Some(StreamItem::Result(RunResult {
-                    text: text(item, "message"),
-                    is_error: true,
-                    ..RunResult::default()
-                })),
+                // "A non-fatal error surfaced as an item" (Codex's SDK, 0.178): the turn goes
+                // on. Only `turn.failed` and a top-level `error` end it.
+                "error" => text(item, "message").map(StreamItem::Notice),
                 _ => None,
             }
         }
@@ -708,7 +709,7 @@ fn agy_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::WireE
         ),
         StreamItem::Result(r) if r.is_error => ("Stop", json!({ "terminationReason": "ERROR" })),
         StreamItem::Result(_) => ("Stop", json!({})),
-        StreamItem::Text(_) | StreamItem::Usage(_) => return None,
+        StreamItem::Text(_) | StreamItem::Usage(_) | StreamItem::Notice(_) => return None,
     };
     classify(
         &payload.to_string(),
@@ -739,7 +740,7 @@ fn gemini_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::Wi
             })
         }
         StreamItem::Result(_) => json!({ "hook_event_name": "AfterAgent" }),
-        StreamItem::Text(_) | StreamItem::Usage(_) => return None,
+        StreamItem::Text(_) | StreamItem::Usage(_) | StreamItem::Notice(_) => return None,
     };
     classify(&payload.to_string(), agent, HookHarness::Gemini, None)
         .ok()?
@@ -765,7 +766,7 @@ fn codex_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::Wir
             })
         }
         StreamItem::Result(_) => json!({ "hook_event_name": "Stop" }),
-        StreamItem::Text(_) | StreamItem::Usage(_) => return None,
+        StreamItem::Text(_) | StreamItem::Usage(_) | StreamItem::Notice(_) => return None,
     };
     classify(&payload.to_string(), agent, HookHarness::Codex, None)
         .ok()?
@@ -791,7 +792,7 @@ fn opencode_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::
             })
         }
         StreamItem::Result(_) => json!({ "hook_event_name": "Stop" }),
-        StreamItem::Text(_) | StreamItem::Usage(_) => return None,
+        StreamItem::Text(_) | StreamItem::Usage(_) | StreamItem::Notice(_) => return None,
     };
     classify(&payload.to_string(), agent, HookHarness::OpenCode, None)
         .ok()?
@@ -1157,6 +1158,12 @@ impl Dispatcher {
                             a.result = Some(r);
                         }
                         StreamItem::Text(t) => {
+                            // Codex and OpenCode send whole messages, not pieces of one: keep
+                            // them on separate lines, so a closing `Verdict:` line stays one.
+                            let whole = matches!(harness, Harness::Codex | Harness::OpenCode);
+                            if whole && !a.answer.is_empty() && !a.answer.ends_with('\n') {
+                                a.answer.push('\n');
+                            }
                             a.answer.push_str(&t);
                             a.emitted_text = true;
                             for l in t.lines() {
@@ -1173,6 +1180,7 @@ impl Dispatcher {
                             a.usage.add(u);
                             usage_delta = Some(u);
                         }
+                        StreamItem::Notice(n) => out_lines.push(format!("⚠ {n}")),
                     }
                     for l in out_lines {
                         self.updates.push(RunUpdate::Output {
@@ -1824,6 +1832,12 @@ echo '{"type":"turn.started"}'
 echo '{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"cargo test"}}'
 case "$*" in
   *fail*) echo '{"type":"turn.failed","error":{"message":"rate limit"}}'; exit 1 ;;
+  *review*)
+    echo '{"type":"item.completed","item":{"id":"e1","type":"error","message":"stream disconnected; retrying","severity":"warning"}}'
+    echo '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Looks fine overall."}}'
+    echo '{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"Verdict: block"}}'
+    echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
+    exit 0 ;;
 esac
 echo '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"Tests pass."}}'
 echo '{"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":400,"output_tokens":180}}'
@@ -3010,6 +3024,37 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
             u,
             RunUpdate::Output { line, .. } if line.contains("Tests pass.")
         )));
+
+        // A non-fatal error item is shown, and the run still succeeds; whole messages stay
+        // on their own lines, so a reviewer's closing verdict can be read.
+        let mut r = spec("dev", "review it");
+        r.harness = Some(Harness::Codex);
+        d.submit(r);
+        let updates = settle(&mut d, 1);
+        let rec = finished(&updates)[0].clone();
+        assert!(rec.ok, "{rec:?}");
+        assert_eq!(
+            rec.result.as_deref(),
+            Some("Looks fine overall.\nVerdict: block")
+        );
+        assert_eq!(
+            crate::pipeline::verdict(rec.result.as_deref().unwrap()),
+            Some(crate::pipeline::Verdict::Block)
+        );
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            RunUpdate::Output { line, .. } if line == "⚠ stream disconnected; retrying"
+        )));
+        let events = fs::read_to_string(dir.join(".hakoniwa/events.jsonl")).unwrap();
+        let last_run: Vec<&str> = events
+            .lines()
+            .rev()
+            .take_while(|l| !l.contains("Reading a new prompt"))
+            .collect();
+        assert!(
+            !last_run.iter().any(|l| l.contains("Turn failed")),
+            "the warning didn't end the turn: {last_run:?}"
+        );
 
         let mut o = spec("qa", "patch lib");
         o.harness = Some(Harness::OpenCode);

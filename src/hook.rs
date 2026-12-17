@@ -395,12 +395,8 @@ pub fn classify(
                 )
             })
         }
-        "SessionStart"
-            if matches!(
-                harness,
-                Harness::Antigravity | Harness::Codex | Harness::OpenCode
-            ) =>
-        {
+        // `antigravity` also covers an agy payload sent without `--harness`.
+        "SessionStart" if antigravity || matches!(harness, Harness::Codex | Harness::OpenCode) => {
             Some((Station::Lounge, false, "Session started".to_string()))
         }
         "SessionEnd" => Some((Station::Lounge, false, "Session ended".to_string())),
@@ -846,6 +842,17 @@ mod tests {
         );
         let start = agy(r#"{"conversationId":"0"}"#, Some("SessionStart")).unwrap();
         assert_eq!(station(&start), Station::Lounge);
+        // Without `--harness` too: the payload says it is Antigravity's.
+        let auto = classify(
+            r#"{"hookEventName":"SessionStart","conversationId":"0"}"#,
+            "agy",
+            Harness::Auto,
+            None,
+        )
+        .unwrap()
+        .event
+        .expect("a session start moves the agent");
+        assert_eq!(station(&auto), Station::Lounge);
         assert_eq!(start.log.as_deref(), Some("Session started"));
         // Post-events move no one.
         assert_eq!(agy(r#"{"conversationId":"0"}"#, Some("PostToolUse")), None);
