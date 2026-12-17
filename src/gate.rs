@@ -141,10 +141,14 @@ pub fn request(
     branch: &str,
     timeout: Duration,
 ) -> Result<Outcome, ConfigError> {
-    request_with_tool(events, decisions, agent, summary, branch, None, timeout)
+    request_with_tool(
+        events, decisions, agent, summary, branch, None, None, timeout,
+    )
 }
 
-/// Like [`request`], also attaching the `tool` name so `[A]` Always Allow can remember it.
+/// Like [`request`], also attaching the `tool` name, and for a shell tool its whole
+/// `command`, so `[A]` Always Allow can remember them.
+#[allow(clippy::too_many_arguments)]
 pub fn request_with_tool(
     events: &Path,
     decisions: &Path,
@@ -152,6 +156,7 @@ pub fn request_with_tool(
     summary: &str,
     branch: &str,
     tool: Option<&str>,
+    command: Option<&str>,
     timeout: Duration,
 ) -> Result<Outcome, ConfigError> {
     let alive = alive_file(events);
@@ -170,6 +175,7 @@ pub fn request_with_tool(
                 .ok()
                 .filter(|r| !r.is_empty()),
             tool: tool.map(str::to_string),
+            command: command.map(str::to_string),
             ..WireEvent::default()
         },
     )?;

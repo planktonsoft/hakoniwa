@@ -57,6 +57,10 @@ pub struct WireEvent {
     /// With `approval`: the tool name being approved, so `[A]` Always Allow can remember it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// With `approval` for a shell tool: the whole command, so `[A]` Always Allow can
+    /// remember that exact command rather than every command the tool runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 impl Default for WireEvent {
@@ -77,6 +81,7 @@ impl Default for WireEvent {
             withdraw: None,
             run_id: None,
             tool: None,
+            command: None,
         }
     }
 }
@@ -97,6 +102,7 @@ pub struct StudioEvent {
     pub withdraw: bool,
     pub run_id: Option<String>,
     pub tool: Option<String>,
+    pub command: Option<String>,
 }
 
 /// Versioned human sign-off decision written to `.hakoniwa/decisions.jsonl`.
@@ -195,6 +201,7 @@ impl StudioEvent {
             withdraw,
             run_id: wire.run_id.filter(|s| !s.trim().is_empty()),
             tool: wire.tool.filter(|s| !s.trim().is_empty()),
+            command: wire.command.filter(|s| !s.trim().is_empty()),
         })
     }
 }
@@ -729,6 +736,7 @@ mod tests {
             withdraw: Some(true),
             run_id: Some("dev-1f-3".into()),
             tool: Some("Bash".into()),
+            command: Some("git push origin main".into()),
         };
         let line = serde_json::to_string(&full).unwrap();
         assert_eq!(serde_json::from_str::<WireEvent>(&line).unwrap(), full);

@@ -212,6 +212,8 @@ hakoniwa connect claude --gate
 
 Now when Claude Code would ask for permission, the agent walks to the gate and the request shows up in Hakoniwa's approval bar. Press `Y` to allow it or `N` to reject it, and Claude carries on (or stops) without you switching windows.
 
+`A` allows it and keeps allowing the same thing from that agent until you close Hakoniwa. For a shell command that is the exact command: allowing `cargo test` doesn't allow `cargo test && rm -rf ~`, `cargo fmt` or any other command, so each new one is asked about. For other tools, such as an edit, it is every call of that tool by that agent. A request that doesn't say what it would run (a `hakoniwa gate` summary, or a shell request from an older hook) has no `[A]`, and `A` approves it once.
+
 It is opt-in, and Claude always keeps its own prompt as a fallback. When Hakoniwa isn't running, or nobody presses `Y`/`N` within 120 seconds (`--gate-timeout <secs>` on the hook command), the hook steps aside and Claude asks in its terminal as usual. Closing Hakoniwa hands any waiting requests back to Claude right away. Run `hakoniwa connect claude` without `--gate` to turn it off.
 
 `connect --gate` writes this `PermissionRequest` hook, with a `timeout` longer than the gate's wait so Claude doesn't cut it off:
