@@ -329,6 +329,7 @@ pub fn stage_prompt(
                 source: Source::Project,
                 claude: true,
                 gemini: true,
+                folder: std::path::PathBuf::new(),
             });
             let mut p = found.prompt_for(harness, input);
             if let Some(own) = own {

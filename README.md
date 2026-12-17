@@ -87,7 +87,7 @@ harness = "claude"           # optional: claude | gemini | antigravity (shown in
 model = "opus"               # optional: model to use when Hakoniwa starts the agent
 effort = "high"              # optional, Claude only: low | medium | high | xhigh | max
 worktree = ".worktrees/sora" # optional: folder the agent works in (created by /run if missing)
-skills = ["tdd"]             # optional: skills the agent should have
+skills = ["tdd"]             # optional: skills its runs get (see "Runs" below)
 ```
 
 `home_station` works as another name for `station`. Roles are free text (`dev`, `qa`, `reviewer`, `/to-spec`, …), so you can add any kind of team member without changing code. Commands can name an agent by id, name or role: `/move @qa Lounge`, `/gate @reviewer`. If two agents share a role, Hakoniwa lists them and asks you to name one instead of guessing.
@@ -262,7 +262,14 @@ Hakoniwa can also give agents work. Type a prompt for an agent in the prompt bar
 /tdd #2 @dev                                  # an agent's own `command`, sent as a prompt
 ```
 
-Hakoniwa starts the agent's harness headless (`claude -p … --output-format stream-json`) in its `worktree`, or in the project folder when it has none. A missing worktree is created with `git worktree add` on a branch `hakoniwa/<id>` from the current branch. The agent's `model` is passed on, and so is `effort` for a Claude agent (`--effort`). Gemini CLI sets its thinking in its own settings, and an Antigravity model name already carries the level (pick one from `agy models`), so Hakoniwa refuses `effort` for those harnesses when it loads the config. The TEAM panel marks a running agent with `▶` and its queued prompts with `+n`, and the activity log shows each run start and finish with its result.
+Hakoniwa starts the agent's harness headless (`claude -p … --output-format stream-json`) in its `worktree`, or in the project folder when it has none. A missing worktree is created with `git worktree add` on a branch `hakoniwa/<id>` from the current branch. The agent's `model` is passed on, and so is `effort` for a Claude agent (`--effort`). Gemini CLI sets its thinking in its own settings, and an Antigravity model name already carries the level (pick one from `agy models`), so Hakoniwa refuses `effort` for those harnesses when it loads the config.
+
+Before each run starts, the agent's `skills` are put where its harness reads skills in the run's folder: `.claude/skills/` for Claude, `.agents/skills/` for Gemini and Antigravity. A name is looked up as in the prompt bar: the project's and your own skill folders, and Claude plugins (`pocock:grill`, or `grill` if only one plugin has it). So a worktree agent gets the project's skills, and an Antigravity agent can use a skill that only a Claude plugin has.
+- A skill the harness already sees from there is left where it is: a Claude plugin skill for a Claude agent, a skill in your home folder, or a project skill when the run is in the project.
+- The rest are copied, with the same marker as `hakoniwa skills add`, and copied again when their source changes. In a worktree, the copies are added to git's exclude file, so they don't show up as changes.
+- A folder of the same name that Hakoniwa didn't install is never touched; the log says once that it was kept.
+- A skill Hakoniwa can't find stops the run before it starts, naming the skill.
+- The log says `[Mina] installed skills: tdd` when something was copied. The TEAM panel marks a running agent with `▶` and its queued prompts with `+n`, and the activity log shows each run start and finish with its result.
 
 - **Approvals:** the run gets Hakoniwa's hooks, permission requests included, so you answer every tool permission with `Y`/`N` in the approval bar. A request nobody answers in 120 seconds is denied, and Claude carries on without that tool. You don't need `hakoniwa connect` for this. If the project is connected too, its hooks stand down inside a run, so nothing shows up twice.
 - **One run per agent:** a prompt for a busy agent waits in its queue and starts when the current run ends.

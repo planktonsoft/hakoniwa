@@ -189,6 +189,7 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | The agent never moves | Run `hakoniwa` and the agent in the **same folder**. Check that `hakoniwa` is on the `PATH` the agent sees (`which hakoniwa`). |
 | A second, unexpected character appears | The hook's id doesn't match an `id` in `hakoniwa.toml`. Connect again with the id you want (`hakoniwa connect claude --agent <id>`), and remove the extra `[[agents]]` entry from `hakoniwa.toml`. |
 | `has no harness` in the log | Add `harness = "claude"`, `"gemini"` or `"antigravity"` to that agent (recipe 6). |
+| A run fails with `skill 'x' not found` | An agent's `skills` names a skill Hakoniwa can't find. Install it with `hakoniwa skills add <git-url or folder>` or Claude's `/plugin`, or check the name with `hakoniwa skills list`. |
 | A `per_ticket` stage fails with `couldn't list tickets` | Check `gh issue list --label ready-for-agent` works in the project folder (`gh auth login` first). |
 | A Gemini run says the folder isn't trusted | Open `gemini` in that folder once and trust it, or set `GEMINI_CLI_TRUST_WORKSPACE=true`. |
 | A Gemini run couldn't write or run a command | Headless Gemini denies tools that need approval. Allow them in Gemini's settings or policies. |
