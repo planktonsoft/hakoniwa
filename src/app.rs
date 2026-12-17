@@ -721,10 +721,8 @@ impl App {
                 .any(|r| r.request_id.as_deref() == Some(id))
         });
         if let (Some((summary, branch)), false) = (ev.approval, already_queued) {
-            let tool = ev
-                .tool
-                .clone()
-                .or_else(|| infer_tool_from_summary(&summary));
+            // Only a tool the event names: a summary says nothing reliable about the tool.
+            let tool = ev.tool.clone();
             if let (Some(idx), true) = (agent_idx, branch != "-") {
                 self.info[idx].branch = Some(branch.clone());
             }
@@ -2162,12 +2160,17 @@ impl App {
         if front.pipeline {
             return self.approve(true).into_iter().collect();
         }
+        // A request that doesn't name its tool (`hakoniwa gate`, older hooks) can't be the
+        // rule: "Deploy to staging" must not allow "Deploy to production". Approve it once.
+        let Some(tool_name) = front.tool.clone() else {
+            let agent = front.agent_idx;
+            self.push_log_for(
+                agent,
+                "[A] approves this request only: it names no tool to always allow".into(),
+            );
+            return self.approve(true).into_iter().collect();
+        };
         let req = self.approvals.pop_front().expect("checked front");
-        let tool_name = req
-            .tool
-            .clone()
-            .or_else(|| infer_tool_from_summary(&req.summary))
-            .unwrap_or_else(|| req.summary.clone());
         let key = self.allow_rule_key(req.agent_idx, Some(&tool_name));
         if let Some(k) = &key {
             self.session_allow.insert(k.clone());
@@ -2193,12 +2196,8 @@ impl App {
         if let Some(rule_key) = key {
             let mut keep = VecDeque::with_capacity(self.approvals.len());
             while let Some(other) = self.approvals.pop_front() {
-                let other_tool = other
-                    .tool
-                    .clone()
-                    .or_else(|| infer_tool_from_summary(&other.summary));
                 let matches = !other.pipeline
-                    && self.allow_rule_key(other.agent_idx, other_tool.as_deref())
+                    && self.allow_rule_key(other.agent_idx, other.tool.as_deref())
                         == Some(rule_key.clone());
                 if matches {
                     self.push_log_for(
@@ -2230,23 +2229,6 @@ impl App {
             }
         }
         decisions
-    }
-}
-
-/// Best-effort tool name extraction when a hook/gate event only sent an approval summary.
-fn infer_tool_from_summary(summary: &str) -> Option<String> {
-    let s = summary.trim();
-    if let Some(rest) = s.strip_prefix("Approve ") {
-        let tool = rest.split(':').next()?.trim();
-        if !tool.is_empty() {
-            return Some(tool.to_string());
-        }
-    }
-    let first = s.split_whitespace().next()?;
-    if !first.is_empty() {
-        Some(first.trim_end_matches(':').to_string())
-    } else {
-        None
     }
 }
 
@@ -4231,6 +4213,28 @@ harness = "claude"
         assert_eq!(auto.always, Some(true));
         assert_eq!(app.approval_count(), 1);
         assert!(app.take_notifications().is_empty());
+    }
+
+    #[test]
+    fn always_allow_needs_a_named_tool_and_approves_a_request_without_one_once() {
+        let mut app = App::from_config(&StudioConfig::default());
+        // `hakoniwa gate --summary …` names no tool.
+        app.apply_event(event(
+            r#"{"request_id":"g1","agent":"ren","approval":"Deploy to staging","branch":"main"}"#,
+        ));
+        let decisions = app.approve_always();
+        assert_eq!(decisions.len(), 1);
+        assert!(decisions[0].accepted);
+        assert_eq!(decisions[0].always, None, "approved once, not always");
+        assert!(app.session_allow.is_empty());
+        assert!(app.logs.iter().any(|l| l.text.contains("names no tool")));
+
+        // So the next one, with the same first word, is asked about.
+        let next = app.apply_event(event(
+            r#"{"request_id":"g2","agent":"ren","approval":"Deploy to production","branch":"main"}"#,
+        ));
+        assert!(next.is_none(), "not auto-approved");
+        assert_eq!(app.approval_count(), 1);
     }
 
     #[test]

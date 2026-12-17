@@ -811,7 +811,8 @@ fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
             1 => " ⚠ APPROVAL ".to_string(),
             n => format!(" ⚠ APPROVAL 1/{n} "),
         };
-        let keys = if req.pipeline {
+        // [A] only for a request that names its tool: that is what it would always allow.
+        let keys = if req.pipeline || req.tool.is_none() {
             if w >= 70 {
                 "  [Y] approve  [N] reject  [d] diff "
             } else {
@@ -867,11 +868,13 @@ fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
 }
 
 fn centered_modal(area: Rect, pct_w: u16, pct_h: u16) -> Rect {
+    // At least 24×8, but never more than the area: `clamp` would panic when the area is
+    // smaller than that minimum.
     let w = ((area.width as u32 * pct_w as u32 / 100) as u16)
-        .clamp(24, area.width)
+        .max(24)
         .min(area.width);
     let h = ((area.height as u32 * pct_h as u32 / 100) as u16)
-        .clamp(8, area.height)
+        .max(8)
         .min(area.height);
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 2;
@@ -1372,6 +1375,54 @@ mod tests {
             .collect();
         assert!(screen.contains("APPROVAL 1/2"), "queue position missing");
         assert!(screen.contains("Run cargo test"));
+        assert!(
+            !screen.contains("[A]"),
+            "no [A] for a request that names no tool"
+        );
+
+        let mut app = App::from_config(&StudioConfig::default());
+        app.apply_event(
+            crate::events::parse_jsonl_line(
+                r#"{"request_id":"r1","agent":"mina","approval":"Approve Bash: cargo test","tool":"Bash"}"#,
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        assert!(screen_of(&app, &mut r, 160, 48).contains("[A] always"));
+    }
+
+    fn screen_of(app: &App, r: &mut IsometricStudioRenderer, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app, r)).unwrap();
+        term.backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn overlays_fit_terminals_smaller_than_their_minimum() {
+        for (w, h) in [(20, 7), (12, 6), (23, 30), (80, 7)] {
+            let area = Rect::new(0, 0, w, h);
+            let m = centered_modal(area, 84, 80);
+            assert!(m.width <= w && m.height <= h, "{w}x{h}: {m:?}");
+        }
+        assert_eq!(centered_modal(Rect::new(0, 0, 100, 40), 84, 80).width, 84);
+        assert_eq!(centered_modal(Rect::new(0, 0, 25, 40), 50, 10).width, 24);
+
+        // And the whole screen draws with an overlay open.
+        let mut app = App::from_config(&StudioConfig::default());
+        app.overlay = crate::app::Overlay::Output {
+            agent_idx: 0,
+            scroll: 0,
+            follow: true,
+        };
+        let mut r = renderer();
+        for (w, h) in [(20, 7), (23, 12), (40, 7)] {
+            screen_of(&app, &mut r, w, h);
+        }
     }
 
     #[test]
