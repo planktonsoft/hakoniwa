@@ -874,11 +874,17 @@ impl App {
         };
         let idx = self.find_agent_index(agent);
         let name = idx.map_or(agent.as_str(), |i| self.agents[i].name.as_str());
+        // Lines about what happened before the run started, logged ahead of it.
+        let mut before = Vec::new();
         let line = match update {
             RunUpdate::Queued { waiting, .. } => format!("[{name}] queued ({waiting} waiting)"),
             RunUpdate::Started {
-                prompt, resumed, ..
+                prompt,
+                resumed,
+                notes,
+                ..
             } => {
+                before.extend(notes.iter().map(|n| format!("[{name}] {n}")));
                 let again = if resumed.is_some() { " (resumed)" } else { "" };
                 format!("[{name}] ▶ {}{again}", first_line(prompt))
             }
@@ -915,6 +921,9 @@ impl App {
                 RunUpdate::Finished(rec) => self.info[i].last_run = Some(rec.clone()),
                 _ => {}
             }
+        }
+        for note in before {
+            self.push_log_for(idx, note);
         }
         self.push_log_for(idx, line);
 
@@ -2137,6 +2146,7 @@ role = "reviewer"
             source: crate::skills::Source::Project,
             claude,
             gemini,
+            folder: std::path::PathBuf::new(),
         }
     }
 
@@ -3383,10 +3393,12 @@ harness = "claude"
             log(RunUpdate::Started {
                 agent: "dev-claude".into(),
                 prompt: "fix the build".into(),
-                resumed: None
+                resumed: None,
+                notes: vec!["installed skills: tdd".into()],
             }),
             "[Mina] ▶ fix the build"
         );
+
         assert_eq!(
             log(RunUpdate::Queued {
                 agent: "dev-claude".into(),
@@ -3411,6 +3423,16 @@ harness = "claude"
                 tag: None,
             }),
             "[Mina] ✗ no harness"
+        );
+        let texts: Vec<&str> = app.logs.iter().map(|l| l.text.as_str()).collect();
+        let at = texts
+            .iter()
+            .position(|t| *t == "[Mina] ▶ fix the build")
+            .unwrap();
+        assert_eq!(
+            texts[at - 1],
+            "[Mina] installed skills: tdd",
+            "what happened before the run is logged first"
         );
     }
 

@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::{ConfigError, Harness, StudioConfig};
+use crate::skills::SkillIndex;
 
 /// Set on every agent Hakoniwa starts. Hooks without `--run` (from `hakoniwa connect`) see it
 /// and stand down, so the run's own hooks are the only ones that report.
@@ -67,6 +68,8 @@ pub struct RunSpec {
     pub effort: Option<String>,
     /// Folder to run in; created as a git worktree when missing. `None` runs in the project.
     pub worktree: Option<PathBuf>,
+    /// Skills the agent's harness must see in that folder (`[[agents]] skills`).
+    pub skills: Vec<String>,
     pub prompt: String,
     pub resume: Resume,
     /// Comes back in the run's result, so whoever asked can tell its runs apart.
@@ -86,6 +89,7 @@ pub fn spec_for(cfg: &StudioConfig, agent_id: &str, prompt: String, resume: Resu
         model: agent.and_then(|a| a.model.clone()),
         effort: agent.and_then(|a| a.effort.clone()),
         worktree: agent.and_then(|a| a.worktree.clone()),
+        skills: agent.map(|a| a.skills.clone()).unwrap_or_default(),
         prompt,
         resume,
         tag: None,
@@ -104,6 +108,8 @@ pub struct RunPaths {
     pub claude_bin: PathBuf,
     pub gemini_bin: PathBuf,
     pub agy_bin: PathBuf,
+    /// Your home folder, for user and plugin skills an agent's `skills` name.
+    pub home: Option<PathBuf>,
 }
 
 impl RunPaths {
@@ -125,6 +131,7 @@ impl RunPaths {
             claude_bin: bin_from_env(CLAUDE_BIN_ENV, "claude"),
             gemini_bin: bin_from_env(GEMINI_BIN_ENV, "gemini"),
             agy_bin: bin_from_env(AGY_BIN_ENV, "agy"),
+            home: std::env::var_os("HOME").map(PathBuf::from),
             events,
             project,
         })
@@ -544,6 +551,40 @@ pub fn ensure_worktree(
     Ok(path)
 }
 
+/// Adds `patterns` to the git exclude file of the checkout at `dir`, once each.
+fn exclude_from_git(dir: &Path, patterns: &[String]) -> Result<(), ConfigError> {
+    let file = PathBuf::from(git(dir, &["rev-parse", "--git-path", "info/exclude"])?);
+    let file = if file.is_absolute() {
+        file
+    } else {
+        dir.join(file)
+    };
+    let text = fs::read_to_string(&file).unwrap_or_default();
+    let have: Vec<&str> = text.lines().map(str::trim).collect();
+    let add: Vec<&String> = patterns
+        .iter()
+        .filter(|p| !have.contains(&p.as_str()))
+        .collect();
+    if add.is_empty() {
+        return Ok(());
+    }
+    let mut out = text.clone();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for p in add {
+        out.push_str(p);
+        out.push('\n');
+    }
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            ConfigError::with_cause(format!("failed to create {}", parent.display()), e)
+        })?;
+    }
+    fs::write(&file, out)
+        .map_err(|e| ConfigError::with_cause(format!("failed to write {}", file.display()), e))
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String, ConfigError> {
     let out = Command::new("git")
         .arg("-C")
@@ -574,6 +615,8 @@ pub enum RunUpdate {
         agent: String,
         prompt: String,
         resumed: Option<String>,
+        /// What happened before the harness started, for the log (`installed skills: tdd`).
+        notes: Vec<String>,
     },
     Finished(RunRecord),
     /// The run couldn't start.
@@ -617,6 +660,8 @@ pub struct Dispatcher {
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     updates: Vec<RunUpdate>,
+    /// Notes already logged, so the log says each one once (`kept .claude/skills/tdd …`).
+    noted: std::collections::HashSet<String>,
 }
 
 impl Dispatcher {
@@ -632,6 +677,7 @@ impl Dispatcher {
             tx,
             rx,
             updates: Vec::new(),
+            noted: std::collections::HashSet::new(),
         }
     }
 
@@ -744,11 +790,12 @@ impl Dispatcher {
 
     fn start(&mut self, spec: RunSpec) {
         match self.spawn(&spec) {
-            Ok(active) => {
+            Ok((active, notes)) => {
                 self.updates.push(RunUpdate::Started {
                     agent: spec.agent_id.clone(),
                     prompt: spec.prompt.clone(),
                     resumed: active.session_id.clone(),
+                    notes,
                 });
                 self.active.insert(spec.agent_id.clone(), active);
             }
@@ -774,7 +821,7 @@ impl Dispatcher {
         }
     }
 
-    fn spawn(&mut self, spec: &RunSpec) -> Result<Active, String> {
+    fn spawn(&mut self, spec: &RunSpec) -> Result<(Active, Vec<String>), String> {
         let harness = match spec.harness {
             Some(h) => h,
             None => {
@@ -802,6 +849,7 @@ impl Dispatcher {
                 .map_err(|e| e.to_string())?,
             None => self.paths.project.clone(),
         };
+        let notes = self.install_skills(spec, harness, &cwd)?;
 
         self.serial += 1;
         let serial = self.serial;
@@ -857,18 +905,58 @@ impl Dispatcher {
         let tail = Arc::new(Mutex::new(VecDeque::new()));
         read_stdout(stdout, serial, self.tx.clone());
         read_stderr(stderr, Arc::clone(&tail));
-        Ok(Active {
-            serial,
-            run_id,
-            spec: spec.clone(),
-            child,
-            session_id: session,
-            result: None,
-            answer: String::new(),
-            stderr: tail,
-            cancelled_at: None,
-            killed: false,
-        })
+        Ok((
+            Active {
+                serial,
+                run_id,
+                spec: spec.clone(),
+                child,
+                session_id: session,
+                result: None,
+                answer: String::new(),
+                stderr: tail,
+                cancelled_at: None,
+                killed: false,
+            },
+            notes,
+        ))
+    }
+
+    /// Puts the agent's `skills` where its harness reads them in `cwd`, the run's folder,
+    /// and returns what to log about it. In a worktree, Hakoniwa's copies are kept out of git.
+    fn install_skills(
+        &mut self,
+        spec: &RunSpec,
+        harness: Harness,
+        cwd: &Path,
+    ) -> Result<Vec<String>, String> {
+        if spec.skills.is_empty() {
+            return Ok(Vec::new());
+        }
+        let index = SkillIndex::discover(&self.paths.project, self.paths.home.as_deref());
+        let done =
+            crate::skills::install_for_run(&index, &self.paths.project, cwd, harness, &spec.skills)
+                .map_err(|e| e.to_string())?;
+        if spec.worktree.is_some() && !done.copies.is_empty() {
+            exclude_from_git(cwd, &done.copies).map_err(|e| e.to_string())?;
+        }
+        let mut notes = Vec::new();
+        if !done.installed.is_empty() {
+            notes.push(format!("installed skills: {}", done.installed.join(", ")));
+        }
+        if !done.updated.is_empty() {
+            notes.push(format!("updated skills: {}", done.updated.join(", ")));
+        }
+        for (name, rel) in &done.kept {
+            let note = format!(
+                "kept {} as it is: Hakoniwa didn't install it, so {name} isn't updated",
+                rel.display()
+            );
+            if self.noted.insert(format!("{}\n{note}", spec.agent_id)) {
+                notes.push(note);
+            }
+        }
+        Ok(notes)
     }
 
     /// The run's output ended: collect its exit, record it, and start the next prompt.
@@ -1102,10 +1190,15 @@ pub fn run_cli(opts: &RunOptions) -> Result<i32, ConfigError> {
     loop {
         for update in dispatcher.poll() {
             match update {
-                RunUpdate::Started { resumed, .. } => match resumed {
-                    Some(s) => eprintln!("hakoniwa run: {agent} resumed session {s}"),
-                    None => eprintln!("hakoniwa run: {agent} started"),
-                },
+                RunUpdate::Started { resumed, notes, .. } => {
+                    for note in notes {
+                        eprintln!("hakoniwa run: {agent} {note}");
+                    }
+                    match resumed {
+                        Some(s) => eprintln!("hakoniwa run: {agent} resumed session {s}"),
+                        None => eprintln!("hakoniwa run: {agent} started"),
+                    }
+                }
                 RunUpdate::Failed { error, .. } => {
                     eprintln!("hakoniwa run: {error}");
                     return Ok(1);
@@ -1248,6 +1341,7 @@ echo '{"event":"result","result":{"conversation_id":"'"$c"'","status":"SUCCESS",
             claude_bin: fake_claude(dir),
             gemini_bin: fake_gemini(dir),
             agy_bin: fake_agy(dir),
+            home: None,
         }
     }
 
@@ -1258,6 +1352,7 @@ echo '{"event":"result","result":{"conversation_id":"'"$c"'","status":"SUCCESS",
             model: None,
             effort: None,
             worktree: None,
+            skills: Vec::new(),
             prompt: prompt.to_string(),
             resume: Resume::New,
             tag: None,
@@ -1539,6 +1634,7 @@ prompt = "Run the tests."
             claude_bin: PathBuf::from("claude"),
             gemini_bin: PathBuf::from("gemini"),
             agy_bin: PathBuf::from("agy"),
+            home: None,
         };
         let v: Value = serde_json::from_str(&hook_settings(&p, "mina")).unwrap();
         let base = "/usr/local/bin/hakoniwa hook --agent mina --run \
@@ -2113,6 +2209,140 @@ prompt = "Run the tests."
             "{updates:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agents_skills_are_in_its_worktree_before_its_harness_starts() {
+        let dir = temp_dir("run-skills");
+        let repo = dir.join("repo");
+        let home = dir.join("home");
+        fs::create_dir_all(&repo).unwrap();
+        let g = |args: &[&str]| git(&repo, args).unwrap();
+        g(&["init", "-q", "-b", "main"]);
+        g(&[
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+        let skill = |folder: PathBuf, name: &str| {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: d\n---\n"),
+            )
+            .unwrap();
+        };
+        // A project skill (untracked, so a worktree doesn't have it) and a plugin skill.
+        skill(repo.join(".claude/skills/tdd"), "tdd");
+        let plugin = home.join(".claude/plugins/cache/m/pocock/1");
+        fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+        fs::write(
+            plugin.join(".claude-plugin/plugin.json"),
+            r#"{"name":"pocock"}"#,
+        )
+        .unwrap();
+        skill(plugin.join("skills/grill"), "grill");
+
+        // The harness writes down which skills were there when it started.
+        let script = r#"#!/bin/sh
+[ "$1" = "--probe" ] && exit 0
+{ ls .claude/skills .agents/skills 2>/dev/null; git status --porcelain; } > "$(dirname "$0")/seen-$HAKONIWA_AGENT_ID.txt"
+echo '{"type":"system","subtype":"init","session_id":"s1"}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1"}'
+"#;
+        let bin = fake_bin(&dir, "seeing-harness", script);
+        let mut paths = paths(&repo);
+        paths.claude_bin = bin.clone();
+        paths.agy_bin = bin;
+        paths.home = Some(home);
+        let mut d = Dispatcher::new(paths, true);
+
+        let mut s = spec("mina", "go");
+        s.worktree = Some(PathBuf::from("../wt-mina"));
+        s.skills = vec!["tdd".into(), "pocock:grill".into()];
+        d.submit(s.clone());
+        let updates = settle(&mut d, 1);
+        assert!(finished(&updates)[0].ok, "{updates:?}");
+        let notes = match &updates[0] {
+            RunUpdate::Started { notes, .. } => notes.clone(),
+            u => panic!("{u:?}"),
+        };
+        assert_eq!(notes, ["installed skills: tdd"]);
+        let seen = fs::read_to_string(dir.join("seen-mina.txt")).unwrap();
+        assert_eq!(
+            seen, ".claude/skills:\ntdd\n",
+            "in place, and not an untracked change"
+        );
+        let exclude = git(
+            &dir.join("wt-mina"),
+            &["rev-parse", "--git-path", "info/exclude"],
+        )
+        .unwrap();
+        let exclude = dir.join("wt-mina").join(exclude);
+        assert!(fs::read_to_string(&exclude)
+            .unwrap()
+            .contains("/.claude/skills/tdd/\n"));
+
+        // The next run has nothing new to install, and says nothing.
+        d.submit(s.clone());
+        let updates = settle(&mut d, 1);
+        assert!(matches!(&updates[0], RunUpdate::Started { notes, .. } if notes.is_empty()));
+        let lines = fs::read_to_string(&exclude).unwrap();
+        assert_eq!(lines.matches("/.claude/skills/tdd/").count(), 1, "{lines}");
+
+        // An Antigravity agent gets the plugin's skill where agy reads it.
+        let mut ren = spec("ren", "go");
+        ren.harness = Some(Harness::Antigravity);
+        ren.worktree = Some(PathBuf::from("../wt-ren"));
+        ren.skills = vec!["grill".into()];
+        d.submit(ren);
+        settle(&mut d, 1);
+        let seen = fs::read_to_string(dir.join("seen-ren.txt")).unwrap();
+        assert_eq!(seen, ".agents/skills:\ngrill\n");
+
+        // A folder of its own by a skill's name is kept, and the log says so once.
+        let own = dir.join("wt-ren/.agents/skills/tdd");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("SKILL.md"), "mine").unwrap();
+        let mut ren = spec("ren", "go");
+        ren.harness = Some(Harness::Antigravity);
+        ren.worktree = Some(PathBuf::from("../wt-ren"));
+        ren.skills = vec!["grill".into(), "tdd".into()];
+        let mut notes = Vec::new();
+        for _ in 0..2 {
+            d.submit(ren.clone());
+            if let RunUpdate::Started { notes: n, .. } = &settle(&mut d, 1)[0] {
+                notes.push(n.clone());
+            }
+        }
+        assert_eq!(
+            notes,
+            [
+                vec![
+                    "kept .agents/skills/tdd as it is: Hakoniwa didn't install it, so tdd isn't updated"
+                        .to_string()
+                ],
+                vec![]
+            ]
+        );
+        assert_eq!(fs::read_to_string(own.join("SKILL.md")).unwrap(), "mine");
+
+        // A skill Hakoniwa can't find stops the run before the harness starts.
+        let mut lost = spec("kai", "go");
+        lost.skills = vec!["nope".into()];
+        d.submit(lost);
+        let updates = settle(&mut d, 1);
+        assert!(
+            matches!(&updates[0], RunUpdate::Failed { error, .. } if error.contains("skill 'nope' not found")),
+            "{updates:?}"
+        );
+        assert!(!dir.join("seen-kai.txt").exists());
     }
 
     #[test]

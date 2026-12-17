@@ -316,9 +316,8 @@ pub struct AgentConfig {
     pub effort: Option<String>,
     /// Folder the agent works in, usually a git worktree; created when missing.
     pub worktree: Option<PathBuf>,
-    /// Skills the agent should have installed.
-    // Not read yet: installing skills into a worktree is a follow-up to #9.
-    #[allow(dead_code)]
+    /// Skills the agent's runs must have: before a run starts, each is put where the
+    /// agent's harness reads skills in the run's folder (see `skills::install_for_run`).
     pub skills: Vec<String>,
 }
 

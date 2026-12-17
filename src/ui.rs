@@ -1022,6 +1022,7 @@ mod tests {
                 source: crate::skills::Source::Project,
                 claude: true,
                 gemini: true,
+                folder: std::path::PathBuf::new(),
             }],
         };
         let mut r = renderer();

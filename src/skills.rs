@@ -41,6 +41,8 @@ pub struct Skill {
     pub source: Source,
     pub claude: bool,
     pub gemini: bool,
+    /// The folder holding its `SKILL.md`: what a run gets a copy of.
+    pub folder: PathBuf,
 }
 
 impl Skill {
@@ -88,7 +90,7 @@ impl SkillIndex {
     pub fn discover(project: &Path, home: Option<&Path>) -> Self {
         let mut found: Vec<(Skill, bool)> = Vec::new(); // (skill, from a Claude folder)
         let mut scan = |dir: PathBuf, source: Source, claude: bool| {
-            for (name, description) in skills_in(&dir) {
+            for (name, description, folder) in skills_in(&dir) {
                 found.push((
                     Skill {
                         name,
@@ -96,6 +98,7 @@ impl SkillIndex {
                         source: source.clone(),
                         claude,
                         gemini: !claude,
+                        folder,
                     },
                     claude,
                 ));
@@ -110,7 +113,7 @@ impl SkillIndex {
         }
         if let Some(home) = home {
             for (plugin, dir) in plugins_in(&home.join(".claude/plugins")) {
-                for (name, description) in skills_below(&dir.join("skills"), 4) {
+                for (name, description, folder) in skills_below(&dir.join("skills"), 4) {
                     found.push((
                         Skill {
                             name: format!("{plugin}:{name}"),
@@ -118,6 +121,7 @@ impl SkillIndex {
                             source: Source::Plugin(plugin.clone()),
                             claude: true,
                             gemini: false,
+                            folder,
                         },
                         true,
                     ));
@@ -157,25 +161,25 @@ impl SkillIndex {
 }
 
 /// `<dir>/<name>/SKILL.md` for each skill folder directly in `dir`.
-fn skills_in(dir: &Path) -> Vec<(String, String)> {
+fn skills_in(dir: &Path) -> Vec<(String, String, PathBuf)> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let folder = entry.path();
-        if let Some(skill) = read_skill(&folder) {
-            out.push(skill);
+        if let Some((name, description)) = read_skill(&folder) {
+            out.push((name, description, folder));
         }
     }
     out
 }
 
 /// Skill folders anywhere below `dir`, at most `depth` levels down (plugins may group them).
-fn skills_below(dir: &Path, depth: usize) -> Vec<(String, String)> {
+fn skills_below(dir: &Path, depth: usize) -> Vec<(String, String, PathBuf)> {
     let mut out = Vec::new();
-    if let Some(skill) = read_skill(dir) {
-        out.push(skill);
+    if let Some((name, description)) = read_skill(dir) {
+        out.push((name, description, dir.to_path_buf()));
         return out;
     }
     if depth == 0 {
@@ -520,6 +524,145 @@ fn list(index: &SkillIndex) -> String {
     out
 }
 
+/// What getting an agent's `skills` into a run's folder did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunSkills {
+    /// Copied in for the first time.
+    pub installed: Vec<String>,
+    /// Copied again: the source changed since the last copy.
+    pub updated: Vec<String>,
+    /// Left as they were: a folder of that name that Hakoniwa didn't install, relative to
+    /// the run's folder.
+    pub kept: Vec<(String, PathBuf)>,
+    /// Hakoniwa's copies in the run's folder, as git exclude patterns (`/.claude/skills/tdd/`).
+    pub copies: Vec<String>,
+}
+
+/// Where `harness` reads a folder's skills, relative to that folder.
+pub fn run_skills_dir(harness: Harness) -> &'static str {
+    match harness {
+        Harness::Claude => ".claude/skills",
+        // Gemini CLI and agy both read `.agents/skills/` (agy 1.5.31).
+        Harness::Gemini | Harness::Antigravity => ".agents/skills",
+    }
+}
+
+/// Makes the skills `names` usable by a `harness` run working in `run_dir`, before it starts.
+///
+/// A skill the harness already sees from there (a Claude plugin for Claude, a user skill
+/// in its folder, a project skill when the run is in the project) is left where it is.
+/// Any other is copied into the harness's skill folder in `run_dir`, with the same
+/// ownership marker `hakoniwa skills add` uses. A folder of that name without the marker
+/// is never touched; a marked copy is replaced when its source changed.
+pub fn install_for_run(
+    index: &SkillIndex,
+    project: &Path,
+    run_dir: &Path,
+    harness: Harness,
+    names: &[String],
+) -> Result<RunSkills, ConfigError> {
+    let mut skills = Vec::new();
+    let mut missing = Vec::new();
+    for name in names {
+        match index.find(name) {
+            Some(s) => skills.push(s),
+            None => missing.push(name.as_str()),
+        }
+    }
+    if !missing.is_empty() {
+        let s = if missing.len() == 1 { "" } else { "s" };
+        return Err(ConfigError::new(format!(
+            "skill{s} {} not found: Hakoniwa looked in .claude/skills, .agents/skills and \
+             .gemini/skills (in the project and your home folder) and in Claude's plugins; \
+             install it with `hakoniwa skills add` or Claude's /plugin",
+            missing
+                .iter()
+                .map(|n| format!("'{n}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    let in_project = same_dir(run_dir, project);
+    let dir = run_skills_dir(harness);
+    let mut out = RunSkills::default();
+    for skill in skills {
+        let sees_it = match skill.source {
+            Source::Plugin(_) => harness == Harness::Claude,
+            Source::User => skill.usable_by(harness),
+            Source::Project => in_project && skill.usable_by(harness),
+        };
+        if sees_it {
+            continue;
+        }
+        let short = skill.short_name();
+        let rel = Path::new(dir).join(short);
+        let dest = run_dir.join(&rel);
+        let ours = dest.join(MARKER).is_file();
+        if dest.symlink_metadata().is_ok() && !ours {
+            out.kept.push((short.to_string(), rel));
+            continue;
+        }
+        out.copies.push(format!("/{}/", rel.display()));
+        if ours && same_content(&skill.folder, &dest) {
+            continue;
+        }
+        remove_path(&dest)?;
+        copy_dir(&skill.folder, &dest)?;
+        fs::write(
+            dest.join(MARKER),
+            format!("{} from {}\n", skill.name, skill.folder.display()),
+        )
+        .map_err(io_err(&dest))?;
+        if ours {
+            out.updated.push(short.to_string());
+        } else {
+            out.installed.push(short.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// `copy` holds what `copy_dir` would copy from `source`, byte for byte.
+fn same_content(source: &Path, copy: &Path) -> bool {
+    fn files(dir: &Path, rel: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name == ".git" || name == MARKER {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                if !files(&path, &rel.join(&name), out) {
+                    return false;
+                }
+            } else if path.is_file() {
+                match fs::read(&path) {
+                    Ok(bytes) => out.push((rel.join(&name), bytes)),
+                    Err(_) => return false,
+                }
+            }
+        }
+        true
+    }
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    if !files(source, Path::new(""), &mut a) || !files(copy, Path::new(""), &mut b) {
+        return false;
+    }
+    a.sort();
+    b.sort();
+    a == b
+}
+
 /// `(<base>/.agents/skills/<name>, <base>/.claude/skills/<name>)`.
 fn install_paths(base: &Path, name: &str) -> (PathBuf, PathBuf) {
     (
@@ -660,6 +803,135 @@ mod tests {
         .unwrap();
     }
 
+    /// A project with a Claude skill `tdd`, a home with a plugin skill `pocock:grill`, and
+    /// an empty folder for runs to work in.
+    fn run_setup(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = tmp(tag);
+        let (project, home, wt) = (root.join("project"), root.join("home"), root.join("wt"));
+        skill(&project.join(".claude/skills/tdd"), "tdd", "Test first");
+        let plugin = home.join(".claude/plugins/cache/market/pocock/1.0");
+        fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+        fs::write(
+            plugin.join(".claude-plugin/plugin.json"),
+            r#"{"name":"pocock"}"#,
+        )
+        .unwrap();
+        skill(&plugin.join("skills/grill"), "grill", "Ask hard questions");
+        fs::create_dir_all(plugin.join("skills/grill/refs")).unwrap();
+        fs::write(plugin.join("skills/grill/refs/q.md"), "Why?").unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        (project, home, wt)
+    }
+
+    fn install(
+        project: &Path,
+        home: &Path,
+        dir: &Path,
+        harness: Harness,
+        names: &[&str],
+    ) -> Result<RunSkills, ConfigError> {
+        let index = SkillIndex::discover(project, Some(home));
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        install_for_run(&index, project, dir, harness, &names)
+    }
+
+    #[test]
+    fn a_run_gets_copies_of_the_skills_its_harness_cant_see_where_it_runs() {
+        let (project, home, wt) = run_setup("run-install");
+        // A Claude agent in a worktree: the project's skill is copied in, the plugin's isn't.
+        let done = install(
+            &project,
+            &home,
+            &wt,
+            Harness::Claude,
+            &["tdd", "pocock:grill"],
+        )
+        .unwrap();
+        assert_eq!(done.installed, ["tdd"]);
+        assert_eq!(done.copies, ["/.claude/skills/tdd/"]);
+        assert!(wt.join(".claude/skills/tdd/SKILL.md").is_file());
+        let marker = fs::read_to_string(wt.join(".claude/skills/tdd").join(MARKER)).unwrap();
+        assert!(marker.starts_with("tdd from "), "{marker}");
+        assert!(
+            !wt.join(".claude/skills/grill").exists(),
+            "Claude sees its plugins"
+        );
+
+        // Nothing changed: nothing copied, and the copy is still Hakoniwa's.
+        let again = install(&project, &home, &wt, Harness::Claude, &["tdd"]).unwrap();
+        assert_eq!((again.installed.len(), again.updated.len()), (0, 0));
+        assert_eq!(again.copies, ["/.claude/skills/tdd/"]);
+
+        // The source changed: the copy follows.
+        skill(
+            &project.join(".claude/skills/tdd"),
+            "tdd",
+            "Test first, always",
+        );
+        let changed = install(&project, &home, &wt, Harness::Claude, &["tdd"]).unwrap();
+        assert_eq!(changed.updated, ["tdd"]);
+        let text = fs::read_to_string(wt.join(".claude/skills/tdd/SKILL.md")).unwrap();
+        assert!(text.contains("Test first, always"));
+
+        // An Antigravity agent gets the plugin's skill (by its short name), files and all.
+        let agy = install(&project, &home, &wt, Harness::Antigravity, &["grill"]).unwrap();
+        assert_eq!(agy.installed, ["grill"]);
+        assert_eq!(
+            fs::read_to_string(wt.join(".agents/skills/grill/refs/q.md")).unwrap(),
+            "Why?"
+        );
+    }
+
+    #[test]
+    fn a_run_in_the_project_uses_its_skills_where_they_are() {
+        let (project, home, _) = run_setup("run-in-project");
+        let done = install(
+            &project,
+            &home,
+            &project,
+            Harness::Claude,
+            &["tdd", "grill"],
+        )
+        .unwrap();
+        assert_eq!(done, RunSkills::default());
+        // A Gemini agent there doesn't read .claude/skills: it gets a copy.
+        let gem = install(&project, &home, &project, Harness::Gemini, &["tdd"]).unwrap();
+        assert_eq!(gem.installed, ["tdd"]);
+        assert!(project.join(".agents/skills/tdd/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn a_skill_folder_hakoniwa_didnt_install_is_left_alone() {
+        let (project, home, wt) = run_setup("run-keep");
+        let mine = wt.join(".agents/skills/grill");
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(mine.join("SKILL.md"), "my own").unwrap();
+        let done = install(&project, &home, &wt, Harness::Antigravity, &["grill"]).unwrap();
+        assert_eq!(
+            done.kept,
+            [("grill".to_string(), PathBuf::from(".agents/skills/grill"))]
+        );
+        assert!(done.installed.is_empty() && done.copies.is_empty());
+        assert_eq!(fs::read_to_string(mine.join("SKILL.md")).unwrap(), "my own");
+    }
+
+    #[test]
+    fn a_skill_hakoniwa_cant_find_is_named() {
+        let (project, home, wt) = run_setup("run-missing");
+        let err = install(
+            &project,
+            &home,
+            &wt,
+            Harness::Claude,
+            &["tdd", "nope", "gone"],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.starts_with("skills 'nope', 'gone' not found"), "{err}");
+        assert!(err.contains("Claude's plugins") && err.contains("hakoniwa skills add"));
+        assert!(!wt.join(".claude/skills/tdd").exists(), "nothing copied");
+    }
+
     #[test]
     fn front_matter_reads_plain_quoted_and_folded_values() {
         let (n, d) = front_matter("---\nname: tdd\ndescription: \"Red, green: refactor\"\n---\n");
@@ -726,6 +998,7 @@ mod tests {
             source: Source::Plugin(plugin.into()),
             claude: true,
             gemini: false,
+            folder: std::path::PathBuf::new(),
         };
         let index = SkillIndex {
             skills: vec![mk("a"), mk("b")],
@@ -742,6 +1015,7 @@ mod tests {
             source: Source::Plugin("pocock".into()),
             claude: true,
             gemini: true,
+            folder: std::path::PathBuf::new(),
         };
         assert_eq!(
             s.prompt_for(Harness::Claude, " add a parser "),
@@ -767,6 +1041,7 @@ mod tests {
             source: Source::Project,
             claude,
             gemini: !claude,
+            folder: std::path::PathBuf::new(),
         };
         assert!(skill(false).usable_by(Harness::Antigravity));
         assert!(!skill(true).usable_by(Harness::Antigravity));
