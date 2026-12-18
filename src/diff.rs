@@ -211,6 +211,11 @@ pub fn parse_diff_lines(status: &str, stat: &str, diff: &str) -> Vec<DiffLine> {
             text: "Working tree clean — no uncommitted changes.".into(),
         });
     }
+    // The diff is what you check before approving, so it hides nothing: a bidi override in
+    // the code shows as `⟨U+202E⟩` (see `sanitize`). Tabs keep their indentation.
+    for line in &mut out {
+        line.text = crate::sanitize::visible(&line.text.replace('\t', "    "));
+    }
     out
 }
 
@@ -219,6 +224,21 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn diff_lines_show_hidden_characters_and_keep_tab_indentation() {
+        // "Trojan Source": the override makes a reviewer read the check as a comment.
+        let diff = "+++ b/a.rs\n+\tif admin { /*\u{202e} } if is_admin {\u{2066} */\n";
+        let lines = parse_diff_lines("", "", diff);
+        let added = lines
+            .iter()
+            .find(|l| l.kind == DiffLineKind::Added && l.text.contains("admin"))
+            .expect("added line");
+        assert_eq!(
+            added.text,
+            "+    if admin { /*⟨U+202E⟩ } if is_admin {⟨U+2066⟩ */"
+        );
+    }
 
     #[test]
     fn parses_status_stat_and_unified_diff_lines() {

@@ -10,6 +10,7 @@ mod gate;
 mod hook;
 mod micro_studio;
 mod pipeline;
+mod sanitize;
 mod scene;
 mod skills;
 mod studio_renderer;
@@ -461,7 +462,8 @@ fn run_tui(
 
 /// Sends a standard OSC 9 desktop notification sequence (terminated by BEL) to the terminal.
 fn emit_terminal_notification(backend: &mut CrosstermBackend<io::Stdout>, msg: &str) {
-    let clean: String = msg.chars().filter(|&c| !c.is_control()).take(120).collect();
+    // `visible` leaves no control character, so nothing can end the OSC 9 string early.
+    let clean: String = crate::sanitize::visible(msg).chars().take(120).collect();
     if !clean.is_empty() {
         let _ = write!(backend, "\x1b]9;Hakoniwa: {clean}\x07");
         let _ = backend.flush();
