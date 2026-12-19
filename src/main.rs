@@ -9,6 +9,7 @@ mod events;
 mod gate;
 mod hook;
 mod micro_studio;
+mod notify;
 mod pipeline;
 mod sanitize;
 mod scene;
@@ -154,6 +155,7 @@ fn run_tui(
     mut demo: Option<demo::Demo>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let live = demo.is_none();
+    let notify_terminal = notify::Terminal::from_tmux_env(std::env::var_os("TMUX").as_deref());
     let mut tailer = EventTailer::new(cfg.events_file.clone(), replay);
     // Agents started from the prompt bar (`/run`, `/resume`, an agent's own command).
     let paths = dispatch::RunPaths::from_config(&cfg)?;
@@ -275,7 +277,7 @@ fn run_tui(
             }
             if live {
                 for note in app.take_notifications() {
-                    emit_terminal_notification(terminal.backend_mut(), &note);
+                    emit_terminal_notification(terminal.backend_mut(), &note, notify_terminal);
                 }
             } else {
                 let _ = app.take_notifications();
@@ -460,12 +462,15 @@ fn run_tui(
     Ok(())
 }
 
-/// Sends a standard OSC 9 desktop notification sequence (terminated by BEL) to the terminal.
-fn emit_terminal_notification(backend: &mut CrosstermBackend<io::Stdout>, msg: &str) {
-    // `visible` leaves no control character, so nothing can end the OSC 9 string early.
-    let clean: String = crate::sanitize::visible(msg).chars().take(120).collect();
-    if !clean.is_empty() {
-        let _ = write!(backend, "\x1b]9;Hakoniwa: {clean}\x07");
+/// Writes a desktop notification and a bell, wrapped for tmux when inside it.
+fn emit_terminal_notification(
+    backend: &mut CrosstermBackend<io::Stdout>,
+    msg: &str,
+    terminal: notify::Terminal,
+) {
+    if let Some(bytes) = notify::notification_bytes(msg, terminal) {
+        // A notification that can't be written isn't worth stopping the office for.
+        let _ = write!(backend, "{bytes}");
         let _ = backend.flush();
     }
 }
