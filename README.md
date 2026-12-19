@@ -436,6 +436,10 @@ Used when toggled into an `HD` render mode via `[p]`:
 - `assets/office_bg.png` — `960×540` isometric office room
 - `assets/chars/<id>.png` — `256×384` sprite sheets (`4×4` grid of `64×96` frames: Idle, Walk Front, Walk Back, Work)
 
+## Security
+
+To report a vulnerability, such as a way past the Approval Gate, please don't open a public issue. See [SECURITY.md](SECURITY.md) for how to report it privately and what is in scope.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
