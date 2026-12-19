@@ -68,6 +68,7 @@ decisions_file = ".hakoniwa/decisions.jsonl"
 auto_spawn_agents = true     # an unknown agent id in an event gets its own character
 idle_lounge_secs = 120       # quiet this long -> walk to the Lounge (0 = never)
 log_history = 200            # activity log entries kept for scrolling back
+notify = true                # desktop notification and bell on approvals and pipeline stops
 
 [[agents]]
 id = "sora"
@@ -254,6 +255,18 @@ if hakoniwa gate --agent mina --summary "Deploy to production"; then ./deploy.sh
 | `3` | No answer: Hakoniwa isn't running, or `--timeout` (default 120 s) passed |
 
 Hakoniwa knows it's running from `.hakoniwa/tui.alive`, which it refreshes every second and deletes when it quits.
+
+### Notifications
+
+When an approval waits or a pipeline finishes or stops, Hakoniwa sends a desktop notification (OSC 9) and rings the terminal bell, so you hear about it while you work in another window. Terminals that support OSC 9 (iTerm2, WezTerm, kitty, Ghostty, Windows Terminal and others) show the notification; the rest just ring. Set `notify = false` under `[studio]` to turn both off.
+
+Inside tmux the notification is wrapped so tmux passes it on, which tmux 3.3 or later does only when passthrough is allowed. Add this to `~/.tmux.conf`, then run `tmux source-file ~/.tmux.conf`:
+
+```tmux
+set -g allow-passthrough all
+```
+
+`all` matters: with `on`, tmux passes it on only while Hakoniwa's pane is on screen, so nothing arrives while you work in another tmux window. Without passthrough you still get the bell: tmux marks Hakoniwa's window in its status line and passes the bell on to your terminal by default (`bell-action any`).
 
 ## Start Agents From Hakoniwa (`/run`)
 
