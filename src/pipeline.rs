@@ -185,6 +185,25 @@ pub struct TicketRun {
     /// How its review stands, on a stage with reviewers.
     #[serde(flatten)]
     pub review: Review,
+    /// On a `ship` stage: the branch it was shipped on and its pull request, once open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<String>,
+}
+
+impl TicketRun {
+    /// A ticket not started yet.
+    pub fn new(ticket: Ticket) -> Self {
+        Self {
+            ticket,
+            tag: None,
+            result: None,
+            review: Review::default(),
+            branch: None,
+            pr: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +232,12 @@ pub struct PipelineState {
     /// The tag of the ticket list a `per_ticket` stage is waiting for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<String>,
+    /// On a `ship` stage: the tag of the git work it is waiting for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shipping: Option<String>,
+    /// On a `ship` stage: the default branch, once the folder is ready for the first ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
     /// Makes each run's tag unique.
     pub serial: u64,
 }
@@ -230,6 +255,8 @@ impl PipelineState {
             waiting: Vec::new(),
             tickets: None,
             listing: None,
+            shipping: None,
+            default_branch: None,
             serial: 0,
         }
     }
@@ -252,10 +279,23 @@ impl PipelineState {
                     t.result.as_deref().unwrap_or("").trim()
                 );
                 push_reviews(&mut out, &t.review.findings);
+                if let Some(pr) = &t.pr {
+                    out.push_str(&format!("\n\nPull request: {pr}"));
+                }
                 out
             })
             .collect::<Vec<_>>()
             .join("\n\n")
+    }
+
+    /// On a `ship` stage: the ticket being worked on, the first without a pull request.
+    pub fn current_ticket(&self) -> Option<&TicketRun> {
+        self.tickets.iter().flatten().find(|t| t.pr.is_none())
+    }
+
+    /// On a `ship` stage: the last ticket shipped, whose branch the next one stacks on.
+    pub fn last_shipped(&self) -> Option<&TicketRun> {
+        self.tickets.iter().flatten().rev().find(|t| t.pr.is_some())
     }
 
     /// What the current stage hands on: its result and the reviewers' findings.
@@ -295,6 +335,40 @@ impl PipelineState {
         }
         out
     }
+}
+
+/// What a `ship` stage's agent is told about the git work, after its ticket's prompt.
+pub const SHIP_NOTE: &str = "Hakoniwa commits, pushes and opens the pull request for this \
+ticket once your work passes review. Leave your changes in this folder (committing them is \
+fine), and don't switch branches, push or open a pull request yourself.";
+
+/// What a reviewer of a `ship` stage's ticket is told about where its changes are.
+pub fn ship_review_note(base_branch: &str) -> String {
+    format!(
+        "The ticket's changes are everything since origin/{base_branch}, committed or not \
+         (git diff origin/{base_branch})."
+    )
+}
+
+/// The body of a ticket's pull request: it closes the issue, says what the work did and
+/// what its reviewers said, and, when it is stacked, what to merge first.
+pub fn pr_body(t: &TicketRun, goal: &str, stacked_on: Option<&TicketRun>) -> String {
+    let mut out = format!("Closes #{}.", t.ticket.number);
+    if let Some(prev) = stacked_on {
+        out.push_str(&format!(
+            "\n\nStacked on {} (`{}`): merge that first. When its branch is deleted after \
+             the merge, GitHub moves this pull request onto the branch it merged into.",
+            prev.pr.as_deref().unwrap_or("the ticket before"),
+            prev.branch.as_deref().unwrap_or("?"),
+        ));
+    }
+    out.push_str(&format!("\n\nPart of: {}", goal.trim()));
+    if let Some(result) = t.result.as_deref().filter(|r| !r.trim().is_empty()) {
+        out.push_str(&format!("\n\n## What was done\n\n{}", result.trim()));
+    }
+    push_reviews(&mut out, &t.review.findings);
+    out.push_str("\n\n---\n_Opened by a Hakoniwa pipeline._");
+    out
 }
 
 fn push_reviews(out: &mut String, findings: &[(String, String)]) {
@@ -654,15 +728,15 @@ mod tests {
                     held: None,
                     passed: true,
                 },
+                branch: Some("hakoniwa/issue-9".into()),
+                pr: Some("https://github.com/o/r/pull/1".into()),
             },
             TicketRun {
-                ticket: Ticket {
+                tag: Some("pipeline:1:3".into()),
+                ..TicketRun::new(Ticket {
                     number: 12,
                     title: "Add a parser".into(),
-                },
-                tag: Some("pipeline:1:3".into()),
-                result: None,
-                review: Review::default(),
+                })
             },
         ]);
         save(&path, Some(&s)).unwrap();
@@ -671,7 +745,7 @@ mod tests {
         assert_eq!(load(&path).unwrap(), Some(s.clone()));
         assert_eq!(
             s.tickets_result(),
-            "## #9 Fix login\nDone.\n\nReview by Ren:\nNit: rename x.\nVerdict: pass\n\n## #12 Add a parser\n"
+            "## #9 Fix login\nDone.\n\nReview by Ren:\nNit: rename x.\nVerdict: pass\n\nPull request: https://github.com/o/r/pull/1\n\n## #12 Add a parser\n"
         );
 
         // A state saved before per-ticket stages existed still loads.

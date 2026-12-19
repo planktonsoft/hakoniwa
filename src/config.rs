@@ -268,6 +268,10 @@ pub struct PipelineStageConfig {
     pub gate: bool,
     /// Run the stage once per open `ready-for-agent` issue.
     pub per_ticket: bool,
+    /// With `per_ticket`: take each ticket all the way to a pull request (work, review,
+    /// fixes, then commit, push and open it) before the next starts, each on a branch
+    /// stacked on the one before.
+    pub ship: bool,
     /// Agents (ids, names or roles) that review the stage's result before it moves on.
     pub reviewers: Vec<String>,
     /// How often a reviewer's `Verdict: block` sends the work back to the stage's agent
@@ -292,6 +296,7 @@ impl PipelineStageConfig {
             station: None,
             gate: false,
             per_ticket: false,
+            ship: false,
             reviewers: Vec::new(),
             max_fix_rounds: DEFAULT_FIX_ROUNDS,
         }
@@ -706,6 +711,13 @@ impl StudioConfig {
                             ))
                         })?,
                 };
+                let per_ticket = opt_bool(tbl, "per_ticket")?.unwrap_or(false);
+                let ship = opt_bool(tbl, "ship")?.unwrap_or(false);
+                if ship && !per_ticket {
+                    return Err(ConfigError::new(format!(
+                        "{scope}.ship needs per_ticket = true: it opens a pull request per ticket"
+                    )));
+                }
                 stages.push(PipelineStageConfig {
                     name,
                     status,
@@ -723,7 +735,8 @@ impl StudioConfig {
                         .map(|s| Station::parse(&s))
                         .transpose()?,
                     gate: opt_bool(tbl, "gate")?.unwrap_or(false),
-                    per_ticket: opt_bool(tbl, "per_ticket")?.unwrap_or(false),
+                    per_ticket,
+                    ship,
                     reviewers,
                     max_fix_rounds,
                 });
@@ -931,6 +944,7 @@ prompt = """
 station = "Whiteboard"
 gate = true
 per_ticket = true
+ship = true
 reviewers = ["@security", "Kai"]
 max_fix_rounds = 3
 
@@ -945,7 +959,7 @@ status = "failed"
         assert_eq!(spec.skill.as_deref(), Some("to-spec"));
         assert_eq!(spec.prompt.as_deref(), Some("Keep it short."));
         assert_eq!(spec.station, Some(Station::Whiteboard));
-        assert!(spec.gate && spec.per_ticket);
+        assert!(spec.gate && spec.per_ticket && spec.ship);
         assert_eq!(spec.reviewers, ["security", "Kai"]);
         assert_eq!(spec.max_fix_rounds, 3);
         let shown = &cfg.pipeline[1];
@@ -964,6 +978,8 @@ status = "failed"
         assert!(err("reviewers = \"security\"").contains("reviewers must be a list"));
         assert!(err("gate = \"yes\"").contains("'gate' to be a boolean"));
         assert!(err("per_ticket = 1").contains("'per_ticket' to be a boolean"));
+        assert!(err("ship = true").contains("pipeline[0].ship needs per_ticket = true"));
+        assert!(err("per_ticket = true\nship = 1").contains("'ship' to be a boolean"));
         assert!(err("role = \" \"").contains("pipeline[0].role is empty"));
         assert!(err("prompt = \"\"").contains("pipeline[0].prompt is empty"));
         assert!(err("station = \"Roof\"").to_lowercase().contains("roof"));

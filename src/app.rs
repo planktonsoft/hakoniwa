@@ -90,6 +90,16 @@ pub enum RunAction {
     /// List the open `ready-for-agent` issues for a `per_ticket` stage, and hand the list
     /// back with [`App::apply_ticket_list`] and this tag.
     ListTickets { tag: String },
+    /// Get `agent`'s folder ready for a `ship` stage's first ticket. The answer comes back
+    /// with [`App::apply_ship_answer`] and this tag.
+    PrepareTickets { tag: String, agent: String },
+    /// Commit, push and open the pull request for a `ship` stage's ticket, in `agent`'s
+    /// folder. The answer comes back with [`App::apply_ship_answer`] and this tag.
+    ShipTicket {
+        tag: String,
+        agent: String,
+        request: crate::ship::ShipRequest,
+    },
 }
 
 /// The request id of a `/pipeline` gate in the approval queue.
@@ -1490,7 +1500,20 @@ impl App {
         let phase = state.phase;
         self.chain = Some(state);
         self.chain_changed = true;
+        let shipping = self.stages[self.chain.as_ref().map_or(0, |c| c.stage)].ship
+            && self.chain.as_ref().is_some_and(|c| c.tickets.is_some());
         match phase {
+            // The git work that was out is asked for again; a ship step is safe to repeat.
+            Phase::Main if rerun.is_empty() && shipping => {
+                let Some(chain) = &mut self.chain else { return };
+                if chain.default_branch.is_none() {
+                    chain.tickets = None;
+                    chain.shipping = None;
+                    return self.begin_stage();
+                }
+                chain.shipping = None;
+                self.continue_tickets()
+            }
             Phase::Main if rerun.is_empty() => self.begin_stage(),
             Phase::Gate => self.open_gate(),
             Phase::Hold => self.open_hold(),
@@ -1602,6 +1625,23 @@ impl App {
         let n = tickets.len();
         let s = if n == 1 { "" } else { "s" };
         self.pipeline_log(Some(idx), format!("{stage}: {n} {label} ticket{s}"));
+        if self.stages[i].ship {
+            // One at a time, each to its pull request: the folder is got ready first.
+            let runs = tickets.into_iter().map(TicketRun::new).collect();
+            let agent = self.agents[idx].id.clone();
+            let name = self.agents[idx].name.clone();
+            if let Some(chain) = &mut self.chain {
+                chain.tickets = Some(runs);
+                let tag = chain.next_tag();
+                chain.shipping = Some(tag.clone());
+                self.run_actions
+                    .push(RunAction::PrepareTickets { tag, agent });
+            }
+            return self.pipeline_log(
+                Some(idx),
+                format!("{stage}: getting {name}'s folder ready (up-to-date default branch)"),
+            );
+        }
         let name = self.agents[idx].name.clone();
         let mut runs = Vec::with_capacity(n);
         for ticket in tickets {
@@ -1610,10 +1650,8 @@ impl App {
             let tag = self.dispatch_stage_run(idx, prompt, RunKind::Work, Some(ticket.number));
             self.pipeline_log(Some(idx), format!("{heading} → {name}"));
             runs.push(TicketRun {
-                ticket,
                 tag,
-                result: None,
-                review: Review::default(),
+                ..TicketRun::new(ticket)
             });
         }
         if let Some(chain) = &mut self.chain {
@@ -1786,14 +1824,26 @@ impl App {
         review.findings.clear();
         let result = result.clone().unwrap_or_default();
         let rounds = review.rounds;
+        // On a ship stage the ticket's work sits on top of the ticket before's branch.
+        let base = match (stage.ship, ticket) {
+            (true, Some(_)) => chain
+                .last_shipped()
+                .and_then(|t| t.branch.clone())
+                .or_else(|| chain.default_branch.clone()),
+            _ => None,
+        };
         self.chain_changed = true;
         for r in &stage.reviewers {
             match self.resolve_agent(r) {
                 Ok(idx) => {
                     let name = self.agents[idx].name.clone();
                     self.pipeline_log(Some(idx), format!("{label} review → {name}"));
-                    let prompt =
+                    let mut prompt =
                         crate::pipeline::review_prompt(&stage.name, &what, &result, rounds);
+                    if let Some(base) = &base {
+                        prompt
+                            .push_str(&format!("\n\n{}", crate::pipeline::ship_review_note(base)));
+                    }
                     self.dispatch_stage_run(idx, prompt, RunKind::Review, ticket);
                 }
                 Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
@@ -1873,8 +1923,11 @@ impl App {
     /// next stage, or to you, when the review loop left some of it held.
     fn check_settled(&mut self) {
         let Some(chain) = &mut self.chain else { return };
-        if !chain.waiting.is_empty() || chain.listing.is_some() {
+        if !chain.waiting.is_empty() || chain.listing.is_some() || chain.shipping.is_some() {
             return;
+        }
+        if self.stages[chain.stage].ship && chain.tickets.is_some() {
+            return self.continue_tickets();
         }
         let reviewed = !self.stages[chain.stage].reviewers.is_empty();
         let done = |result: &Option<String>, review: &Review| {
@@ -1896,6 +1949,143 @@ impl App {
             self.finish_stage();
         } else {
             self.open_hold();
+        }
+    }
+
+    /// A `ship` stage's next step: start the current ticket's work, ship it once its review
+    /// settled (or ask you, when it was held), or finish the stage when every ticket has its
+    /// pull request.
+    fn continue_tickets(&mut self) {
+        let Some(chain) = &mut self.chain else { return };
+        if !chain.waiting.is_empty() || chain.shipping.is_some() {
+            return;
+        }
+        let i = chain.stage;
+        let reviewed = !self.stages[i].reviewers.is_empty();
+        let Some(current) = chain.current_ticket().cloned() else {
+            chain.result = Some(chain.tickets_result());
+            return self.finish_stage();
+        };
+        let idx = match self.stage_agent(i) {
+            Ok(idx) => idx,
+            Err(why) => return self.fail_stage(why),
+        };
+        let heading = current.ticket.heading();
+        match &current.result {
+            None if current.tag.is_none() => {
+                let prompt = format!(
+                    "{}\n\n{}",
+                    self.stage_prompt_for(idx, &heading),
+                    crate::pipeline::SHIP_NOTE
+                );
+                let tag = self.dispatch_stage_run(
+                    idx,
+                    prompt,
+                    RunKind::Work,
+                    Some(current.ticket.number),
+                );
+                if let Some(t) = self.ticket_mut(Some(current.ticket.number)) {
+                    t.tag = tag;
+                }
+                let name = self.agents[idx].name.clone();
+                self.pipeline_log(Some(idx), format!("{heading} → {name}"));
+            }
+            None => {}
+            Some(_) if reviewed && !current.review.settled() => {}
+            Some(_) if current.review.held.is_some() => self.open_hold(),
+            Some(_) => self.ship_current(idx, &current),
+        }
+    }
+
+    /// Asks the shell to commit, push and open the pull request for `ticket`.
+    fn ship_current(&mut self, idx: usize, ticket: &TicketRun) {
+        let Some(chain) = &mut self.chain else { return };
+        let previous = chain.last_shipped().cloned();
+        let Some(base_branch) = previous
+            .as_ref()
+            .and_then(|t| t.branch.clone())
+            .or_else(|| chain.default_branch.clone())
+        else {
+            return self
+                .fail_stage("the default branch isn't known; start the pipeline again".into());
+        };
+        let request = crate::ship::ShipRequest {
+            ticket: ticket.ticket.number,
+            title: ticket.ticket.title.trim().to_string(),
+            body: crate::pipeline::pr_body(ticket, &chain.input, previous.as_ref()),
+            base_branch: base_branch.clone(),
+        };
+        let tag = chain.next_tag();
+        chain.shipping = Some(tag.clone());
+        self.chain_changed = true;
+        let agent = self.agents[idx].id.clone();
+        self.run_actions.push(RunAction::ShipTicket {
+            tag,
+            agent,
+            request,
+        });
+        self.pipeline_log(
+            Some(idx),
+            format!(
+                "{}: opening its pull request into {base_branch}",
+                ticket.ticket.heading()
+            ),
+        );
+    }
+
+    /// The git work a `ship` stage asked for is done (or failed), tagged as it was asked.
+    pub fn apply_ship_answer(&mut self, tag: &str, answer: crate::ship::ShipAnswer) {
+        use crate::ship::ShipAnswer;
+        let Some(chain) = &mut self.chain else { return };
+        if chain.shipping.as_deref() != Some(tag) {
+            return; // for a chain that stopped meanwhile
+        }
+        chain.shipping = None;
+        let stage = chain.stage;
+        self.chain_changed = true;
+        let agent = self.stage_agent(stage).ok();
+        match answer {
+            ShipAnswer::Prepared(Ok(default)) => {
+                if let Some(chain) = &mut self.chain {
+                    chain.default_branch = Some(default);
+                }
+                self.continue_tickets();
+            }
+            ShipAnswer::Prepared(Err(e)) => {
+                self.fail_stage(format!("couldn't get the folder ready: {}", first_line(&e)))
+            }
+            ShipAnswer::Shipped(result) => {
+                let Some(current) = self
+                    .chain
+                    .as_ref()
+                    .and_then(|c| c.current_ticket())
+                    .map(|t| t.ticket.clone())
+                else {
+                    return;
+                };
+                let shipped = match result {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return self.fail_stage(format!(
+                            "{}: couldn't open its pull request: {}",
+                            current.heading(),
+                            first_line(&e)
+                        ))
+                    }
+                };
+                if let Some(t) = self.ticket_mut(Some(current.number)) {
+                    t.branch = Some(shipped.branch);
+                    t.pr = Some(shipped.url.clone());
+                }
+                self.pipeline_log(
+                    agent,
+                    format!("{}: pull request {}", current.heading(), shipped.url),
+                );
+                if let Some(w) = shipped.warning {
+                    self.push_log_for(agent, format!("[warn] {}", first_line(&w)));
+                }
+                self.continue_tickets();
+            }
         }
     }
 
@@ -2005,6 +2195,19 @@ impl App {
         let i = chain.stage;
         match (chain.phase, accepted) {
             (Phase::Gate, true) => self.advance(),
+            // On a ship stage, your Y ships the held ticket and the next one starts.
+            (Phase::Hold, true) if self.stages[i].ship => {
+                let Some(chain) = &mut self.chain else { return };
+                chain.phase = Phase::Main;
+                let current = chain.current_ticket().map(|t| t.ticket.number);
+                if let Some(t) = self.ticket_mut(current) {
+                    t.review.held = None;
+                    t.review.passed = true;
+                }
+                self.chain_changed = true;
+                self.pipeline_log(None, format!("{name}: shipping the held ticket anyway"));
+                self.continue_tickets();
+            }
             // Your Y on held work is the stage's gate too: it goes on.
             (Phase::Hold, true) => {
                 self.pipeline_log(None, format!("{name}: going on with the held review"));
@@ -2071,8 +2274,22 @@ impl App {
             Some(chain) => {
                 let stage = &self.stages[chain.stage].name;
                 let reviewed = !self.stages[chain.stage].reviewers.is_empty();
+                let ship = self.stages[chain.stage].ship;
                 let doing = match (chain.phase, &chain.tickets) {
                     (Phase::Main, _) if chain.listing.is_some() => "listing tickets".to_string(),
+                    (Phase::Main | Phase::Hold, Some(ts)) if ship => {
+                        let shipped = ts.iter().filter(|t| t.pr.is_some()).count();
+                        let on = chain.current_ticket().map_or(String::new(), |t| {
+                            let step = match (&t.result, chain.shipping.is_some()) {
+                                (_, true) => "opening the pull request for",
+                                (None, _) => "working on",
+                                (Some(_), _) if chain.phase == Phase::Hold => "waiting for you on",
+                                (Some(_), _) => "reviewing",
+                            };
+                            format!("{step} {}, ", t.ticket.heading())
+                        });
+                        format!("{on}{shipped}/{} tickets have pull requests", ts.len())
+                    }
                     (Phase::Main, Some(ts)) => format!(
                         "working ({}/{} tickets done)",
                         ts.iter()
@@ -2971,7 +3188,10 @@ role = "Ren"
                 RunAction::Run {
                     agent, prompt, tag, ..
                 } => Some((agent, prompt, tag?)),
-                RunAction::Cancel { .. } | RunAction::ListTickets { .. } => None,
+                RunAction::Cancel { .. }
+                | RunAction::ListTickets { .. }
+                | RunAction::PrepareTickets { .. }
+                | RunAction::ShipTicket { .. } => None,
             })
             .collect()
     }
@@ -3317,6 +3537,259 @@ role = "qa"
             .filter(|a| !matches!(a, RunAction::ListTickets { .. }))
             .collect();
         tag
+    }
+
+    /// `ticket_app`, with its `tdd` stage shipping each ticket.
+    fn ship_app() -> App {
+        let mut app = ticket_app();
+        app.stages[1].ship = true;
+        app
+    }
+
+    /// The git work the app asked for, leaving its runs for `runs_asked`.
+    fn git_asked(app: &mut App) -> Vec<RunAction> {
+        let (git, rest): (Vec<_>, Vec<_>) = app.take_run_actions().into_iter().partition(|a| {
+            matches!(
+                a,
+                RunAction::PrepareTickets { .. } | RunAction::ShipTicket { .. }
+            )
+        });
+        app.run_actions = rest;
+        git
+    }
+
+    fn prepare_tag(app: &mut App) -> String {
+        match git_asked(app).as_slice() {
+            [RunAction::PrepareTickets { tag, agent }] => {
+                assert_eq!(agent, "dev");
+                tag.clone()
+            }
+            other => panic!("expected one PrepareTickets, got {other:?}"),
+        }
+    }
+
+    fn ship_asked(app: &mut App) -> (String, crate::ship::ShipRequest) {
+        match git_asked(app).as_slice() {
+            [RunAction::ShipTicket {
+                tag,
+                agent,
+                request,
+            }] => {
+                assert_eq!(agent, "dev");
+                (tag.clone(), request.clone())
+            }
+            other => panic!("expected one ShipTicket, got {other:?}"),
+        }
+    }
+
+    fn shipped(n: u64, pr: u64) -> crate::ship::ShipAnswer {
+        crate::ship::ShipAnswer::Shipped(Ok(crate::ship::Shipped {
+            branch: format!("hakoniwa/issue-{n}"),
+            url: format!("https://github.com/o/r/pull/{pr}"),
+            warning: None,
+        }))
+    }
+
+    /// Runs a ship stage up to its first ticket's run; returns that run.
+    fn up_to_first_ticket(app: &mut App) -> (String, String, String) {
+        let list = up_to_tickets(app);
+        app.apply_ticket_list(
+            &list,
+            Ok(vec![ticket(12, "Add a parser"), ticket(9, "Fix login")]),
+        );
+        let tag = prepare_tag(app);
+        assert!(
+            runs_asked(app).is_empty(),
+            "no run before the folder is ready"
+        );
+        app.apply_ship_answer(&tag, crate::ship::ShipAnswer::Prepared(Ok("main".into())));
+        let runs = runs_asked(app);
+        assert_eq!(runs.len(), 1, "one ticket at a time: {runs:?}");
+        runs.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn a_ship_stage_takes_each_ticket_to_a_stacked_pull_request_before_the_next() {
+        let mut app = ship_app();
+        let first = up_to_first_ticket(&mut app);
+        assert_eq!(first.0, "dev");
+        assert!(first.1.starts_with("/tdd #9 Fix login\n\n"), "{}", first.1);
+        assert!(first.1.ends_with(crate::pipeline::SHIP_NOTE), "{}", first.1);
+
+        finish(&mut app, "dev", &first.2, true, "Login fixed.");
+        let review = runs_asked(&mut app);
+        assert_eq!(review[0].0, "sec");
+        assert!(review[0]
+            .1
+            .contains(&crate::pipeline::ship_review_note("main")));
+        command(&mut app, "/pipeline");
+        assert!(
+            app.last_log()
+                .contains("reviewing #9 Fix login, 0/2 tickets have pull requests"),
+            "{}",
+            app.last_log()
+        );
+
+        // Passed: shipped into main before the next ticket starts.
+        finish(&mut app, "sec", &review[0].2, true, PASS);
+        let (tag, req) = ship_asked(&mut app);
+        assert!(
+            runs_asked(&mut app).is_empty(),
+            "#12 waits for #9's pull request"
+        );
+        assert_eq!((req.ticket, req.title.as_str()), (9, "Fix login"));
+        assert_eq!(req.base_branch, "main");
+        assert!(
+            req.body
+                .starts_with("Closes #9.\n\nPart of: build the parser"),
+            "{}",
+            req.body
+        );
+        assert!(req.body.contains("Login fixed."));
+        assert!(req.body.contains("Review by Kai:\nFine."));
+        assert!(!req.body.contains("Stacked on"));
+        command(&mut app, "/pipeline");
+        assert!(app
+            .last_log()
+            .contains("opening the pull request for #9 Fix login"));
+
+        app.apply_ship_answer(&tag, shipped(9, 1));
+        assert!(app.logs.iter().any(
+            |l| l.text == "[Pipeline] #9 Fix login: pull request https://github.com/o/r/pull/1"
+        ));
+        let second = runs_asked(&mut app);
+        assert_eq!(second.len(), 1);
+        assert!(second[0].1.starts_with("/tdd #12 Add a parser"));
+
+        // The second stacks on the first: reviewed against its branch, and its PR goes into it.
+        finish(&mut app, "dev", &second[0].2, true, "Parser added.");
+        let review = runs_asked(&mut app);
+        assert!(review[0]
+            .1
+            .contains(&crate::pipeline::ship_review_note("hakoniwa/issue-9")));
+        finish(&mut app, "sec", &review[0].2, true, PASS);
+        let (tag, req) = ship_asked(&mut app);
+        assert_eq!(req.base_branch, "hakoniwa/issue-9");
+        assert!(req
+            .body
+            .contains("Stacked on https://github.com/o/r/pull/1 (`hakoniwa/issue-9`)"));
+        app.apply_ship_answer(&tag, shipped(12, 2));
+
+        // Every ticket has its pull request: the stage's gate, then the next stage.
+        assert_eq!(app.approval_count(), 1);
+        app.approve(true);
+        let test = runs_asked(&mut app);
+        assert_eq!(test[0].0, "qa");
+        assert!(test[0]
+            .1
+            .contains("Pull request: https://github.com/o/r/pull/1"));
+        assert!(test[0]
+            .1
+            .contains("Pull request: https://github.com/o/r/pull/2"));
+    }
+
+    #[test]
+    fn a_held_ticket_on_a_ship_stage_asks_you_at_once() {
+        for accept in [true, false] {
+            let mut app = ship_app();
+            let first = up_to_first_ticket(&mut app);
+            finish(&mut app, "dev", &first.2, true, "Login fixed.");
+            let review = runs_asked(&mut app);
+            finish(&mut app, "sec", &review[0].2, true, "Looks odd.");
+            // No verdict: you decide now, before #12 starts on top of it.
+            assert_eq!(app.approval_count(), 1);
+            assert!(app
+                .current_approval()
+                .unwrap()
+                .summary
+                .contains("#9 Fix login"));
+            assert!(git_asked(&mut app).is_empty());
+            app.approve(accept);
+            if accept {
+                let (_, req) = ship_asked(&mut app);
+                assert_eq!(req.ticket, 9);
+                assert!(app.chain.is_some());
+            } else {
+                assert!(git_asked(&mut app).is_empty());
+                assert!(app.chain.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_ship_stage_fails_when_its_git_work_fails() {
+        use crate::ship::ShipAnswer;
+        let mut app = ship_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login")]));
+        let tag = prepare_tag(&mut app);
+        app.apply_ship_answer("pipeline:1:99", ShipAnswer::Prepared(Ok("main".into())));
+        assert!(
+            runs_asked(&mut app).is_empty(),
+            "an answer for another request is ignored"
+        );
+        app.apply_ship_answer(
+            &tag,
+            ShipAnswer::Prepared(Err(
+                "'/w' has uncommitted changes; commit or stash them".into()
+            )),
+        );
+        assert!(app.chain.is_none());
+        assert_eq!(statuses(&app), [Done, Failed, Pending]);
+        assert!(app.logs.iter().any(|l| l
+            .text
+            .contains("tdd failed: couldn't get the folder ready: '/w' has uncommitted changes")));
+
+        let mut app = ship_app();
+        let first = up_to_first_ticket(&mut app);
+        finish(&mut app, "dev", &first.2, true, "Login fixed.");
+        let review = runs_asked(&mut app);
+        finish(&mut app, "sec", &review[0].2, true, PASS);
+        let (tag, _) = ship_asked(&mut app);
+        app.apply_ship_answer(
+            &tag,
+            ShipAnswer::Shipped(Err("git push failed: rejected".into())),
+        );
+        assert!(app.chain.is_none());
+        assert!(app.logs.iter().any(|l| l
+            .text
+            .contains("#9 Fix login: couldn't open its pull request: git push failed: rejected")));
+        assert!(
+            runs_asked(&mut app).is_empty(),
+            "#12 doesn't start on a failed ticket"
+        );
+    }
+
+    #[test]
+    fn a_ship_stage_resumes_where_it_was() {
+        // Stopped while #9's pull request was being opened: it is asked for again.
+        let mut app = ship_app();
+        let first = up_to_first_ticket(&mut app);
+        finish(&mut app, "dev", &first.2, true, "Login fixed.");
+        let review = runs_asked(&mut app);
+        finish(&mut app, "sec", &review[0].2, true, PASS);
+        let _ = ship_asked(&mut app);
+        let saved = app.chain.clone().unwrap();
+        assert!(saved.shipping.is_some());
+        let saved: PipelineState =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+
+        let mut app = ship_app();
+        app.resume_pipeline(saved.clone());
+        let (tag, req) = ship_asked(&mut app);
+        assert_eq!((req.ticket, req.base_branch.as_str()), (9, "main"));
+        app.apply_ship_answer(&tag, shipped(9, 1));
+        assert!(runs_asked(&mut app)[0]
+            .1
+            .starts_with("/tdd #12 Add a parser"));
+
+        // Stopped before the folder was ready: the tickets are listed again.
+        let mut app = ship_app();
+        app.resume_pipeline(PipelineState {
+            default_branch: None,
+            ..saved
+        });
+        assert!(list_asked(&mut app).is_some());
     }
 
     fn ticket(number: u64, title: &str) -> Ticket {
