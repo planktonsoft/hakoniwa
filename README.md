@@ -22,11 +22,13 @@ The painted HD art (`assets/`) is built into the binary, so an installed `hakoni
 
 ### Checks (CI)
 
-Every pull request and every push to `main` runs `.github/workflows/ci.yml`: `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test` on Linux and macOS, plus a smoke test of the release binary (`--help`, and `hakoniwa hook` always printing `{}`). Run the same checks before you push:
+Every pull request and every push to `main` runs `.github/workflows/ci.yml`: `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test` on Linux and macOS, plus a smoke test of the release binary (`--help`, and `hakoniwa hook` always printing `{}`), and `cargo deny check`. That last one enforces the dependency policy in `deny.toml`: no known vulnerabilities or yanked crates, only the listed licences, no wildcard versions, and crates.io as the only source. Run the same checks before you push:
 
 ```bash
 cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
 ```
+
+`cargo deny` is a separate install: `cargo install --locked cargo-deny`, then `cargo deny --locked check`.
 
 `Cargo.lock` is committed, so CI and releases build with exactly the tested dependency versions.
 
