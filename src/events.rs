@@ -12,6 +12,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ConfigError, StageStatus, Station, StudioConfig};
+use crate::sanitize::{display, visible};
 
 pub const WIRE_VERSION: u32 = 1;
 
@@ -139,7 +140,7 @@ impl StudioEvent {
                 if name.trim().is_empty() {
                     return Err(ConfigError::new("event 'stage' cannot be empty"));
                 }
-                Some((name, StageStatus::parse(&st)?))
+                Some((display(&name), StageStatus::parse(&st)?))
             }
             (Some(name), None) => {
                 return Err(ConfigError::new(format!(
@@ -160,7 +161,8 @@ impl StudioEvent {
                     return Err(ConfigError::new("event 'approval' summary cannot be empty"));
                 }
                 let branch = wire.branch.unwrap_or_else(|| "main".to_string());
-                Some((summary, branch))
+                // What a human decides on: hide nothing (see `sanitize`).
+                Some((visible(&summary), visible(&branch)))
             }
             None => None,
         };
@@ -189,10 +191,19 @@ impl StudioEvent {
         }
 
         Ok(Self {
-            agent: wire.agent.filter(|s| !s.trim().is_empty()),
+            agent: wire
+                .agent
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| visible(&s)),
             station,
-            role: wire.role.filter(|s| !s.trim().is_empty()),
-            log: wire.log.filter(|s| !s.trim().is_empty()),
+            role: wire
+                .role
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| display(&s)),
+            log: wire
+                .log
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| display(&s)),
             alert: wire.alert,
             stage_update,
             approval,
@@ -200,7 +211,12 @@ impl StudioEvent {
             request_id,
             withdraw,
             run_id: wire.run_id.filter(|s| !s.trim().is_empty()),
-            tool: wire.tool.filter(|s| !s.trim().is_empty()),
+            tool: wire
+                .tool
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| visible(&s)),
+            // Kept as sent: Always Allow matches the command the hook will ask about again.
+            // It is never drawn as it is; the summary shows it, made visible.
             command: wire.command.filter(|s| !s.trim().is_empty()),
         })
     }

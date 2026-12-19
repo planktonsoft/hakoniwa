@@ -214,6 +214,8 @@ Now when Claude Code would ask for permission, the agent walks to the gate and t
 
 `A` allows it and keeps allowing the same thing from that agent until you close Hakoniwa. For a shell command that is the exact command: allowing `cargo test` doesn't allow `cargo test && rm -rf ~`, `cargo fmt` or any other command, so each new one is asked about. For other tools, such as an edit, it is every call of that tool by that agent. A request that doesn't say what it would run (a `hakoniwa gate` summary, or a shell request from an older hook) has no `[A]`, and `A` approves it once.
 
+Text from agents is never drawn as it was sent. In the approval bar and the diff view nothing is hidden: a terminal escape shows as `␛`, a line break inside a command as `␊`, and an invisible character, such as a bidi override that could make `rm -rf ~` read as something else, as `⟨U+202E⟩`. In logs, run output and notifications, colour codes and other escape sequences are dropped.
+
 It is opt-in, and Claude always keeps its own prompt as a fallback. When Hakoniwa isn't running, or nobody presses `Y`/`N` within 120 seconds (`--gate-timeout <secs>` on the hook command), the hook steps aside and Claude asks in its terminal as usual. Closing Hakoniwa hands any waiting requests back to Claude right away. Run `hakoniwa connect claude` without `--gate` to turn it off.
 
 `connect --gate` writes this `PermissionRequest` hook, with a `timeout` longer than the gate's wait so Claude doesn't cut it off:

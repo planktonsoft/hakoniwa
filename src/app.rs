@@ -345,12 +345,13 @@ impl App {
 
     fn push_notification(&mut self, msg: String) {
         if self.notify && !msg.trim().is_empty() {
-            self.pending_notifications.push(msg);
+            self.pending_notifications
+                .push(crate::sanitize::display(&msg));
         }
     }
 
     fn set_bubble(&mut self, idx: usize, raw: &str) {
-        let snippet = short_bubble_text(raw);
+        let snippet = crate::sanitize::display(&short_bubble_text(raw));
         if snippet.is_empty() {
             return;
         }
@@ -558,7 +559,8 @@ impl App {
         let entry = LogEntry {
             at: wall_clock(),
             agent,
-            text: msg,
+            // Every log line, whatever built it, is drawn clean (see `sanitize`).
+            text: crate::sanitize::display(&msg),
         };
         // Scrolled up: keep the same lines in view as new ones arrive below.
         if self.log_scroll > 0 && self.shows(&entry) {
@@ -1192,7 +1194,7 @@ impl App {
                 if let Some(i) = self.find_agent_index(agent) {
                     self.touch(i);
                     let out = &mut self.info[i].output;
-                    out.push_back(line.clone());
+                    out.push_back(crate::sanitize::display(line));
                     while out.len() > OUTPUT_HISTORY_LIMIT {
                         out.pop_front();
                     }
@@ -1975,6 +1977,8 @@ impl App {
     /// Puts the chain's Y/N in the approval bar, with the stage's agent at the gate.
     fn ask_at_gate(&mut self, summary: String) {
         let Some(chain) = &self.chain else { return };
+        // Ticket titles and reviews go into it.
+        let summary = crate::sanitize::visible(&summary);
         let i = chain.stage;
         let agent_idx = self.stage_agent(i).ok();
         if let Some(idx) = agent_idx {
@@ -2213,7 +2217,7 @@ impl App {
         self.session_allow.insert(rule_key.clone());
         let tool_name = req.tool.clone().unwrap_or_default();
         let what = match &rule_key.2 {
-            Some(command) => format!("{tool_name}: {command}"),
+            Some(command) => format!("{tool_name}: {}", crate::sanitize::visible(command)),
             None => tool_name,
         };
         self.push_log_for(
@@ -2465,6 +2469,37 @@ mod tests {
     use crate::events::parse_jsonl_line;
     use crate::studio_renderer::AnimState;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn run_output_logs_bubbles_and_notifications_are_drawn_clean() {
+        use crate::dispatch::RunUpdate;
+        let mut app = App::from_config(&StudioConfig::default());
+        app.notify = true;
+        app.apply_run_update(&RunUpdate::Output {
+            agent: "mina".into(),
+            line: "\x1b[31mred\x1b[0m \x1b]52;c;cm0=\x07\u{202e}tail".into(),
+        });
+        assert_eq!(
+            app.info[1].output.back().map(String::as_str),
+            Some("red ⟨U+202E⟩tail")
+        );
+        let bubble = &app.info[1].bubble.as_ref().unwrap().text;
+        assert!(!bubble.chars().any(char::is_control), "{bubble:?}");
+
+        app.apply_event(event(
+            r#"{"agent":"ren","log":"done \u001b[2J\u2066x\u2069","approval":"Push \u001b]0;t\u0007","branch":"main"}"#,
+        ));
+        let texts: Vec<_> = app.logs.iter().map(|l| l.text.clone()).collect();
+        assert!(
+            texts.iter().any(|t| t.ends_with("done ⟨U+2066⟩x⟨U+2069⟩")),
+            "{texts:?}"
+        );
+        let notes = app.take_notifications();
+        assert_eq!(notes, ["Approval needed: Push ␛]0;t␇"]);
+        for line in app.logs.iter().map(|l| &l.text).chain(&notes) {
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+        }
+    }
 
     fn event(json: &str) -> StudioEvent {
         parse_jsonl_line(json).unwrap().unwrap()

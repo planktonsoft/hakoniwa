@@ -598,7 +598,11 @@ fn tool_event(tool: &str, input: &Value) -> (Station, bool, String) {
 
 fn permission_log(tool: &str, input: &Value) -> String {
     match kind(tool) {
-        Some(Station::ServerRack) => command_arg(input).map(|c| format!("Wants to run {c}")),
+        // The whole command, line breaks shown as ␊: a second line must not hide behind the
+        // first one in the approval bar.
+        Some(Station::ServerRack) => {
+            full_command(input).map(|c| format!("Wants to run {}", crate::sanitize::visible(&c)))
+        }
         Some(Station::DevDesk) => file_arg(input).map(|f| format!("Wants to edit {f}")),
         _ => None,
     }
@@ -625,10 +629,7 @@ fn notification_event(v: &Value) -> (Station, bool, String) {
 
 /// One line, no control characters, at most [`MAX_LOG`] characters.
 fn clean_log(raw: &str) -> String {
-    let flat: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
+    let flat = crate::sanitize::display(raw);
     let words: Vec<&str> = flat.split_whitespace().collect();
     let line = words.join(" ");
     if line.chars().count() <= MAX_LOG {
@@ -732,6 +733,19 @@ mod tests {
         );
         assert_eq!(station(&idle), Station::Lounge);
         assert_eq!(idle.alert, Some(false));
+    }
+
+    #[test]
+    fn a_permission_request_shows_every_line_of_its_command() {
+        let req = event(
+            r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash",
+                "tool_input":{"command":"cargo test\nrm -rf ~"}}"#,
+        );
+        assert_eq!(
+            req.log.as_deref(),
+            Some("Wants to run cargo test␊rm -rf ~"),
+            "the second line must not hide behind the first"
+        );
     }
 
     #[test]

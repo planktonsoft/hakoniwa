@@ -1404,6 +1404,35 @@ mod tests {
         assert!(screen_of(&app, &mut r, 160, 48).contains("[A] always"));
     }
 
+    #[test]
+    fn a_hostile_approval_from_the_events_file_hides_nothing_in_the_bar() {
+        let mut app = App::from_config(&StudioConfig::default());
+        // As written to events.jsonl by any script: a bidi override in the summary, an OSC 52
+        // clipboard write in the branch, and a command whose second line does the damage.
+        app.apply_event(
+            crate::events::parse_jsonl_line(
+                r#"{"request_id":"r1","agent":"mina","approval":"Run \u202e~ fr- mr\u202c tests","branch":"main\u001b]52;c;cm0=\u0007","tool":"Bash","command":"cargo test\nrm -rf ~"}"#,
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        let mut r = renderer();
+        let screen = screen_of(&app, &mut r, 200, 48);
+        assert!(
+            screen.contains("Run ⟨U+202E⟩~ fr- mr⟨U+202C⟩ tests"),
+            "{screen}"
+        );
+        assert!(screen.contains("main␛]52;c;cm0=␇"), "{screen}");
+        for hidden in ['\u{202e}', '\u{202c}', '\u{1b}', '\u{7}'] {
+            assert!(!screen.contains(hidden), "{hidden:?} reached the screen");
+        }
+        // The command is kept as sent, so Always Allow matches it exactly next time.
+        assert_eq!(
+            app.current_approval().unwrap().command.as_deref(),
+            Some("cargo test\nrm -rf ~")
+        );
+    }
+
     fn screen_of(app: &App, r: &mut IsometricStudioRenderer, w: u16, h: u16) -> String {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| draw(f, app, r)).unwrap();
