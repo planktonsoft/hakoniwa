@@ -586,35 +586,201 @@ fn draw_pipeline_chips(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn log_line<'a>(e: &'a LogEntry, p: &Palette, time: bool) -> Line<'a> {
-    let mut spans = Vec::new();
-    if time {
-        spans.push(Span::styled(
-            format!("{} ", e.at),
-            Style::default().fg(p.dim),
-        ));
+/// Tags wider than this are cut, so one long name can't push every message right.
+const MAX_TAG_WIDTH: usize = 12;
+/// Narrower than this, a message keeps the whole row and the time is left out.
+const MIN_MESSAGE_WIDTH: usize = 16;
+
+/// A log line's leading `[Tag]`, and the message after it.
+fn split_tag(text: &str) -> Option<(&str, &str)> {
+    let (tag, msg) = text.strip_prefix('[')?.split_once(']')?;
+    Some((tag, msg.trim_start()))
+}
+
+fn names_agent(a: &IsometricAgent, tag: &str) -> bool {
+    a.id.eq_ignore_ascii_case(tag) || a.name.eq_ignore_ascii_case(tag)
+}
+
+/// A tag names an outcome (green or red) or an agent (its TEAM outfit colour).
+fn tag_color(tag: &str, agents: &[IsometricAgent], p: &Palette) -> Color {
+    match tag {
+        "APPROVED" | "AUTO-APPROVED" => Color::Rgb(56, 183, 100),
+        "REJECTED" => Color::Rgb(177, 62, 83),
+        _ => agents
+            .iter()
+            .find(|a| names_agent(a, tag))
+            .map_or(p.accent, swatch),
     }
-    // "[Name] message" → coloured name tag.
-    let tagged = e
-        .text
-        .strip_prefix('[')
-        .and_then(|rest| rest.split_once(']'));
-    match tagged {
-        Some((tag, msg)) => {
-            let col = match tag {
-                "APPROVED" | "AUTO-APPROVED" => Color::Rgb(56, 183, 100),
-                "REJECTED" => Color::Rgb(177, 62, 83),
-                _ => p.accent,
-            };
-            spans.push(Span::styled(
-                format!("{tag:>8} "),
-                Style::default().fg(col).add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(msg.trim_start(), Style::default().fg(p.text)));
+}
+
+/// The text after `[Tag]` is about one agent; filtered to that agent, the tag says nothing.
+fn shown_tag<'a>(
+    e: &'a LogEntry,
+    agents: &[IsometricAgent],
+    focus: Option<usize>,
+) -> Option<(&'a str, &'a str)> {
+    let (tag, msg) = split_tag(&e.text)?;
+    let own = focus
+        .and_then(|i| agents.get(i))
+        .is_some_and(|a| names_agent(a, tag));
+    Some((if own { "" } else { tag }, msg))
+}
+
+/// Splits `text` into rows at most `width` columns wide, breaking between words and inside
+/// a word only when it alone is too wide. Runs of spaces become one.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut row_w = 0;
+    for word in text.split(' ').filter(|w| !w.is_empty()) {
+        let word_w = unicode_width::UnicodeWidthStr::width(word);
+        let gap = usize::from(!row.is_empty());
+        if row_w + gap + word_w <= width {
+            if gap == 1 {
+                row.push(' ');
+            }
+            row.push_str(word);
+            row_w += gap + word_w;
+            continue;
         }
-        None => spans.push(Span::styled(e.text.as_str(), Style::default().fg(p.dim))),
+        if !row.is_empty() {
+            rows.push(std::mem::take(&mut row));
+            row_w = 0;
+        }
+        for c in word.chars() {
+            let w = c.width().unwrap_or(0);
+            if row_w + w > width && !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+                row_w = 0;
+            }
+            row.push(c);
+            row_w += w;
+        }
     }
-    Line::from(spans)
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+/// The columns of one activity log view: a short time when there's room, then a tag column
+/// as wide as the widest tag in view, then the message, wrapped under itself.
+struct LogLayout {
+    time: bool,
+    tag_width: usize,
+    message_width: usize,
+}
+
+impl LogLayout {
+    fn new(
+        entries: &[&LogEntry],
+        agents: &[IsometricAgent],
+        focus: Option<usize>,
+        width: u16,
+    ) -> Self {
+        let width = width as usize;
+        let tag_width = entries
+            .iter()
+            .filter_map(|e| shown_tag(e, agents, focus))
+            .map(|(tag, _)| unicode_width::UnicodeWidthStr::width(tag).min(MAX_TAG_WIDTH))
+            .max()
+            .unwrap_or(0);
+        let tag_col = if tag_width > 0 { tag_width + 1 } else { 0 };
+        // "HH:MM " is 6 columns; give it up before the message gets too narrow.
+        let time = width >= 6 + tag_col + MIN_MESSAGE_WIDTH;
+        let used = if time { 6 } else { 0 } + tag_col;
+        Self {
+            time,
+            tag_width,
+            message_width: width.saturating_sub(used).max(1),
+        }
+    }
+
+    /// Columns before the message: where continuation rows start.
+    fn indent(&self, tagged: bool) -> usize {
+        let time = if self.time { 6 } else { 0 };
+        if tagged && self.tag_width > 0 {
+            time + self.tag_width + 1
+        } else {
+            time
+        }
+    }
+}
+
+/// The rows one log entry takes in `layout`: its first row carries the time and tag, the
+/// rest are indented under the message.
+fn log_entry_rows<'a>(
+    e: &'a LogEntry,
+    layout: &LogLayout,
+    agents: &[IsometricAgent],
+    focus: Option<usize>,
+    p: &Palette,
+) -> Vec<Line<'a>> {
+    let tagged = shown_tag(e, agents, focus);
+    let (msg, msg_style) = match tagged {
+        Some((_, msg)) => (msg, Style::default().fg(p.text)),
+        None => (e.text.as_str(), Style::default().fg(p.dim)),
+    };
+    let indent = layout.indent(tagged.is_some());
+    // An untagged line also gets the tag column for its message.
+    let wrap_width = if tagged.is_some() {
+        layout.message_width
+    } else {
+        layout.message_width + layout.indent(true) - indent
+    };
+    let mut rows = Vec::new();
+    for (k, text) in wrap_words(msg, wrap_width).into_iter().enumerate() {
+        let mut spans = Vec::new();
+        if k == 0 {
+            if layout.time {
+                let hhmm = e.at.get(..5).unwrap_or(&e.at);
+                spans.push(Span::styled(format!("{hhmm} "), Style::default().fg(p.dim)));
+            }
+            if let Some((tag, _)) = tagged.filter(|_| layout.tag_width > 0) {
+                let w = layout.tag_width;
+                spans.push(Span::styled(
+                    format!("{:<w$} ", truncate(tag, w)),
+                    Style::default()
+                        .fg(tag_color(tag, agents, p))
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+        } else {
+            spans.push(Span::raw(" ".repeat(indent)));
+        }
+        spans.push(Span::styled(text, msg_style));
+        rows.push(Line::from(spans));
+    }
+    rows
+}
+
+/// The last `height` rows of `entries` laid out `width` columns wide, oldest at the top.
+fn log_rows<'a>(
+    entries: &[&'a LogEntry],
+    agents: &[IsometricAgent],
+    focus: Option<usize>,
+    width: u16,
+    height: usize,
+    p: &Palette,
+) -> Vec<Line<'a>> {
+    // Each entry takes at least a row, so only the last `height` can be on screen.
+    let in_view = &entries[entries.len().saturating_sub(height)..];
+    let layout = LogLayout::new(in_view, agents, focus, width);
+    let mut rows: Vec<Line> = Vec::new();
+    // Newest first, stopping once the area is full: older entries wouldn't show.
+    for e in entries.iter().rev() {
+        if rows.len() >= height {
+            break;
+        }
+        let mut entry = log_entry_rows(e, &layout, agents, focus, p);
+        entry.reverse();
+        rows.extend(entry);
+    }
+    rows.truncate(height);
+    rows.reverse();
+    rows
 }
 
 /// "45s", "3m12s", "1h04m".
@@ -778,18 +944,20 @@ fn draw_log(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     draw_log_lines(f, log, app, p);
 }
 
-/// Shows the log entries in view (all, or the focused agent's) that fit, oldest at the top,
-/// ending `log_scroll` entries above the newest. Times show when there is room.
+/// Shows the log entries in view (all, or the focused agent's) that fit, wrapped, oldest at
+/// the top, ending `log_scroll` entries above the newest.
 fn draw_log_lines(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let entries = app.visible_logs();
     let end = entries.len().saturating_sub(app.log_scroll);
-    let start = end.saturating_sub(area.height as usize);
-    let time = area.width >= 40;
-    let lines: Vec<Line> = entries[start..end]
-        .iter()
-        .map(|e| log_line(e, p, time))
-        .collect();
-    f.render_widget(Paragraph::new(lines), area);
+    let rows = log_rows(
+        &entries[..end],
+        &app.agents,
+        app.focus,
+        area.width,
+        area.height as usize,
+        p,
+    );
+    f.render_widget(Paragraph::new(rows), area);
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1132,6 +1300,7 @@ mod tests {
     use super::*;
     use crate::config::StudioConfig;
     use ratatui::{backend::TestBackend, Terminal};
+    use unicode_width::UnicodeWidthStr;
 
     fn renderer() -> IsometricStudioRenderer {
         IsometricStudioRenderer::with_picker(
@@ -1287,11 +1456,172 @@ mod tests {
         let mut r = renderer();
         let s = screen(&app, &mut r, 160, 48);
         let at = app.logs.back().unwrap().at.clone();
-        assert!(s.contains(&format!("{at} ")), "time column");
+        // Hours and minutes: seconds cost room the message needs.
+        assert!(s.contains(&format!("{} ", &at[..5])), "time column");
+        assert!(!s.contains(&format!("{at} ")), "no seconds");
         assert!(!s.contains('↑'));
         app.scroll_log(2);
         let s = screen(&app, &mut r, 160, 48);
         assert!(s.contains("ACTIVITY ↑2"), "{s}");
+    }
+
+    fn log_entry(at: &str, agent: Option<usize>, text: &str) -> LogEntry {
+        LogEntry {
+            at: at.into(),
+            agent,
+            text: text.into(),
+        }
+    }
+
+    fn row_text(line: &Line) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    /// Two agents with distinct outfits, and the palette the log is drawn with.
+    fn log_team() -> (App, Palette) {
+        let cfg = crate::config::StudioConfig::parse_toml(
+            "[[agents]]\nid = \"sora\"\nname = \"Sora\"\noutfit = \"#70C6FF\"\n\n\
+             [[agents]]\nid = \"mina\"\nname = \"Mina\"\noutfit = \"#FF8AB3\"\n",
+        )
+        .unwrap();
+        let app = App::from_config(&cfg);
+        let p = palette(&app);
+        (app, p)
+    }
+
+    #[test]
+    fn words_wrap_between_words_and_only_a_too_long_word_is_split() {
+        assert_eq!(
+            wrap_words("Reading issue #12: login flow", 12),
+            ["Reading", "issue #12:", "login flow"]
+        );
+        assert_eq!(wrap_words("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert_eq!(wrap_words("a   b", 10), ["a b"]);
+        assert_eq!(wrap_words("", 10), [""]);
+        // Wide characters take two columns each.
+        assert_eq!(
+            wrap_words("日本語のテキスト", 6),
+            ["日本語", "のテキ", "スト"]
+        );
+    }
+
+    #[test]
+    fn a_sidebar_log_wraps_instead_of_cutting_words() {
+        let (app, p) = log_team();
+        let e = log_entry(
+            "23:01:55",
+            Some(0),
+            "[Sora] Reading issue #12: login flow, then writing docs/specs/login.md",
+        );
+        let rows = log_rows(&[&e], &app.agents, None, 40, 10, &p);
+        let text: Vec<String> = rows.iter().map(row_text).collect();
+        assert!(text.len() > 1, "{text:?}");
+        assert!(text.iter().all(|r| r.width() <= 40), "{text:?}");
+        assert!(text[0].starts_with("23:01 Sora Reading"), "{text:?}");
+        // Continuation rows start under the message, and every word arrives whole.
+        let indent = "23:01 Sora ".len();
+        for r in &text[1..] {
+            assert!(r.starts_with(&" ".repeat(indent)), "{text:?}");
+            assert!(!r[indent..].starts_with(' '), "{text:?}");
+        }
+        let words: Vec<&str> = text
+            .iter()
+            .enumerate()
+            .flat_map(|(k, r)| r[if k == 0 { indent } else { 0 }..].split_whitespace())
+            .collect();
+        assert_eq!(
+            words.join(" "),
+            "Reading issue #12: login flow, then writing docs/specs/login.md"
+        );
+    }
+
+    #[test]
+    fn the_tag_column_fits_the_widest_tag_in_view() {
+        let (app, p) = log_team();
+        let a = log_entry("09:00:00", Some(0), "[Sora] hi");
+        let b = log_entry("09:00:01", None, "[APPROVED] rm -rf target");
+        let rows = log_rows(&[&a, &b], &app.agents, None, 40, 10, &p);
+        let text: Vec<String> = rows.iter().map(row_text).collect();
+        assert_eq!(text, ["09:00 Sora     hi", "09:00 APPROVED rm -rf target"]);
+        // A wide tag scrolled out of view no longer widens the column.
+        let rows = log_rows(&[&b, &a], &app.agents, None, 40, 1, &p);
+        assert_eq!(row_text(&rows[0]), "09:00 Sora hi");
+        // Untagged lines use the tag column for their message.
+        let c = log_entry("09:00:02", None, "Pipeline finished");
+        let rows = log_rows(&[&c], &app.agents, None, 40, 10, &p);
+        assert_eq!(row_text(&rows[0]), "09:00 Pipeline finished");
+    }
+
+    #[test]
+    fn the_focused_view_leaves_out_the_agents_own_name() {
+        let (app, p) = log_team();
+        let own = log_entry("09:00:00", Some(1), "[Mina] Wrote src/parser.rs");
+        let gate = log_entry("09:00:01", Some(1), "[REJECTED] git push --force");
+        let rows = log_rows(&[&own], &app.agents, Some(1), 40, 10, &p);
+        assert_eq!(row_text(&rows[0]), "09:00 Wrote src/parser.rs");
+        // A tag that isn't the agent still shows, and the agent's lines line up with it.
+        let rows = log_rows(&[&own, &gate], &app.agents, Some(1), 40, 10, &p);
+        let text: Vec<String> = rows.iter().map(row_text).collect();
+        assert_eq!(
+            text,
+            [
+                "09:00          Wrote src/parser.rs",
+                "09:00 REJECTED git push --force"
+            ]
+        );
+    }
+
+    #[test]
+    fn each_agents_tag_wears_its_outfit_colour() {
+        let (app, p) = log_team();
+        let entries = [
+            log_entry("09:00:00", Some(0), "[Sora] a"),
+            log_entry("09:00:00", Some(1), "[Mina] b"),
+            log_entry("09:00:00", None, "[APPROVED] c"),
+            log_entry("09:00:00", None, "[visitor] d"),
+        ];
+        let refs: Vec<&LogEntry> = entries.iter().collect();
+        let rows = log_rows(&refs, &app.agents, None, 60, 10, &p);
+        let tag_fg = |k: usize| rows[k].spans[1].style.fg;
+        assert_eq!(tag_fg(0), Some(swatch(&app.agents[0])));
+        assert_eq!(tag_fg(1), Some(swatch(&app.agents[1])));
+        assert_ne!(tag_fg(0), tag_fg(1));
+        assert_eq!(tag_fg(2), Some(Color::Rgb(56, 183, 100)));
+        assert_eq!(tag_fg(3), Some(p.accent));
+    }
+
+    #[test]
+    fn the_newest_rows_fill_the_bottom_and_scrolling_moves_by_entries() {
+        let (app, p) = log_team();
+        let entries: Vec<LogEntry> = (0..6)
+            .map(|k| {
+                log_entry(
+                    "09:00:00",
+                    Some(0),
+                    &format!("[Sora] step {k} with a message long enough to wrap twice"),
+                )
+            })
+            .collect();
+        let refs: Vec<&LogEntry> = entries.iter().collect();
+        let rows = log_rows(&refs, &app.agents, None, 30, 5, &p);
+        let text: Vec<String> = rows.iter().map(row_text).collect();
+        assert_eq!(text.len(), 5);
+        assert!(text.iter().any(|r| r.contains("step 5")), "{text:?}");
+        assert!(text.last().unwrap().contains("twice"), "{text:?}");
+        // Scrolled up two entries (as `draw_log_lines` does): step 3 ends the view.
+        let rows = log_rows(&refs[..4], &app.agents, None, 30, 5, &p);
+        let text: Vec<String> = rows.iter().map(row_text).collect();
+        assert!(text.iter().any(|r| r.contains("step 3")), "{text:?}");
+        assert!(!text.iter().any(|r| r.contains("step 4")), "{text:?}");
+        assert!(text.last().unwrap().contains("twice"), "{text:?}");
+    }
+
+    #[test]
+    fn a_narrow_log_drops_the_time_before_squeezing_the_message() {
+        let (app, p) = log_team();
+        let e = log_entry("09:00:00", Some(0), "[Sora] Reading the spec");
+        let rows = log_rows(&[&e], &app.agents, None, 24, 10, &p);
+        assert_eq!(row_text(&rows[0]), "Sora Reading the spec");
     }
 
     #[test]

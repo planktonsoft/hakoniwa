@@ -20,6 +20,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+# Display width of log text, so wide (CJK) characters wrap at the right column.
+unicode-width = "0.2"
 
 # Signals to stop an agent Hakoniwa started, with everything it started (`hakoniwa run`).
 [target.'cfg(unix)'.dependencies]

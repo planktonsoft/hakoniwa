@@ -562,6 +562,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml_edit",
+ "unicode-width",
 ]
 
 [[package]]
