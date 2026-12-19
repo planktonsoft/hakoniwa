@@ -13,6 +13,7 @@ mod notify;
 mod pipeline;
 mod sanitize;
 mod scene;
+mod ship;
 mod skills;
 mod studio_renderer;
 mod tickets;
@@ -163,6 +164,7 @@ fn run_tui(
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let mut dispatcher = dispatch::Dispatcher::new(paths, true);
     let lister = tickets::Lister::new(tickets::gh_bin(), project.clone());
+    let shipper = ship::Shipper::new(ship::Tools::from_env());
     let diff_worker = diff::DiffWorker::new();
     let decisions_file = cfg.decisions_file.clone();
     let record = |app: &mut App, decision: Option<events::WireDecision>| {
@@ -255,6 +257,14 @@ fn run_tui(
                         }
                     }
                     app::RunAction::ListTickets { tag } => lister.request(tag),
+                    app::RunAction::PrepareTickets { tag, agent } => {
+                        shipper.prepare(tag, dispatch::agent_folder(&cfg, &project, &agent))
+                    }
+                    app::RunAction::ShipTicket {
+                        tag,
+                        agent,
+                        request,
+                    } => shipper.ship(tag, dispatch::agent_folder(&cfg, &project, &agent), request),
                 }
             }
             for update in dispatcher.poll() {
@@ -262,6 +272,9 @@ fn run_tui(
             }
             for (tag, list) in lister.poll() {
                 app.apply_ticket_list(&tag, list);
+            }
+            for (tag, answer) in shipper.poll() {
+                app.apply_ship_answer(&tag, answer);
             }
             app.run_status = app
                 .agents

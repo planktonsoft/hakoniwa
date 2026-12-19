@@ -326,6 +326,7 @@ role = "dev"
 skill = "tdd"
 station = "DevDesk"          # where the agent works during the stage (default: its own station)
 per_ticket = true            # run once per open issue labelled ready-for-agent
+ship = true                  # each ticket to a pull request before the next (see below)
 reviewers = ["qa"]           # a review that blocks sends the work back to dev
 max_fix_rounds = 2           # how often (default 2), then you decide
 
@@ -341,11 +342,24 @@ Then type `/pipeline fix the login timeout` in the prompt bar. Each stage runs i
    - A stage's `prompt` says what its agent should do. It follows the skill, or, with no skill, it is the agent's task and your input is given as the chain's goal.
    - A later stage with neither is told which stage it does and that the earlier stages have done theirs. Without that, a `test` stage told only "fix the login timeout" would fix it all over again.
    - A `per_ticket` stage first lists the project's open GitHub issues labelled `ready-for-agent` (with `gh`), and runs once per issue, oldest first: `/tdd #12 Add a parser`. The runs go to its agent one at a time. The stage is done when every issue's run has finished, and it hands on each issue's result under a `## #12 Add a parser` heading. One failed run fails the stage, naming the issue. With no ready issues, the stage says so and is done. The list is saved with the chain, so a restart reruns only the issues that weren't finished.
+   - With `ship = true`, a `per_ticket` stage takes **each ticket all the way to a pull request before the next starts**, instead of starting them all at once. See *Shipping tickets* below.
 2. Its `reviewers` then each review that result; on a `per_ticket` stage, each issue's, as soon as its run ends. A reviewer lists what must be fixed, then any nits, and ends with `Verdict: block` or `Verdict: pass`.
    - When every reviewer passes it, the work goes on, and the nits are handed on with it.
    - When one blocks it, the stage's agent gets the blocking reviews to fix (only that issue, on a `per_ticket` stage), and then the reviewers look again. The log says `blocked by Ren; back to Mina (fix round 1/2)`.
    - When it is still blocked after `max_fix_rounds` rounds (2 unless set; 0 asks you at the first block), or a reviewer's reply has no `Verdict:` line, the work waits for you. Once the stage's other work is done, the approval bar asks `the tdd review needs you … Go on anyway?`, and the log shows each held piece with the first line of each review. `Y` goes on with the reviews handed on (it answers the stage's own gate too), and `N` stops the chain.
 3. At a `gate` stage, the approval bar asks whether to go on: `Y` starts the next stage, `N` stops the chain.
+
+### Shipping tickets (`ship = true`)
+
+On a `per_ticket` stage, `ship = true` finishes one issue before starting the next:
+
+1. Before the first ticket, the stage's agent's folder (its `worktree`, or the project) must have no uncommitted changes. Hakoniwa fetches and moves it to `origin/<default branch>` (detached), so the work starts from an up-to-date base.
+2. The agent works on the ticket. Its prompt says Hakoniwa does the git work: it may commit, but doesn't switch branches, push or open a pull request.
+3. The stage's `reviewers` review it, and blocks go back for fixes as usual. Reviewers are told the ticket's changes are everything since its base branch. A review that can't settle asks you right away: `Y` ships the ticket anyway, `N` stops the chain.
+4. Hakoniwa ships it. It creates branch `hakoniwa/issue-<n>` from what the agent left and commits any uncommitted changes. It then pushes the branch, opens a pull request with `gh` (title: the issue's title; body: `Closes #n`, what was done and the reviews), and removes the issue's `ready-for-agent` label. The log shows `#12 Add a parser: pull request https://…`.
+5. The next ticket starts on top of that commit, so it can use the earlier work. **The pull requests stack:** the second one goes into the first one's branch, and so on. Merge them in order. When you merge one and delete its branch, GitHub moves the next pull request onto `main`.
+
+The stage hands on each ticket's result with its pull request link. A git or `gh` failure (a rejected push, say) fails the stage and names the ticket. Pull requests already open stay open. A ticket that left no changes fails too, because there is nothing to open. After a restart, a ship step that was under way is repeated. An existing pull request for the branch is reused, not opened twice.
 
 Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending, `▶` active, `✓` done or `✗` failed. A failed run fails its stage and stops the chain. `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs. The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
 

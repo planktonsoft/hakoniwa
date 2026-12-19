@@ -871,6 +871,14 @@ fn append_record(runs_log: &Path, rec: &RunRecord) -> std::io::Result<()> {
     writeln!(f, "{line}")
 }
 
+/// The folder `agent`'s runs work in: its worktree (made when missing), or the project.
+pub fn agent_folder(cfg: &StudioConfig, project: &Path, agent: &str) -> Result<PathBuf, String> {
+    match spec_for(cfg, agent, String::new(), Resume::New).worktree {
+        Some(w) => ensure_worktree(project, &w, agent).map_err(|e| e.to_string()),
+        None => Ok(project.to_path_buf()),
+    }
+}
+
 /// Makes sure the agent's worktree exists, and returns its absolute path. A missing one is
 /// added with `git worktree add` on branch `hakoniwa/<agent>`, made from the current branch
 /// unless it already exists.
@@ -1749,6 +1757,8 @@ case "$prompt" in
 esac
 echo '{"type":"assistant","message":{"content":[]}}'
 first=$(printf '%s\n' "$prompt" | head -n 1)
+# A folder that asks for it gets a change from every run, for the ship tests.
+[ -f .fake-writes ] && printf '%s\n' "$first" >> work-log.txt
 echo '{"type":"result","subtype":"success","is_error":false,"result":"Did: '"$first"'","session_id":"sess-'"$$"'","total_cost_usd":0.25}'
 "#;
         fake_bin(dir, "fake-claude", script)
@@ -1910,6 +1920,14 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
         }
     }
 
+    /// Real `git`, and the fake `gh` a test put in `dir`.
+    fn ship_tools(dir: &Path) -> crate::ship::Tools {
+        crate::ship::Tools {
+            git: PathBuf::from("git"),
+            gh: dir.join("fake-gh"),
+        }
+    }
+
     /// Runs `/pipeline <input>` through a real dispatcher and the fake harness, answering
     /// each gate with `answer`, until the chain ends. Returns the app and the prompts sent.
     fn drive_pipeline(
@@ -1946,6 +1964,20 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
                     RunAction::ListTickets { tag } => {
                         let list = crate::tickets::list_ready(&dir.join("fake-gh"), dir);
                         app.apply_ticket_list(&tag, list);
+                    }
+                    RunAction::PrepareTickets { tag, agent } => {
+                        let answer = agent_folder(&cfg, dir, &agent)
+                            .and_then(|f| crate::ship::prepare(&ship_tools(dir), &f));
+                        app.apply_ship_answer(&tag, crate::ship::ShipAnswer::Prepared(answer));
+                    }
+                    RunAction::ShipTicket {
+                        tag,
+                        agent,
+                        request,
+                    } => {
+                        let answer = agent_folder(&cfg, dir, &agent)
+                            .and_then(|f| crate::ship::ship(&ship_tools(dir), &f, &request));
+                        app.apply_ship_answer(&tag, crate::ship::ShipAnswer::Shipped(answer));
                     }
                 }
             }
@@ -2057,6 +2089,84 @@ skill = "tdd"
             why.text
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_ship_stage_opens_stacked_pull_requests_through_real_git_and_a_fake_gh() {
+        const SHIP: &str = r#"
+[[agents]]
+id = "dev"
+name = "Mina"
+role = "dev"
+harness = "claude"
+worktree = "work"
+
+[[pipeline]]
+name = "tdd"
+role = "dev"
+skill = "tdd"
+per_ticket = true
+ship = true
+
+[[pipeline]]
+name = "check"
+role = "dev"
+prompt = "Run the tests."
+"#;
+        let dir = temp_dir("ship");
+        let g = |args: &[&str]| git(&dir.join("work"), args).unwrap();
+        git(
+            &dir,
+            &["init", "--quiet", "--bare", "-b", "main", "origin.git"],
+        )
+        .unwrap();
+        git(&dir, &["clone", "--quiet", "origin.git", "work"]).unwrap();
+        g(&["config", "user.name", "Test"]);
+        g(&["config", "user.email", "test@example.com"]);
+        fs::write(dir.join("work/.fake-writes"), "").unwrap();
+        g(&["add", ".fake-writes"]);
+        g(&["commit", "--quiet", "-m", "first"]);
+        g(&["push", "--quiet", "origin", "main"]);
+        g(&["remote", "set-head", "origin", "--auto"]);
+        crate::tickets::tests::fake_gh(
+            &dir,
+            r#"printf '%s\n' "$*" >> "$(dirname "$0")/gh-calls.log"
+case "$1 $2" in
+  'issue list') echo '[{"number":21,"title":"Add a parser"},{"number":20,"title":"Fix login"}]' ;;
+  'pr create') echo "https://github.com/o/r/pull/$6" | sed 's|hakoniwa/issue-||' ;;
+esac"#,
+        );
+
+        let (app, prompts) = drive_pipeline(&dir, SHIP, "work the backlog", true);
+        let statuses: Vec<_> = app.pipeline.iter().map(|s| s.status).collect();
+        use crate::config::StageStatus::Done;
+        assert_eq!(statuses, [Done, Done], "{:?}", app.logs);
+
+        // One ticket at a time, each told that Hakoniwa ships it.
+        assert_eq!(prompts.len(), 3, "{prompts:?}");
+        assert!(prompts[0].starts_with("/tdd #20 Fix login\n\n"));
+        assert!(prompts[0].ends_with(crate::pipeline::SHIP_NOTE));
+        assert!(prompts[1].starts_with("/tdd #21 Add a parser"));
+        assert!(prompts[2].contains("Pull request: https://github.com/o/r/pull/20"));
+        assert!(prompts[2].contains("Pull request: https://github.com/o/r/pull/21"));
+
+        // Stacked: #21's branch holds #20's commit, and its pull request goes into #20's branch.
+        assert_eq!(
+            g(&[
+                "log",
+                "--format=%s",
+                "origin/main..origin/hakoniwa/issue-21"
+            ]),
+            "Add a parser\nFix login"
+        );
+        let calls = fs::read_to_string(dir.join("gh-calls.log")).unwrap();
+        assert!(calls.contains("pr create --base main --head hakoniwa/issue-20 --title Fix login"));
+        assert!(calls.contains(
+            "pr create --base hakoniwa/issue-20 --head hakoniwa/issue-21 --title Add a parser"
+        ));
+        assert!(calls.contains("issue edit 20 --remove-label ready-for-agent"));
+        assert!(calls.contains("issue edit 21 --remove-label ready-for-agent"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
