@@ -1,0 +1,49 @@
+# Dependency policy, checked on every pull request by `cargo deny check --locked` (ci.yml).
+# Run it locally with: cargo install --locked cargo-deny && cargo deny check --locked
+#
+# An exception goes in the section it belongs to, with a comment saying why and when it
+# can go.
+
+[graph]
+# The platforms dist-workspace.toml builds for. Crates only other platforms use are ignored.
+targets = [
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+]
+all-features = true
+
+[advisories]
+# Known vulnerabilities, unmaintained and unsound crates are errors (cargo-deny's defaults).
+# Yanked crates are errors too: a yanked release is usually pulled for a reason.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Licences Hakoniwa's MIT licence can ship alongside, as used by today's dependencies.
+# Add one here only after checking it; `cargo deny` warns about entries no crate uses.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "Unicode-3.0",
+    "BSL-1.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+# Two versions of one crate are worth knowing about, but often unavoidable.
+multiple-versions = "warn"
+# `foo = "*"` would take any future release, including a hostile one.
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+# Only crates.io: no other registries and no git dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
