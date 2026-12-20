@@ -84,6 +84,10 @@ pub enum RunAction {
         resume: bool,
         /// Comes back with the run's result (see [`crate::dispatch::RunSpec::tag`]).
         tag: Option<String>,
+        /// Folder to run in instead of the agent's own (see [`crate::dispatch::RunSpec::folder`]).
+        folder: Option<std::path::PathBuf>,
+        /// Extra environment for the run (see [`crate::dispatch::RunSpec::env`]).
+        env: Vec<(String, String)>,
     },
     /// Stop the agent's run and drop its queued prompts.
     Cancel { agent: String },
@@ -1188,6 +1192,8 @@ impl App {
             prompt,
             resume,
             tag,
+            folder: None,
+            env: Vec::new(),
         });
     }
 
@@ -2793,6 +2799,8 @@ role = "reviewer"
             prompt: prompt.into(),
             resume,
             tag: None,
+            folder: None,
+            env: Vec::new(),
         }
     }
 
