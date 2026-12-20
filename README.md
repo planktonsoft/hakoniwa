@@ -90,7 +90,8 @@ prop = "notebook"            # none | notebook | headphones | tablet | mug
 sprite = "assets/chars/sora.png"
 harness = "claude"           # optional: claude | gemini | antigravity (shown in the TEAM panel)
 model = "opus"               # optional: model to use when Hakoniwa starts the agent
-effort = "high"              # optional, Claude only: low | medium | high | xhigh | max
+effort = "high"              # optional, Claude: low | medium | high | xhigh | max
+                             #   Codex: none | minimal | low | medium | high | xhigh | max | ultra | persistent
 worktree = ".worktrees/sora" # optional: folder the agent works in (created by /run if missing)
 skills = ["tdd"]             # optional: skills its runs get (see "Runs" below)
 ```
@@ -283,7 +284,7 @@ Hakoniwa can also give agents work. Type a prompt for an agent in the prompt bar
 /tdd #2 @dev                                  # an agent's own `command`, sent as a prompt
 ```
 
-Hakoniwa starts the agent's harness headless (`claude -p … --output-format stream-json`) in its `worktree`, or in the project folder when it has none. A missing worktree is created with `git worktree add` on a branch `hakoniwa/<id>` from the current branch. The agent's `model` is passed on, and so is `effort` for a Claude agent (`--effort`). Gemini CLI sets its thinking in its own settings, and an Antigravity model name already carries the level (pick one from `agy models`), so Hakoniwa refuses `effort` for those harnesses when it loads the config.
+Hakoniwa starts the agent's harness headless (`claude -p … --output-format stream-json`) in its `worktree`, or in the project folder when it has none. A missing worktree is created with `git worktree add` on a branch `hakoniwa/<id>` from the current branch. The agent's `model` is passed on, and so is `effort`: `--effort` for a Claude agent, `-c model_reasoning_effort=<level>` for a Codex agent (new and resumed runs). Which Codex levels work depends on the model. Gemini CLI sets its thinking in its own settings, an Antigravity model name already carries the level (pick one from `agy models`), and Hakoniwa has no way to pass one to OpenCode, so it refuses `effort` for those harnesses when it loads the config.
 
 Before each run starts, the agent's `skills` are put where its harness reads skills in the run's folder: `.claude/skills/` for Claude, `.agents/skills/` for Gemini and Antigravity. A name is looked up as in the prompt bar: the project's and your own skill folders, and Claude plugins (`pocock:grill`, or `grill` if only one plugin has it). So a worktree agent gets the project's skills, and an Antigravity agent can use a skill that only a Claude plugin has.
 - A skill the harness already sees from there is left where it is: a Claude plugin skill for a Claude agent, a skill in your home folder, or a project skill when the run is in the project.
