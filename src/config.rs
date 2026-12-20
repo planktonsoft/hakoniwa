@@ -335,6 +335,30 @@ pub struct AgentConfig {
 /// The levels Claude Code's `--effort` takes.
 pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
+/// The levels Codex's `model_reasoning_effort` names. Codex itself passes any other string
+/// through to the model, so a typo would only fail mid-run; checking here catches it at
+/// startup. Which of these a given model takes is up to that model.
+pub const CODEX_EFFORT_LEVELS: [&str; 9] = [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+
+/// The effort levels `harness` takes, or `None` when Hakoniwa can't pass one to it.
+fn effort_levels(harness: Harness) -> Option<&'static [&'static str]> {
+    match harness {
+        Harness::Claude => Some(&EFFORT_LEVELS),
+        Harness::Codex => Some(&CODEX_EFFORT_LEVELS),
+        Harness::Gemini | Harness::Antigravity | Harness::OpenCode => None,
+    }
+}
+
 /// Outfit and hair colours for agents that join without an `[[agents]]` entry.
 const SPAWN_OUTFITS: [HexColor; 8] = [
     HexColor::from_rgb(112, 198, 255),
@@ -803,18 +827,19 @@ fn parse_agent_table(idx: usize, tbl: &Table) -> Result<AgentConfig, ConfigError
     let effort = match opt_str(tbl, "effort")? {
         None => None,
         Some(e) => {
-            let level = e.trim().to_ascii_lowercase();
-            if !EFFORT_LEVELS.contains(&level.as_str()) {
+            let Some((h, levels)) = harness.and_then(|h| Some((h, effort_levels(h)?))) else {
                 return Err(ConfigError::new(format!(
-                    "{scope}.effort '{e}' isn't a level (expected {})",
-                    EFFORT_LEVELS.join(", ")
+                    "{scope}.effort is only for harness = \"claude\" or \"codex\": Gemini CLI \
+                     sets its thinking in its own settings, and Antigravity's model name \
+                     carries the level (pick one from `agy models`)"
                 )));
-            }
-            if harness != Some(Harness::Claude) {
+            };
+            let level = e.trim().to_ascii_lowercase();
+            if !levels.contains(&level.as_str()) {
                 return Err(ConfigError::new(format!(
-                    "{scope}.effort is only for harness = \"claude\": Gemini CLI sets its \
-                     thinking in its own settings, and Antigravity's model name carries the \
-                     level (pick one from `agy models`)"
+                    "{scope}.effort '{e}' isn't a {} level (expected {})",
+                    h.as_str(),
+                    levels.join(", ")
                 )));
             }
             Some(level)
@@ -1014,12 +1039,18 @@ role = "qa"
 
 [[agents]]
 id = "plain"
+
+[[agents]]
+id = "dev-codex"
+harness = "codex"
+effort = " Minimal"
 "#,
         )
         .unwrap();
-        let [dev, qa, plain] = &cfg.agents[..] else {
-            panic!("expected three agents");
+        let [dev, qa, plain, codex] = &cfg.agents[..] else {
+            panic!("expected four agents");
         };
+        assert_eq!(codex.effort.as_deref(), Some("minimal"));
         assert_eq!(dev.harness, Some(Harness::Claude));
         assert_eq!(dev.role, "dev");
         assert_eq!(dev.model.as_deref(), Some("opus"));
@@ -1057,9 +1088,22 @@ id = "plain"
             e.contains("'extreme'") && e.contains("low, medium, high, xhigh, max"),
             "{e}"
         );
-        // Only Claude Code takes an effort level; the others say where theirs lives.
+        // Each harness checks against its own levels.
+        let e = err("harness = \"codex\"\neffort = \"extreme\"");
+        assert!(
+            e.contains("'extreme' isn't a codex level")
+                && e.contains("none, minimal, low, medium, high, xhigh, max, ultra, persistent"),
+            "{e}"
+        );
+        let e = err("harness = \"claude\"\neffort = \"minimal\"");
+        assert!(e.contains("isn't a claude level"), "{e}");
+        // Only Claude Code and Codex take an effort level; the others say where theirs lives.
         let e = err("harness = \"gemini\"\neffort = \"high\"");
-        assert!(e.contains("only for harness = \"claude\""), "{e}");
+        assert!(
+            e.contains("only for harness = \"claude\" or \"codex\""),
+            "{e}"
+        );
+        assert!(err("harness = \"opencode\"\neffort = \"high\"").contains("only for harness"));
         assert!(err("harness = \"antigravity\"\neffort = \"low\"").contains("agy models"));
         assert!(err("effort = \"low\"").contains("only for harness"));
         assert!(err(r#"skills = "tdd""#).contains("skills"));

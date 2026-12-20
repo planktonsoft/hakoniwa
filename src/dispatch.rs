@@ -68,7 +68,7 @@ pub struct RunSpec {
     pub agent_id: String,
     pub harness: Option<Harness>,
     pub model: Option<String>,
-    /// Claude Code's `--effort`.
+    /// Claude Code's `--effort`, or Codex's `model_reasoning_effort`.
     pub effort: Option<String>,
     /// Folder to run in; created as a git worktree when missing. `None` runs in the project.
     pub worktree: Option<PathBuf>,
@@ -256,6 +256,10 @@ pub fn codex_args(spec: &RunSpec, session: Option<&str>) -> Vec<String> {
     args.push("--json".into());
     if let Some(model) = &spec.model {
         args.extend(["--model".to_string(), model.clone()]);
+    }
+    // Codex has no effort flag; the config override also applies on `exec resume`.
+    if let Some(effort) = &spec.effort {
+        args.extend(["-c".to_string(), format!("model_reasoning_effort={effort}")]);
     }
     if spec.prompt.starts_with('-') {
         args.push("--".to_string());
@@ -3096,6 +3100,37 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
             codex_args(&s, Some("th-1")),
             ["exec", "resume", "th-1", "--json", "--model", "o3", "--", "-v check"]
         );
+        // Codex takes its reasoning effort as a config override, on new and resumed runs.
+        s.effort = Some("high".into());
+        assert_eq!(
+            codex_args(&s, None),
+            [
+                "exec",
+                "--json",
+                "--model",
+                "o3",
+                "-c",
+                "model_reasoning_effort=high",
+                "--",
+                "-v check"
+            ]
+        );
+        assert_eq!(
+            codex_args(&s, Some("th-1")),
+            [
+                "exec",
+                "resume",
+                "th-1",
+                "--json",
+                "--model",
+                "o3",
+                "-c",
+                "model_reasoning_effort=high",
+                "--",
+                "-v check"
+            ]
+        );
+        s.effort = None;
 
         s.harness = Some(Harness::OpenCode);
         s.model = Some("anthropic/claude-sonnet-4".into());
