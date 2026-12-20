@@ -356,7 +356,7 @@ Then type `/pipeline fix the login timeout` in the prompt bar. Each stage runs i
 
 On a `per_ticket` stage, `ship = true` finishes one issue before starting the next:
 
-1. Before the first ticket, the stage's agent's folder (its `worktree`, or the project) must have no uncommitted changes. Hakoniwa fetches and moves it to `origin/<default branch>` (detached), so the work starts from an up-to-date base.
+1. Before the first ticket, Hakoniwa stashes anything uncommitted in the stage's agent's folder (its `worktree`, or the project). Usually that's files an earlier stage's agent left in a shared folder. They are kept, not lost, and they don't end up in the first ticket's pull request. The log names the files and the command to get them back (`git -C <folder> stash apply <commit>`). Hakoniwa then fetches and moves the folder to `origin/<default branch>` (detached), so the work starts from an up-to-date base.
 2. The agent works on the ticket. Its prompt says Hakoniwa does the git work: it may commit, but doesn't switch branches, push or open a pull request.
 3. The stage's `reviewers` review it, and blocks go back for fixes as usual. Reviewers are told the ticket's changes are everything since its base branch. A review that can't settle asks you right away: `Y` ships the ticket anyway, `N` stops the chain.
 4. Hakoniwa ships it. It creates branch `hakoniwa/issue-<n>` from what the agent left and commits any uncommitted changes. It then pushes the branch, opens a pull request with `gh` (title: the issue's title; body: `Closes #n`, what was done and the reviews), and removes the issue's `ready-for-agent` label. The log shows `#12 Add a parser: pull request https://…`.

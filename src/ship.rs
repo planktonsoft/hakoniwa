@@ -4,8 +4,11 @@
 //! [`crate::app::RunAction::ShipTicket`]; the shell calls [`Shipper`], and hands each answer
 //! back with [`crate::app::App::apply_ship_answer`].
 //!
-//! - **Prepare**, before the first ticket: the agent's folder must be clean. It is moved to
-//!   an up-to-date `origin/<default branch>` (detached), so the first ticket starts from it.
+//! - **Prepare**, before the first ticket: whatever the folder holds that isn't committed
+//!   (often files an earlier stage's agent left in the shared folder) is stashed, so
+//!   nothing is lost and nothing stray lands in the first ticket's pull request. The folder
+//!   is then moved to an up-to-date `origin/<default branch>` (detached), so the first
+//!   ticket starts from it.
 //! - **Ship**, once a ticket's work passed review: what the agent left becomes branch
 //!   `hakoniwa/issue-<n>` (its uncommitted changes committed), which is pushed and opened as a
 //!   pull request into the ticket before's branch (or the default branch for the first).
@@ -47,11 +50,41 @@ pub struct Shipped {
     pub warning: Option<String>,
 }
 
+/// The folder is ready for the first ticket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prepared {
+    /// The default branch's name: the first ticket's pull request goes into it.
+    pub default_branch: String,
+    /// What was found uncommitted in the folder and stashed, if anything.
+    pub stashed: Option<Stashed>,
+}
+
+/// Uncommitted work found in the folder before the first ticket, kept in a git stash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stashed {
+    /// The stash's commit: `git stash apply <commit>` brings the files back.
+    pub commit: String,
+    /// The paths `git status` listed.
+    pub files: Vec<String>,
+    pub dir: PathBuf,
+}
+
+impl Stashed {
+    /// The command that brings the stashed files back.
+    pub fn restore_command(&self) -> String {
+        format!(
+            "git -C {} stash apply {}",
+            self.dir.display(),
+            &self.commit[..self.commit.len().min(12)]
+        )
+    }
+}
+
 /// What the shell hands back for a request, with the request's tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShipAnswer {
-    /// The folder is ready; the default branch's name.
-    Prepared(Result<String, String>),
+    /// The folder is ready.
+    Prepared(Result<Prepared, String>),
     Shipped(Result<Shipped, String>),
 }
 
@@ -99,16 +132,69 @@ fn run(program: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
     ))
 }
 
-/// Gets the folder ready for the first ticket, and returns the default branch's name.
-pub fn prepare(tools: &Tools, dir: &Path) -> Result<String, String> {
+/// Gets the folder ready for the first ticket: stashes anything uncommitted, then moves
+/// to an up-to-date `origin/<default branch>`.
+pub fn prepare(tools: &Tools, dir: &Path) -> Result<Prepared, String> {
+    let stashed = stash_leftovers(tools, dir)?;
+    let default_branch = move_to_default(tools, dir).map_err(|e| match &stashed {
+        // Don't let the stash go unmentioned when the rest fails.
+        Some(s) => format!(
+            "{e} (what was uncommitted is stashed: {})",
+            s.restore_command()
+        ),
+        None => e,
+    })?;
+    Ok(Prepared {
+        default_branch,
+        stashed,
+    })
+}
+
+/// Stashes the folder's uncommitted changes and untracked files, if there are any. Ignored
+/// files (including the skills Hakoniwa installs for a run) stay where they are.
+fn stash_leftovers(tools: &Tools, dir: &Path) -> Result<Option<Stashed>, String> {
     let git = |args: &[&str]| run(&tools.git, dir, args);
-    let dirty = git(&["status", "--porcelain"])?;
-    if !dirty.is_empty() {
-        return Err(format!(
-            "'{}' has uncommitted changes; commit or stash them, then start the pipeline again",
-            dir.display()
-        ));
+    let status = git(&["status", "--porcelain"])?;
+    if status.is_empty() {
+        return Ok(None);
     }
+    // Named by git itself rather than cut out of `status` (whose first line loses its
+    // leading space to `run`'s trim): changed tracked files, then untracked ones.
+    let changed = git(&["diff", "--name-only", "HEAD"])?;
+    let untracked = git(&["ls-files", "--others", "--exclude-standard"])?;
+    let files = changed
+        .lines()
+        .chain(untracked.lines())
+        .filter(|f| !f.is_empty())
+        .map(str::to_string)
+        .collect();
+    git(&[
+        "stash",
+        "push",
+        "--include-untracked",
+        "--quiet",
+        "-m",
+        "hakoniwa: left in the folder before the first ticket",
+    ])
+    .map_err(|e| {
+        format!(
+            "'{}' has uncommitted changes, and stashing them failed ({e}); commit or stash \
+             them, then start the pipeline again",
+            dir.display()
+        )
+    })?;
+    let commit = git(&["rev-parse", "stash@{0}"])?;
+    Ok(Some(Stashed {
+        commit,
+        files,
+        dir: dir.to_path_buf(),
+    }))
+}
+
+/// Moves the folder to an up-to-date `origin/<default branch>`, detached, and returns the
+/// default branch's name.
+fn move_to_default(tools: &Tools, dir: &Path) -> Result<String, String> {
+    let git = |args: &[&str]| run(&tools.git, dir, args);
     let head = git(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).map_err(|e| {
         format!(
             "couldn't tell origin's default branch ({e}); run git remote set-head origin --auto"
@@ -316,7 +402,7 @@ mod tests {
     #[test]
     fn tickets_ship_as_stacked_pull_requests() {
         let (work, tools) = repo("stack", "");
-        assert_eq!(prepare(&tools, &work).unwrap(), "main");
+        assert_eq!(prepare(&tools, &work).unwrap().default_branch, "main");
         assert_eq!(git(&work, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
 
         // The first ticket's work, left uncommitted, goes into main.
@@ -382,14 +468,53 @@ mod tests {
     }
 
     #[test]
-    fn a_dirty_folder_or_a_ticket_without_changes_is_refused() {
-        let (work, tools) = repo("refuse", "");
-        fs::write(work.join("stray.txt"), "x\n").unwrap();
-        let err = prepare(&tools, &work).unwrap_err();
-        assert!(err.contains("has uncommitted changes"), "{err}");
-        fs::remove_file(work.join("stray.txt")).unwrap();
+    fn a_dirty_folder_is_stashed_and_kept_out_of_the_first_ticket() {
+        let (work, tools) = repo("stash", "");
+        // What an earlier stage left in the shared folder: a new file and an edit.
+        fs::write(work.join("spec-draft.md"), "draft\n").unwrap();
+        fs::write(work.join("README"), "edited\n").unwrap();
+        // An ignored file (as Hakoniwa's installed skills are) stays put.
+        fs::write(work.join(".git/info/exclude"), "/skill-copy\n").unwrap();
+        fs::write(work.join("skill-copy"), "skill\n").unwrap();
 
-        prepare(&tools, &work).unwrap();
+        let prepared = prepare(&tools, &work).unwrap();
+        assert_eq!(prepared.default_branch, "main");
+        let stashed = prepared.stashed.expect("leftovers stashed");
+        let mut files = stashed.files.clone();
+        files.sort();
+        assert_eq!(files, ["README", "spec-draft.md"]);
+        assert_eq!(
+            git(&work, &["status", "--porcelain"]),
+            "",
+            "the folder is clean"
+        );
+        assert!(
+            work.join("skill-copy").exists(),
+            "ignored files are left alone"
+        );
+
+        // The first ticket's commit holds only its own work.
+        fs::write(work.join("login.rs"), "fn login() {}\n").unwrap();
+        ship(&tools, &work, &request(12, "main")).unwrap();
+        let shipped = git(&work, &["show", "--name-only", "--format=", "HEAD"]);
+        assert_eq!(shipped, "login.rs");
+
+        // And the restore command brings the leftovers back.
+        let restore = stashed.restore_command();
+        let commit = restore.rsplit(' ').next().unwrap();
+        git(&work, &["stash", "apply", "--quiet", commit]);
+        assert_eq!(
+            fs::read_to_string(work.join("spec-draft.md")).unwrap(),
+            "draft\n"
+        );
+        assert_eq!(fs::read_to_string(work.join("README")).unwrap(), "edited\n");
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn a_clean_folder_stashes_nothing_and_a_ticket_without_changes_is_refused() {
+        let (work, tools) = repo("refuse", "");
+        assert_eq!(prepare(&tools, &work).unwrap().stashed, None);
         let err = ship(&tools, &work, &request(12, "main")).unwrap_err();
         assert!(err.contains("#12 left no changes"), "{err}");
         assert!(gh_calls(&work).is_empty());

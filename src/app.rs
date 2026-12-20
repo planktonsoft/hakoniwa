@@ -2045,9 +2045,12 @@ impl App {
         self.chain_changed = true;
         let agent = self.stage_agent(stage).ok();
         match answer {
-            ShipAnswer::Prepared(Ok(default)) => {
+            ShipAnswer::Prepared(Ok(prepared)) => {
+                if let Some(stashed) = &prepared.stashed {
+                    self.pipeline_log(agent, stashed_note(stashed));
+                }
                 if let Some(chain) = &mut self.chain {
-                    chain.default_branch = Some(default);
+                    chain.default_branch = Some(prepared.default_branch);
                 }
                 self.continue_tickets();
             }
@@ -2495,6 +2498,22 @@ impl App {
         }
         decisions
     }
+}
+
+/// The log line for uncommitted work stashed before a ship stage's first ticket.
+fn stashed_note(stashed: &crate::ship::Stashed) -> String {
+    const SHOWN: usize = 3;
+    let n = stashed.files.len();
+    let mut names = stashed.files[..n.min(SHOWN)].join(", ");
+    if n > SHOWN {
+        names.push_str(&format!(" and {} more", n - SHOWN));
+    }
+    format!(
+        "Stashed {n} uncommitted {} left in the folder ({names}) so the first ticket starts \
+         clean. To get them back: {}",
+        if n == 1 { "file" } else { "files" },
+        stashed.restore_command()
+    )
 }
 
 fn short_bubble_text(raw: &str) -> String {
@@ -3602,7 +3621,10 @@ role = "qa"
             runs_asked(app).is_empty(),
             "no run before the folder is ready"
         );
-        app.apply_ship_answer(&tag, crate::ship::ShipAnswer::Prepared(Ok("main".into())));
+        app.apply_ship_answer(
+            &tag,
+            crate::ship::ShipAnswer::Prepared(Ok(prepared_on("main"))),
+        );
         let runs = runs_asked(app);
         assert_eq!(runs.len(), 1, "one ticket at a time: {runs:?}");
         runs.into_iter().next().unwrap()
@@ -3716,6 +3738,45 @@ role = "qa"
         }
     }
 
+    fn prepared_on(branch: &str) -> crate::ship::Prepared {
+        crate::ship::Prepared {
+            default_branch: branch.into(),
+            stashed: None,
+        }
+    }
+
+    #[test]
+    fn leftovers_stashed_before_the_first_ticket_are_logged_and_the_stage_goes_on() {
+        use crate::ship::{Prepared, ShipAnswer, Stashed};
+        let mut app = ship_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login")]));
+        let tag = prepare_tag(&mut app);
+        app.apply_ship_answer(
+            &tag,
+            ShipAnswer::Prepared(Ok(Prepared {
+                default_branch: "main".into(),
+                stashed: Some(Stashed {
+                    commit: "0123456789abcdef0123".into(),
+                    files: ["spec.md", "notes.txt", "a", "b"]
+                        .map(String::from)
+                        .to_vec(),
+                    dir: "/w".into(),
+                }),
+            })),
+        );
+        assert!(app.chain.is_some(), "the stage goes on");
+        assert_eq!(runs_asked(&mut app).len(), 1, "the first ticket starts");
+        let texts: Vec<_> = app.logs.iter().map(|l| l.text.clone()).collect();
+        assert!(
+            texts.iter().any(|t| t.contains(
+                "Stashed 4 uncommitted files left in the folder (spec.md, notes.txt, a and 1 more)"
+            ) && t
+                .ends_with("To get them back: git -C /w stash apply 0123456789ab")),
+            "{texts:?}"
+        );
+    }
+
     #[test]
     fn a_ship_stage_fails_when_its_git_work_fails() {
         use crate::ship::ShipAnswer;
@@ -3723,22 +3784,23 @@ role = "qa"
         let list = up_to_tickets(&mut app);
         app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login")]));
         let tag = prepare_tag(&mut app);
-        app.apply_ship_answer("pipeline:1:99", ShipAnswer::Prepared(Ok("main".into())));
+        app.apply_ship_answer(
+            "pipeline:1:99",
+            ShipAnswer::Prepared(Ok(prepared_on("main"))),
+        );
         assert!(
             runs_asked(&mut app).is_empty(),
             "an answer for another request is ignored"
         );
         app.apply_ship_answer(
             &tag,
-            ShipAnswer::Prepared(Err(
-                "'/w' has uncommitted changes; commit or stash them".into()
-            )),
+            ShipAnswer::Prepared(Err("couldn't tell origin's default branch".into())),
         );
         assert!(app.chain.is_none());
         assert_eq!(statuses(&app), [Done, Failed, Pending]);
         assert!(app.logs.iter().any(|l| l
             .text
-            .contains("tdd failed: couldn't get the folder ready: '/w' has uncommitted changes")));
+            .contains("tdd failed: couldn't get the folder ready: couldn't tell origin's")));
 
         let mut app = ship_app();
         let first = up_to_first_ticket(&mut app);
