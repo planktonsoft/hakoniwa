@@ -144,7 +144,7 @@ Then, in the prompt bar:
 
 To work through your GitHub backlog, add `per_ticket = true` to a stage. It then runs once for each open issue labelled `ready-for-agent`, oldest first, and is done when they all are. It needs the GitHub CLI (`gh`), logged in, in the project folder.
 
-To finish each issue before the next one starts, add `ship = true` next to `per_ticket = true`. Each ticket is then worked on, reviewed and fixed, and then Hakoniwa commits it to its own branch, pushes it and opens a pull request that closes the issue. Only then does the next ticket start, on top of that work. The pull requests stack (each goes into the one before), so merge them in order. The agent's folder needs no uncommitted changes when the stage starts.
+To finish each issue before the next one starts, add `ship = true` next to `per_ticket = true`. Each ticket is then worked on, reviewed and fixed, and then Hakoniwa commits it to its own branch, pushes it and opens a pull request that closes the issue. Only then does the next ticket start, on top of that work. The pull requests stack (each goes into the one before), so merge them in order. Anything uncommitted in the agent's folder when the stage starts is stashed first, and the log says how to get it back.
 
 To have another agent review a stage's work and send it back until it is right, add `reviewers = ["qa"]` to the stage. Each reviewer ends its reply with `Verdict: block` or `Verdict: pass`. A block sends the work back to the stage's agent with the review, up to `max_fix_rounds` times (2 unless you set it). If it is still blocked after that, or a review has no verdict, the approval bar asks you whether to go on. A reviewer on a different harness from the stage's agent gives the most independent check.
 
@@ -192,7 +192,8 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | A second, unexpected character appears | The hook's id doesn't match an `id` in `hakoniwa.toml`. Connect again with the id you want (`hakoniwa connect claude --agent <id>`), and remove the extra `[[agents]]` entry from `hakoniwa.toml`. |
 | `has no harness` in the log | Add `harness = "claude"`, `"gemini"` or `"antigravity"` to that agent (recipe 6). |
 | A run fails with `skill 'x' not found` | An agent's `skills` names a skill Hakoniwa can't find. Install it with `hakoniwa skills add <git-url or folder>` or Claude's `/plugin`, or check the name with `hakoniwa skills list`. |
-| A `ship` stage fails with `has uncommitted changes` | Commit or stash what's in the agent's folder (its `worktree`), then start the pipeline again. |
+| The log says `Stashed N uncommitted files left in the folder` | An earlier stage, or you, left changes in the ship stage's folder. They're in a git stash: run the command in the log line (`git -C <folder> stash apply <commit>`) to get them back. |
+| A `ship` stage fails with `stashing them failed` | Git couldn't stash the folder's changes (for example, no `user.name` is set). Commit or stash them yourself, then start the pipeline again. |
 | A `ship` stage fails with `couldn't tell origin's default branch` | Run `git remote set-head origin --auto` in the agent's folder. |
 | A `per_ticket` stage fails with `couldn't list tickets` | Check `gh issue list --label ready-for-agent` works in the project folder (`gh auth login` first). |
 | A Gemini run says the folder isn't trusted | Open `gemini` in that folder once and trust it, or set `GEMINI_CLI_TRUST_WORKSPACE=true`. |
