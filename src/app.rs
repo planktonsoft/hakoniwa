@@ -115,8 +115,7 @@ pub enum RunAction {
     /// Remove a shipped ticket's worktree. The answer comes back the same way.
     RemoveWorktree {
         tag: String,
-        project: PathBuf,
-        path: PathBuf,
+        removal: crate::worktrees::Removal,
     },
 }
 
@@ -1192,7 +1191,7 @@ impl App {
     }
 
     fn request_run(&mut self, idx: usize, prompt: String, resume: bool) {
-        self.request_tagged_run(idx, prompt, resume, None, None);
+        self.request_tagged_run(idx, prompt, resume, None, None, Vec::new());
     }
 
     fn request_tagged_run(
@@ -1202,6 +1201,7 @@ impl App {
         resume: bool,
         tag: Option<String>,
         folder: Option<PathBuf>,
+        env: Vec<(String, String)>,
     ) {
         self.touch(idx);
         let agent = self.agents[idx].id.clone();
@@ -1211,7 +1211,7 @@ impl App {
             resume,
             tag,
             folder,
-            env: Vec::new(),
+            env,
         });
     }
 
@@ -1575,7 +1575,8 @@ impl App {
                     }
                     let tag = match self.resolve_agent(&run.agent) {
                         Ok(idx) => {
-                            self.dispatch_stage_run(idx, run.prompt, kind, ticket, run.folder)
+                            let env = self.ticket_env(ticket);
+                            self.dispatch_stage_run(idx, run.prompt, kind, ticket, run.folder, env)
                         }
                         Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
                     };
@@ -1627,7 +1628,7 @@ impl App {
             );
         }
         let prompt = self.stage_prompt_for(idx, &input);
-        self.dispatch_stage_run(idx, prompt, RunKind::Work, None, None);
+        self.dispatch_stage_run(idx, prompt, RunKind::Work, None, None, Vec::new());
     }
 
     /// The current stage's prompt for agent `idx`, on `input`.
@@ -1729,6 +1730,7 @@ impl App {
         kind: RunKind,
         ticket: Option<u64>,
         folder: Option<PathBuf>,
+        env: Vec<(String, String)>,
     ) -> Option<String> {
         let chain = self.chain.as_mut()?;
         let tag = chain.next_tag();
@@ -1741,8 +1743,22 @@ impl App {
             folder: folder.clone(),
         });
         self.chain_changed = true;
-        self.request_tagged_run(idx, prompt, false, Some(tag.clone()), folder);
+        self.request_tagged_run(idx, prompt, false, Some(tag.clone()), folder, env);
         Some(tag)
+    }
+
+    /// The env a ticket's runs get: its own, with `[worktrees]`; else none.
+    fn ticket_env(&self, ticket: Option<u64>) -> Vec<(String, String)> {
+        let n = match ticket {
+            Some(n) => n,
+            None => return Vec::new(),
+        };
+        self.chain
+            .iter()
+            .flat_map(|c| c.tickets.iter().flatten())
+            .find(|t| t.ticket.number == n)
+            .map(|t| t.env.clone().into_iter().collect())
+            .unwrap_or_default()
     }
 
     /// Where a piece of the current stage's work was done, so its reviews and fixes run
@@ -1778,7 +1794,14 @@ impl App {
     /// ready. Returns the run's tag when it started.
     fn start_ticket_work(&mut self, idx: usize, prompt: String, ticket: u64) -> Option<String> {
         if !self.ticket_worktrees() {
-            return self.dispatch_stage_run(idx, prompt, RunKind::Work, Some(ticket), None);
+            return self.dispatch_stage_run(
+                idx,
+                prompt,
+                RunKind::Work,
+                Some(ticket),
+                None,
+                Vec::new(),
+            );
         }
         let agent = self.agents[idx].id.clone();
         self.park(Pending {
@@ -1822,6 +1845,36 @@ impl App {
             _ => crate::worktrees::Base::Default { or_head: !ship },
         };
         let path = self.project_dir.join(&wt.dir).join(format!("issue-{n}"));
+        // A slot is held by every ticket of the stage with a worktree not yet removed.
+        let held: Vec<u32> = chain
+            .tickets
+            .iter()
+            .flatten()
+            .filter(|t| t.ticket.number != n && t.pr.is_none())
+            .filter_map(|t| t.slot)
+            .collect();
+        let busy = chain.busy_slots.clone();
+        let Some(t) = chain
+            .tickets
+            .iter_mut()
+            .flatten()
+            .find(|t| t.ticket.number == n)
+        else {
+            return;
+        };
+        let slot = t.slot.unwrap_or_else(|| {
+            (0..)
+                .find(|s| !held.contains(s) && !busy.contains(s))
+                .unwrap_or(0)
+        });
+        let heading = t.ticket.heading();
+        let Some(env) = crate::worktrees::ticket_env(&wt, &self.project_dir, n, slot, &path) else {
+            return self.fail_stage(format!(
+                "{heading}: no free block of ports: slot {slot} would go past port 65535 \
+                 (see worktrees.port_base and port_block)"
+            ));
+        };
+        let Some(chain) = &mut self.chain else { return };
         let tag = chain.next_tag();
         let Some(t) = chain
             .tickets
@@ -1832,6 +1885,12 @@ impl App {
             return;
         };
         t.preparing = Some(tag.clone());
+        t.slot = Some(slot);
+        t.env = env.iter().cloned().collect();
+        // Until setup is done, nothing of ours can be on its ports: check nothing else is.
+        let probe = (!t.setup_completed)
+            .then(|| crate::worktrees::slot_ports(&wt, slot).map(|p| (p, wt.port_block)))
+            .flatten();
         let request = crate::worktrees::WorktreeRequest {
             project: self.project_dir.clone(),
             ticket: n,
@@ -1840,8 +1899,10 @@ impl App {
             copy: wt.copy,
             setup: wt.setup,
             setup_completed: t.setup_completed,
+            teardown: wt.teardown,
+            env,
+            probe,
         };
-        let heading = t.ticket.heading();
         self.chain_changed = true;
         self.run_actions
             .push(RunAction::PrepareWorktree { tag, request });
@@ -1849,7 +1910,7 @@ impl App {
         self.pipeline_log(
             agent,
             format!(
-                "{heading}: getting its worktree ready ({})",
+                "{heading}: getting its worktree ready ({}, slot {slot})",
                 self.shown_path(&path)
             ),
         );
@@ -1896,7 +1957,21 @@ impl App {
         self.chain_changed = true;
         let ready = match ready {
             Ok(r) => r,
-            Err(e) => {
+            Err(crate::worktrees::Failure::PortBusy(port)) => {
+                // Something else listens there: keep off that slot and try the next.
+                let slot = t.slot.take();
+                chain.busy_slots.extend(slot);
+                let slot = slot.map_or("?".into(), |s| s.to_string());
+                self.pipeline_log(
+                    agent,
+                    format!(
+                        "{heading}: port {port} of slot {slot} is in use by another program; \
+                         trying the next slot"
+                    ),
+                );
+                return self.prepare_worktree(n);
+            }
+            Err(crate::worktrees::Failure::Error(e)) => {
                 return self.fail_stage(format!(
                     "{heading}: couldn't get its worktree ready: {}",
                     first_line(&e)
@@ -1925,8 +2000,14 @@ impl App {
                 Ok(idx) => idx,
                 Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
             };
-            let tag =
-                self.dispatch_stage_run(idx, run.prompt, kind, Some(n), Some(ready.path.clone()));
+            let tag = self.dispatch_stage_run(
+                idx,
+                run.prompt,
+                kind,
+                Some(n),
+                Some(ready.path.clone()),
+                self.ticket_env(Some(n)),
+            );
             if kind == RunKind::Work {
                 let name = self.agents[idx].name.clone();
                 if let Some(t) = self.ticket_mut(Some(n)) {
@@ -2101,7 +2182,15 @@ impl App {
                         prompt
                             .push_str(&format!("\n\n{}", crate::pipeline::ship_review_note(base)));
                     }
-                    self.dispatch_stage_run(idx, prompt, RunKind::Review, ticket, folder.clone());
+                    let env = self.ticket_env(ticket);
+                    self.dispatch_stage_run(
+                        idx,
+                        prompt,
+                        RunKind::Review,
+                        ticket,
+                        folder.clone(),
+                        env,
+                    );
                 }
                 Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
             }
@@ -2159,7 +2248,8 @@ impl App {
                 );
                 let prompt = crate::pipeline::fix_prompt(&stage.name, &what, &blocking, round, max);
                 let folder = self.work_folder(ticket);
-                self.dispatch_stage_run(idx, prompt, RunKind::Fix, ticket, folder);
+                let env = self.ticket_env(ticket);
+                self.dispatch_stage_run(idx, prompt, RunKind::Fix, ticket, folder, env);
                 return;
             }
             Judgement::Block(blocking) => {
@@ -2339,13 +2429,16 @@ impl App {
                     done_with = t.worktree.clone();
                 }
                 if let Some(path) = done_with {
+                    let removal = crate::worktrees::Removal {
+                        project: self.project_dir.clone(),
+                        path,
+                        teardown: self.worktrees.as_ref().and_then(|w| w.teardown.clone()),
+                        env: self.ticket_env(Some(current.number)),
+                    };
                     if let Some(chain) = &mut self.chain {
                         let tag = chain.next_tag();
-                        self.run_actions.push(RunAction::RemoveWorktree {
-                            tag,
-                            project: self.project_dir.clone(),
-                            path,
-                        });
+                        self.run_actions
+                            .push(RunAction::RemoveWorktree { tag, removal });
                     }
                 }
                 self.pipeline_log(
@@ -4240,6 +4333,98 @@ role = "qa"
         assert_eq!((rerun[0].0.as_str(), &rerun[0].2), ("sec", &wt));
     }
 
+    /// The runs the app asked for, with the env each was given.
+    /// A run seen by the tests: its agent, its folder and its env.
+    type SeenRun = (String, String, Vec<(String, String)>);
+
+    fn runs_with_env(app: &mut App) -> Vec<SeenRun> {
+        app.take_run_actions()
+            .into_iter()
+            .filter_map(|a| match a {
+                RunAction::Run {
+                    agent, tag, env, ..
+                } => Some((agent, tag?, env)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn env_of<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn with_worktrees_each_ticket_gets_a_slot_its_runs_get_its_env_and_a_busy_slot_is_skipped() {
+        use crate::worktrees::{Failure, WorktreeAnswer};
+        let mut app = worktree_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(
+            &list,
+            Ok(vec![ticket(9, "Fix login"), ticket(12, "Add a parser")]),
+        );
+        let asked = worktrees_asked(&mut app);
+        assert_eq!(asked.len(), 2);
+        let slot = |req: &crate::worktrees::WorktreeRequest| {
+            env_of(&req.env, "HAKONIWA_SLOT").map(str::to_string)
+        };
+        assert_eq!(slot(&asked[0].1).as_deref(), Some("0"));
+        assert_eq!(
+            slot(&asked[1].1).as_deref(),
+            Some("1"),
+            "the lowest slot not held"
+        );
+        assert_eq!(asked[0].1.probe, Some((20_000, 10)));
+        assert_eq!(asked[1].1.probe, Some((20_010, 10)));
+        assert_eq!(
+            env_of(&asked[0].1.env, "HAKONIWA_DB_NAME"),
+            Some("work_issue_9")
+        );
+
+        // Something else listens in slot 0: #9 moves to the lowest slot left, 2.
+        app.apply_worktree_answer(
+            &asked[0].0,
+            WorktreeAnswer::Ready(Err(Failure::PortBusy(20_003))),
+        );
+        assert!(has_log(
+            &app,
+            "[Pipeline] #9 Fix login: port 20003 of slot 0 is in use by another program; trying the next slot"
+        ));
+        let retry = worktrees_asked(&mut app);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(slot(&retry[0].1).as_deref(), Some("2"));
+        assert_eq!(retry[0].1.probe, Some((20_020, 10)));
+
+        // Its runs all get its env.
+        app.apply_worktree_answer(&retry[0].0, worktree_ready("/work/.worktrees/issue-9"));
+        let work = runs_with_env(&mut app);
+        assert_eq!(work.len(), 1);
+        assert_eq!(env_of(&work[0].2, "HAKONIWA_TICKET"), Some("9"));
+        assert_eq!(env_of(&work[0].2, "HAKONIWA_PORT_BASE"), Some("20020"));
+        finish(&mut app, "dev", &work[0].1, true, "Fixed.");
+        let review = runs_with_env(&mut app);
+        assert_eq!(review[0].0, "sec");
+        assert_eq!(
+            review[0].2, work[0].2,
+            "the reviewer gets the ticket's env too"
+        );
+
+        // Saved with the ticket; a restart keeps the slot and doesn't probe a set-up one.
+        let saved = app.take_chain_change().unwrap().unwrap();
+        let t9 = &saved.tickets.as_ref().unwrap()[0];
+        assert_eq!(t9.slot, Some(2));
+        assert_eq!(
+            t9.env.get("HAKONIWA_PORT_BASE").map(String::as_str),
+            Some("20020")
+        );
+        assert_eq!(saved.busy_slots, [0]);
+        let mut app = worktree_app();
+        app.resume_pipeline(saved);
+        let check = worktrees_asked(&mut app);
+        let nine = check.iter().find(|(_, r)| r.ticket == 9).unwrap();
+        assert_eq!(slot(&nine.1).as_deref(), Some("2"));
+        assert_eq!(nine.1.probe, None);
+    }
+
     #[test]
     fn with_worktrees_a_failed_setup_fails_the_stage_and_says_why() {
         let mut app = worktree_app();
@@ -4248,9 +4433,9 @@ role = "qa"
         let asked = worktrees_asked(&mut app);
         app.apply_worktree_answer(
             &asked[0].0,
-            crate::worktrees::WorktreeAnswer::Ready(Err(
+            crate::worktrees::WorktreeAnswer::Ready(Err(crate::worktrees::Failure::Error(
                 "setup 'make deps' failed (exit status: 2): make: *** No rule".into(),
-            )),
+            ))),
         );
         assert!(app.chain.is_none());
         assert!(runs_asked(&mut app).is_empty());
@@ -4268,6 +4453,9 @@ role = "qa"
         app.stages[1].ship = true;
         app.stages[1].reviewers.clear();
         app.stages[1].gate = false;
+        if let Some(wt) = &mut app.worktrees {
+            wt.teardown = Some("docker compose down".into());
+        }
         let list = up_to_tickets(&mut app);
         app.apply_ticket_list(
             &list,
@@ -4310,7 +4498,10 @@ role = "qa"
         let actions = app.take_run_actions();
         assert!(actions.iter().any(|a| matches!(
             a,
-            RunAction::RemoveWorktree { path, .. } if path == std::path::Path::new("/work/.worktrees/issue-9")
+            RunAction::RemoveWorktree { removal, .. }
+                if removal.path == std::path::Path::new("/work/.worktrees/issue-9")
+                    && removal.teardown.as_deref() == Some("docker compose down")
+                    && env_of(&removal.env, "HAKONIWA_TICKET") == Some("9")
         )));
         let next: Vec<_> = actions
             .iter()
@@ -4325,6 +4516,11 @@ role = "qa"
             next[0].base,
             Base::Branch("hakoniwa/issue-9".into()),
             "stacked"
+        );
+        assert_eq!(
+            env_of(&next[0].env, "HAKONIWA_SLOT"),
+            Some("0"),
+            "a shipped ticket's slot is free again"
         );
     }
 

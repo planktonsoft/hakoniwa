@@ -156,6 +156,18 @@ setup = "npm ci"
 
 The setup runs once per new worktree, before the agent starts. If Hakoniwa stops during setup, the worktree is made again from scratch on the next start. With `ship = true` the pull requests still stack, and each worktree is removed once its pull request is open.
 
+Each ticket also gets its own ports and names, so two tickets' dev servers, containers and databases don't clash. Its runs and setup get `HAKONIWA_PORT_BASE` (the first of 10 ports kept for it), `COMPOSE_PROJECT_NAME` and `HAKONIWA_DB_NAME`, among others, and the same values are in `.hakoniwa/ticket.env` in the worktree. Use them in your compose file (`"${HAKONIWA_PORT_BASE}:3000"`), or map them to the names your app reads, and clean up with `teardown`:
+
+```toml
+[worktrees]
+setup = "npm ci && docker compose up -d"
+teardown = "docker compose down -v"
+
+[worktrees.env]
+PORT = "{port_base}"
+DATABASE_URL = "postgres://localhost:5432/{db_name}"
+```
+
 To have another agent review a stage's work and send it back until it is right, add `reviewers = ["qa"]` to the stage. Each reviewer ends its reply with `Verdict: block` or `Verdict: pass`. A block sends the work back to the stage's agent with the review, up to `max_fix_rounds` times (2 unless you set it). If it is still blocked after that, or a review has no verdict, the approval bar asks you whether to go on. Reviews and fixes run in the stage agent's folder, so a reviewer sees the changes even if it has a `worktree` of its own. A reviewer on a different harness from the stage's agent gives the most independent check.
 
 Every stage gets your input as the chain's goal. Give a stage a `skill` or a `prompt` that says what its part is; otherwise the `check` agent above might do the whole job again.
@@ -207,6 +219,9 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | A `ship` stage fails with `couldn't tell origin's default branch` | Run `git remote set-head origin --auto` in the agent's folder. |
 | A `per_ticket` stage fails with `couldn't list tickets` | Check `gh issue list --label ready-for-agent` works in the project folder (`gh auth login` first). |
 | A stage fails with `couldn't get its worktree ready: setup '…' failed` | Run the setup command yourself in the worktree the log names (`.worktrees/issue-<n>`), fix it, and start the pipeline again: the worktree is made again from scratch. |
+| The log says `port … of slot … is in use by another program; trying the next slot` | Another program listens on one of that ticket's ports. Nothing is wrong: the ticket uses the next block. To keep the usual ports, stop that program, or move every ticket's ports with `port_base`. |
+| A stage fails with `no free block of ports` | The slots ran past port 65535. Lower `port_base` or `port_block` in `[worktrees]`. |
+| The log says `kept .worktrees/issue-<n>: teardown '…' failed` | Fix what the teardown's output names, then run it yourself in that worktree and remove it with `git worktree remove`. |
 | A Gemini run says the folder isn't trusted | Open `gemini` in that folder once and trust it, or set `GEMINI_CLI_TRUST_WORKSPACE=true`. |
 | A Gemini run couldn't write or run a command | Headless Gemini denies tools that need approval. Allow them in Gemini's settings or policies. |
 | Antigravity's agent never moves | Trust the folder in Antigravity, then start a new session. (Runs Hakoniwa starts move without this.) |

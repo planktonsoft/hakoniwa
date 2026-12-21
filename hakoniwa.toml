@@ -100,9 +100,18 @@ max_fix_rounds = 2
 
 # To work each ticket in a git worktree of its own (.worktrees/issue-<n>), instead of
 # Mina's folder, add this. setup runs in each new worktree before she starts.
+# Each ticket gets its own block of ports and names (HAKONIWA_PORT_BASE,
+# COMPOSE_PROJECT_NAME, HAKONIWA_DB_NAME, ...), also in .hakoniwa/ticket.env.
 # [worktrees]
 # copy = [".env"]
 # setup = "cargo fetch"
+# teardown = "docker compose down -v"   # before a worktree is removed
+# port_base = 20000                     # slot s gets port_base + s*port_block ..
+# port_block = 10
+#
+# [worktrees.env]                       # your own; {…} filled in by Hakoniwa
+# PORT = "{port_base}"
+# DATABASE_URL = "postgres://localhost:5432/{db_name}"
 
 [[pipeline]]
 name = "qa"

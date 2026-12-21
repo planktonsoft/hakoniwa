@@ -205,6 +205,12 @@ pub struct TicketRun {
     /// The tag of the worktree request it is waiting for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preparing: Option<String>,
+    /// Its slot: which block of ports (and names) it uses. Kept across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u32>,
+    /// Exactly the env every run for it gets (`HAKONIWA_TICKET`, its ports, …).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 impl TicketRun {
@@ -220,6 +226,8 @@ impl TicketRun {
             worktree: None,
             setup_completed: false,
             preparing: None,
+            slot: None,
+            env: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -247,6 +255,9 @@ pub struct PipelineState {
     /// Runs that start once their ticket's worktree is ready (their tags are placeholders).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parked: Vec<Pending>,
+    /// Slots found with a port something outside Hakoniwa listens on: not handed out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub busy_slots: Vec<u32>,
     /// A `per_ticket` stage's tickets, once listed (oldest first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tickets: Option<Vec<TicketRun>>,
@@ -275,6 +286,7 @@ impl PipelineState {
             review: Review::default(),
             waiting: Vec::new(),
             parked: Vec::new(),
+            busy_slots: Vec::new(),
             tickets: None,
             listing: None,
             shipping: None,
@@ -758,6 +770,8 @@ mod tests {
                 worktree: Some("/work/.worktrees/issue-9".into()),
                 setup_completed: true,
                 preparing: None,
+                slot: Some(0),
+                env: [("HAKONIWA_TICKET".to_string(), "9".to_string())].into(),
             },
             TicketRun {
                 preparing: Some("pipeline:1:3".into()),
