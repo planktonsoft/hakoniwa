@@ -18,6 +18,7 @@ mod skills;
 mod studio_renderer;
 mod tickets;
 mod ui;
+mod worktrees;
 
 use std::{
     io::{self, Write},
@@ -165,6 +166,7 @@ fn run_tui(
     let mut dispatcher = dispatch::Dispatcher::new(paths, true);
     let lister = tickets::Lister::new(tickets::gh_bin(), project.clone());
     let shipper = ship::Shipper::new(ship::Tools::from_env());
+    let worktree_worker = worktrees::Worktrees::new(ship::Tools::from_env());
     let diff_worker = diff::DiffWorker::new();
     let decisions_file = cfg.decisions_file.clone();
     let record = |app: &mut App, decision: Option<events::WireDecision>| {
@@ -268,7 +270,20 @@ fn run_tui(
                         tag,
                         agent,
                         request,
-                    } => shipper.ship(tag, dispatch::agent_folder(&cfg, &project, &agent), request),
+                        folder,
+                    } => {
+                        let dir = match folder {
+                            Some(f) => Ok(f),
+                            None => dispatch::agent_folder(&cfg, &project, &agent),
+                        };
+                        shipper.ship(tag, dir, request)
+                    }
+                    app::RunAction::PrepareWorktree { tag, request } => {
+                        worktree_worker.ensure(tag, request)
+                    }
+                    app::RunAction::RemoveWorktree { tag, project, path } => {
+                        worktree_worker.remove(tag, project, path)
+                    }
                 }
             }
             for update in dispatcher.poll() {
@@ -279,6 +294,9 @@ fn run_tui(
             }
             for (tag, answer) in shipper.poll() {
                 app.apply_ship_answer(&tag, answer);
+            }
+            for (tag, answer) in worktree_worker.poll() {
+                app.apply_worktree_answer(&tag, answer);
             }
             app.run_status = app
                 .agents

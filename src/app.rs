@@ -103,6 +103,20 @@ pub enum RunAction {
         tag: String,
         agent: String,
         request: crate::ship::ShipRequest,
+        /// The ticket's own worktree, when it has one, in place of `agent`'s folder.
+        folder: Option<PathBuf>,
+    },
+    /// Get a ticket's worktree ready (`[worktrees]`). The answer comes back with
+    /// [`App::apply_worktree_answer`] and this tag.
+    PrepareWorktree {
+        tag: String,
+        request: crate::worktrees::WorktreeRequest,
+    },
+    /// Remove a shipped ticket's worktree. The answer comes back the same way.
+    RemoveWorktree {
+        tag: String,
+        project: PathBuf,
+        path: PathBuf,
     },
 }
 
@@ -171,6 +185,8 @@ pub struct App {
     diff_requests: Vec<PathBuf>,
     /// Project root used to resolve relative worktree paths.
     project_dir: PathBuf,
+    /// `[worktrees]`: `per_ticket` tickets get worktrees of their own.
+    worktrees: Option<crate::config::WorktreesConfig>,
     auto_spawn_agents: bool,
     /// `None` when `idle_lounge_secs = 0`.
     idle_timeout: Option<Duration>,
@@ -283,6 +299,7 @@ impl App {
             overlay: Overlay::None,
             diff_requests: Vec::new(),
             project_dir: PathBuf::from("."),
+            worktrees: cfg.worktrees.clone(),
             auto_spawn_agents: cfg.auto_spawn_agents,
             idle_timeout: (cfg.idle_lounge_secs > 0)
                 .then(|| Duration::from_secs(cfg.idle_lounge_secs)),
@@ -1206,6 +1223,12 @@ impl App {
         }
     }
 
+    /// Whether work was asked for that [`App::take_run_actions`] hasn't handed on yet.
+    #[cfg(test)]
+    pub fn has_run_actions(&self) -> bool {
+        !self.run_actions.is_empty()
+    }
+
     /// Hands the runs asked for so far to the dispatcher.
     pub fn take_run_actions(&mut self) -> Vec<RunAction> {
         std::mem::take(&mut self.run_actions)
@@ -1511,7 +1534,12 @@ impl App {
         }
         let name = self.stages[state.stage].name.clone();
         self.pipeline_log(None, format!("resuming at {name}"));
-        let rerun = std::mem::take(&mut state.waiting);
+        // Runs waiting for a worktree go round again too: their worktree is checked first.
+        let mut rerun = std::mem::take(&mut state.waiting);
+        rerun.append(&mut state.parked);
+        for t in state.tickets.iter_mut().flatten() {
+            t.preparing = None;
+        }
         let phase = state.phase;
         self.chain = Some(state);
         self.chain_changed = true;
@@ -1534,8 +1562,17 @@ impl App {
             Phase::Hold => self.open_hold(),
             // Runs that were out when Hakoniwa stopped were stopped with it: start them again.
             _ => {
+                let worktrees = self.ticket_worktrees();
                 for run in rerun {
                     let (kind, ticket) = self.run_role(&run);
+                    if worktrees && ticket.is_some() {
+                        self.park(Pending {
+                            kind: Some(kind),
+                            ticket,
+                            ..run
+                        });
+                        continue;
+                    }
                     let tag = match self.resolve_agent(&run.agent) {
                         Ok(idx) => {
                             self.dispatch_stage_run(idx, run.prompt, kind, ticket, run.folder)
@@ -1642,6 +1679,13 @@ impl App {
         let n = tickets.len();
         let s = if n == 1 { "" } else { "s" };
         self.pipeline_log(Some(idx), format!("{stage}: {n} {label} ticket{s}"));
+        if self.stages[i].ship && self.worktrees.is_some() {
+            // One at a time, each in its own worktree: the agent's folder isn't touched.
+            if let Some(chain) = &mut self.chain {
+                chain.tickets = Some(tickets.into_iter().map(TicketRun::new).collect());
+            }
+            return self.continue_tickets();
+        }
         if self.stages[i].ship {
             // One at a time, each to its pull request: the folder is got ready first.
             let runs = tickets.into_iter().map(TicketRun::new).collect();
@@ -1660,20 +1704,19 @@ impl App {
             );
         }
         let name = self.agents[idx].name.clone();
-        let mut runs = Vec::with_capacity(n);
+        if let Some(chain) = &mut self.chain {
+            chain.tickets = Some(tickets.iter().cloned().map(TicketRun::new).collect());
+        }
         for ticket in tickets {
             let heading = ticket.heading();
             let prompt = self.stage_prompt_for(idx, &heading);
-            let tag =
-                self.dispatch_stage_run(idx, prompt, RunKind::Work, Some(ticket.number), None);
-            self.pipeline_log(Some(idx), format!("{heading} → {name}"));
-            runs.push(TicketRun {
-                tag,
-                ..TicketRun::new(ticket)
-            });
-        }
-        if let Some(chain) = &mut self.chain {
-            chain.tickets = Some(runs);
+            let tag = self.start_ticket_work(idx, prompt, ticket.number);
+            if tag.is_some() {
+                self.pipeline_log(Some(idx), format!("{heading} → {name}"));
+            }
+            if let Some(t) = self.ticket_mut(Some(ticket.number)) {
+                t.tag = tag;
+            }
         }
     }
 
@@ -1702,13 +1745,196 @@ impl App {
         Some(tag)
     }
 
-    /// Where the current stage's work was done, so its reviews and fixes run there: the
-    /// stage agent's folder. `None` when the stage has no agent to say.
-    fn work_folder(&self) -> Option<PathBuf> {
+    /// Where a piece of the current stage's work was done, so its reviews and fixes run
+    /// there: the ticket's own worktree, or else the stage agent's folder. `None` when the
+    /// stage has no agent to say.
+    fn work_folder(&self, ticket: Option<u64>) -> Option<PathBuf> {
         let chain = self.chain.as_ref()?;
-        self.stage_agent(chain.stage)
-            .ok()
-            .map(|idx| self.agent_dir(idx))
+        let own = ticket.and_then(|n| {
+            chain
+                .tickets
+                .iter()
+                .flatten()
+                .find(|t| t.ticket.number == n)
+                .and_then(|t| t.worktree.clone())
+        });
+        own.or_else(|| {
+            self.stage_agent(chain.stage)
+                .ok()
+                .map(|idx| self.agent_dir(idx))
+        })
+    }
+
+    /// Whether the current stage works each ticket in a worktree of its own.
+    fn ticket_worktrees(&self) -> bool {
+        self.worktrees.is_some()
+            && self
+                .chain
+                .as_ref()
+                .is_some_and(|c| self.stages[c.stage].per_ticket)
+    }
+
+    /// Starts a ticket's work run: at once, or, with `[worktrees]`, once its worktree is
+    /// ready. Returns the run's tag when it started.
+    fn start_ticket_work(&mut self, idx: usize, prompt: String, ticket: u64) -> Option<String> {
+        if !self.ticket_worktrees() {
+            return self.dispatch_stage_run(idx, prompt, RunKind::Work, Some(ticket), None);
+        }
+        let agent = self.agents[idx].id.clone();
+        self.park(Pending {
+            tag: String::new(),
+            agent,
+            prompt,
+            kind: Some(RunKind::Work),
+            ticket: Some(ticket),
+            folder: None,
+        });
+        None
+    }
+
+    /// Keeps `run` until its ticket's worktree is ready, and asks for that once.
+    fn park(&mut self, run: Pending) {
+        let Some(n) = run.ticket else { return };
+        let Some(chain) = &mut self.chain else { return };
+        chain.parked.push(run);
+        self.chain_changed = true;
+        let preparing = chain
+            .tickets
+            .iter()
+            .flatten()
+            .any(|t| t.ticket.number == n && t.preparing.is_some());
+        if !preparing {
+            self.prepare_worktree(n);
+        }
+    }
+
+    /// Asks the shell to get ticket `n`'s worktree ready.
+    fn prepare_worktree(&mut self, n: u64) {
+        let Some(wt) = self.worktrees.clone() else {
+            return;
+        };
+        let Some(chain) = &mut self.chain else { return };
+        let i = chain.stage;
+        let ship = self.stages[i].ship;
+        // A ship stage's tickets stack, each on the one before's branch.
+        let base = match chain.last_shipped().and_then(|t| t.branch.clone()) {
+            Some(b) if ship => crate::worktrees::Base::Branch(b),
+            _ => crate::worktrees::Base::Default { or_head: !ship },
+        };
+        let path = self.project_dir.join(&wt.dir).join(format!("issue-{n}"));
+        let tag = chain.next_tag();
+        let Some(t) = chain
+            .tickets
+            .iter_mut()
+            .flatten()
+            .find(|t| t.ticket.number == n)
+        else {
+            return;
+        };
+        t.preparing = Some(tag.clone());
+        let request = crate::worktrees::WorktreeRequest {
+            project: self.project_dir.clone(),
+            ticket: n,
+            path: path.clone(),
+            base,
+            copy: wt.copy,
+            setup: wt.setup,
+            setup_completed: t.setup_completed,
+        };
+        let heading = t.ticket.heading();
+        self.chain_changed = true;
+        self.run_actions
+            .push(RunAction::PrepareWorktree { tag, request });
+        let agent = self.stage_agent(i).ok();
+        self.pipeline_log(
+            agent,
+            format!(
+                "{heading}: getting its worktree ready ({})",
+                self.shown_path(&path)
+            ),
+        );
+    }
+
+    /// `path` as the log shows it: relative to the project when inside it.
+    fn shown_path(&self, path: &std::path::Path) -> String {
+        path.strip_prefix(&self.project_dir)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    }
+
+    /// A ticket's worktree is ready (its parked runs start in it), or couldn't be made (the
+    /// stage fails; the worktree is kept to look at), or a shipped one was removed.
+    pub fn apply_worktree_answer(&mut self, tag: &str, answer: crate::worktrees::WorktreeAnswer) {
+        use crate::worktrees::WorktreeAnswer;
+        let agent = self
+            .chain
+            .as_ref()
+            .and_then(|c| self.stage_agent(c.stage).ok());
+        let ready = match answer {
+            WorktreeAnswer::Removed(Ok(path)) => {
+                let shown = self.shown_path(&path);
+                return self.pipeline_log(agent, format!("removed its worktree {shown}"));
+            }
+            WorktreeAnswer::Removed(Err(e)) => {
+                return self.push_log_for(agent, format!("[warn] {}", first_line(&e)));
+            }
+            WorktreeAnswer::Ready(r) => r,
+        };
+        let Some(chain) = &mut self.chain else { return };
+        let Some(t) = chain
+            .tickets
+            .iter_mut()
+            .flatten()
+            .find(|t| t.preparing.as_deref() == Some(tag))
+        else {
+            return; // for a chain that stopped meanwhile
+        };
+        t.preparing = None;
+        let n = t.ticket.number;
+        let heading = t.ticket.heading();
+        self.chain_changed = true;
+        let ready = match ready {
+            Ok(r) => r,
+            Err(e) => {
+                return self.fail_stage(format!(
+                    "{heading}: couldn't get its worktree ready: {}",
+                    first_line(&e)
+                ))
+            }
+        };
+        t.worktree = Some(ready.path.clone());
+        t.setup_completed = true;
+        if chain.default_branch.is_none() {
+            chain.default_branch = ready.default_branch;
+        }
+        let (runs, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut chain.parked)
+            .into_iter()
+            .partition(|p| p.ticket == Some(n));
+        chain.parked = rest;
+        if !ready.notes.is_empty() {
+            let shown = self.shown_path(&ready.path);
+            self.pipeline_log(
+                agent,
+                format!("{heading}: {shown} {}", ready.notes.join("; ")),
+            );
+        }
+        for run in runs {
+            let kind = run.kind.unwrap_or(RunKind::Work);
+            let idx = match self.resolve_agent(&run.agent) {
+                Ok(idx) => idx,
+                Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
+            };
+            let tag =
+                self.dispatch_stage_run(idx, run.prompt, kind, Some(n), Some(ready.path.clone()));
+            if kind == RunKind::Work {
+                let name = self.agents[idx].name.clone();
+                if let Some(t) = self.ticket_mut(Some(n)) {
+                    t.tag = tag;
+                }
+                self.pipeline_log(Some(idx), format!("{heading} → {name}"));
+            }
+        }
     }
 
     /// What a run of the chain does, and for which ticket. A state saved before fix rounds
@@ -1843,7 +2069,7 @@ impl App {
     fn start_review(&mut self, ticket: Option<u64>) {
         let what = self.unit_what(ticket);
         let label = self.unit_label(ticket);
-        let folder = self.work_folder();
+        let folder = self.work_folder(ticket);
         let Some(chain) = &mut self.chain else { return };
         let stage = self.stages[chain.stage].clone();
         if ticket.is_none() {
@@ -1932,7 +2158,7 @@ impl App {
                     ),
                 );
                 let prompt = crate::pipeline::fix_prompt(&stage.name, &what, &blocking, round, max);
-                let folder = Some(self.agent_dir(idx));
+                let folder = self.work_folder(ticket);
                 self.dispatch_stage_run(idx, prompt, RunKind::Fix, ticket, folder);
                 return;
             }
@@ -1989,7 +2215,7 @@ impl App {
     /// pull request.
     fn continue_tickets(&mut self) {
         let Some(chain) = &mut self.chain else { return };
-        if !chain.waiting.is_empty() || chain.shipping.is_some() {
+        if !chain.waiting.is_empty() || !chain.parked.is_empty() || chain.shipping.is_some() {
             return;
         }
         let i = chain.stage;
@@ -2010,18 +2236,14 @@ impl App {
                     self.stage_prompt_for(idx, &heading),
                     crate::pipeline::SHIP_NOTE
                 );
-                let tag = self.dispatch_stage_run(
-                    idx,
-                    prompt,
-                    RunKind::Work,
-                    Some(current.ticket.number),
-                    None,
-                );
+                let tag = self.start_ticket_work(idx, prompt, current.ticket.number);
+                if tag.is_some() {
+                    let name = self.agents[idx].name.clone();
+                    self.pipeline_log(Some(idx), format!("{heading} → {name}"));
+                }
                 if let Some(t) = self.ticket_mut(Some(current.ticket.number)) {
                     t.tag = tag;
                 }
-                let name = self.agents[idx].name.clone();
-                self.pipeline_log(Some(idx), format!("{heading} → {name}"));
             }
             None => {}
             Some(_) if reviewed && !current.review.settled() => {}
@@ -2056,6 +2278,7 @@ impl App {
             tag,
             agent,
             request,
+            folder: ticket.worktree.clone(),
         });
         self.pipeline_log(
             Some(idx),
@@ -2109,9 +2332,21 @@ impl App {
                         ))
                     }
                 };
+                let mut done_with = None;
                 if let Some(t) = self.ticket_mut(Some(current.number)) {
                     t.branch = Some(shipped.branch);
                     t.pr = Some(shipped.url.clone());
+                    done_with = t.worktree.clone();
+                }
+                if let Some(path) = done_with {
+                    if let Some(chain) = &mut self.chain {
+                        let tag = chain.next_tag();
+                        self.run_actions.push(RunAction::RemoveWorktree {
+                            tag,
+                            project: self.project_dir.clone(),
+                            path,
+                        });
+                    }
                 }
                 self.pipeline_log(
                     agent,
@@ -2356,6 +2591,7 @@ impl App {
     /// Stops the chain's runs still out (and whatever their agents had queued).
     fn cancel_chain_runs(&mut self) {
         let Some(chain) = &mut self.chain else { return };
+        chain.parked.clear();
         let agents: Vec<String> = chain.waiting.drain(..).map(|p| p.agent).collect();
         for agent in agents {
             self.run_actions.push(RunAction::Cancel { agent });
@@ -3245,7 +3481,9 @@ role = "Ren"
                 RunAction::Cancel { .. }
                 | RunAction::ListTickets { .. }
                 | RunAction::PrepareTickets { .. }
-                | RunAction::ShipTicket { .. } => None,
+                | RunAction::ShipTicket { .. }
+                | RunAction::PrepareWorktree { .. }
+                | RunAction::RemoveWorktree { .. } => None,
             })
             .collect()
     }
@@ -3628,6 +3866,7 @@ role = "qa"
                 tag,
                 agent,
                 request,
+                folder: None,
             }] => {
                 assert_eq!(agent, "dev");
                 (tag.clone(), request.clone())
@@ -3902,6 +4141,191 @@ role = "qa"
         let spec = runs_asked(app);
         finish(app, "dev", &spec[0].2, true, "Filed #12 and #9.");
         list_asked(app).expect("the tdd stage lists its tickets")
+    }
+
+    /// `ticket_app`, with `[worktrees]` and a setup step, in project `/work`.
+    fn worktree_app() -> App {
+        let mut app = ticket_app();
+        app.worktrees = Some(crate::config::WorktreesConfig {
+            setup: Some("make deps".into()),
+            ..Default::default()
+        });
+        app.set_project_dir(PathBuf::from("/work"));
+        app
+    }
+
+    /// The worktrees the app asked for, leaving the rest of what it asked for.
+    fn worktrees_asked(app: &mut App) -> Vec<(String, crate::worktrees::WorktreeRequest)> {
+        let (asked, rest): (Vec<_>, Vec<_>) = app
+            .take_run_actions()
+            .into_iter()
+            .partition(|a| matches!(a, RunAction::PrepareWorktree { .. }));
+        app.run_actions = rest;
+        asked
+            .into_iter()
+            .filter_map(|a| match a {
+                RunAction::PrepareWorktree { tag, request } => Some((tag, request)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn worktree_ready(path: &str) -> crate::worktrees::WorktreeAnswer {
+        crate::worktrees::WorktreeAnswer::Ready(Ok(crate::worktrees::Ready {
+            path: path.into(),
+            default_branch: Some("main".into()),
+            notes: vec!["made on a new branch hakoniwa/issue-9 from origin/main".into()],
+        }))
+    }
+
+    #[test]
+    fn with_worktrees_a_tickets_runs_wait_for_its_worktree_and_a_restart_checks_it_again() {
+        use crate::worktrees::Base;
+        const WT: &str = "/work/.worktrees/issue-9";
+        let wt = Some(PathBuf::from(WT));
+        let mut app = worktree_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login")]));
+        let first = worktrees_asked(&mut app);
+        assert_eq!(first.len(), 1);
+        let req = &first[0].1;
+        assert_eq!(req.path, PathBuf::from(WT));
+        assert_eq!(req.project, PathBuf::from("/work"));
+        assert_eq!(req.base, Base::Default { or_head: true });
+        assert_eq!(req.setup.as_deref(), Some("make deps"));
+        assert!(!req.setup_completed);
+        assert!(
+            runs_asked(&mut app).is_empty(),
+            "no work before its worktree is ready"
+        );
+
+        // Stopped while it was being set up: asked for again, still not set up.
+        let saved = app.take_chain_change().unwrap().unwrap();
+        assert_eq!(saved.parked.len(), 1);
+        let mut app = worktree_app();
+        app.resume_pipeline(saved);
+        let again = worktrees_asked(&mut app);
+        assert_eq!(again.len(), 1);
+        assert!(!again[0].1.setup_completed);
+        app.apply_worktree_answer(&first[0].0, worktree_ready(WT));
+        assert!(
+            runs_asked(&mut app).is_empty(),
+            "an answer to the stopped app is ignored"
+        );
+        app.apply_worktree_answer(&again[0].0, worktree_ready(WT));
+        assert!(has_log(
+            &app,
+            "[Pipeline] #9 Fix login: .worktrees/issue-9 made on a new branch hakoniwa/issue-9 from origin/main"
+        ));
+        let work = runs_with_folders(&mut app);
+        assert_eq!(work.len(), 1);
+        assert_eq!((work[0].0.as_str(), &work[0].2), ("dev", &wt));
+
+        // The review runs there too; stopped during it, the worktree is checked first,
+        // as set up, and the review runs there again.
+        finish(&mut app, "dev", &work[0].1, true, "Fixed.");
+        let review = runs_with_folders(&mut app);
+        assert_eq!(review.len(), 1);
+        assert_eq!((review[0].0.as_str(), &review[0].2), ("sec", &wt));
+        let saved = app.take_chain_change().unwrap().unwrap();
+        let mut app = worktree_app();
+        app.resume_pipeline(saved);
+        let check = worktrees_asked(&mut app);
+        assert_eq!(check.len(), 1);
+        assert!(check[0].1.setup_completed);
+        assert!(runs_asked(&mut app).is_empty());
+        app.apply_worktree_answer(&check[0].0, worktree_ready(WT));
+        let rerun = runs_with_folders(&mut app);
+        assert_eq!(rerun.len(), 1);
+        assert_eq!((rerun[0].0.as_str(), &rerun[0].2), ("sec", &wt));
+    }
+
+    #[test]
+    fn with_worktrees_a_failed_setup_fails_the_stage_and_says_why() {
+        let mut app = worktree_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login")]));
+        let asked = worktrees_asked(&mut app);
+        app.apply_worktree_answer(
+            &asked[0].0,
+            crate::worktrees::WorktreeAnswer::Ready(Err(
+                "setup 'make deps' failed (exit status: 2): make: *** No rule".into(),
+            )),
+        );
+        assert!(app.chain.is_none());
+        assert!(runs_asked(&mut app).is_empty());
+        assert!(has_log(
+            &app,
+            "[Pipeline] tdd failed: #9 Fix login: couldn't get its worktree ready: \
+             setup 'make deps' failed (exit status: 2): make: *** No rule"
+        ));
+    }
+
+    #[test]
+    fn with_worktrees_a_ship_stage_skips_preparing_the_agents_folder_and_ships_from_the_worktree() {
+        use crate::worktrees::Base;
+        let mut app = worktree_app();
+        app.stages[1].ship = true;
+        app.stages[1].reviewers.clear();
+        app.stages[1].gate = false;
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(
+            &list,
+            Ok(vec![ticket(9, "Fix login"), ticket(12, "Add a parser")]),
+        );
+        let asked = worktrees_asked(&mut app);
+        assert!(
+            git_asked(&mut app).is_empty(),
+            "the agent's folder isn't prepared"
+        );
+        assert_eq!(asked.len(), 1, "one ticket at a time");
+        assert_eq!(asked[0].1.base, Base::Default { or_head: false });
+        app.apply_worktree_answer(&asked[0].0, worktree_ready("/work/.worktrees/issue-9"));
+        let work = runs_with_folders(&mut app);
+        finish(&mut app, "dev", &work[0].1, true, "Fixed.");
+        let ship = match git_asked(&mut app).as_slice() {
+            [RunAction::ShipTicket {
+                tag,
+                request,
+                folder,
+                ..
+            }] => {
+                assert_eq!(request.base_branch, "main", "from the worktree's answer");
+                assert_eq!(
+                    folder.as_deref(),
+                    Some(std::path::Path::new("/work/.worktrees/issue-9"))
+                );
+                tag.clone()
+            }
+            other => panic!("expected one ShipTicket, got {other:?}"),
+        };
+        app.apply_ship_answer(
+            &ship,
+            crate::ship::ShipAnswer::Shipped(Ok(crate::ship::Shipped {
+                branch: "hakoniwa/issue-9".into(),
+                url: "https://github.com/o/r/pull/1".into(),
+                warning: None,
+            })),
+        );
+        let actions = app.take_run_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            RunAction::RemoveWorktree { path, .. } if path == std::path::Path::new("/work/.worktrees/issue-9")
+        )));
+        let next: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                RunAction::PrepareWorktree { request, .. } => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].ticket, 12);
+        assert_eq!(
+            next[0].base,
+            Base::Branch("hakoniwa/issue-9".into()),
+            "stacked"
+        );
     }
 
     #[test]

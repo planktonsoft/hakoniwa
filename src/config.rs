@@ -452,6 +452,31 @@ pub struct StudioConfig {
     pub notify: bool,
     pub agents: Vec<AgentConfig>,
     pub pipeline: Vec<PipelineStageConfig>,
+    /// `[worktrees]`: when set, a `per_ticket` stage works each ticket in a git worktree of
+    /// its own instead of the agent's folder.
+    pub worktrees: Option<WorktreesConfig>,
+}
+
+/// `[worktrees]`: where ticket worktrees go and how a new one is got ready.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreesConfig {
+    /// Ticket worktrees go to `<dir>/issue-<n>`, relative to the project.
+    pub dir: PathBuf,
+    /// Files copied from the project into a new worktree before setup (gitignored ones,
+    /// like `.env`), relative to the project.
+    pub copy: Vec<String>,
+    /// Run as `sh -c` in a new worktree before any agent works in it.
+    pub setup: Option<String>,
+}
+
+impl Default for WorktreesConfig {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::from(".worktrees"),
+            copy: Vec::new(),
+            setup: None,
+        }
+    }
 }
 
 impl Default for StudioConfig {
@@ -556,6 +581,7 @@ impl Default for StudioConfig {
                     ..PipelineStageConfig::named("/qa", StageStatus::Pending)
                 },
             ],
+            worktrees: None,
         }
     }
 }
@@ -768,6 +794,13 @@ impl StudioConfig {
             cfg.pipeline = stages;
         }
 
+        if let Some(item) = doc.get("worktrees") {
+            let tbl = item
+                .as_table()
+                .ok_or_else(|| ConfigError::new("expected a [worktrees] table"))?;
+            cfg.worktrees = Some(parse_worktrees(tbl)?);
+        }
+
         Ok(cfg)
     }
 }
@@ -901,6 +934,52 @@ fn default_outfit_for_index(idx: usize) -> HexColor {
         HexColor::from_rgb(186, 152, 255),
     ];
     PALETTE[idx % PALETTE.len()]
+}
+
+fn parse_worktrees(tbl: &Table) -> Result<WorktreesConfig, ConfigError> {
+    let mut wt = WorktreesConfig::default();
+    if let Some(dir) = opt_str(tbl, "dir")? {
+        if dir.trim().is_empty() {
+            return Err(ConfigError::new("worktrees.dir cannot be empty"));
+        }
+        wt.dir = PathBuf::from(dir.trim());
+    }
+    if let Some(item) = tbl.get("copy") {
+        let files = item
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .map(|v| v.as_str().map(str::to_string))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| {
+                ConfigError::new("worktrees.copy must be a list of files, like [\".env\"]")
+            })?;
+        // Only files inside the project are copied, into the same place in the worktree.
+        for f in &files {
+            let path = Path::new(f);
+            let inside = !f.trim().is_empty()
+                && path.is_relative()
+                && path
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)));
+            if !inside {
+                return Err(ConfigError::new(format!(
+                    "worktrees.copy: '{f}' must be a path inside the project, like \".env\""
+                )));
+            }
+        }
+        wt.copy = files;
+    }
+    if let Some(setup) = opt_str(tbl, "setup")? {
+        if setup.trim().is_empty() {
+            return Err(ConfigError::new(
+                "worktrees.setup cannot be empty; leave it out for no setup",
+            ));
+        }
+        wt.setup = Some(setup);
+    }
+    Ok(wt)
 }
 
 fn req_str(tbl: &Table, key: &str, scope: &str) -> Result<String, ConfigError> {
@@ -1110,6 +1189,37 @@ effort = " Minimal"
         assert!(err(r#"skills = ["tdd", 3]"#).contains("skills"));
         let e = err("station = \"Lounge\"\nhome_station = \"DevDesk\"");
         assert!(e.contains("station") && e.contains("home_station"), "{e}");
+    }
+
+    #[test]
+    fn worktrees_settings() {
+        assert_eq!(StudioConfig::parse_toml("").unwrap().worktrees, None);
+        let wt = StudioConfig::parse_toml("[worktrees]\n").unwrap().worktrees;
+        assert_eq!(wt, Some(WorktreesConfig::default()));
+        let wt = StudioConfig::parse_toml(
+            "[worktrees]\ndir = \"../wt\"\ncopy = [\".env\", \"config/local.toml\"]\nsetup = \"cargo fetch\"\n",
+        )
+        .unwrap()
+        .worktrees
+        .unwrap();
+        assert_eq!(wt.dir, PathBuf::from("../wt"));
+        assert_eq!(wt.copy, [".env", "config/local.toml"]);
+        assert_eq!(wt.setup.as_deref(), Some("cargo fetch"));
+        let err = |toml: &str| {
+            StudioConfig::parse_toml(&format!("[worktrees]\n{toml}\n"))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(err("dir = \" \"").contains("worktrees.dir"));
+        assert!(err("setup = \"\"").contains("worktrees.setup"));
+        assert!(err("copy = \".env\"").contains("worktrees.copy"));
+        for outside in ["/etc/passwd", "../secrets", "a/../../b", ""] {
+            assert!(
+                err(&format!("copy = [\"{outside}\"]")).contains("inside the project"),
+                "{outside}"
+            );
+        }
+        assert!(StudioConfig::parse_toml("worktrees = 3\n").is_err());
     }
 
     #[test]
