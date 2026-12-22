@@ -91,6 +91,8 @@ pub enum RunAction {
     },
     /// Stop the agent's run and drop its queued prompts.
     Cancel { agent: String },
+    /// Stop the chain's run tagged `tag`, running or queued, and nothing else.
+    CancelRun { tag: String },
     /// List the open `ready-for-agent` issues for a `per_ticket` stage, and hand the list
     /// back with [`App::apply_ticket_list`] and this tag.
     ListTickets { tag: String },
@@ -1278,6 +1280,7 @@ impl App {
         }
         let agent = match update {
             RunUpdate::Queued { agent, .. }
+            | RunUpdate::Capped { agent, .. }
             | RunUpdate::Started { agent, .. }
             | RunUpdate::Failed { agent, .. } => agent,
             RunUpdate::Finished(rec) => &rec.agent,
@@ -1289,6 +1292,12 @@ impl App {
         let mut before = Vec::new();
         let line = match update {
             RunUpdate::Queued { waiting, .. } => format!("[{name}] queued ({waiting} waiting)"),
+            RunUpdate::Capped { ahead, limit, .. } => {
+                let s = if *limit == 1 { "" } else { "s" };
+                format!(
+                    "[{name}] waiting: {limit} run{s} already going (max_parallel_runs); {ahead} ahead"
+                )
+            }
             RunUpdate::Started {
                 prompt,
                 resumed,
@@ -1469,6 +1478,44 @@ impl App {
         Ok(idx)
     }
 
+    /// Who may work stage `i`'s tickets: its pool, or its one agent.
+    fn stage_workers(&self, i: usize) -> Result<Vec<usize>, String> {
+        let stage = &self.stages[i];
+        let mut out = Vec::new();
+        for who in stage.workers() {
+            let idx = self.resolve_agent(&who).map_err(|e| {
+                format!("stage {}: {}", stage.name, e.trim_start_matches("[warn] "))
+            })?;
+            if self.agents[idx].harness.is_none() {
+                return Err(format!(
+                    "stage {}: {} has no harness to run it",
+                    stage.name, self.agents[idx].name
+                ));
+            }
+            if out.contains(&idx) {
+                return Err(format!(
+                    "stage {}: its role list names {} twice",
+                    stage.name, self.agents[idx].name
+                ));
+            }
+            out.push(idx);
+        }
+        Ok(out)
+    }
+
+    /// Whether the current stage works its tickets in parallel (a pool or `max_parallel`).
+    fn parallel(&self) -> bool {
+        self.chain
+            .as_ref()
+            .is_some_and(|c| self.stages[c.stage].parallel())
+    }
+
+    /// Whether `[studio] budget_usd` is spent: no new ticket or fix round starts.
+    fn budget_spent(&self) -> bool {
+        self.budget_usd
+            .is_some_and(|b| self.total_usage().cost_usd >= b)
+    }
+
     /// Checks every stage has an agent that can run it, and every reviewer exists.
     fn check_stages(&self) -> Result<(), String> {
         if self.stages.is_empty() {
@@ -1479,6 +1526,7 @@ impl App {
         }
         for (i, stage) in self.stages.iter().enumerate() {
             self.stage_agent(i)?;
+            self.stage_workers(i)?;
             for r in &stage.reviewers {
                 let idx = self.resolve_agent(r).map_err(|e| {
                     format!(
@@ -1559,6 +1607,14 @@ impl App {
                 chain.shipping = None;
                 self.continue_tickets()
             }
+            Phase::Main
+                if rerun.is_empty()
+                    && self.parallel()
+                    && self.chain.as_ref().is_some_and(|c| c.tickets.is_some()) =>
+            {
+                self.fill_pool();
+                self.check_settled();
+            }
             Phase::Main if rerun.is_empty() => self.begin_stage(),
             Phase::Gate => self.open_gate(),
             Phase::Hold => self.open_hold(),
@@ -1589,6 +1645,8 @@ impl App {
                         }
                     }
                 }
+                // Then the tickets not started yet, up to the caps.
+                self.fill_pool();
             }
         }
     }
@@ -1682,6 +1740,14 @@ impl App {
         let n = tickets.len();
         let s = if n == 1 { "" } else { "s" };
         self.pipeline_log(Some(idx), format!("{stage}: {n} {label} ticket{s}"));
+        if self.stages[i].parallel() {
+            if let Some(chain) = &mut self.chain {
+                chain.tickets = Some(tickets.into_iter().map(TicketRun::new).collect());
+            }
+            self.fill_pool();
+            // With the budget already spent, none started: ask you at once.
+            return self.check_settled();
+        }
         if self.stages[i].ship && self.worktrees.is_some() {
             // One at a time, each in its own worktree: the agent's folder isn't touched.
             if let Some(chain) = &mut self.chain {
@@ -1792,6 +1858,91 @@ impl App {
                 .is_some_and(|c| self.stages[c.stage].per_ticket)
     }
 
+    /// On a parallel stage: starts the next tickets, in order, while a pool agent is free and
+    /// fewer than the stage's `max_parallel` are in flight. Once the budget is spent, none.
+    fn fill_pool(&mut self) {
+        if !self.parallel() {
+            return;
+        }
+        loop {
+            let Some(chain) = &self.chain else { return };
+            let i = chain.stage;
+            let stage = &self.stages[i];
+            let reviewed = !stage.reviewers.is_empty();
+            let Some(tickets) = &chain.tickets else {
+                return;
+            };
+            let in_flight = tickets
+                .iter()
+                .filter(|t| t.agent.is_some() && t.failed.is_none())
+                .filter(|t| t.result.is_none() || (reviewed && !t.review.settled()))
+                .count();
+            if in_flight >= stage.ticket_limit() {
+                return;
+            }
+            let Some(next) = tickets
+                .iter()
+                .find(|t| t.agent.is_none() && t.failed.is_none())
+                .map(|t| t.ticket.clone())
+            else {
+                return;
+            };
+            if self.budget_spent() {
+                return; // what is out finishes; the rest wait for you once it has
+            }
+            let workers = match self.stage_workers(i) {
+                Ok(w) => w,
+                Err(why) => return self.fail_stage(why),
+            };
+            let busy = |id: &str| {
+                let doing = |p: &Pending| {
+                    p.agent == id && matches!(p.kind, Some(RunKind::Work) | Some(RunKind::Fix))
+                };
+                tickets.iter().any(|t| {
+                    t.agent.as_deref() == Some(id) && t.failed.is_none() && t.result.is_none()
+                }) || chain.waiting.iter().any(doing)
+                    || chain.parked.iter().any(doing)
+            };
+            let Some(idx) = workers.into_iter().find(|&idx| !busy(&self.agents[idx].id)) else {
+                return;
+            };
+            let id = self.agents[idx].id.clone();
+            if let Some(t) = self.ticket_mut(Some(next.number)) {
+                t.agent = Some(id);
+            }
+            self.chain_changed = true;
+            let prompt = self.stage_prompt_for(idx, &next.heading());
+            self.start_ticket_work(idx, prompt, next.number);
+        }
+    }
+
+    /// On a parallel stage: takes ticket `n` out of the stage, for `why`, and lets the
+    /// others go on. Its worktree and branch stay, to look at.
+    fn fail_ticket(&mut self, n: u64, why: String) {
+        let Some(chain) = &mut self.chain else { return };
+        chain.parked.retain(|p| p.ticket != Some(n));
+        let Some(t) = chain
+            .tickets
+            .iter_mut()
+            .flatten()
+            .find(|t| t.ticket.number == n)
+        else {
+            return;
+        };
+        t.tag = None;
+        t.preparing = None;
+        t.failed = Some(why.clone());
+        let heading = t.ticket.heading();
+        self.chain_changed = true;
+        let agent = self
+            .chain
+            .as_ref()
+            .and_then(|c| self.stage_agent(c.stage).ok());
+        self.push_log_for(agent, format!("[warn] [Pipeline] {heading} failed: {why}"));
+        self.fill_pool();
+        self.check_settled();
+    }
+
     /// Starts a ticket's work run: at once, or, with `[worktrees]`, once its worktree is
     /// ready. Returns the run's tag when it started.
     fn start_ticket_work(&mut self, idx: usize, prompt: String, ticket: u64) -> Option<String> {
@@ -1878,6 +2029,12 @@ impl App {
         let Some(env) =
             saved.or_else(|| crate::worktrees::ticket_env(&wt, &self.project_dir, n, slot, &path))
         else {
+            if self.stages[i].parallel() {
+                return self.fail_ticket(
+                    n,
+                    format!("no free block of ports: slot {slot} would go past port 65535"),
+                );
+            }
             return self.fail_stage(format!(
                 "{heading}: no free block of ports: slot {slot} would go past port 65535 \
                  (see worktrees.port_base and port_block)"
@@ -1989,6 +2146,10 @@ impl App {
                     ),
                 );
                 return self.prepare_worktree(n);
+            }
+            Err(crate::worktrees::Failure::Error(e)) if self.stages[chain.stage].parallel() => {
+                let why = format!("couldn't get its worktree ready: {}", first_line(&e));
+                return self.fail_ticket(n, why);
             }
             Err(crate::worktrees::Failure::Error(e)) => {
                 return self.fail_stage(format!(
@@ -2115,6 +2276,27 @@ impl App {
                 .as_deref()
                 .map_or("no reason given", first_line)
                 .to_string();
+            if let (true, Some(n)) = (self.parallel(), ticket) {
+                if kind == RunKind::Review {
+                    // A review that failed gave no verdict: you decide on the ticket.
+                    let Some(chain) = &mut self.chain else { return };
+                    if let Some((_, review)) = chain.unit_mut(ticket) {
+                        review
+                            .findings
+                            .push((who, format!("(the review run failed: {why})")));
+                    }
+                    let more = chain
+                        .waiting
+                        .iter()
+                        .any(|p| p.kind == Some(RunKind::Review) && p.ticket == ticket);
+                    if !more {
+                        self.review_done(ticket);
+                    }
+                    // The ticket may have been the last in flight: the next one starts.
+                    return self.fill_pool();
+                }
+                return self.fail_ticket(n, format!("{who}'s run failed: {why}"));
+            }
             let about = self
                 .ticket_heading(ticket)
                 .map_or(String::new(), |h| format!("{h}: "));
@@ -2154,6 +2336,8 @@ impl App {
                 }
             }
         }
+        // Its agent may be free for the next ticket now.
+        self.fill_pool();
     }
 
     /// A piece of the stage's own work is done: its reviewers look at it next.
@@ -2225,7 +2409,21 @@ impl App {
         let i = chain.stage;
         let stage = self.stages[i].clone();
         let max = stage.max_fix_rounds;
-        let worker = self.stage_agent(i);
+        // On a parallel stage, the fix goes back to whoever did the ticket.
+        let took = ticket
+            .and_then(|n| {
+                self.chain
+                    .as_ref()?
+                    .tickets
+                    .as_ref()?
+                    .iter()
+                    .find(|t| t.ticket.number == n)?
+                    .agent
+                    .clone()
+            })
+            .and_then(|id| self.find_agent_index(&id));
+        let worker = took.map_or_else(|| self.stage_agent(i), Ok);
+        let budget_spent = self.budget_spent();
         let Some(chain) = &mut self.chain else { return };
         let Some((_, review)) = chain.unit_mut(ticket) else {
             return;
@@ -2244,6 +2442,14 @@ impl App {
             }
             Judgement::Unclear(who) => {
                 let why = format!("no verdict from {}", who.join(", "));
+                review.held = Some(why.clone());
+                format!("{label}: {why}; you decide")
+            }
+            Judgement::Block(blocking) if review.rounds < max && budget_spent => {
+                let why = format!(
+                    "blocked by {}; no fix round, the budget is spent",
+                    names(&blocking)
+                );
                 review.held = Some(why.clone());
                 format!("{label}: {why}; you decide")
             }
@@ -2301,6 +2507,44 @@ impl App {
             return self.continue_tickets();
         }
         let reviewed = !self.stages[chain.stage].reviewers.is_empty();
+        if self.stages[chain.stage].parallel() && chain.tickets.is_some() {
+            if !chain.parked.is_empty() {
+                return;
+            }
+            let ts = chain.tickets.as_ref().map_or(&[][..], |t| &t[..]);
+            let out = |t: &TicketRun| {
+                t.failed.is_some() || (t.result.is_some() && (!reviewed || t.review.settled()))
+            };
+            let not_started = ts.iter().filter(|t| !out(t) && t.agent.is_none()).count();
+            if ts.iter().any(|t| !out(t) && t.agent.is_some()) {
+                return; // still in flight
+            }
+            if not_started > 0 {
+                if !self.budget_spent() {
+                    return;
+                }
+                let budget = self.budget_usd.unwrap_or_default();
+                let Some(chain) = &mut self.chain else { return };
+                for t in chain.tickets.iter_mut().flatten() {
+                    if !out(t) {
+                        t.failed = Some(format!("not started: the budget (${budget:.2}) is spent"));
+                    }
+                }
+                let s = if not_started == 1 { "" } else { "s" };
+                self.pipeline_log(
+                    None,
+                    format!("budget spent: {not_started} ticket{s} not started"),
+                );
+            }
+            let Some(chain) = &mut self.chain else { return };
+            chain.result = Some(chain.tickets_result());
+            self.chain_changed = true;
+            return if chain.held().is_empty() {
+                self.finish_stage()
+            } else {
+                self.open_hold()
+            };
+        }
         let done = |result: &Option<String>, review: &Review| {
             result.is_some() && (!reviewed || review.settled())
         };
@@ -2504,6 +2748,7 @@ impl App {
         chain.phase = Phase::Hold;
         self.chain_changed = true;
         let stage = self.stages[chain.stage].name.clone();
+        let failed = chain.tickets.iter().flatten().any(|t| t.failed.is_some());
         let mut lines = Vec::new();
         let mut items = Vec::new();
         for (ticket, why) in chain.held() {
@@ -2526,10 +2771,17 @@ impl App {
         for line in lines {
             self.pipeline_log(None, line);
         }
-        let summary = format!(
-            "Pipeline: the {stage} review needs you. {}. Go on anyway?",
-            items.join("; ")
-        );
+        let summary = if failed {
+            format!(
+                "Pipeline: {stage} needs you. {}. Go on without what failed?",
+                items.join("; ")
+            )
+        } else {
+            format!(
+                "Pipeline: the {stage} review needs you. {}. Go on anyway?",
+                items.join("; ")
+            )
+        };
         self.ask_at_gate(summary);
     }
 
@@ -2597,7 +2849,13 @@ impl App {
             }
             // Your Y on held work is the stage's gate too: it goes on.
             (Phase::Hold, true) => {
-                self.pipeline_log(None, format!("{name}: going on with the held review"));
+                let failed = chain.tickets.iter().flatten().any(|t| t.failed.is_some());
+                let how = if failed {
+                    "going on without what failed"
+                } else {
+                    "going on with the held review"
+                };
+                self.pipeline_log(None, format!("{name}: {how}"));
                 self.record_output();
                 self.advance();
             }
@@ -2677,13 +2935,21 @@ impl App {
                         });
                         format!("{on}{shipped}/{} tickets have pull requests", ts.len())
                     }
-                    (Phase::Main, Some(ts)) => format!(
-                        "working ({}/{} tickets done)",
-                        ts.iter()
-                            .filter(|t| t.result.is_some() && (!reviewed || t.review.settled()))
-                            .count(),
-                        ts.len()
-                    ),
+                    (Phase::Main, Some(ts)) => {
+                        let failed = ts.iter().filter(|t| t.failed.is_some()).count();
+                        format!(
+                            "working ({}/{} tickets done{})",
+                            ts.iter()
+                                .filter(|t| t.result.is_some() && (!reviewed || t.review.settled()))
+                                .count(),
+                            ts.len(),
+                            if failed > 0 {
+                                format!(", {failed} failed")
+                            } else {
+                                String::new()
+                            }
+                        )
+                    }
                     (Phase::Main, None) if chain.review.rounds > 0 => {
                         format!("fixing (round {})", chain.review.rounds)
                     }
@@ -2718,9 +2984,10 @@ impl App {
         for tag in preparing {
             self.run_actions.push(RunAction::CancelWorktree { tag });
         }
-        let agents: Vec<String> = chain.waiting.drain(..).map(|p| p.agent).collect();
-        for agent in agents {
-            self.run_actions.push(RunAction::Cancel { agent });
+        // By tag, so an agent's own `/run` prompts are left alone.
+        let tags: Vec<String> = chain.waiting.drain(..).map(|p| p.tag).collect();
+        for tag in tags {
+            self.run_actions.push(RunAction::CancelRun { tag });
         }
     }
 
@@ -3605,6 +3872,7 @@ role = "Ren"
                     agent, prompt, tag, ..
                 } => Some((agent, prompt, tag?)),
                 RunAction::Cancel { .. }
+                | RunAction::CancelRun { .. }
                 | RunAction::ListTickets { .. }
                 | RunAction::PrepareTickets { .. }
                 | RunAction::ShipTicket { .. }
@@ -3808,8 +4076,8 @@ role = "Ren"
         command(&mut app, "/pipeline stop");
         assert_eq!(
             app.take_run_actions(),
-            [RunAction::Cancel {
-                agent: "dev".into()
+            [RunAction::CancelRun {
+                tag: "pipeline:0:1".into()
             }]
         );
         assert!(app.chain.is_none());
@@ -4462,6 +4730,368 @@ role = "qa"
         assert_eq!(nine.1.probe, None);
     }
 
+    /// A `tdd` stage worked by a pool of Mina (`dev`) and Kai (`kai`), reviewed by Ren,
+    /// with `[worktrees]`, in project `/work`.
+    fn pool_app(extra: &str) -> App {
+        let cfg = StudioConfig::parse_toml(&format!(
+            r#"
+[studio]
+{extra}
+
+[worktrees]
+setup = "make deps"
+
+[[agents]]
+id = "dev"
+name = "Mina"
+harness = "claude"
+
+[[agents]]
+id = "kai"
+name = "Kai"
+harness = "claude"
+
+[[agents]]
+id = "rev"
+name = "Ren"
+role = "review"
+harness = "claude"
+
+[[pipeline]]
+name = "spec"
+role = "dev"
+
+[[pipeline]]
+name = "tdd"
+role = ["dev", "kai"]
+skill = "tdd"
+per_ticket = true
+reviewers = ["review"]
+max_fix_rounds = 1
+
+[[pipeline]]
+name = "test"
+role = "rev"
+"#
+        ))
+        .unwrap();
+        let mut app = App::from_config(&cfg);
+        app.set_project_dir(PathBuf::from("/work"));
+        app
+    }
+
+    fn wt_of(n: u64) -> String {
+        format!("/work/.worktrees/issue-{n}")
+    }
+
+    /// Answers every worktree the app asked for as ready; returns the tickets, in order.
+    fn ready_all(app: &mut App) -> Vec<u64> {
+        let asked = worktrees_asked(app);
+        for (tag, req) in &asked {
+            app.apply_worktree_answer(tag, worktree_ready(&wt_of(req.ticket)));
+        }
+        asked.iter().map(|(_, r)| r.ticket).collect()
+    }
+
+    /// The runs the app asked for: `(agent, tag, folder)`, by agent.
+    fn run_of(runs: &[(String, String, Option<PathBuf>)], agent: &str) -> (String, PathBuf) {
+        let r = runs
+            .iter()
+            .find(|r| r.0 == agent)
+            .unwrap_or_else(|| panic!("no run for {agent}: {runs:?}"));
+        (r.1.clone(), r.2.clone().unwrap())
+    }
+
+    #[test]
+    fn a_pool_works_tickets_in_parallel_a_failed_one_only_fails_itself_and_fixes_go_back_to_who_did_it(
+    ) {
+        let mut app = pool_app("");
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(
+            &list,
+            Ok(vec![ticket(1, "A"), ticket(2, "B"), ticket(3, "C")]),
+        );
+        // Two agents, so two tickets at once, each in its worktree with its own slot.
+        let asked = worktrees_asked(&mut app);
+        let tickets: Vec<u64> = asked.iter().map(|(_, r)| r.ticket).collect();
+        assert_eq!(tickets, [1, 2]);
+        let slots: Vec<_> = asked
+            .iter()
+            .map(|(_, r)| env_of(&r.env, "HAKONIWA_SLOT").unwrap().to_string())
+            .collect();
+        assert_eq!(slots, ["0", "1"]);
+        app.run_actions.extend(
+            asked
+                .into_iter()
+                .map(|(tag, request)| RunAction::PrepareWorktree { tag, request }),
+        );
+        assert_eq!(ready_all(&mut app), [1, 2]);
+        let runs = runs_with_folders(&mut app);
+        assert_eq!(runs.len(), 2);
+        let (one, wt1) = run_of(&runs, "dev");
+        let (two, wt2) = run_of(&runs, "kai");
+        assert_eq!(wt1, PathBuf::from(wt_of(1)));
+        assert_eq!(wt2, PathBuf::from(wt_of(2)));
+        assert!(has_log(&app, "[Pipeline] #1 A → Mina"));
+        assert!(has_log(&app, "[Pipeline] #2 B → Kai"));
+
+        // Kai's run fails: only #2 is out, and Kai takes #3.
+        finish(&mut app, "kai", &two, false, "boom");
+        assert!(app.chain.is_some(), "the stage goes on");
+        assert_eq!(statuses(&app), [Done, Active, Pending]);
+        assert!(has_log(
+            &app,
+            "[warn] [Pipeline] #2 B failed: Kai's run failed: boom"
+        ));
+        assert_eq!(ready_all(&mut app), [3]);
+        let runs = runs_with_folders(&mut app);
+        let (three, wt3) = run_of(&runs, "kai");
+        assert_eq!(wt3, PathBuf::from(wt_of(3)));
+
+        // Ren blocks Kai's #3: the fix goes back to Kai, not to the stage's first agent.
+        finish(&mut app, "kai", &three, true, "Did C.");
+        let review = runs_with_folders(&mut app);
+        let (r3, at) = run_of(&review, "rev");
+        assert_eq!(at, wt3);
+        finish(
+            &mut app,
+            "rev",
+            &r3,
+            true,
+            "Missing a test.\nVerdict: block",
+        );
+        let fix = runs_with_folders(&mut app);
+        assert_eq!(fix.len(), 1);
+        let (f3, at) = run_of(&fix, "kai");
+        assert_eq!(at, wt3, "in the ticket's worktree");
+        assert!(has_log(
+            &app,
+            "[Pipeline] #3 C: blocked by Ren; back to Kai (fix round 1/1)"
+        ));
+        finish(&mut app, "kai", &f3, true, "Added it.");
+        let (r3, _) = run_of(&runs_with_folders(&mut app), "rev");
+        finish(&mut app, "rev", &r3, true, "Good.\nVerdict: pass");
+        assert_eq!(app.approval_count(), 0, "#1 is still out");
+
+        // Mina's #1 passes: everything is in, and you decide about the failed one.
+        finish(&mut app, "dev", &one, true, "Did A.");
+        let (r1, _) = run_of(&runs_with_folders(&mut app), "rev");
+        finish(&mut app, "rev", &r1, true, "Fine.\nVerdict: pass");
+        assert_eq!(app.approval_count(), 1);
+        let gate = app.current_approval().unwrap().summary.clone();
+        assert!(
+            gate.contains("Pipeline: tdd needs you. #2 B: Kai's run failed: boom.")
+                && gate.ends_with("Go on without what failed?"),
+            "{gate}"
+        );
+        let saved = app.take_chain_change().unwrap().unwrap();
+        let t2 = &saved.tickets.as_ref().unwrap()[1];
+        assert_eq!(t2.failed.as_deref(), Some("Kai's run failed: boom"));
+        assert_eq!(t2.agent.as_deref(), Some("kai"));
+        app.approve(true);
+        let test = runs_asked(&mut app);
+        assert_eq!(test[0].0, "rev");
+        assert!(
+            test[0]
+                .1
+                .contains("## #2 B\nNot done: Kai's run failed: boom"),
+            "{}",
+            test[0].1
+        );
+    }
+
+    #[test]
+    fn a_failed_setup_or_review_in_a_pool_takes_out_only_that_ticket() {
+        use crate::worktrees::{Failure, WorktreeAnswer};
+        let mut app = pool_app("");
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        let asked = worktrees_asked(&mut app);
+        app.apply_worktree_answer(
+            &asked[0].0,
+            WorktreeAnswer::Ready(Err(Failure::Error("setup 'make deps' failed".into()))),
+        );
+        assert!(app.chain.is_some());
+        assert!(has_log(
+            &app,
+            "[warn] [Pipeline] #1 A failed: couldn't get its worktree ready: setup 'make deps' failed"
+        ));
+        app.apply_worktree_answer(&asked[1].0, worktree_ready(&wt_of(2)));
+        let (two, _) = run_of(&runs_with_folders(&mut app), "kai");
+        finish(&mut app, "kai", &two, true, "Did B.");
+        // A review run that fails gives no verdict: you decide.
+        let (r2, _) = run_of(&runs_with_folders(&mut app), "rev");
+        finish(&mut app, "rev", &r2, false, "rate limited");
+        let gate = app.current_approval().unwrap().summary.clone();
+        assert!(
+            gate.contains("#1 A: couldn't get its worktree ready"),
+            "{gate}"
+        );
+        assert!(gate.contains("#2 B: no verdict from Ren"), "{gate}");
+    }
+
+    #[test]
+    fn once_the_budget_is_spent_a_pool_starts_no_new_ticket_or_fix_round() {
+        let mut app = pool_app("budget_usd = 1.0");
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(
+            &list,
+            Ok(vec![ticket(1, "A"), ticket(2, "B"), ticket(3, "C")]),
+        );
+        ready_all(&mut app);
+        let runs = runs_with_folders(&mut app);
+        let (one, _) = run_of(&runs, "dev");
+        let (two, _) = run_of(&runs, "kai");
+        app.apply_run_update(&crate::dispatch::RunUpdate::Usage {
+            agent: "dev".into(),
+            usage: crate::dispatch::UsageStats {
+                cost_usd: 1.5,
+                ..Default::default()
+            },
+        });
+        // Kai is free, but #3 doesn't start; a block gets no fix round.
+        finish(&mut app, "kai", &two, true, "Did B.");
+        assert!(worktrees_asked(&mut app).is_empty(), "no new ticket");
+        let (r2, _) = run_of(&runs_with_folders(&mut app), "rev");
+        finish(&mut app, "rev", &r2, true, "Broken.\nVerdict: block");
+        assert!(runs_with_folders(&mut app).is_empty(), "no fix round");
+        assert!(has_log(
+            &app,
+            "[Pipeline] #2 B: blocked by Ren; no fix round, the budget is spent; you decide"
+        ));
+        // What was out finishes; then you decide, told what didn't start.
+        finish(&mut app, "dev", &one, true, "Did A.");
+        let (r1, _) = run_of(&runs_with_folders(&mut app), "rev");
+        finish(&mut app, "rev", &r1, true, "Fine.\nVerdict: pass");
+        assert!(has_log(
+            &app,
+            "[Pipeline] budget spent: 1 ticket not started"
+        ));
+        let gate = app.current_approval().unwrap().summary.clone();
+        assert!(
+            gate.contains("#3 C: not started: the budget ($1.00) is spent"),
+            "{gate}"
+        );
+        assert!(
+            gate.contains("#2 B: blocked by Ren; no fix round"),
+            "{gate}"
+        );
+        app.approve(false);
+        assert!(app.chain.is_none());
+    }
+
+    #[test]
+    fn a_failed_review_of_the_last_ticket_in_flight_still_starts_the_next() {
+        let mut app = pool_app("");
+        app.stages[1].max_parallel = Some(1);
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        assert_eq!(ready_all(&mut app), [1]);
+        let (one, _) = run_of(&runs_with_folders(&mut app), "dev");
+        finish(&mut app, "dev", &one, true, "Did A.");
+        let (r1, _) = run_of(&runs_with_folders(&mut app), "rev");
+        finish(&mut app, "rev", &r1, false, "rate limited");
+        assert_eq!(ready_all(&mut app), [2], "#1 waits for you; #2 starts");
+    }
+
+    #[test]
+    fn a_pool_stage_reached_with_the_budget_spent_asks_you_at_once() {
+        let mut app = pool_app("budget_usd = 1.0");
+        let list = up_to_tickets(&mut app);
+        app.apply_run_update(&crate::dispatch::RunUpdate::Usage {
+            agent: "dev".into(),
+            usage: crate::dispatch::UsageStats {
+                cost_usd: 1.5,
+                ..Default::default()
+            },
+        });
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        assert!(worktrees_asked(&mut app).is_empty());
+        assert!(has_log(
+            &app,
+            "[Pipeline] budget spent: 2 tickets not started"
+        ));
+        let gate = app.current_approval().unwrap().summary.clone();
+        assert!(
+            gate.contains("#1 A: not started: the budget ($1.00) is spent"),
+            "{gate}"
+        );
+    }
+
+    #[test]
+    fn a_pool_that_names_one_agent_twice_is_refused() {
+        let mut app = pool_app("");
+        app.stages[1].pool = vec!["dev".into(), "Mina".into()];
+        command(&mut app, "/pipeline build the parser");
+        assert!(app.chain.is_none());
+        assert!(has_log(
+            &app,
+            "[Pipeline] can't start: stage tdd: its role list names Mina twice"
+        ));
+    }
+
+    #[test]
+    fn max_parallel_caps_the_tickets_in_flight_whatever_the_pool() {
+        let mut app = pool_app("");
+        app.stages[1].max_parallel = Some(1);
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        assert_eq!(ready_all(&mut app), [1], "one at a time");
+        let (one, _) = run_of(&runs_with_folders(&mut app), "dev");
+        finish(&mut app, "dev", &one, true, "Did A.");
+        // In review it is still in flight.
+        let (r1, _) = run_of(&runs_with_folders(&mut app), "rev");
+        assert!(worktrees_asked(&mut app).is_empty());
+        finish(&mut app, "rev", &r1, true, "Fine.\nVerdict: pass");
+        assert_eq!(ready_all(&mut app), [2]);
+        let (_, at) = run_of(&runs_with_folders(&mut app), "dev");
+        assert_eq!(at, PathBuf::from(wt_of(2)), "the first free agent takes it");
+    }
+
+    #[test]
+    fn a_pool_picks_up_after_a_restart_with_each_ticket_on_its_own_agent() {
+        let mut app = pool_app("");
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(
+            &list,
+            Ok(vec![ticket(1, "A"), ticket(2, "B"), ticket(3, "C")]),
+        );
+        ready_all(&mut app);
+        let runs = runs_with_folders(&mut app);
+        let (one, _) = run_of(&runs, "dev");
+        finish(&mut app, "dev", &one, true, "Did A.");
+        let _ = runs_with_folders(&mut app); // #1's review
+        let saved = app.take_chain_change().unwrap().unwrap();
+
+        // Both tickets' runs go round again, each in its worktree, set up as it was; #3
+        // waits, since two are in flight.
+        let mut app = pool_app("");
+        app.resume_pipeline(saved);
+        let asked = worktrees_asked(&mut app);
+        let mut tickets: Vec<u64> = asked.iter().map(|(_, r)| r.ticket).collect();
+        tickets.sort_unstable();
+        assert_eq!(tickets, [1, 2]);
+        assert!(asked.iter().all(|(_, r)| r.setup_completed));
+        app.run_actions.extend(
+            asked
+                .into_iter()
+                .map(|(tag, request)| RunAction::PrepareWorktree { tag, request }),
+        );
+        ready_all(&mut app);
+        let runs = runs_with_folders(&mut app);
+        assert_eq!(runs.len(), 2);
+        let (r1, at) = run_of(&runs, "rev");
+        assert_eq!(at, PathBuf::from(wt_of(1)));
+        let (two, at) = run_of(&runs, "kai");
+        assert_eq!(at, PathBuf::from(wt_of(2)));
+        // #1 passes and leaves the pool: Mina takes #3.
+        finish(&mut app, "rev", &r1, true, "Fine.\nVerdict: pass");
+        assert_eq!(ready_all(&mut app), [3]);
+        let (_, at) = run_of(&runs_with_folders(&mut app), "dev");
+        assert_eq!(at, PathBuf::from(wt_of(3)));
+        let _ = two;
+    }
+
     #[test]
     fn with_worktrees_a_stop_or_a_failed_setup_cancels_the_worktrees_still_queued() {
         let cancelled = |app: &mut App| -> Vec<String> {
@@ -4728,11 +5358,11 @@ role = "qa"
             "{:?}",
             app.logs
         );
-        // The other ticket's run is cancelled.
+        // The other ticket's run is cancelled, and only it: by its tag.
         assert_eq!(
             app.take_run_actions(),
-            [RunAction::Cancel {
-                agent: "dev".into()
+            [RunAction::CancelRun {
+                tag: runs[1].2.clone()
             }]
         );
     }
@@ -4761,11 +5391,11 @@ role = "qa"
         assert_eq!(
             app.take_run_actions(),
             [
-                RunAction::Cancel {
-                    agent: "dev".into()
+                RunAction::CancelRun {
+                    tag: runs[0].2.clone()
                 },
-                RunAction::Cancel {
-                    agent: "dev".into()
+                RunAction::CancelRun {
+                    tag: runs[1].2.clone()
                 }
             ]
         );

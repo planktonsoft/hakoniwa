@@ -163,10 +163,42 @@ fn env_file(env: &[(String, String)]) -> String {
     out
 }
 
+/// What a job's commands (setup, teardown) wait on: a place under `[studio]
+/// max_parallel_runs`, taken only while a command runs, and whether the job was cancelled
+/// while it waited.
+#[derive(Clone, Copy, Default)]
+pub struct Gate<'a> {
+    cap: Option<&'a std::sync::Arc<crate::dispatch::RunCap>>,
+    cancelled: Option<(
+        &'a std::sync::Mutex<std::collections::HashSet<String>>,
+        &'a str,
+    )>,
+}
+
+impl Gate<'_> {
+    /// Waits for a place. Fails when the job was cancelled meanwhile: its chain stopped.
+    fn enter(&self) -> Result<Option<crate::dispatch::CapGuard>, String> {
+        let place = self.cap.map(|c| c.take());
+        if let Some((set, tag)) = self.cancelled {
+            if set.lock().unwrap_or_else(|e| e.into_inner()).contains(tag) {
+                return Err("cancelled: its chain stopped".into());
+            }
+        }
+        Ok(place)
+    }
+}
+
 /// Runs `cmd` with `sh -c` in `dir` with `env` and no stdin (the terminal is Hakoniwa's,
-/// and a command that asks can't be answered). On failure, says so with the last lines
-/// of its output.
-fn shell(what: &str, cmd: &str, dir: &Path, env: &[(String, String)]) -> Result<(), String> {
+/// and a command that asks can't be answered), once `gate` lets it. On failure, says so
+/// with the last lines of its output.
+fn shell(
+    what: &str,
+    cmd: &str,
+    dir: &Path,
+    env: &[(String, String)],
+    gate: &Gate,
+) -> Result<(), String> {
+    let _place = gate.enter()?;
     let out = Command::new("sh")
         .args(["-c", cmd])
         .current_dir(dir)
@@ -222,7 +254,13 @@ pub enum WorktreeAnswer {
 
 /// Gets a ticket's worktree ready: made (or repaired) by the module's table, files
 /// copied, setup run, and locked.
+#[cfg(test)]
 pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, Failure> {
+    ensure_gated(tools, req, &Gate::default())
+}
+
+/// [`ensure`], with its setup and teardown waiting on `gate`.
+fn ensure_gated(tools: &Tools, req: &WorktreeRequest, gate: &Gate) -> Result<Ready, Failure> {
     let project = &req.project;
     let git = |args: &[&str]| run(&tools.git, project, args);
     let path = req.path.to_string_lossy().into_owned();
@@ -263,7 +301,7 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, Failure> {
         // Setup was cut short: start again rather than trust a half-made folder, after
         // stopping whatever it started.
         if let Some(teardown) = &req.teardown {
-            if let Err(e) = shell("teardown", teardown, &req.path, &req.env) {
+            if let Err(e) = shell("teardown", teardown, &req.path, &req.env, gate) {
                 notes.push(e);
             }
         }
@@ -352,7 +390,7 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, Failure> {
     }
 
     if let Some(setup) = &req.setup {
-        shell("setup", setup, &req.path, &req.env)?;
+        shell("setup", setup, &req.path, &req.env, gate)?;
         notes.push(format!("set up with '{setup}'"));
     }
     Ok(Ready {
@@ -386,12 +424,17 @@ pub struct Removal {
 /// Runs the teardown, then unlocks and removes a worktree that is done with. A failed
 /// teardown keeps it, so what it left running can be stopped by hand. Git refuses one
 /// with changes or untracked files; it is then kept too, locked again, for you to look at.
+#[cfg(test)]
 pub fn remove(tools: &Tools, r: &Removal) -> Result<PathBuf, String> {
+    remove_gated(tools, r, &Gate::default())
+}
+
+fn remove_gated(tools: &Tools, r: &Removal, gate: &Gate) -> Result<PathBuf, String> {
     let (project, path) = (&r.project, &r.path);
     let git = |args: &[&str]| run(&tools.git, project, args);
     let p = path.to_string_lossy();
     if let Some(teardown) = &r.teardown {
-        shell("teardown", teardown, path, &r.env).map_err(|e| format!("kept {p}: {e}"))?;
+        shell("teardown", teardown, path, &r.env, gate).map_err(|e| format!("kept {p}: {e}"))?;
     }
     let _ = git(&["worktree", "unlock", &p]);
     if let Err(e) = git(&["worktree", "remove", &p]) {
@@ -436,7 +479,9 @@ pub struct Worktrees {
 }
 
 impl Worktrees {
-    pub fn new(tools: Tools) -> Self {
+    /// With `cap`, a job that runs a setup or teardown command waits for a place under
+    /// `[studio] max_parallel_runs`, like an agent run.
+    pub fn with_cap(tools: Tools, cap: Option<std::sync::Arc<crate::dispatch::RunCap>>) -> Self {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (tx, rx) = mpsc::channel();
         let cancelled = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::<
@@ -451,10 +496,18 @@ impl Worktrees {
                 if skip.lock().unwrap_or_else(|e| e.into_inner()).remove(&tag) {
                     continue; // no worktree made or set up for a chain that stopped
                 }
-                let (tag, answer) = match job {
-                    Job::Ensure(tag, req) => (tag, WorktreeAnswer::Ready(ensure(&tools, &req))),
-                    Job::Remove(tag, r) => (tag, WorktreeAnswer::Removed(remove(&tools, &r))),
+                // A command waits for its place only while it runs, and doesn't run if the
+                // job was cancelled while it waited.
+                let gate = Gate {
+                    cap: cap.as_ref(),
+                    cancelled: Some((&*skip, &tag)),
                 };
+                let answer = match &job {
+                    Job::Ensure(_, req) => WorktreeAnswer::Ready(ensure_gated(&tools, req, &gate)),
+                    Job::Remove(_, r) => WorktreeAnswer::Removed(remove_gated(&tools, r, &gate)),
+                };
+                // Cancelled while it went: its answer is for a chain that stopped.
+                skip.lock().unwrap_or_else(|e| e.into_inner()).remove(&tag);
                 if tx.send((tag, answer)).is_err() {
                     break;
                 }
@@ -659,7 +712,7 @@ mod tests {
     #[test]
     fn a_job_cancelled_before_it_starts_is_never_done() {
         let (dir, project) = project("cancel");
-        let w = Worktrees::new(tools());
+        let w = Worktrees::with_cap(tools(), None);
         let mut first = request(&project, 1);
         first.setup = Some("sleep 0.3".into());
         w.ensure("one".into(), first);
@@ -967,6 +1020,76 @@ mod tests {
             "?? setup-saw",
             "ticket.env stays out of git"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_teardown_waits_for_a_place_under_the_run_cap() {
+        let dir = std::env::temp_dir().join(format!("hakoniwa-wt-cap-{}", std::process::id()));
+        let cap = crate::dispatch::RunCap::new(1);
+        let place = cap.take();
+        let w = Worktrees::with_cap(tools(), Some(cap.clone()));
+        let mut r = removal(&dir, &dir.join("gone"));
+        r.teardown = Some("true".into());
+        w.remove("t".into(), r);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(w.poll().is_empty(), "a run holds the only place");
+        drop(place);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some((tag, _)) = w.poll().pop() {
+                assert_eq!(tag, "t");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "never ran");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(cap.used(), 0, "given back once done");
+    }
+
+    #[test]
+    fn a_job_cancelled_while_waiting_for_a_place_runs_no_setup_and_one_without_commands_doesnt_wait(
+    ) {
+        let (dir, project) = project("cap-cancel");
+        let cap = crate::dispatch::RunCap::new(1);
+        let place = cap.take();
+        let w = Worktrees::with_cap(tools(), Some(cap.clone()));
+        let answer = |w: &Worktrees| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(a) = w.poll().pop() {
+                    return a;
+                }
+                assert!(std::time::Instant::now() < deadline, "no answer");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        // No setup: made at once, though a run holds the only place.
+        let plain = WorktreeRequest {
+            setup: None,
+            ..request(&project, 1)
+        };
+        w.ensure("plain".into(), plain);
+        let (tag, a) = answer(&w);
+        assert_eq!(tag, "plain");
+        assert!(matches!(a, WorktreeAnswer::Ready(Ok(_))), "{a:?}");
+
+        // With setup: it waits for the place, and is cancelled meanwhile.
+        let req = request(&project, 2);
+        let setup_ran = req.path.join("setup-ran");
+        w.ensure("t".into(), req);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(w.poll().is_empty(), "waiting for the place");
+        w.cancel("t".into());
+        drop(place);
+        let (tag, a) = answer(&w);
+        assert_eq!(tag, "t");
+        assert!(
+            matches!(&a, WorktreeAnswer::Ready(Err(Failure::Error(e))) if e.contains("cancelled")),
+            "{a:?}"
+        );
+        assert!(!setup_ran.exists(), "no setup for a chain that stopped");
+        assert_eq!(cap.used(), 0);
         let _ = fs::remove_dir_all(dir);
     }
 

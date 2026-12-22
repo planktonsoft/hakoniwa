@@ -163,10 +163,15 @@ fn run_tui(
     let paths = dispatch::RunPaths::from_config(&cfg)?;
     let project = paths.project.clone();
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let mut dispatcher = dispatch::Dispatcher::new(paths, true);
+    // One cap for every run at once: agent runs, and setup and teardown commands.
+    let cap = dispatch::RunCap::new(
+        cfg.max_parallel_runs
+            .unwrap_or_else(config::default_run_cap),
+    );
+    let mut dispatcher = dispatch::Dispatcher::new(paths, true).with_cap(cap.clone());
     let lister = tickets::Lister::new(tickets::gh_bin(), project.clone());
     let shipper = ship::Shipper::new(ship::Tools::from_env());
-    let worktree_worker = worktrees::Worktrees::new(ship::Tools::from_env());
+    let worktree_worker = worktrees::Worktrees::with_cap(ship::Tools::from_env(), Some(cap));
     let diff_worker = diff::DiffWorker::new();
     let decisions_file = cfg.decisions_file.clone();
     let record = |app: &mut App, decision: Option<events::WireDecision>| {
@@ -261,6 +266,9 @@ fn run_tui(
                         if !dispatcher.cancel(&agent) {
                             app.push_log(format!("[{agent}] nothing to cancel"));
                         }
+                    }
+                    app::RunAction::CancelRun { tag } => {
+                        dispatcher.cancel_tag(&tag);
                     }
                     app::RunAction::ListTickets { tag } => lister.request(tag),
                     app::RunAction::PrepareTickets { tag, agent } => {

@@ -168,6 +168,19 @@ PORT = "{port_base}"
 DATABASE_URL = "postgres://localhost:5432/{db_name}"
 ```
 
+To work several tickets at once, give the stage a list of agents. Each takes the next ticket as soon as it is free, in its own worktree, so the `[worktrees]` section is needed:
+
+```toml
+[[pipeline]]
+name = "tdd"
+role = ["mina", "kai"]
+skill = "tdd"
+per_ticket = true
+reviewers = ["ren"]
+```
+
+A ticket whose run fails doesn't stop the others: when they are all in, the approval bar lists what failed, and `Y` goes on without it. `[studio] max_parallel_runs` caps how many runs go at once across the whole office (half your cores unless you set it), and `[studio] budget_usd` stops new tickets and fix rounds once it is spent. Pools don't combine with `ship = true` yet.
+
 To have another agent review a stage's work and send it back until it is right, add `reviewers = ["qa"]` to the stage. Each reviewer ends its reply with `Verdict: block` or `Verdict: pass`. A block sends the work back to the stage's agent with the review, up to `max_fix_rounds` times (2 unless you set it). If it is still blocked after that, or a review has no verdict, the approval bar asks you whether to go on. Reviews and fixes run in the stage agent's folder, so a reviewer sees the changes even if it has a `worktree` of its own. A reviewer on a different harness from the stage's agent gives the most independent check.
 
 Every stage gets your input as the chain's goal. Give a stage a `skill` or a `prompt` that says what its part is; otherwise the `check` agent above might do the whole job again.
@@ -221,6 +234,8 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | The log says `.env wasn't copied: git doesn't ignore it` | Add the file to `.gitignore`. Hakoniwa only copies files git ignores, so a secret can't end up in a commit. |
 | A stage fails with `couldn't get its worktree ready: setup '…' failed` | Run the setup command yourself in the worktree the log names (`.worktrees/issue-<n>`), fix it, and start the pipeline again: the worktree is made again from scratch. |
 | The log says `port … of slot … is in use by another program; trying the next slot` | Another program listens on one of that ticket's ports. Nothing is wrong: the ticket uses the next block. To keep the usual ports, stop that program, or move every ticket's ports with `port_base`. |
+| The log says `waiting: N runs already going (max_parallel_runs)` | That many runs already go at once; the run starts when one ends. Raise `[studio] max_parallel_runs` if your machine can take more. |
+| A ticket says `not started: the budget ($…) is spent` | `[studio] budget_usd` was reached. Answer `Y` to go on with what was done, raise the budget, and run `/pipeline` again for the rest: they keep their `ready-for-agent` label. |
 | A stage fails with `no free block of ports` | The slots ran past port 65535. Lower `port_base` or `port_block` in `[worktrees]`. |
 | The log says `kept .worktrees/issue-<n>: teardown '…' failed` | Fix what the teardown's output names, then run it yourself in that worktree and remove it with `git worktree remove`. |
 | A Gemini run says the folder isn't trusted | Open `gemini` in that folder once and trust it, or set `GEMINI_CLI_TRUST_WORKSPACE=true`. |

@@ -211,6 +211,13 @@ pub struct TicketRun {
     /// Exactly the env every run for it gets (`HAKONIWA_TICKET`, its ports, …).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub env: std::collections::BTreeMap<String, String>,
+    /// On a parallel stage: the pool agent that took it. Its fix rounds go back to them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// On a parallel stage: why it is out of the stage (its run failed, or the budget was
+    /// spent before it started). The other tickets go on; you decide at the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
 }
 
 impl TicketRun {
@@ -228,6 +235,8 @@ impl TicketRun {
             preparing: None,
             slot: None,
             env: std::collections::BTreeMap::new(),
+            agent: None,
+            failed: None,
         }
     }
 }
@@ -307,11 +316,12 @@ impl PipelineState {
             .iter()
             .flatten()
             .map(|t| {
-                let mut out = format!(
-                    "## {}\n{}",
-                    t.ticket.heading(),
-                    t.result.as_deref().unwrap_or("").trim()
-                );
+                let done = t.result.as_deref().unwrap_or("").trim();
+                let mut out = format!("## {}\n{done}", t.ticket.heading());
+                if let Some(why) = &t.failed {
+                    let gap = if done.is_empty() { "" } else { "\n\n" };
+                    out.push_str(&format!("{gap}Not done: {why}"));
+                }
                 push_reviews(&mut out, &t.review.findings);
                 if let Some(pr) = &t.pr {
                     out.push_str(&format!("\n\nPull request: {pr}"));
@@ -363,7 +373,7 @@ impl PipelineState {
             .into_iter()
             .collect();
         for t in self.tickets.iter().flatten() {
-            if let Some(why) = t.review.held.as_deref() {
+            if let Some(why) = t.failed.as_deref().or(t.review.held.as_deref()) {
                 out.push((Some(&t.ticket), why));
             }
         }
@@ -772,6 +782,15 @@ mod tests {
                 preparing: None,
                 slot: Some(0),
                 env: [("HAKONIWA_TICKET".to_string(), "9".to_string())].into(),
+                agent: Some("mina".into()),
+                failed: None,
+            },
+            TicketRun {
+                failed: Some("Kai's run failed: boom".into()),
+                ..TicketRun::new(Ticket {
+                    number: 10,
+                    title: "Fix logout".into(),
+                })
             },
             TicketRun {
                 preparing: Some("pipeline:1:3".into()),
@@ -795,7 +814,7 @@ mod tests {
         assert_eq!(load(&path).unwrap(), Some(s.clone()));
         assert_eq!(
             s.tickets_result(),
-            "## #9 Fix login\nDone.\n\nReview by Ren:\nNit: rename x.\nVerdict: pass\n\nPull request: https://github.com/o/r/pull/1\n\n## #12 Add a parser\n"
+            "## #9 Fix login\nDone.\n\nReview by Ren:\nNit: rename x.\nVerdict: pass\n\nPull request: https://github.com/o/r/pull/1\n\n## #10 Fix logout\nNot done: Kai's run failed: boom\n\n## #12 Add a parser\n"
         );
 
         // A state saved before per-ticket stages existed still loads.
