@@ -30,7 +30,7 @@ impl PolicyDecision {
 
 /// Files and folders that decide what agents may do, or hold secrets. Compared without case,
 /// as macOS and Windows open `.GIT/config` as `.git/config`.
-const PROTECTED: [&str; 14] = [
+const PROTECTED: [&str; 15] = [
     "hakoniwa.toml",
     ".git",
     ".env",
@@ -46,6 +46,8 @@ const PROTECTED: [&str; 14] = [
     // rustup runs the toolchain these name, also for the `cargo --version` let through below.
     "rust-toolchain",
     "rust-toolchain.toml",
+    // Its `config.toml` names programs cargo runs, such as `rustc-wrapper`.
+    ".cargo",
 ];
 
 /// Whether any part of `path` is protected, the folders above the workspace included: a
@@ -157,9 +159,18 @@ pub fn decide_shell_readonly(command: &str) -> PolicyDecision {
     )
 }
 
+/// One word of a command, with its quotes taken off.
+#[derive(Debug, Default)]
+struct Word {
+    text: String,
+    /// A quote came before any `=`: the shell takes `"CI=1"` as a program's name, not as a
+    /// variable.
+    quoted_name: bool,
+}
+
 /// `command` as the words of each of its parts, with quotes taken off. `None` for an empty
 /// part, an open quote, and anything whose effect the text alone doesn't show.
-fn split_commands(command: &str) -> Option<Vec<Vec<String>>> {
+fn split_commands(command: &str) -> Option<Vec<Vec<Word>>> {
     // Refused in quotes too: these never appear in the commands let through. `$` and `\` are
     // among them because `git log $X` can hold any option.
     let traced = |c: char| {
@@ -170,17 +181,18 @@ fn split_commands(command: &str) -> Option<Vec<Vec<String>>> {
         return None;
     }
     let mut parts = Vec::new();
-    let mut words: Vec<String> = Vec::new();
-    let mut word: Option<String> = None;
+    let mut words: Vec<Word> = Vec::new();
+    let mut word: Option<Word> = None;
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\'' | '"' => {
-                let w = word.get_or_insert_with(String::new);
+                let w = word.get_or_insert_default();
+                w.quoted_name |= !w.text.contains('=');
                 loop {
                     match chars.next()? {
                         q if q == c => break,
-                        other => w.push(other),
+                        other => w.text.push(other),
                     }
                 }
             }
@@ -201,7 +213,7 @@ fn split_commands(command: &str) -> Option<Vec<Vec<String>>> {
             '*' | '?' | '[' => return None,
             // The shell would drop the rest as a comment.
             '#' if word.is_none() => return None,
-            _ => word.get_or_insert_with(String::new).push(c),
+            _ => word.get_or_insert_default().text.push(c),
         }
     }
     words.extend(word);
@@ -224,9 +236,12 @@ const HARMLESS_VARS: [&str; 7] = [
     "LC_ALL",
 ];
 
-fn is_harmless_assignment(word: &str) -> bool {
-    word.split_once('=')
-        .is_some_and(|(name, value)| HARMLESS_VARS.contains(&name) && !value.contains('/'))
+fn is_harmless_assignment(word: &Word) -> bool {
+    !word.quoted_name
+        && word
+            .text
+            .split_once('=')
+            .is_some_and(|(name, value)| HARMLESS_VARS.contains(&name) && !value.contains('/'))
 }
 
 /// What a git subcommand's other arguments may be.
@@ -237,12 +252,12 @@ enum Args {
     RefsAndPaths,
 }
 
-fn reads_only(words: &[String]) -> bool {
+fn reads_only(words: &[Word]) -> bool {
     let start = words
         .iter()
         .position(|w| !is_harmless_assignment(w))
         .unwrap_or(words.len());
-    let words: Vec<&str> = words[start..].iter().map(String::as_str).collect();
+    let words: Vec<&str> = words[start..].iter().map(|w| w.text.as_str()).collect();
     match words.as_slice() {
         ["pwd"] | ["cargo" | "rustc", "--version"] => true,
         ["uname", flags @ ..] => flags
@@ -373,7 +388,7 @@ fn git_reads_only(sub: &str, args: &[&str]) -> bool {
     let numbered = |arg: &str| {
         let prefixes: &[&str] = match sub {
             "diff" => &["--unified=", "-U"],
-            "log" => &["--max-count=", "-"],
+            "log" => &["--max-count=", "-n", "-"],
             _ => &[],
         };
         prefixes
@@ -381,13 +396,18 @@ fn git_reads_only(sub: &str, args: &[&str]) -> bool {
             .filter_map(|p| arg.strip_prefix(p))
             .any(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
-    args.iter().all(|arg| {
+    let (options, paths) = match args.iter().position(|a| *a == "--") {
+        Some(_) if others == Args::None => return false,
+        Some(end) => (&args[..end], &args[end + 1..]),
+        None => (args, &[][..]),
+    };
+    options.iter().all(|arg| {
         if arg.starts_with('-') {
             flags.contains(arg) || numbered(arg)
         } else {
             others == Args::RefsAndPaths && stays_here(arg)
         }
-    })
+    }) && paths.iter().all(|p| !p.starts_with('-') && stays_here(p))
 }
 
 /// A revision, or a path that doesn't leave the folder. `git diff` compares any two files
@@ -464,6 +484,7 @@ mod tests {
             "hooks.json",
             "mcp_config.json",
             "rust-toolchain.toml",
+            ".cargo/config.toml",
             "src/../.env",
         ] {
             assert_eq!(edit(protected, &repo), Ask, "{protected}");
@@ -584,7 +605,13 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    const READS: [&str; 24] = [
+    const READS: [&str; 30] = [
+        "git diff -- src/app.rs",
+        "git log -n 5 -- src/main.rs",
+        "git show HEAD -- src/main.rs",
+        "git status -- src",
+        "git log -n5",
+        "NO_COLOR=\"1\" git status",
         "git status",
         "git status -s -b src",
         "git status --porcelain=v2",
@@ -611,7 +638,16 @@ mod tests {
         "git status; git log --oneline | git status || pwd",
     ];
 
-    const ASKS: [&str; 78] = [
+    const ASKS: [&str; 87] = [
+        "\"NO_COLOR=1\" git status",
+        "'RUST_LOG=info' git status",
+        "NO'_COLOR'=1 git status",
+        "git diff -- --output=x",
+        "git diff -- /etc/hosts a",
+        "git diff --output=x -- a",
+        "git diff -- a -- ../b",
+        "git branch -- foo",
+        "git log -nx",
         "",
         "   ",
         "ls",
@@ -720,9 +756,11 @@ mod tests {
 
     #[test]
     fn separators_in_quotes_do_not_split() {
+        let parts = split_commands("git log 'a && b' \"c;d|e\"").unwrap();
+        let words: Vec<&str> = parts[0].iter().map(|w| w.text.as_str()).collect();
         assert_eq!(
-            split_commands("git log 'a && b' \"c;d|e\"").unwrap(),
-            [["git", "log", "a && b", "c;d|e"]]
+            (parts.len(), words),
+            (1, vec!["git", "log", "a && b", "c;d|e"])
         );
         assert_eq!(decide_shell_readonly("git log 'x && rm y'"), Allow);
     }
