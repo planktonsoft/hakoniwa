@@ -1403,6 +1403,10 @@ impl Dispatcher {
                 continue;
             };
             let status = wait_or_kill(&mut a.child, self.own_group, KILL_GRACE);
+            // A worktree job waiting for a place mustn't wait forever.
+            if let Some(cap) = &self.cap {
+                cap.give_back();
+            }
             let rec = self.record(a, status);
             let _ = append_record(&self.paths.runs_log, &rec);
         }
@@ -1611,10 +1615,11 @@ impl Dispatcher {
         let Some(mut a) = self.active.remove(agent) else {
             return;
         };
+        let status = wait_or_kill(&mut a.child, self.own_group, Duration::from_secs(5));
+        // Given back once the process is gone, so two never overlap past the cap.
         if let Some(cap) = &self.cap {
             cap.give_back();
         }
-        let status = wait_or_kill(&mut a.child, self.own_group, Duration::from_secs(5));
         let harness = a.spec.harness.unwrap_or(Harness::Claude);
         let emitted_stop = a.emitted_stop;
         let rec = self.record(a, status);
@@ -3404,6 +3409,23 @@ prompt = "Run the tests."
         let updates = settle(&mut d, 1);
         assert_eq!(finished(&updates)[0].prompt, "five");
         assert_eq!(cap.used(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_gives_back_the_places_of_the_runs_it_stops() {
+        let dir = temp_dir("cap-shutdown");
+        let cap = RunCap::new(2);
+        let mut d = Dispatcher::new(paths(&dir), true).with_cap(cap.clone());
+        d.submit(spec("mina", "slow one"));
+        d.submit(spec("ren", "slow two"));
+        assert_eq!(cap.used(), 2);
+        d.shutdown();
+        assert_eq!(
+            cap.used(),
+            0,
+            "a worktree job waiting for a place can go on"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
