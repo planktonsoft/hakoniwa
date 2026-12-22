@@ -359,6 +359,8 @@ pub struct AgentConfig {
     pub model: Option<String>,
     /// Claude Code's effort level (`--effort`) when Hakoniwa starts the agent.
     pub effort: Option<String>,
+    /// What its runs may do without asking; `None` takes `[studio] permission_mode`.
+    pub permission_mode: Option<PermissionMode>,
     /// Folder the agent works in, usually a git worktree; created when missing.
     pub worktree: Option<PathBuf>,
     /// Skills the agent's runs must have: before a run starts, each is put where the
@@ -461,6 +463,7 @@ impl AgentConfig {
             harness: None,
             model: None,
             effort: None,
+            permission_mode: None,
             worktree: None,
             skills: Vec::new(),
         }
@@ -488,12 +491,93 @@ pub struct StudioConfig {
     pub max_parallel_runs: Option<usize>,
     /// Emit terminal notifications (OSC 9 / bell) when approvals arrive or pipelines finish.
     pub notify: bool,
+    /// `[studio] permission_mode`, for agents without their own.
+    pub permission_mode: PermissionMode,
     pub agents: Vec<AgentConfig>,
     pub pipeline: Vec<PipelineStageConfig>,
     /// `[worktrees]`: when set, a `per_ticket` stage works each ticket in a git worktree of
     /// its own instead of the agent's folder.
     pub worktrees: Option<WorktreesConfig>,
     pub permissions: PermissionsConfig,
+}
+
+/// `permission_mode`: what the runs Hakoniwa starts may do without asking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PermissionMode {
+    /// The harness's own default.
+    #[default]
+    Default,
+    AcceptEdits,
+    Auto,
+}
+
+impl PermissionMode {
+    fn parse(raw: &str, scope: &str) -> Result<Self, ConfigError> {
+        match raw {
+            "default" => Ok(Self::Default),
+            "accept-edits" => Ok(Self::AcceptEdits),
+            "auto" => Ok(Self::Auto),
+            _ => Err(ConfigError::new(format!(
+                "invalid {scope}.permission_mode '{raw}' (expected \"default\", \
+                 \"accept-edits\" or \"auto\")"
+            ))),
+        }
+    }
+
+    /// Whether Hakoniwa can pass one to `harness`.
+    fn is_for(harness: Harness) -> bool {
+        matches!(
+            harness,
+            Harness::Claude | Harness::Gemini | Harness::Antigravity
+        )
+    }
+}
+
+fn parse_permission_mode(tbl: &Table, scope: &str) -> Result<Option<PermissionMode>, ConfigError> {
+    opt_str(tbl, "permission_mode")?
+        .map(|raw| PermissionMode::parse(&raw, scope))
+        .transpose()
+}
+
+/// `[studio] permission_mode`. An error if an agent couldn't follow it, rather than leaving
+/// it out for that one.
+fn studio_permission_mode(
+    doc: &Table,
+    agents: &[AgentConfig],
+) -> Result<PermissionMode, ConfigError> {
+    let studio = doc.get("studio").and_then(Item::as_table);
+    let mode = studio.map_or(Ok(None), |t| parse_permission_mode(t, "studio"))?;
+    let mode = mode.unwrap_or_default();
+    let unable = agents
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| Some((i, a.harness?)))
+        .find(|(_, h)| mode != PermissionMode::Default && !PermissionMode::is_for(*h));
+    match unable {
+        None => Ok(mode),
+        Some((i, harness)) => Err(ConfigError::new(format!(
+            "studio.permission_mode {ONLY_FOR_MODES} (agents[{i}] uses \"{}\"); set \
+             permission_mode on individual agents instead",
+            harness.as_str()
+        ))),
+    }
+}
+
+const ONLY_FOR_MODES: &str = "is only for harness = \"claude\", \"gemini\", or \"antigravity\"";
+
+/// An agent's own `permission_mode`.
+fn agent_permission_mode(
+    tbl: &Table,
+    scope: &str,
+    harness: Option<Harness>,
+) -> Result<Option<PermissionMode>, ConfigError> {
+    let mode = parse_permission_mode(tbl, scope)?;
+    if mode.is_some() && !harness.is_some_and(PermissionMode::is_for) {
+        return Err(ConfigError::new(format!(
+            "{scope}.permission_mode {ONLY_FOR_MODES}"
+        )));
+    }
+    Ok(mode)
 }
 
 /// `[permissions]`: what `hakoniwa hook --gate` lets through without asking.
@@ -586,6 +670,7 @@ impl Default for StudioConfig {
             log_history: DEFAULT_LOG_HISTORY,
             budget_usd: None,
             max_parallel_runs: None,
+            permission_mode: PermissionMode::Default,
             notify: true,
             agents: vec![
                 AgentConfig {
@@ -606,6 +691,7 @@ impl Default for StudioConfig {
                     harness: None,
                     model: None,
                     effort: None,
+                    permission_mode: None,
                     worktree: None,
                     skills: Vec::new(),
                 },
@@ -627,6 +713,7 @@ impl Default for StudioConfig {
                     harness: None,
                     model: None,
                     effort: None,
+                    permission_mode: None,
                     worktree: None,
                     skills: Vec::new(),
                 },
@@ -648,6 +735,7 @@ impl Default for StudioConfig {
                     harness: None,
                     model: None,
                     effort: None,
+                    permission_mode: None,
                     worktree: None,
                     skills: Vec::new(),
                 },
@@ -715,10 +803,7 @@ impl StudioConfig {
         let mut cfg = Self::default();
 
         if let Some(studio) = doc.get("studio").and_then(Item::as_table) {
-            if let Some(title) = opt_str(studio, "title")? {
-                if title.trim().is_empty() {
-                    return Err(ConfigError::new("studio.title cannot be empty"));
-                }
+            if let Some(title) = parse_title(studio)? {
                 cfg.title = title;
             }
             if let Some(midnight) = opt_bool(studio, "midnight_mode")? {
@@ -996,8 +1081,36 @@ impl StudioConfig {
             )));
         }
 
+        cfg.permission_mode = studio_permission_mode(&doc, &cfg.agents)?;
         Ok(cfg)
     }
+}
+
+fn parse_title(studio: &Table) -> Result<Option<String>, ConfigError> {
+    let title = opt_str(studio, "title")?;
+    if title.as_ref().is_some_and(|t| t.trim().is_empty()) {
+        return Err(ConfigError::new("studio.title cannot be empty"));
+    }
+    Ok(title)
+}
+
+fn parse_effort(raw: &str, scope: &str, harness: Option<Harness>) -> Result<String, ConfigError> {
+    let Some((h, levels)) = harness.and_then(|h| Some((h, effort_levels(h)?))) else {
+        return Err(ConfigError::new(format!(
+            "{scope}.effort is only for harness = \"claude\" or \"codex\": Gemini CLI \
+             sets its thinking in its own settings, and Antigravity's model name \
+             carries the level (pick one from `agy models`)"
+        )));
+    };
+    let level = raw.trim().to_ascii_lowercase();
+    if !levels.contains(&level.as_str()) {
+        return Err(ConfigError::new(format!(
+            "{scope}.effort '{raw}' isn't a {} level (expected {})",
+            h.as_str(),
+            levels.join(", ")
+        )));
+    }
+    Ok(level)
 }
 
 fn parse_agent_table(idx: usize, tbl: &Table) -> Result<AgentConfig, ConfigError> {
@@ -1052,27 +1165,10 @@ fn parse_agent_table(idx: usize, tbl: &Table) -> Result<AgentConfig, ConfigError
         .transpose()
         .map_err(|e| ConfigError::new(format!("{scope}.harness: {}", e.context)))?;
     let model = opt_str(tbl, "model")?;
-    let effort = match opt_str(tbl, "effort")? {
-        None => None,
-        Some(e) => {
-            let Some((h, levels)) = harness.and_then(|h| Some((h, effort_levels(h)?))) else {
-                return Err(ConfigError::new(format!(
-                    "{scope}.effort is only for harness = \"claude\" or \"codex\": Gemini CLI \
-                     sets its thinking in its own settings, and Antigravity's model name \
-                     carries the level (pick one from `agy models`)"
-                )));
-            };
-            let level = e.trim().to_ascii_lowercase();
-            if !levels.contains(&level.as_str()) {
-                return Err(ConfigError::new(format!(
-                    "{scope}.effort '{e}' isn't a {} level (expected {})",
-                    h.as_str(),
-                    levels.join(", ")
-                )));
-            }
-            Some(level)
-        }
-    };
+    let effort = opt_str(tbl, "effort")?
+        .map(|e| parse_effort(&e, &scope, harness))
+        .transpose()?;
+    let permission_mode = agent_permission_mode(tbl, &scope, harness)?;
     let worktree = match opt_str(tbl, "worktree")? {
         Some(w) if w.trim().is_empty() => {
             return Err(ConfigError::new(format!(
@@ -1115,6 +1211,7 @@ fn parse_agent_table(idx: usize, tbl: &Table) -> Result<AgentConfig, ConfigError
         harness,
         model,
         effort,
+        permission_mode,
         worktree,
         skills,
     })
@@ -1325,6 +1422,66 @@ fn opt_bool(tbl: &Table, key: &str) -> Result<Option<bool>, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_permission_mode_is_the_agents_own_or_the_studios() {
+        let modes = |text: &str| {
+            let cfg = StudioConfig::parse_toml(text).unwrap();
+            let agents: Vec<_> = cfg.agents.iter().map(|a| a.permission_mode).collect();
+            (cfg.permission_mode, agents)
+        };
+        let agents = "[[agents]]\nid = \"a\"\nharness = \"claude\"\n\
+                      [[agents]]\nid = \"b\"\nharness = \"gemini\"\npermission_mode = \"default\"\n\
+                      [[agents]]\nid = \"c\"\nharness = \"antigravity\"\npermission_mode = \"accept-edits\"\n\
+                      [[agents]]\nid = \"d\"\n";
+        let own = vec![
+            None,
+            Some(PermissionMode::Default),
+            Some(PermissionMode::AcceptEdits),
+            None,
+        ];
+        assert_eq!(modes(agents), (PermissionMode::Default, own.clone()));
+        let studio = format!("[studio]\npermission_mode = \"auto\"\n{agents}");
+        assert_eq!(modes(&studio), (PermissionMode::Auto, own));
+        // The default asks nothing of a harness.
+        modes("[studio]\npermission_mode = \"default\"\n[[agents]]\nid = \"a\"\nharness = \"codex\"\n");
+    }
+
+    #[test]
+    fn a_permission_mode_nothing_would_follow_is_an_error() {
+        let err = |text: &str| StudioConfig::parse_toml(text).unwrap_err().to_string();
+        for wrong in ["yolo", "Auto", ""] {
+            let line = format!("permission_mode = \"{wrong}\"\n");
+            let agent = "[[agents]]\nid = \"a\"\nharness = \"claude\"\n";
+            for text in [format!("[studio]\n{line}{agent}"), format!("{agent}{line}")] {
+                let e = err(&text);
+                for level in ["\"default\"", "\"accept-edits\"", "\"auto\""] {
+                    assert!(e.contains(level), "{e}");
+                }
+            }
+        }
+        let supported = "is only for harness = \"claude\", \"gemini\", or \"antigravity\"";
+        for harness in ["harness = \"codex\"", "harness = \"opencode\"", ""] {
+            let e = err(&format!(
+                "[[agents]]\nid = \"a\"\n{harness}\npermission_mode = \"default\"\n"
+            ));
+            assert!(
+                e.contains(&format!("agents[0].permission_mode {supported}")),
+                "{e}"
+            );
+        }
+        for (mode, harness) in [("accept-edits", "codex"), ("auto", "opencode")] {
+            let e = err(&format!(
+                "[studio]\npermission_mode = \"{mode}\"\n[[agents]]\nid = \"a\"\n\
+                 [[agents]]\nid = \"b\"\nharness = \"{harness}\"\n"
+            ));
+            assert!(
+                e.contains(&format!("studio.permission_mode {supported}")),
+                "{e}"
+            );
+            assert!(e.contains(&format!("agents[1] uses \"{harness}\"")), "{e}");
+        }
+    }
 
     #[test]
     fn a_team_of_its_own_without_stages_gets_no_demo_stages() {

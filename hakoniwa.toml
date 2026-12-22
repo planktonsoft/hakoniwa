@@ -10,6 +10,9 @@ office_bg = "assets/office_bg.png"
 auto_spawn_agents = true   # unknown agent ids in events get their own character
 idle_lounge_secs = 120     # seconds without events before an agent rests in the Lounge (0 = never)
 # max_parallel_runs = 4    # most agent runs, setups, teardowns and suites at once (default: half the cores)
+# What the runs Hakoniwa starts may do without asking: "default" (Claude asks here before an
+# edit, Gemini is denied it), "accept-edits" or "auto". An agent can have its own.
+# permission_mode = "accept-edits"
 
 # What `connect --gate` lets Gemini CLI, Antigravity and OpenCode do without asking here.
 # Protected files (.env, .git, this file, ...) always ask. See the README.
