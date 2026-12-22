@@ -536,7 +536,15 @@ pub fn integrate(tools: &Tools, req: &IntegrateRequest) -> Result<Integrated, Fa
     for (n, _) in &req.tickets {
         let branch = branch_name(*n);
         let msg = format!("Merge #{n} ({branch})");
-        let merge = ["merge", "--quiet", "--no-ff", "--no-edit", "-m", &msg, &branch];
+        let merge = [
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "--no-edit",
+            "-m",
+            &msg,
+            &branch,
+        ];
         if let Err(e) = git(&[&id[..], &merge[..]].concat()) {
             let paths: Vec<String> = git(&["diff", "--name-only", "--diff-filter=U"])
                 .unwrap_or_default()
@@ -1050,6 +1058,106 @@ mod tests {
         assert_eq!(slot_ports(&high, 52), Some(65_520), "ports 65520-65529");
         assert_eq!(slot_ports(&high, 53), None, "would need 65530-65539");
         assert!(ticket_env(&high, Path::new("/p"), 1, 53, path).is_none());
+    }
+
+    #[test]
+    fn integration_merges_in_order_stops_at_a_conflict_and_starts_again_from_the_base() {
+        let (dir, project) = project("integrate");
+        let mut tickets = Vec::new();
+        for n in [1, 2, 3] {
+            let req = WorktreeRequest {
+                setup: None,
+                ..request(&project, n)
+            };
+            tickets.push((n, ensure(&tools(), &req).unwrap().path));
+        }
+        commit(&tickets[0].1, "a.txt", "one");
+        // #2 left its work uncommitted: it is committed before the merge.
+        fs::write(tickets[1].1.join("b.txt"), "two").unwrap();
+        // #3 adds the same file as #1, differently.
+        commit(&tickets[2].1, "a.txt", "three");
+        let req = IntegrateRequest {
+            worktree: WorktreeRequest {
+                path: project.join(".worktrees/integration"),
+                branch: Some(INTEGRATION_BRANCH.into()),
+                setup: None,
+                env: vec![("HAKONIWA_TICKET".into(), "integration".into())],
+                ..request(&project, 0)
+            },
+            tickets: tickets.clone(),
+            test: Some(
+                "test -f a.txt && test -f b.txt && echo \"$HAKONIWA_TICKET\" > tested".into(),
+            ),
+        };
+        let wt = req.worktree.path.clone();
+
+        let done = integrate(&tools(), &req).unwrap();
+        assert_eq!(done.merged, [1, 2]);
+        assert_eq!(
+            done.conflict,
+            Some(crate::pipeline::Conflict {
+                ticket: 3,
+                paths: vec!["a.txt".into()]
+            })
+        );
+        assert_eq!(done.test, None, "no suite on a conflict");
+        assert!(
+            done.ready
+                .notes
+                .contains(&"committed what #2 left uncommitted".to_string()),
+            "{:?}",
+            done.ready.notes
+        );
+        assert_eq!(git(&tickets[1].1, &["status", "--porcelain"]), "");
+        assert_eq!(
+            git(&wt, &["status", "--porcelain"]),
+            "",
+            "the merge was aborted"
+        );
+        assert_eq!(git(&wt, &["branch", "--show-current"]), INTEGRATION_BRANCH);
+        assert_eq!(done.sha, git(&wt, &["rev-parse", "HEAD"]));
+
+        // Without #3: from the base again, so each ticket is merged once.
+        let req = IntegrateRequest {
+            tickets: tickets[..2].to_vec(),
+            ..req
+        };
+        let done = integrate(&tools(), &req).unwrap();
+        assert_eq!((done.merged.as_slice(), done.conflict), (&[1, 2][..], None));
+        assert_eq!(done.test, Some(Ok(())));
+        assert_eq!(
+            fs::read_to_string(wt.join("tested")).unwrap(),
+            "integration\n"
+        );
+        let merges = git(&wt, &["log", "--merges", "--format=%s"]);
+        assert_eq!(
+            merges.lines().collect::<Vec<_>>(),
+            ["Merge #2 (hakoniwa/issue-2)", "Merge #1 (hakoniwa/issue-1)"]
+        );
+
+        let req = IntegrateRequest {
+            test: Some("echo nope; exit 3".into()),
+            ..req
+        };
+        let done = integrate(&tools(), &req).unwrap();
+        let failed = done.test.unwrap().unwrap_err();
+        assert!(
+            failed.starts_with("test 'echo nope; exit 3' failed"),
+            "{failed}"
+        );
+        assert!(failed.ends_with("nope"), "{failed}");
+
+        // A ticket left out is gone from the branch: each run starts from the base.
+        let req = IntegrateRequest {
+            tickets: tickets[1..2].to_vec(),
+            test: None,
+            ..req
+        };
+        integrate(&tools(), &req).unwrap();
+        let merges = git(&wt, &["log", "--merges", "--format=%s"]);
+        assert_eq!(merges, "Merge #2 (hakoniwa/issue-2)");
+        assert!(!wt.join("a.txt").exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

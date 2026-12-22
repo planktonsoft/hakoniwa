@@ -2188,6 +2188,13 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
                             crate::worktrees::WorktreeAnswer::Ready(answer),
                         );
                     }
+                    RunAction::Integrate { tag, request } => {
+                        let answer = crate::worktrees::integrate(&ship_tools(dir), &request);
+                        app.apply_worktree_answer(
+                            &tag,
+                            crate::worktrees::WorktreeAnswer::Integrated(answer),
+                        );
+                    }
                     RunAction::RemoveWorktree { tag, removal } => {
                         let answer = crate::worktrees::remove(&ship_tools(dir), &removal);
                         app.apply_worktree_answer(
@@ -2586,6 +2593,7 @@ max_parallel_runs = 1
 
 [worktrees]
 port_base = 43000
+test = 'echo "$HAKONIWA_TICKET" > suite-ran'
 
 [[agents]]
 id = "dev"
@@ -2608,6 +2616,10 @@ name = "tdd"
 role = ["dev", "kai"]
 per_ticket = true
 reviewers = ["qa"]
+
+[[pipeline]]
+name = "qa"
+role = "ren"
 "#;
         let dir = temp_dir("pool");
         let origin = repo_with_origin(&dir);
@@ -2618,9 +2630,13 @@ reviewers = ["qa"]
         );
         let (app, _) = drive_pipeline(&dir, POOL, "work the backlog", true);
         let statuses: Vec<_> = app.pipeline.iter().map(|s| s.status).collect();
+        // QA is handed #22's failure, and the fake harness fails any prompt that says "fail".
         assert_eq!(
             statuses,
-            [crate::config::StageStatus::Done],
+            [
+                crate::config::StageStatus::Done,
+                crate::config::StageStatus::Failed
+            ],
             "{:?}",
             app.logs
         );
@@ -2655,6 +2671,31 @@ reviewers = ["qa"]
         assert_eq!(in_worktree(21), ["agent=kai", "agent=ren"]);
         let failed = in_worktree(22);
         assert_eq!(failed.len(), 1, "worked, failed, not reviewed: {failed:?}");
+        // The two done were integrated. Both agents appended to work-log.txt, so #21
+        // conflicts with #20: answered Y, #20 is integrated and tested alone, and QA runs there.
+        for line in [
+            "[Pipeline] tdd: integrating #20, #21 in .worktrees/integration (slot 3)",
+            "[GATE] Pipeline: tdd needs you. #21 Add a parser conflicts with #20 in work-log.txt. \
+             Go on without #21? Its issue stays open and its worktree and branch stay.",
+            "[Pipeline] tdd: integrating #20 in .worktrees/integration (slot 3)",
+            "[Pipeline] qa: working in the integration worktree .worktrees/integration",
+        ] {
+            assert!(logs.contains(&line), "{line:?} not in {logs:#?}");
+        }
+        assert!(logs
+            .iter()
+            .any(|l| l.starts_with("[Pipeline] tdd: integrated at ")));
+        let integration = real.join(".worktrees/integration");
+        assert_eq!(
+            fs::read_to_string(integration.join("suite-ran")).unwrap(),
+            "integration\n"
+        );
+        let qa: Vec<_> = calls(&dir)
+            .into_iter()
+            .filter(|c| c[0].ends_with(&format!("cwd={}", integration.display())))
+            .collect();
+        assert_eq!(qa.len(), 1, "{qa:?}");
+        assert!(qa[0][0].starts_with("agent=ren"));
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&origin);
     }

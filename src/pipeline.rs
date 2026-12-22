@@ -81,7 +81,9 @@ impl Integration {
     }
 
     pub fn test_failed(&self) -> bool {
-        self.test.as_deref().is_some_and(|t| t.starts_with("failed"))
+        self.test
+            .as_deref()
+            .is_some_and(|t| t.starts_with("failed"))
     }
 }
 

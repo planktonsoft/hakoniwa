@@ -1565,7 +1565,24 @@ APP_PORT = "{port_base}"
         .worktrees
         .unwrap();
         assert_eq!(wt.teardown.as_deref(), Some("docker compose down -v"));
+        assert_eq!(wt.test, None);
         assert_eq!((wt.port_base, wt.port_block), (30000, 5));
+        let suite = |toml: &str| {
+            StudioConfig::parse_toml(&format!("[worktrees]\n{toml}\n"))
+                .unwrap()
+                .worktrees
+                .unwrap()
+                .test
+        };
+        assert_eq!(
+            suite("test = \"cargo test\"").as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            suite("test = \"\"").as_deref(),
+            Some(""),
+            "no suite, on purpose"
+        );
         assert_eq!(
             wt.env,
             [

@@ -345,8 +345,17 @@ From #70, plus the owner's reply:
 1. Pool only (`role = [..]`), or do you also want `parallel = 3` copies of one agent soon? Copies need synthetic agent ids and avatars (2.1).
    **Answered (step 5):** a named pool only. Copies may come later as sugar over named agents.
 2. Integration *inside* the per_ticket stage (`Phase::Integrate`, as proposed), or as its own `[[pipeline]]` stage kind with no agent? A separate stage reuses the gate code, but it needs a stage with no `role`.
+   **Answered (step 6):** inside the stage. A parallel stage always integrates once its tickets settle (after you answer any held or failed tickets). Built:
+   - `Phase::Integrate`;
+   - `.worktrees/integration` on `hakoniwa/integration`, with its own slot and env (`HAKONIWA_TICKET=integration`) and `setup`;
+   - each ticket's leftovers committed, then merges in ticket order;
+   - `[worktrees] test` (unset or `""`: no suite), under `max_parallel_runs`.
+
+   Each integration starts again from the up-to-date default branch, so a restart or a Y after a conflict replays it.
 3. On conflict, is "Y = go on without the conflicting ticket, which keeps `ready-for-agent`" right? Or should a conflict always send the ticket back to its agent for a rebase round on top of the integration branch?
+   **Answered (step 6):** go on without it. The conflicting ticket's issue stays open, and its worktree and branch stay. Its branch still starts from the old default branch, which the hold, the stage's result and the docs say. The rebase round is #110.
 4. Should a non-parallel QA stage after a parallel stage run in the integration worktree automatically? Proposed: yes, when the previous stage integrated.
+   **Answered (step 6):** yes. Every later stage that doesn't work tickets runs there (work, reviews and fixes), with the integration's env, until a later `per_ticket` stage.
 5. Default `max_parallel_runs`: `cores / 2`, or a fixed small number (2)? Should a Linux-only free-memory check exist, given that std can't see memory?
    **Answered (step 5):** `max(1, available_parallelism / 2)`, falling back to 1. No memory check; memory-heavy projects set it by hand.
 6. Should spending the budget stop new work (proposed), or stay a warning as today?
