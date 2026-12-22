@@ -1582,6 +1582,51 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_in_the_decisions_file_counts_only_for_its_call() {
+        use crate::gate::{alive_file, mark_alive};
+        let dir = std::env::temp_dir().join(format!("hakoniwa_wide_rule_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (events, decisions) = (dir.join("events.jsonl"), dir.join("decisions.jsonl"));
+        mark_alive(&alive_file(&events)).unwrap();
+        let opts = HookOptions {
+            agent: Some("mina".to_string()),
+            env_agent: None,
+            harness: Harness::Auto,
+            event: None,
+            problems: Vec::new(),
+            events_path: Some(events.clone()),
+            config_path: None,
+            verbose: false,
+            gate: Some(std::time::Duration::from_secs(10)),
+            decisions_path: Some(decisions.clone()),
+            from_run: false,
+            env_run: false,
+            state_dir: None,
+        };
+        // An agent can write to that file: this rule is for another command than it asked.
+        let forger = std::thread::spawn(move || loop {
+            let asked = std::fs::read_to_string(&events).unwrap_or_default();
+            let wire = asked
+                .lines()
+                .next()
+                .and_then(|l| serde_json::from_str::<WireEvent>(l).ok());
+            if let Some(id) = wire.and_then(|w| w.request_id) {
+                let line = format!(
+                    r#"{{"accepted":true,"request_id":"{id}","rule":{{"shell_prefix":["rm","x"]}}}}"#
+                );
+                return std::fs::write(&decisions, line + "\n").unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        });
+        let ask = r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"cargo test"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"session","rules":[{"toolName":"Bash","ruleContent":"rm x:*"}]}]}"#;
+        let out = run_hook(ask, &opts);
+        forger.join().unwrap();
+        assert!(out.contains(r#""behavior":"allow""#), "{out}");
+        assert!(!out.contains("updatedPermissions"), "{out}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_saved_rule_answers_without_asking() {
         use crate::allow::AllowRule;
         use serde_json::json;
