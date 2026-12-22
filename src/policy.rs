@@ -1,0 +1,729 @@
+//! What the gate may let through without asking: edits inside the workspace, and shell
+//! commands that only read. Anything this can't prove harmless is [`PolicyDecision::Ask`].
+
+// The hooks start using this in #105.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+
+use crate::config::GateEditPolicy;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyDecision {
+    Allow,
+    Ask,
+}
+
+impl PolicyDecision {
+    fn allow_if(ok: bool) -> Self {
+        if ok {
+            Self::Allow
+        } else {
+            Self::Ask
+        }
+    }
+}
+
+// ---------------------------------------------------------------- edits
+
+/// Files and folders that decide what agents may do, or hold secrets. Compared without case,
+/// as macOS and Windows open `.GIT/config` as `.git/config`.
+const PROTECTED: [&str; 14] = [
+    "hakoniwa.toml",
+    ".git",
+    ".env",
+    ".hakoniwa",
+    ".agents",
+    ".claude",
+    ".gemini",
+    ".codex",
+    ".opencode",
+    ".vscode",
+    "hooks.json",
+    "mcp_config.json",
+    // rustup runs the toolchain these name, also for the `cargo --version` let through below.
+    "rust-toolchain",
+    "rust-toolchain.toml",
+];
+
+/// Whether any part of `path` is protected, the folders above the workspace included: a
+/// workspace that is itself inside `.git` or `.claude` has nothing safe to edit.
+pub fn is_protected(path: &Path) -> bool {
+    path.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy().to_lowercase();
+        PROTECTED.contains(&name.as_str()) || name.starts_with(".env.")
+    })
+}
+
+/// `path` made absolute against `cwd`, with `.` and `..` worked out on the text alone.
+/// `None` for a relative path without an absolute `cwd`, or a `..` above the top.
+fn lexical(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in absolute(path, cwd)?.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+fn absolute(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    cwd.filter(|c| c.is_absolute()).map(|c| c.join(path))
+}
+
+/// Where a write to `path` would really land, following symlinks. The file, and folders above
+/// it, need not exist yet. `None` when that can't be told, such as a symlink to nowhere:
+/// writing through it creates its target.
+pub fn resolve_with_ancestors(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
+    let full = absolute(path, cwd)?;
+    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut at = full.as_path();
+    loop {
+        match fs::symlink_metadata(at) {
+            Ok(_) => {
+                let mut real = fs::canonicalize(at).ok()?;
+                real.extend(missing.iter().rev());
+                return Some(real);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // No name: the path ends in `..`, below a folder that doesn't exist.
+                missing.push(at.file_name()?);
+                at = at.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Whether `path` is below `root`, by whole parts: `/repo2` isn't in `/repo`. Nothing counts
+/// as inside a filesystem's top folder.
+fn inside(path: &Path, root: &Path) -> bool {
+    root.is_absolute() && root.parent().is_some() && path != root && path.starts_with(root)
+}
+
+/// Whether an edit of `path` can skip the gate: `[permissions] edits` is `"allow"`, and the
+/// file is inside one of the `workspace_roots` and not protected, both as written and once
+/// symlinks are followed.
+pub fn decide_edit(
+    path: &Path,
+    cwd: Option<&Path>,
+    workspace_roots: &[PathBuf],
+    edits: GateEditPolicy,
+) -> PolicyDecision {
+    if edits != GateEditPolicy::Allow {
+        return PolicyDecision::Ask;
+    }
+    PolicyDecision::allow_if(plain_workspace_file(path, cwd, workspace_roots))
+}
+
+/// Whether `path` is a file of the workspace that isn't protected.
+pub fn plain_workspace_file(path: &Path, cwd: Option<&Path>, workspace_roots: &[PathBuf]) -> bool {
+    // A tool may read `~` as the home folder.
+    if path.to_string_lossy().starts_with('~') {
+        return false;
+    }
+    let (Some(written), Some(real)) = (lexical(path, cwd), resolve_with_ancestors(path, cwd))
+    else {
+        return false;
+    };
+    if is_protected(&written) || is_protected(&real) {
+        return false;
+    }
+    workspace_roots.iter().any(|root| {
+        let (Some(root), Ok(real_root)) = (lexical(root, None), fs::canonicalize(root)) else {
+            return false;
+        };
+        (inside(&written, &root) || inside(&written, &real_root)) && inside(&real, &real_root)
+    })
+}
+
+// ---------------------------------------------------------------- shell
+
+/// Whether every part of `command` only reads. Parts are joined with `&&`, `||`, `;` or `|`.
+pub fn decide_shell_readonly(command: &str) -> PolicyDecision {
+    PolicyDecision::allow_if(
+        split_commands(command).is_some_and(|parts| parts.iter().all(|p| reads_only(p))),
+    )
+}
+
+/// `command` as the words of each of its parts, with quotes taken off. `None` for an empty
+/// part, an open quote, and anything whose effect the text alone doesn't show.
+fn split_commands(command: &str) -> Option<Vec<Vec<String>>> {
+    // Refused in quotes too: these never appear in the commands let through. `$` and `\` are
+    // among them because `git log $X` can hold any option.
+    let traced = |c: char| {
+        !matches!(c, '$' | '`' | '\\' | '<' | '>' | '(' | ')' | '{' | '}')
+            && (c == '\t' || !c.is_control())
+    };
+    if !command.chars().all(traced) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' => {
+                let w = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        q if q == c => break,
+                        other => w.push(other),
+                    }
+                }
+            }
+            ' ' | '\t' => words.extend(word.take()),
+            '&' | '|' | ';' => {
+                let doubled = chars.next_if_eq(&c).is_some();
+                // `&` alone runs in the background, and `;;` isn't a separator.
+                if doubled == (c == ';') && c != '|' {
+                    return None;
+                }
+                words.extend(word.take());
+                if words.is_empty() {
+                    return None;
+                }
+                parts.push(std::mem::take(&mut words));
+            }
+            // The shell would put file names here, and a file can be named `--output=x`.
+            '*' | '?' | '[' => return None,
+            // The shell would drop the rest as a comment.
+            '#' if word.is_none() => return None,
+            _ => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    words.extend(word);
+    if words.is_empty() {
+        return None;
+    }
+    parts.push(words);
+    Some(parts)
+}
+
+/// Variables that can't change what a command runs or writes. Others make the command ask:
+/// `GIT_PAGER` names a program, and `GIT_TRACE` a file to write.
+const HARMLESS_VARS: [&str; 7] = [
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "NO_COLOR",
+    "CLICOLOR",
+    "CI",
+    "LANG",
+    "LC_ALL",
+];
+
+fn is_harmless_assignment(word: &str) -> bool {
+    word.split_once('=')
+        .is_some_and(|(name, value)| HARMLESS_VARS.contains(&name) && !value.contains('/'))
+}
+
+/// What a git subcommand's other arguments may be.
+#[derive(Clone, Copy, PartialEq)]
+enum Args {
+    None,
+    /// Revisions, and paths inside the folder it runs in.
+    RefsAndPaths,
+}
+
+fn reads_only(words: &[String]) -> bool {
+    let start = words
+        .iter()
+        .position(|w| !is_harmless_assignment(w))
+        .unwrap_or(words.len());
+    let words: Vec<&str> = words[start..].iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["pwd"] | ["cargo" | "rustc", "--version"] => true,
+        ["uname", flags @ ..] => flags
+            .iter()
+            .all(|f| matches!(*f, "-a" | "-s" | "-m" | "-r")),
+        ["git", "--no-pager", sub, args @ ..] | ["git", sub, args @ ..] => {
+            git_reads_only(sub, args)
+        }
+        _ => false,
+    }
+}
+
+/// A git subcommand and options that only read. An option not listed asks: `--output` writes
+/// a file, `--ext-diff` runs a program, and `git branch -D` deletes a branch.
+fn git_reads_only(sub: &str, args: &[&str]) -> bool {
+    let (flags, others): (&[&str], Args) = match sub {
+        "status" => (
+            &[
+                "--short",
+                "-s",
+                "--branch",
+                "-b",
+                "--porcelain",
+                "--porcelain=v1",
+                "--porcelain=v2",
+                "--long",
+                "-u",
+                "-uno",
+                "-unormal",
+                "-uall",
+                "--untracked-files",
+                "--untracked-files=no",
+                "--untracked-files=normal",
+                "--untracked-files=all",
+                "--ignored",
+            ],
+            Args::RefsAndPaths,
+        ),
+        "branch" => (&["--list", "--show-current"], Args::None),
+        "diff" => (
+            &[
+                "--stat",
+                "--numstat",
+                "--shortstat",
+                "--name-only",
+                "--name-status",
+                "--summary",
+                "--cached",
+                "--staged",
+                "--no-ext-diff",
+                "--no-color",
+                "--color=never",
+                "-w",
+                "-b",
+                "--ignore-all-space",
+                "--ignore-space-change",
+                "--check",
+            ],
+            Args::RefsAndPaths,
+        ),
+        "log" => (
+            &[
+                "--oneline",
+                "--graph",
+                "--decorate",
+                "--stat",
+                "--numstat",
+                "--name-only",
+                "--name-status",
+                "-p",
+                "--patch",
+                "--no-merges",
+                "--merges",
+                "--first-parent",
+                "--no-color",
+                "--no-ext-diff",
+                "-n",
+                "--pretty=oneline",
+                "--pretty=short",
+                "--pretty=medium",
+                "--pretty=full",
+                "--pretty=fuller",
+            ],
+            Args::RefsAndPaths,
+        ),
+        "show" => (
+            &[
+                "--stat",
+                "--numstat",
+                "--name-only",
+                "--name-status",
+                "--no-patch",
+                "-s",
+                "--oneline",
+                "--no-ext-diff",
+                "--no-color",
+            ],
+            Args::RefsAndPaths,
+        ),
+        "rev-parse" => (
+            &[
+                "--short",
+                "--verify",
+                "--abbrev-ref",
+                "--show-toplevel",
+                "--git-dir",
+                "--is-inside-work-tree",
+            ],
+            Args::RefsAndPaths,
+        ),
+        "ls-files" => (
+            &[
+                "--cached",
+                "--others",
+                "--modified",
+                "--deleted",
+                "--exclude-standard",
+                "-c",
+                "-o",
+                "-m",
+                "-d",
+            ],
+            Args::RefsAndPaths,
+        ),
+        _ => return false,
+    };
+    // Options that carry a number.
+    let numbered = |arg: &str| {
+        let prefixes: &[&str] = match sub {
+            "diff" => &["--unified=", "-U"],
+            "log" => &["--max-count=", "-"],
+            _ => &[],
+        };
+        prefixes
+            .iter()
+            .filter_map(|p| arg.strip_prefix(p))
+            .any(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    args.iter().all(|arg| {
+        if arg.starts_with('-') {
+            flags.contains(arg) || numbered(arg)
+        } else {
+            others == Args::RefsAndPaths && stays_here(arg)
+        }
+    })
+}
+
+/// A revision, or a path that doesn't leave the folder. `git diff` compares any two files
+/// once one of them is outside the repository.
+fn stays_here(arg: &str) -> bool {
+    // zsh turns `=name` into that program's path.
+    !arg.is_empty() && !arg.starts_with(['/', '~', '=']) && arg.split('/').all(|part| part != "..")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PolicyDecision::{Allow, Ask};
+    use super::*;
+
+    /// A fresh folder with a workspace `repo` in it, by its real path.
+    fn workspace(name: &str) -> (PathBuf, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("hakoniwa-policy-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("repo/src")).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let repo = dir.join("repo");
+        (dir, repo)
+    }
+
+    fn edit(path: impl AsRef<Path>, repo: &Path) -> PolicyDecision {
+        decide_edit(
+            path.as_ref(),
+            Some(repo),
+            &[repo.to_path_buf()],
+            GateEditPolicy::Allow,
+        )
+    }
+
+    #[test]
+    fn only_unprotected_files_inside_the_workspace_can_skip_the_gate() {
+        let (dir, repo) = workspace("edits");
+        fs::write(repo.join("src/main.rs"), "").unwrap();
+        for ok in [
+            "src/main.rs",
+            "./src/new/deep/file.rs",
+            "src/../README.md",
+            ".envoy",
+            ".gitignore",
+            "docs/environment.md",
+        ] {
+            assert_eq!(edit(ok, &repo), Allow, "{ok}");
+            assert_eq!(edit(repo.join(ok), &repo), Allow, "{ok}, absolute");
+            let ask = decide_edit(
+                Path::new(ok),
+                Some(&repo),
+                std::slice::from_ref(&repo),
+                GateEditPolicy::Ask,
+            );
+            assert_eq!(ask, Ask, "{ok} with edits = \"ask\"");
+        }
+        for protected in [
+            "hakoniwa.toml",
+            ".git/config",
+            ".git",
+            "vendor/lib/.git/hooks/pre-commit",
+            ".GIT/config",
+            ".env",
+            ".Env",
+            ".env.local",
+            "app/.env.production",
+            ".hakoniwa/events.jsonl",
+            ".agents/hooks.json",
+            ".claude/settings.json",
+            ".gemini/settings.json",
+            ".codex/config.toml",
+            ".opencode/plugin/x.js",
+            ".vscode/settings.json",
+            "hooks.json",
+            "mcp_config.json",
+            "rust-toolchain.toml",
+            "src/../.env",
+        ] {
+            assert_eq!(edit(protected, &repo), Ask, "{protected}");
+            assert_eq!(
+                edit(repo.join(protected), &repo),
+                Ask,
+                "{protected}, absolute"
+            );
+        }
+        fs::create_dir_all(dir.join("repo2")).unwrap();
+        for outside in [
+            "../secret",
+            "src/../../secret",
+            "../repo2/a.rs",
+            "../../../../../../../../../../etc/passwd",
+            "/etc/passwd",
+            "~/.bashrc",
+            "missing/../../secret",
+            "",
+            ".",
+        ] {
+            assert_eq!(edit(outside, &repo), Ask, "{outside}");
+        }
+        assert_eq!(
+            edit(dir.join("repo2/a.rs"), &repo),
+            Ask,
+            "a sibling's prefix"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_edit_needs_a_known_folder_and_workspace() {
+        let (dir, repo) = workspace("roots");
+        let roots = [repo.clone()];
+        let allow = |path: &Path, cwd: Option<&Path>, roots: &[PathBuf]| {
+            decide_edit(path, cwd, roots, GateEditPolicy::Allow)
+        };
+        let file = Path::new("a.rs");
+        assert_eq!(allow(file, Some(&repo), &roots), Allow);
+        assert_eq!(allow(file, None, &roots), Ask, "relative to nowhere");
+        assert_eq!(allow(file, Some(Path::new("repo")), &roots), Ask);
+        assert_eq!(allow(&repo.join("a.rs"), None, &roots), Allow);
+        assert_eq!(allow(file, Some(&repo), &[]), Ask);
+        assert_eq!(allow(file, Some(&repo), &["repo".into()]), Ask);
+        assert_eq!(
+            allow(file, Some(&repo), &["/".into()]),
+            Ask,
+            "not everything"
+        );
+        assert_eq!(
+            allow(file, Some(&repo), &[dir.join("gone"), repo.clone()]),
+            Allow
+        );
+        // A session inside `.git` doesn't make its files plain ones.
+        let git = repo.join(".git");
+        fs::create_dir_all(&git).unwrap();
+        assert_eq!(
+            allow(Path::new("config"), Some(&git), std::slice::from_ref(&git)),
+            Ask
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_that_leave_the_workspace_ask() {
+        use std::os::unix::fs::symlink;
+        let (dir, repo) = workspace("symlinks");
+        let outside = dir.join("outside");
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("secret"), "").unwrap();
+        fs::write(repo.join(".env"), "").unwrap();
+        symlink(outside.join("secret"), repo.join("file_link")).unwrap();
+        symlink(&outside, repo.join("out")).unwrap();
+        symlink(outside.join("not-yet"), repo.join("dangling")).unwrap();
+        symlink(repo.join(".env"), repo.join("settings")).unwrap();
+        symlink(outside.join("sub"), repo.join("sub")).unwrap();
+        symlink("loop", repo.join("loop")).unwrap();
+        for bad in [
+            "file_link",
+            "out/secret",
+            "out/new.txt",
+            "out/new/deep.txt",
+            "dangling",
+            "settings",
+            // The system goes to outside/x, though the text says repo/x.
+            "sub/../x",
+            "loop",
+            "loop/x",
+        ] {
+            assert_eq!(edit(bad, &repo), Ask, "{bad}");
+        }
+        symlink(repo.join("src"), repo.join("code")).unwrap();
+        assert_eq!(edit("code/new.rs", &repo), Allow, "stays inside");
+
+        // The workspace itself reached through a symlink, as macOS's temp folder is.
+        let link = dir.join("link");
+        symlink(&repo, &link).unwrap();
+        for root in [&link, &repo] {
+            for file in [link.join("src/a.rs"), repo.join("src/a.rs")] {
+                let d = decide_edit(
+                    &file,
+                    None,
+                    std::slice::from_ref(root),
+                    GateEditPolicy::Allow,
+                );
+                let known = root == &link || file.starts_with(&repo);
+                assert_eq!(
+                    d == Allow,
+                    known,
+                    "{} in {}",
+                    file.display(),
+                    root.display()
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    const READS: [&str; 24] = [
+        "git status",
+        "git status -s -b src",
+        "git status --porcelain=v2",
+        "git --no-pager log -n 5 --oneline",
+        "git log -5 --max-count=3 --pretty=fuller main..HEAD",
+        "git log -p 'src/main.rs'",
+        "git branch",
+        "git branch --show-current",
+        "git diff --stat",
+        "git diff -U10 --unified=3 origin/main...HEAD src/app.rs",
+        "git show HEAD~2:src/main.rs",
+        "git show --stat HEAD^",
+        "git rev-parse --abbrev-ref HEAD",
+        "git ls-files -o --exclude-standard",
+        "NO_COLOR=1 git status",
+        "RUST_LOG=debug cargo --version",
+        "\"git\" status",
+        "pwd",
+        "uname",
+        "uname -s -m",
+        "rustc --version",
+        "git status\t--short",
+        "git status && git diff --stat",
+        "git status; git log --oneline | git status || pwd",
+    ];
+
+    const ASKS: [&str; 78] = [
+        "",
+        "   ",
+        "ls",
+        "git",
+        "git --no-pager",
+        "git push",
+        "git commit -m x",
+        "git branch -D x",
+        "git branch -d x",
+        "git branch -m a b",
+        "git branch foo",
+        "git branch -a",
+        "git branch --list foo",
+        "git diff --output=/tmp/x",
+        "git diff --output /tmp/x",
+        "git log --output=/tmp/x",
+        "git diff --outpu=x",
+        "git diff --ext-diff",
+        "git diff --no-index /etc/hosts a",
+        "git diff /etc/hosts a",
+        "git diff ../../etc/hosts a",
+        "git diff ~/.ssh/id_rsa a",
+        "git diff =ls a",
+        "git diff -U",
+        "git diff -U1x",
+        "git log -",
+        "git log --max-count=",
+        "git log --pretty=format:%H",
+        "git -c core.pager=sh status",
+        "git -C /tmp status",
+        "git --git-dir=/tmp/x status",
+        "git --exec-path=/tmp status",
+        "git --no-pager -c a=b status",
+        "/tmp/git status",
+        "./git status",
+        "GIT_EXTERNAL_DIFF=sh git diff",
+        "GIT_PAGER=sh git log",
+        "GIT_TRACE=/tmp/x git status",
+        "PATH=. git status",
+        "LD_PRELOAD=x.so git status",
+        "LANG=/tmp/x git status",
+        "NO_COLOR=1 PATH=. git status",
+        "NO_COLOR=1",
+        "env git status",
+        "sudo git status",
+        "bash -c 'git status'",
+        "timeout 5 git status",
+        "xargs git status",
+        "eval git status",
+        "git log $(rm -rf x)",
+        "git log `rm -rf x`",
+        "git log $X",
+        "git log \"$X\"",
+        "git log *",
+        "git log a?",
+        "git log [a]",
+        "git log {a,--output=x}",
+        "git log \\--output=x",
+        "git log '--output=x'",
+        "git log --out''put=x",
+        "git status > x",
+        "git status < x",
+        "git diff <(a)",
+        "(git status)",
+        "git status &",
+        "git status & pwd",
+        "git status |& pwd",
+        "git status &&& pwd",
+        "git status\nrm x",
+        "git status\rrm x",
+        "git status # x",
+        "git log 'open",
+        "git log \"open",
+        "git status &&",
+        "&& git status",
+        "git status ;; pwd",
+        "git status && rm -rf target",
+        "cargo --version --verbose",
+    ];
+
+    #[test]
+    fn commands_that_only_read_can_skip_the_gate_and_others_ask() {
+        for cmd in READS {
+            assert_eq!(decide_shell_readonly(cmd), Allow, "{cmd}");
+        }
+        for cmd in ASKS {
+            assert_eq!(decide_shell_readonly(cmd), Ask, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_compound_command_skips_the_gate_only_if_each_part_does() {
+        // Two open quotes would close each other: one command, not two.
+        let whole = |c: &&str| !c.contains("open");
+        let all: Vec<&str> = READS.into_iter().chain(ASKS).filter(whole).collect();
+        for a in &all {
+            for b in &all {
+                let both = decide_shell_readonly(a) == Allow && decide_shell_readonly(b) == Allow;
+                for op in ["&&", "||", ";", "|", " && ", " | "] {
+                    let cmd = format!("{a}{op}{b}");
+                    assert_eq!(decide_shell_readonly(&cmd) == Allow, both, "{cmd}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn separators_in_quotes_do_not_split() {
+        assert_eq!(
+            split_commands("git log 'a && b' \"c;d|e\"").unwrap(),
+            [["git", "log", "a && b", "c;d|e"]]
+        );
+        assert_eq!(decide_shell_readonly("git log 'x && rm y'"), Allow);
+    }
+}

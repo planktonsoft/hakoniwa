@@ -11,6 +11,7 @@ mod hook;
 mod micro_studio;
 mod notify;
 mod pipeline;
+mod policy;
 mod sanitize;
 mod scene;
 mod ship;

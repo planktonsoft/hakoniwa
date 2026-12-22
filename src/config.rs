@@ -493,6 +493,38 @@ pub struct StudioConfig {
     /// `[worktrees]`: when set, a `per_ticket` stage works each ticket in a git worktree of
     /// its own instead of the agent's folder.
     pub worktrees: Option<WorktreesConfig>,
+    pub permissions: PermissionsConfig,
+}
+
+/// `[permissions]`: what `hakoniwa hook --gate` lets through without asking.
+// Read by the hooks from #105 on.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PermissionsConfig {
+    /// Edits to files of the workspace that aren't protected (see `policy`).
+    pub edits: GateEditPolicy,
+    /// Leave commands Antigravity doesn't mark `BypassSandbox` to its own sandbox and rules.
+    /// Off by default: its hook doesn't say whether that sandbox is on.
+    pub trust_antigravity_sandbox: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GateEditPolicy {
+    #[default]
+    Ask,
+    Allow,
+}
+
+impl GateEditPolicy {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        match raw {
+            "ask" => Ok(Self::Ask),
+            "allow" => Ok(Self::Allow),
+            _ => Err(ConfigError::new(format!(
+                "invalid permissions.edits '{raw}' (expected \"ask\" or \"allow\")"
+            ))),
+        }
+    }
 }
 
 /// `[worktrees]`: where ticket worktrees go and how a new one is got ready.
@@ -647,6 +679,7 @@ impl Default for StudioConfig {
                 },
             ],
             worktrees: None,
+            permissions: PermissionsConfig::default(),
         }
     }
 }
@@ -929,6 +962,13 @@ impl StudioConfig {
             cfg.pipeline = stages;
         }
 
+        if let Some(item) = doc.get("permissions") {
+            let tbl = item
+                .as_table()
+                .ok_or_else(|| ConfigError::new("expected a [permissions] table"))?;
+            cfg.permissions = parse_permissions(tbl)?;
+        }
+
         if let Some(item) = doc.get("worktrees") {
             let tbl = item
                 .as_table()
@@ -1091,6 +1131,27 @@ fn default_outfit_for_index(idx: usize) -> HexColor {
         HexColor::from_rgb(186, 152, 255),
     ];
     PALETTE[idx % PALETTE.len()]
+}
+
+/// Unlike other sections, a key it doesn't know is an error: a mistyped permission that is
+/// quietly ignored would leave you guessing what the gate lets through.
+fn parse_permissions(tbl: &Table) -> Result<PermissionsConfig, ConfigError> {
+    if let Some((key, _)) = tbl
+        .iter()
+        .find(|(k, _)| !["edits", "trust_antigravity_sandbox"].contains(k))
+    {
+        return Err(ConfigError::new(format!(
+            "unknown key 'permissions.{key}' (expected edits or trust_antigravity_sandbox)"
+        )));
+    }
+    let mut permissions = PermissionsConfig::default();
+    if let Some(edits) = opt_str(tbl, "edits")? {
+        permissions.edits = GateEditPolicy::parse(&edits)?;
+    }
+    if let Some(trust) = opt_bool(tbl, "trust_antigravity_sandbox")? {
+        permissions.trust_antigravity_sandbox = trust;
+    }
+    Ok(permissions)
 }
 
 fn parse_worktrees(tbl: &Table) -> Result<WorktreesConfig, ConfigError> {
@@ -1654,6 +1715,43 @@ APP_PORT = "{port_base}"
             let err =
                 StudioConfig::parse_toml(&format!("[studio]\nbudget_usd = {bad}\n")).unwrap_err();
             assert!(err.to_string().contains("budget_usd"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn permissions_ask_unless_set_and_reject_typos() {
+        let of = |toml: &str| StudioConfig::parse_toml(toml).map(|c| c.permissions);
+        let ask = PermissionsConfig {
+            edits: GateEditPolicy::Ask,
+            trust_antigravity_sandbox: false,
+        };
+        assert_eq!(StudioConfig::default().permissions, ask);
+        assert_eq!(of("").unwrap(), ask);
+        assert_eq!(of("[permissions]\n").unwrap(), ask);
+        assert_eq!(of("[permissions]\nedits = \"ask\"\n").unwrap(), ask);
+        assert_eq!(
+            of("[permissions]\nedits = \"allow\"\ntrust_antigravity_sandbox = true\n").unwrap(),
+            PermissionsConfig {
+                edits: GateEditPolicy::Allow,
+                trust_antigravity_sandbox: true,
+            }
+        );
+        for (bad, why) in [
+            (
+                "[permissions]\nedits = \"yes\"",
+                "expected \"ask\" or \"allow\"",
+            ),
+            ("[permissions]\nedits = true", "'edits' to be a string"),
+            (
+                "[permissions]\ntrust_antigravity_sandbox = \"yes\"",
+                "to be a boolean",
+            ),
+            ("[permissions]\nedit = \"allow\"", "permissions.edit"),
+            ("[permissions]\nallow = [\"rm\"]", "permissions.allow"),
+            ("permissions = \"allow\"", "[permissions] table"),
+        ] {
+            let e = of(bad).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad}: {e}");
         }
     }
 
