@@ -1549,8 +1549,18 @@ mod tests {
         git(&wt, &["switch", "--quiet", "other"]);
         commit(&wt, "fix.txt", "theirs");
         git(&wt, &["switch", "--quiet", "hakoniwa/issue-7"]);
-        assert!(run(Path::new("git"), &wt, &["merge", "other"]).is_err());
+        // With an identity, so it is the conflict that stops it.
+        let merge = [
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "merge",
+            "other",
+        ];
+        assert!(run(Path::new("git"), &wt, &merge).is_err());
         let before = fs::read_to_string(wt.join("fix.txt")).unwrap();
+        assert!(before.contains("<<<<<<<"), "{before}");
         let Err(Failure::Error(e)) = ensure(&tools(), &req) else {
             panic!("made again over an unfinished merge");
         };
