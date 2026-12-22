@@ -671,6 +671,14 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_way_back_out_of_a_missing_folder_asks() {
+        let (dir, repo) = workspace("missing_parent");
+        assert_eq!(edit("missing/new.rs", &repo), Allow);
+        assert_eq!(edit("missing/../new.rs", &repo), Ask);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlinks_that_leave_the_workspace_ask() {

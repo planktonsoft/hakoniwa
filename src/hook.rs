@@ -1665,6 +1665,10 @@ mod tests {
                 (json!({ command: status, folder: 1 }), "unreadable folder"),
                 (json!({ command: [status] }), "a list"),
                 (json!({ command: "rm x", "cmd": status }), "two commands"),
+                (
+                    json!({ command: status, "cmd": "rm x" }),
+                    "a second command",
+                ),
                 (json!({}), "no command"),
             ] {
                 assert!(!skips(harness, tool, args), "{harness:?}: {why}");
