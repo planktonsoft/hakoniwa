@@ -12,6 +12,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ConfigError, StageStatus, Station, StudioConfig};
+use crate::flags::{Flag, Table};
 use crate::sanitize::{display, visible};
 
 pub const WIRE_VERSION: u32 = 1;
@@ -132,104 +133,109 @@ pub struct WireDecision {
 
 impl StudioEvent {
     pub fn from_wire(wire: WireEvent) -> Result<Self, ConfigError> {
-        if wire.v != WIRE_VERSION {
-            return Err(ConfigError::new(format!(
-                "unsupported event schema version v={} (expected v={WIRE_VERSION})",
-                wire.v
-            )));
-        }
-
-        let station = match wire.station {
-            Some(ref s) => Some(Station::parse(s)?),
-            None => None,
-        };
-
-        let stage_update = match (wire.stage, wire.status) {
-            (Some(name), Some(st)) => {
-                if name.trim().is_empty() {
-                    return Err(ConfigError::new("event 'stage' cannot be empty"));
-                }
-                Some((display(&name), StageStatus::parse(&st)?))
-            }
-            (Some(name), None) => {
-                return Err(ConfigError::new(format!(
-                    "event stage '{name}' requires a 'status' (done, active, pending, or failed)"
-                )));
-            }
-            (None, Some(st)) => {
-                return Err(ConfigError::new(format!(
-                    "event status '{st}' requires a 'stage' name"
-                )));
-            }
-            (None, None) => None,
-        };
-
-        let approval = match wire.approval {
-            Some(summary) => {
-                if summary.trim().is_empty() {
-                    return Err(ConfigError::new("event 'approval' summary cannot be empty"));
-                }
-                let branch = wire.branch.unwrap_or_else(|| "main".to_string());
-                // What a human decides on: hide nothing (see `sanitize`).
-                Some((visible(&summary), visible(&branch)))
-            }
-            None => None,
-        };
-
-        let request_id = wire.request_id.filter(|s| !s.trim().is_empty());
-        let withdraw = wire.withdraw.unwrap_or(false);
-        if withdraw && request_id.is_none() {
-            return Err(ConfigError::new(
-                "event 'withdraw' needs the 'request_id' to drop",
-            ));
-        }
-
-        let has_action = withdraw
-            || station.is_some()
-            || wire.role.is_some()
-            || wire.log.is_some()
-            || wire.alert.is_some()
-            || stage_update.is_some()
-            || approval.is_some()
-            || wire.resolve.is_some();
-
-        if !has_action {
-            return Err(ConfigError::new(
-                "event contains no action (provide station, role, log, alert, stage+status, approval, resolve, or withdraw)",
-            ));
-        }
-
+        check_wire(&wire)?;
+        let station = wire.station.as_deref().map(Station::parse).transpose()?;
+        let stage_update = stage_update(wire.stage, wire.status)?;
+        let approval = approval(wire.approval, wire.branch)?;
         Ok(Self {
-            agent: wire
-                .agent
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| visible(&s)),
+            agent: not_blank(wire.agent).map(|s| visible(&s)),
             station,
-            role: wire
-                .role
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| display(&s)),
-            log: wire
-                .log
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| display(&s)),
+            role: not_blank(wire.role).map(|s| display(&s)),
+            log: not_blank(wire.log).map(|s| display(&s)),
             alert: wire.alert,
             stage_update,
             approval,
             resolve: wire.resolve,
-            request_id,
-            withdraw,
-            run_id: wire.run_id.filter(|s| !s.trim().is_empty()),
-            tool: wire
-                .tool
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| visible(&s)),
+            request_id: not_blank(wire.request_id),
+            withdraw: wire.withdraw.unwrap_or(false),
+            run_id: not_blank(wire.run_id),
+            tool: not_blank(wire.tool).map(|s| visible(&s)),
             // Kept as sent: Always Allow matches the command the hook will ask about again.
             // It is never drawn as it is; the summary shows it, made visible.
-            command: wire.command.filter(|s| !s.trim().is_empty()),
+            command: not_blank(wire.command),
             protected_or_outside: wire.protected_or_outside.unwrap_or(false),
         })
     }
+}
+
+fn not_blank(text: Option<String>) -> Option<String> {
+    text.filter(|s| !s.trim().is_empty())
+}
+
+/// What makes an event wrong as a whole, whatever its fields hold.
+fn check_wire(wire: &WireEvent) -> Result<(), ConfigError> {
+    if wire.v != WIRE_VERSION {
+        return Err(ConfigError::new(format!(
+            "unsupported event schema version v={} (expected v={WIRE_VERSION})",
+            wire.v
+        )));
+    }
+    if wire.withdraw == Some(true) && not_blank(wire.request_id.clone()).is_none() {
+        return Err(ConfigError::new(
+            "event 'withdraw' needs the 'request_id' to drop",
+        ));
+    }
+    if !has_action(wire) {
+        return Err(ConfigError::new(
+            "event contains no action (provide station, role, log, alert, stage+status, approval, resolve, or withdraw)",
+        ));
+    }
+    Ok(())
+}
+
+fn has_action(wire: &WireEvent) -> bool {
+    [
+        wire.withdraw == Some(true),
+        wire.station.is_some(),
+        wire.role.is_some(),
+        wire.log.is_some(),
+        wire.alert.is_some(),
+        // One without the other gets its own error.
+        wire.stage.is_some(),
+        wire.status.is_some(),
+        wire.approval.is_some(),
+        wire.resolve.is_some(),
+    ]
+    .contains(&true)
+}
+
+fn stage_update(
+    stage: Option<String>,
+    status: Option<String>,
+) -> Result<Option<(String, StageStatus)>, ConfigError> {
+    match (stage, status) {
+        (Some(name), Some(st)) => named_stage(&name, &st).map(Some),
+        (Some(name), None) => Err(ConfigError::new(format!(
+            "event stage '{name}' requires a 'status' (done, active, pending, or failed)"
+        ))),
+        (None, Some(st)) => Err(ConfigError::new(format!(
+            "event status '{st}' requires a 'stage' name"
+        ))),
+        (None, None) => Ok(None),
+    }
+}
+
+fn named_stage(name: &str, status: &str) -> Result<(String, StageStatus), ConfigError> {
+    if name.trim().is_empty() {
+        return Err(ConfigError::new("event 'stage' cannot be empty"));
+    }
+    Ok((display(name), StageStatus::parse(status)?))
+}
+
+/// The summary and branch of an approval request.
+fn approval(
+    summary: Option<String>,
+    branch: Option<String>,
+) -> Result<Option<(String, String)>, ConfigError> {
+    let Some(summary) = summary else {
+        return Ok(None);
+    };
+    if summary.trim().is_empty() {
+        return Err(ConfigError::new("event 'approval' summary cannot be empty"));
+    }
+    let branch = branch.unwrap_or_else(|| "main".to_string());
+    // What a human decides on: hide nothing (see `sanitize`).
+    Ok(Some((visible(&summary), visible(&branch))))
 }
 
 /// Parses a single JSONL line into a validated `StudioEvent`, ignoring blank or `#` comment lines.
@@ -255,30 +261,36 @@ pub fn append_decision(path: &Path, decision: &WireDecision) -> Result<(), Confi
 }
 
 fn append_json_line<T: Serialize>(path: &Path, value: &T, label: &str) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                ConfigError::with_cause(
-                    format!("failed to create directory '{}'", parent.display()),
-                    e,
-                )
-            })?;
-        }
-    }
+    create_parent(path)?;
     let mut line = serde_json::to_string(value)
         .map_err(|e| ConfigError::with_cause(format!("failed to serialize {label}"), e))?;
     line.push('\n');
+    let mut file = open_for_append(path)?;
+    file.write_all(line.as_bytes()).map_err(|e| {
+        ConfigError::with_cause(
+            format!("failed to write {label} to '{}'", path.display()),
+            e,
+        )
+    })
+}
 
-    let mut file = OpenOptions::new()
+fn open_for_append(path: &Path) -> Result<File, ConfigError> {
+    OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| {
             ConfigError::with_cause(format!("failed to open '{}' for append", path.display()), e)
-        })?;
-    file.write_all(line.as_bytes()).map_err(|e| {
+        })
+}
+
+fn create_parent(path: &Path) -> Result<(), ConfigError> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    fs::create_dir_all(parent).map_err(|e| {
         ConfigError::with_cause(
-            format!("failed to write {label} to '{}'", path.display()),
+            format!("failed to create directory '{}'", parent.display()),
             e,
         )
     })
@@ -306,47 +318,41 @@ impl EventTailer {
     }
 
     pub fn poll(&mut self) -> Vec<Result<StudioEvent, ConfigError>> {
-        let Ok(meta) = fs::metadata(&self.path) else {
+        let Some(chunk) = self.read_new() else {
             return Vec::new();
         };
-        if meta.len() < self.offset {
-            // File was truncated or recreated by an external script
-            self.offset = 0;
-            self.partial.clear();
-        }
-        if meta.len() == self.offset {
-            return Vec::new();
-        }
-
-        let Ok(mut file) = File::open(&self.path) else {
-            return Vec::new();
-        };
-        if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return Vec::new();
-        }
-
-        let mut chunk = String::new();
-        let Ok(bytes_read) = file.read_to_string(&mut chunk) else {
-            return Vec::new();
-        };
-        if bytes_read == 0 {
-            return Vec::new();
-        }
-
-        self.offset += bytes_read as u64;
+        self.offset += chunk.len() as u64;
         self.partial.push_str(&chunk);
 
         let mut out = Vec::new();
         while let Some(nl) = self.partial.find('\n') {
             let line: String = self.partial.drain(..=nl).collect();
-            match parse_jsonl_line(&line) {
-                Ok(Some(ev)) => out.push(Ok(ev)),
-                Ok(None) => {}
-                Err(err) => out.push(Err(err)),
-            }
+            out.extend(parse_jsonl_line(&line).transpose());
         }
         out
     }
+
+    /// What was added to the file since the last call, if anything.
+    fn read_new(&mut self) -> Option<String> {
+        let len = fs::metadata(&self.path).ok()?.len();
+        if len < self.offset {
+            // File was truncated or recreated by an external script
+            self.offset = 0;
+            self.partial.clear();
+        }
+        if len == self.offset {
+            return None;
+        }
+        read_from(&self.path, self.offset).ok()
+    }
+}
+
+fn read_from(path: &Path, offset: u64) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -447,195 +453,200 @@ SKILLS OPTIONS (one copy in .agents/skills/ for Gemini/Codex/OpenCode, linked in
 "
 }
 
+type Subcommand = fn(&[String]) -> Result<CliCommand, ConfigError>;
+
+const SUBCOMMANDS: &[(&str, Subcommand)] = &[
+    ("-h", |_| Ok(CliCommand::Help)),
+    ("--help", |_| Ok(CliCommand::Help)),
+    ("help", |_| Ok(CliCommand::Help)),
+    ("emit", parse_emit_args),
+    ("connect", |args| {
+        crate::connect::parse_args(false, args).map(CliCommand::Connect)
+    }),
+    ("disconnect", |args| {
+        crate::connect::parse_args(true, args).map(CliCommand::Connect)
+    }),
+    ("run", |args| {
+        crate::dispatch::parse_args(args).map(CliCommand::Run)
+    }),
+    ("skills", |args| {
+        crate::skills::parse_args(args).map(CliCommand::Skills)
+    }),
+    ("gate", |args| {
+        crate::gate::parse_args(args).map(CliCommand::Gate)
+    }),
+    ("hook", |args| Ok(parse_hook_args(args))),
+];
+
 pub fn parse_cli_args<I>(args: I) -> Result<CliCommand, ConfigError>
 where
     I: IntoIterator<Item = String>,
 {
-    let mut it = args.into_iter();
-    let _bin = it.next();
-    let rest: Vec<String> = it.collect();
-
-    if rest
-        .first()
-        .is_some_and(|a| a == "-h" || a == "--help" || a == "help")
-    {
+    // The first argument is the program itself.
+    let args: Vec<String> = args.into_iter().skip(1).collect();
+    let name = args.first().map_or("", String::as_str);
+    let Some((_, parse)) = SUBCOMMANDS.iter().find(|(n, _)| *n == name) else {
+        return parse_tui_args(&args);
+    };
+    let args = &args[1..];
+    if args.iter().any(|a| a == "-h" || a == "--help") {
         return Ok(CliCommand::Help);
     }
+    parse(args)
+}
 
-    if rest.first().is_some_and(|a| a == "emit") {
-        if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
-            return Ok(CliCommand::Help);
-        }
-        return parse_emit_args(&rest[1..]);
-    }
+#[derive(Default)]
+struct TuiArgs {
+    config_path: Option<PathBuf>,
+    events_path: Option<PathBuf>,
+    replay: bool,
+    demo: bool,
+}
 
-    if let Some(cmd @ ("connect" | "disconnect")) = rest.first().map(String::as_str) {
-        if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
-            return Ok(CliCommand::Help);
-        }
-        return crate::connect::parse_args(cmd == "disconnect", &rest[1..])
-            .map(CliCommand::Connect);
-    }
+const TUI_FLAGS: Table<TuiArgs> = Table {
+    kind: "argument",
+    word: None,
+    flags: &[
+        Flag::value(&["--config", "-c"], |o, v| {
+            o.config_path = Some(v.into());
+            Ok(())
+        }),
+        Flag::value(&["--events", "-e"], |o, v| {
+            o.events_path = Some(v.into());
+            Ok(())
+        }),
+        Flag::on(&["--replay"], |o| o.replay = true),
+        Flag::on(&["--demo"], |o| o.demo = true),
+    ],
+};
 
-    if rest.first().is_some_and(|a| a == "run") {
-        if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
-            return Ok(CliCommand::Help);
-        }
-        return crate::dispatch::parse_args(&rest[1..]).map(CliCommand::Run);
-    }
-    if rest.first().is_some_and(|a| a == "skills") {
-        if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
-            return Ok(CliCommand::Help);
-        }
-        return crate::skills::parse_args(&rest[1..]).map(CliCommand::Skills);
-    }
-    if rest.first().is_some_and(|a| a == "gate") {
-        if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
-            return Ok(CliCommand::Help);
-        }
-        return crate::gate::parse_args(&rest[1..]).map(CliCommand::Gate);
-    }
-
-    if rest.first().is_some_and(|a| a == "hook") {
-        if rest[1..].iter().any(|a| a == "-h" || a == "--help") {
-            return Ok(CliCommand::Help);
-        }
-        return parse_hook_args(&rest[1..]);
-    }
-
-    let mut config_path = None;
-    let mut events_path = None;
-    let mut replay = false;
-    let mut demo = false;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--config" | "-c" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| ConfigError::new("missing path after --config"))?;
-                config_path = Some(PathBuf::from(val));
-            }
-            "--events" | "-e" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| ConfigError::new("missing path after --events"))?;
-                events_path = Some(PathBuf::from(val));
-            }
-            "--replay" => replay = true,
-            "--demo" => demo = true,
-            unknown => {
-                return Err(ConfigError::new(format!(
-                    "unknown argument '{unknown}' (run 'hakoniwa --help' for usage)"
-                )));
-            }
-        }
-        i += 1;
-    }
-
+fn parse_tui_args(args: &[String]) -> Result<CliCommand, ConfigError> {
+    let mut opts = TuiArgs::default();
+    TUI_FLAGS.parse(args, &mut opts)?;
     Ok(CliCommand::RunTui {
-        config_path,
-        events_path,
-        replay,
-        demo,
+        config_path: opts.config_path,
+        events_path: opts.events_path,
+        replay: opts.replay,
+        demo: opts.demo,
     })
 }
+
+#[derive(Default)]
+struct EmitArgs {
+    config_path: Option<PathBuf>,
+    events_path: Option<PathBuf>,
+    wire: WireEvent,
+}
+
+const EMIT_FLAGS: Table<EmitArgs> = Table {
+    kind: "emit flag",
+    word: None,
+    flags: &[
+        Flag::value(&["--config", "-c"], |o, v| {
+            o.config_path = Some(v.into());
+            Ok(())
+        }),
+        Flag::value(&["--events", "-e"], |o, v| {
+            o.events_path = Some(v.into());
+            Ok(())
+        }),
+        Flag::value(&["--agent", "-a"], |o, v| {
+            o.wire.agent = Some(v);
+            Ok(())
+        }),
+        Flag::value(&["--station", "-s"], |o, v| {
+            o.wire.station = Some(v);
+            Ok(())
+        }),
+        Flag::value(&["--role"], |o, v| {
+            o.wire.role = Some(v);
+            Ok(())
+        }),
+        Flag::value(&["--log", "-m"], |o, v| {
+            o.wire.log = Some(v);
+            Ok(())
+        }),
+        Flag::value(&["--alert"], |o, v| {
+            o.wire.alert = Some(parse_bool_flag("--alert", &v)?);
+            Ok(())
+        }),
+        Flag::value(&["--stage"], |o, v| {
+            o.wire.stage = Some(v);
+            Ok(())
+        }),
+        Flag::value(&["--status"], |o, v| {
+            o.wire.status = Some(v);
+            Ok(())
+        }),
+        Flag::value(&["--approval"], |o, v| {
+            o.wire.approval = Some(v);
+            Ok(())
+        }),
+        Flag::value(&["--branch"], |o, v| {
+            o.wire.branch = Some(v);
+            Ok(())
+        }),
+        Flag::value(&["--resolve"], |o, v| {
+            o.wire.resolve = Some(parse_resolve(&v)?);
+            Ok(())
+        }),
+    ],
+};
 
 fn parse_emit_args(args: &[String]) -> Result<CliCommand, ConfigError> {
-    let mut config_path = None;
-    let mut events_path = None;
-    let mut wire = WireEvent::default();
-
-    let need_val = |idx: usize, flag: &str| -> Result<String, ConfigError> {
-        args.get(idx)
-            .cloned()
-            .ok_or_else(|| ConfigError::new(format!("missing value after {flag}")))
-    };
-
-    let mut i = 0;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        match flag {
-            "--config" | "-c" => {
-                i += 1;
-                config_path = Some(PathBuf::from(need_val(i, flag)?));
-            }
-            "--events" | "-e" => {
-                i += 1;
-                events_path = Some(PathBuf::from(need_val(i, flag)?));
-            }
-            "--agent" | "-a" => {
-                i += 1;
-                wire.agent = Some(need_val(i, flag)?);
-            }
-            "--station" | "-s" => {
-                i += 1;
-                wire.station = Some(need_val(i, flag)?);
-            }
-            "--role" => {
-                i += 1;
-                wire.role = Some(need_val(i, flag)?);
-            }
-            "--log" | "-m" => {
-                i += 1;
-                wire.log = Some(need_val(i, flag)?);
-            }
-            "--alert" => {
-                i += 1;
-                let v = need_val(i, flag)?;
-                wire.alert = Some(parse_bool_flag("--alert", &v)?);
-            }
-            "--stage" => {
-                i += 1;
-                wire.stage = Some(need_val(i, flag)?);
-            }
-            "--status" => {
-                i += 1;
-                wire.status = Some(need_val(i, flag)?);
-            }
-            "--approval" => {
-                i += 1;
-                wire.approval = Some(need_val(i, flag)?);
-            }
-            "--branch" => {
-                i += 1;
-                wire.branch = Some(need_val(i, flag)?);
-            }
-            "--resolve" => {
-                i += 1;
-                let v = need_val(i, flag)?;
-                wire.resolve = Some(match v.trim().to_ascii_lowercase().as_str() {
-                    "approve" | "approved" | "yes" | "y" | "true" => true,
-                    "reject" | "rejected" | "no" | "n" | "false" => false,
-                    _ => {
-                        return Err(ConfigError::new(format!(
-                            "invalid --resolve value '{v}' (expected approve or reject)"
-                        )));
-                    }
-                });
-            }
-            unknown => {
-                return Err(ConfigError::new(format!(
-                    "unknown emit flag '{unknown}' (run 'hakoniwa --help' for usage)"
-                )));
-            }
-        }
-        i += 1;
-    }
-
+    let mut opts = EmitArgs::default();
+    EMIT_FLAGS.parse(args, &mut opts)?;
     Ok(CliCommand::Emit {
-        config_path,
-        events_path,
-        wire,
+        config_path: opts.config_path,
+        events_path: opts.events_path,
+        wire: opts.wire,
     })
 }
+
+const HOOK_FLAGS: Table<crate::hook::HookOptions> = Table {
+    kind: "hook flag",
+    word: None,
+    flags: &[
+        Flag::value(&["--agent", "-a"], |o, v| {
+            o.agent = Some(v);
+            Ok(())
+        }),
+        Flag::value(&["--harness"], |o, v| {
+            o.harness = crate::hook::Harness::parse(&v)?;
+            Ok(())
+        }),
+        Flag::value(&["--event"], |o, v| {
+            o.event = not_blank(Some(v));
+            Ok(())
+        }),
+        Flag::value(&["--events", "-e"], |o, v| {
+            o.events_path = Some(v.into());
+            Ok(())
+        }),
+        Flag::value(&["--config", "-c"], |o, v| {
+            o.config_path = Some(v.into());
+            Ok(())
+        }),
+        Flag::on(&["--verbose", "-v"], |o| o.verbose = true),
+        Flag::on(&["--gate"], |o| {
+            o.gate = o.gate.or(Some(crate::hook::DEFAULT_GATE_TIMEOUT));
+        }),
+        Flag::value(&["--gate-timeout"], |o, v| {
+            o.gate = Some(crate::gate::parse_seconds("--gate-timeout", &v)?);
+            Ok(())
+        }),
+        Flag::value(&["--decisions"], |o, v| {
+            o.decisions_path = Some(v.into());
+            Ok(())
+        }),
+        Flag::on(&["--run"], |o| o.from_run = true),
+    ],
+};
 
 /// Hook flags never stop the hook: a bad one is noted in `problems` and the hook still
 /// reads the payload and answers, because some harnesses deny the tool call when a hook
 /// fails (Antigravity before agy 1.5.25).
-fn parse_hook_args(args: &[String]) -> Result<CliCommand, ConfigError> {
+fn parse_hook_args(args: &[String]) -> CliCommand {
     let mut opts = crate::hook::HookOptions {
         agent: None,
         env_agent: None,
@@ -651,72 +662,42 @@ fn parse_hook_args(args: &[String]) -> Result<CliCommand, ConfigError> {
         env_run: false,
         state_dir: None,
     };
-    let mut i = 0;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        let takes_value = matches!(
-            flag,
-            "--agent"
-                | "-a"
-                | "--harness"
-                | "--event"
-                | "--events"
-                | "-e"
-                | "--config"
-                | "-c"
-                | "--gate-timeout"
-                | "--decisions"
-        );
-        let value = if takes_value {
-            i += 1;
-            match args.get(i) {
-                Some(v) => v.clone(),
-                None => {
-                    opts.problems.push(format!("missing value after {flag}"));
-                    break;
-                }
-            }
-        } else {
-            String::new()
-        };
-        match flag {
-            "--agent" | "-a" => opts.agent = Some(value),
-            "--harness" => match crate::hook::Harness::parse(&value) {
-                Ok(h) => opts.harness = h,
-                Err(e) => opts.problems.push(e.to_string()),
-            },
-            "--event" => opts.event = Some(value).filter(|v| !v.trim().is_empty()),
-            "--events" | "-e" => opts.events_path = Some(PathBuf::from(value)),
-            "--config" | "-c" => opts.config_path = Some(PathBuf::from(value)),
-            "--verbose" | "-v" => opts.verbose = true,
-            "--gate" => {
-                opts.gate = opts.gate.or(Some(crate::hook::DEFAULT_GATE_TIMEOUT));
-            }
-            "--gate-timeout" => match value.parse::<u64>() {
-                Ok(secs) => opts.gate = Some(std::time::Duration::from_secs(secs)),
-                Err(_) => opts.problems.push(format!(
-                    "--gate-timeout '{value}' must be a number of seconds"
-                )),
-            },
-            "--decisions" => opts.decisions_path = Some(PathBuf::from(value)),
-            "--run" => opts.from_run = true,
-            unknown => opts.problems.push(format!(
-                "unknown hook flag '{unknown}' (run 'hakoniwa --help' for usage)"
-            )),
-        }
-        i += 1;
-    }
-    Ok(CliCommand::Hook(opts))
+    let problems = HOOK_FLAGS.parse_all(args, &mut opts);
+    opts.problems = problems.iter().map(ConfigError::to_string).collect();
+    CliCommand::Hook(opts)
+}
+
+/// The first value whose words hold `raw`, whatever its case.
+fn word_value(raw: &str, words: [(&[&str], bool); 2]) -> Option<bool> {
+    let raw = raw.trim().to_ascii_lowercase();
+    words
+        .iter()
+        .find(|(names, _)| names.contains(&raw.as_str()))
+        .map(|(_, value)| *value)
+}
+
+fn parse_resolve(raw: &str) -> Result<bool, ConfigError> {
+    let words: [(&[&str], bool); 2] = [
+        (&["approve", "approved", "yes", "y", "true"], true),
+        (&["reject", "rejected", "no", "n", "false"], false),
+    ];
+    word_value(raw, words).ok_or_else(|| {
+        ConfigError::new(format!(
+            "invalid --resolve value '{raw}' (expected approve or reject)"
+        ))
+    })
 }
 
 fn parse_bool_flag(flag: &str, raw: &str) -> Result<bool, ConfigError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Ok(true),
-        "false" | "0" | "no" | "off" => Ok(false),
-        _ => Err(ConfigError::new(format!(
+    let words: [(&[&str], bool); 2] = [
+        (&["true", "1", "yes", "on"], true),
+        (&["false", "0", "no", "off"], false),
+    ];
+    word_value(raw, words).ok_or_else(|| {
+        ConfigError::new(format!(
             "invalid boolean '{raw}' for {flag} (expected true or false)"
-        ))),
-    }
+        ))
+    })
 }
 
 /// The decisions file: `explicit` if given, else `decisions_file` from the config.
@@ -744,6 +725,35 @@ pub fn resolve_events_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrong_event_says_what_is_wrong() {
+        let cases = [
+            (r#"{"v":2,"log":"hi"}"#, "schema version v=2"),
+            (r#"{"v":1,"agent":"mina"}"#, "contains no action"),
+            (
+                r#"{"v":1,"withdraw":true,"request_id":" "}"#,
+                "needs the 'request_id'",
+            ),
+            (
+                r#"{"v":1,"stage":"/tdd"}"#,
+                "stage '/tdd' requires a 'status'",
+            ),
+            (
+                r#"{"v":1,"status":"done"}"#,
+                "status 'done' requires a 'stage'",
+            ),
+            (
+                r#"{"v":1,"stage":" ","status":"done"}"#,
+                "'stage' cannot be empty",
+            ),
+            (r#"{"v":1,"approval":" "}"#, "summary cannot be empty"),
+        ];
+        for (line, want) in cases {
+            let err = parse_jsonl_line(line).unwrap_err().to_string();
+            assert!(err.contains(want), "{line}: {err}");
+        }
+    }
 
     #[test]
     fn every_wire_field_survives_a_round_trip() {
