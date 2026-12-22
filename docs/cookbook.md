@@ -218,6 +218,7 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | A `ship` stage fails with `stashing them failed` | Git couldn't stash the folder's changes (for example, no `user.name` is set). Commit or stash them yourself, then start the pipeline again. |
 | A `ship` stage fails with `couldn't tell origin's default branch` | Run `git remote set-head origin --auto` in the agent's folder. |
 | A `per_ticket` stage fails with `couldn't list tickets` | Check `gh issue list --label ready-for-agent` works in the project folder (`gh auth login` first). |
+| The log says `.env wasn't copied: git doesn't ignore it` | Add the file to `.gitignore`. Hakoniwa only copies files git ignores, so a secret can't end up in a commit. |
 | A stage fails with `couldn't get its worktree ready: setup '…' failed` | Run the setup command yourself in the worktree the log names (`.worktrees/issue-<n>`), fix it, and start the pipeline again: the worktree is made again from scratch. |
 | The log says `port … of slot … is in use by another program; trying the next slot` | Another program listens on one of that ticket's ports. Nothing is wrong: the ticket uses the next block. To keep the usual ports, stop that program, or move every ticket's ports with `port_base`. |
 | A stage fails with `no free block of ports` | The slots ran past port 65535. Lower `port_base` or `port_block` in `[worktrees]`. |
