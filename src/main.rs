@@ -241,6 +241,8 @@ fn run_tui(
                         prompt,
                         resume,
                         tag,
+                        folder,
+                        env,
                     } => {
                         let resume = if resume {
                             dispatch::Resume::Last
@@ -249,6 +251,8 @@ fn run_tui(
                         };
                         let mut spec = dispatch::spec_for(&cfg, &agent, prompt, resume);
                         spec.tag = tag;
+                        spec.folder = folder;
+                        spec.env = env;
                         dispatcher.submit(spec);
                     }
                     app::RunAction::Cancel { agent } => {

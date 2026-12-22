@@ -72,6 +72,10 @@ pub struct RunSpec {
     pub effort: Option<String>,
     /// Folder to run in; created as a git worktree when missing. `None` runs in the project.
     pub worktree: Option<PathBuf>,
+    /// Folder to run in instead of `worktree`, used as it is: whoever asked has made it.
+    pub folder: Option<PathBuf>,
+    /// Extra environment for the harness, on top of `HAKONIWA_AGENT_ID` and `HAKONIWA_RUN_ID`.
+    pub env: Vec<(String, String)>,
     /// Skills the agent's harness must see in that folder (`[[agents]] skills`).
     pub skills: Vec<String>,
     pub prompt: String,
@@ -93,6 +97,8 @@ pub fn spec_for(cfg: &StudioConfig, agent_id: &str, prompt: String, resume: Resu
         model: agent.and_then(|a| a.model.clone()),
         effort: agent.and_then(|a| a.effort.clone()),
         worktree: agent.and_then(|a| a.worktree.clone()),
+        folder: None,
+        env: Vec::new(),
         skills: agent.map(|a| a.skills.clone()).unwrap_or_default(),
         prompt,
         resume,
@@ -1109,6 +1115,32 @@ impl Dispatcher {
         }
     }
 
+    /// Stops the run tagged `tag`, or drops it from its agent's queue, and leaves the agent's
+    /// other runs alone. Returns whether there was anything to stop.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "parallel per_ticket stages (#70) cancel by tag")
+    )]
+    pub fn cancel_tag(&mut self, tag: &str) -> bool {
+        let mut found = false;
+        for queue in self.queues.values_mut() {
+            let before = queue.len();
+            queue.retain(|s| s.tag.as_deref() != Some(tag));
+            found |= queue.len() < before;
+        }
+        self.queues.retain(|_, q| !q.is_empty());
+        for a in self.active.values_mut() {
+            if a.spec.tag.as_deref() == Some(tag) {
+                if a.cancelled_at.is_none() {
+                    a.cancelled_at = Some(Instant::now());
+                    signal(&mut a.child, self.own_group, false);
+                }
+                found = true;
+            }
+        }
+        found
+    }
+
     /// Whether the agent is running, and how many prompts wait behind it.
     pub fn status(&self, agent: &str) -> (bool, usize) {
         (
@@ -1302,10 +1334,17 @@ impl Dispatcher {
                 },
             )?),
         };
-        let cwd = match &spec.worktree {
-            Some(w) => ensure_worktree(&self.paths.project, w, &spec.agent_id)
+        let cwd = match (&spec.folder, &spec.worktree) {
+            (Some(f), _) => {
+                let f = self.paths.project.join(f);
+                if !f.is_dir() {
+                    return Err(format!("couldn't run in {}: no such folder", f.display()));
+                }
+                f
+            }
+            (None, Some(w)) => ensure_worktree(&self.paths.project, w, &spec.agent_id)
                 .map_err(|e| e.to_string())?,
-            None => self.paths.project.clone(),
+            (None, None) => self.paths.project.clone(),
         };
         let notes = self.install_skills(spec, harness, &cwd)?;
 
@@ -1353,6 +1392,7 @@ impl Dispatcher {
             .current_dir(&cwd)
             .env("HAKONIWA_AGENT_ID", &spec.agent_id)
             .env(RUN_ENV, &run_id)
+            .envs(spec.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1748,7 +1788,7 @@ mod tests {
         let script = r#"#!/bin/sh
 [ "$1" = "--probe" ] && exit 0
 log="$(dirname "$0")/calls.log"
-{ printf 'agent=%s run=%s cwd=%s\n' "$HAKONIWA_AGENT_ID" "$HAKONIWA_RUN_ID" "$(pwd)"; for a in "$@"; do printf 'arg=%s\n' "$a"; done; echo end; } >> "$log"
+{ printf 'agent=%s run=%s cwd=%s\n' "$HAKONIWA_AGENT_ID" "$HAKONIWA_RUN_ID" "$(pwd)"; [ -n "$HAKONIWA_TICKET" ] && printf 'ticket=%s\n' "$HAKONIWA_TICKET"; for a in "$@"; do printf 'arg=%s\n' "$a"; done; echo end; } >> "$log"
 prompt=""
 for a in "$@"; do prompt="$a"; done
 echo '{"type":"system","subtype":"init","session_id":"sess-'"$$"'"}'
@@ -1899,6 +1939,8 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
             model: None,
             effort: None,
             worktree: None,
+            folder: None,
+            env: Vec::new(),
             skills: Vec::new(),
             prompt: prompt.to_string(),
             resume: Resume::New,
@@ -1956,10 +1998,14 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
                         prompt,
                         resume: _,
                         tag,
+                        folder,
+                        env,
                     } => {
                         prompts.push(prompt.clone());
                         let mut spec = spec_for(&cfg, &agent, prompt, Resume::New);
                         spec.tag = tag;
+                        spec.folder = folder;
+                        spec.env = env;
                         d.submit(spec);
                     }
                     RunAction::Cancel { agent } => {
@@ -2752,6 +2798,76 @@ prompt = "Run the tests."
         assert!(second_call
             .windows(2)
             .any(|w| w == ["arg=--resume", &format!("arg={first_session}")]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_with_a_folder_runs_there_with_its_env_and_makes_no_worktree() {
+        // The project isn't a git repository, so making the agent's worktree would fail.
+        let dir = temp_dir("folder");
+        let ticket = dir.join("ticket-7");
+        fs::create_dir_all(&ticket).unwrap();
+        let mut d = Dispatcher::new(paths(&dir), true);
+        let mut s = spec("mina", "hi");
+        s.worktree = Some(PathBuf::from("wt-mina"));
+        s.folder = Some(PathBuf::from("ticket-7"));
+        s.env = vec![("HAKONIWA_TICKET".into(), "7".into())];
+        d.submit(s);
+        let updates = settle(&mut d, 1);
+        assert!(finished(&updates)[0].ok, "{updates:?}");
+        let call = &calls(&dir)[0];
+        assert!(
+            call[0].ends_with(&format!("cwd={}", ticket.canonicalize().unwrap().display())),
+            "{call:?}"
+        );
+        assert_eq!(call[1], "ticket=7", "{call:?}");
+        assert!(!dir.join("wt-mina").exists(), "no worktree was made");
+
+        // A folder that isn't there fails the run; it is never made.
+        let mut s = spec("mina", "hi");
+        s.folder = Some(dir.join("gone"));
+        d.submit(s);
+        let updates = settle(&mut d, 1);
+        assert!(
+            matches!(&updates[..], [RunUpdate::Failed { error, .. }] if error.contains("no such folder")),
+            "{updates:?}"
+        );
+        assert!(!dir.join("gone").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_by_tag_stops_only_that_run() {
+        let dir = temp_dir("cancel-tag");
+        let mut d = Dispatcher::new(paths(&dir), true);
+        let tagged = |prompt: &str, tag: &str| RunSpec {
+            tag: Some(tag.into()),
+            ..spec("mina", prompt)
+        };
+        d.submit(tagged("slow job", "a"));
+        d.submit(tagged("queued b", "b"));
+        d.submit(tagged("queued c", "c"));
+        assert!(d.cancel_tag("b"), "a queued run is dropped");
+        assert_eq!(d.status("mina"), (true, 1));
+        assert!(!d.cancel_tag("b"));
+        assert!(!d.cancel_tag("nope"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(d.cancel_tag("a"), "the running one is stopped");
+        let updates = settle(&mut d, 2);
+        let recs = finished(&updates);
+        assert!(
+            recs[0].cancelled && recs[0].tag.as_deref() == Some("a"),
+            "{recs:?}"
+        );
+        assert!(
+            recs[1].ok && recs[1].tag.as_deref() == Some("c"),
+            "{recs:?}"
+        );
+        let prompts: Vec<String> = calls(&dir)
+            .iter()
+            .map(|c| c.last().unwrap().clone())
+            .collect();
+        assert_eq!(prompts, ["arg=slow job", "arg=queued c"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
