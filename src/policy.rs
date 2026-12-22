@@ -145,9 +145,12 @@ fn holds_edit(root: &Path, written: &Path, real: &Path) -> bool {
 /// `cwd` itself. A home folder kept in git isn't a project: that would make every file in it
 /// part of the workspace.
 pub fn project_root(cwd: &Path, home: Option<&Path>) -> PathBuf {
+    // The two may spell the same folder differently, through a symlink.
+    let real = |dir: &Path| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let home = home.map(real);
     cwd.ancestors()
         .find(|dir| dir.join(".git").exists())
-        .filter(|dir| Some(*dir) != home)
+        .filter(|dir| Some(real(dir)) != home)
         .unwrap_or(cwd)
         .to_path_buf()
 }
@@ -159,9 +162,11 @@ pub fn project_root(cwd: &Path, home: Option<&Path>) -> PathBuf {
 /// that can name programs for git to run, so nothing run there counts as only reading.
 pub fn runs_in_checkout(dir: &Path, cwd: Option<&Path>, workspace_roots: &[PathBuf]) -> bool {
     let real = absolute(dir, cwd).and_then(|d| fs::canonicalize(d).ok());
+    // A checkout further up isn't the workspace's: a home folder kept in git, say.
+    let in_workspace = |at: &&Path| workspace_roots.iter().any(|root| holds_folder(root, at));
     real.is_some_and(|real| {
-        workspace_roots.iter().any(|root| holds_folder(root, &real))
-            && real.ancestors().find_map(checkout_at) == Some(true)
+        let mut folders = real.ancestors().take_while(in_workspace);
+        folders.find_map(checkout_at) == Some(true)
     })
 }
 
@@ -644,6 +649,9 @@ mod tests {
         assert!(runs(".") && runs("src") && runs("src/.."));
         assert!(!runs("..") && !runs("gone"));
         assert!(!runs_in_checkout(Path::new("."), None, &roots));
+        // A workspace that is only a folder of a checkout: that one isn't the workspace's.
+        let src = [repo.join("src")];
+        assert!(!runs_in_checkout(&src[0], None, &src));
         // Someone else's checkout.
         fs::create_dir_all(dir.join("other/.git")).unwrap();
         fs::write(dir.join("other/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -676,6 +684,23 @@ mod tests {
         let (dir, repo) = workspace("missing_parent");
         assert_eq!(edit("missing/new.rs", &repo), Allow);
         assert_eq!(edit("missing/../new.rs", &repo), Ask);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_folder_in_git_is_known_by_any_of_its_names() {
+        let (dir, home) = workspace("home_link");
+        fs::create_dir_all(home.join(".git")).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        let src = home.join("src");
+        assert_eq!(project_root(&src, Some(&link)), src);
+        assert_eq!(
+            project_root(&link.join("src"), Some(&home)),
+            link.join("src")
+        );
+        assert_eq!(project_root(&src, Some(&dir.join("gone"))), home);
         let _ = fs::remove_dir_all(dir);
     }
 
