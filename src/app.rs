@@ -1028,7 +1028,11 @@ impl App {
             ["/pipeline"] => self.pipeline_status(),
             ["/pipeline", "stop"] => self.stop_pipeline(),
             ["/pipeline", "clean"] => self.clean_worktrees(false),
-            ["/pipeline", "clean", "--force"] => self.clean_worktrees(true),
+            ["/pipeline", "clean", "--force" | "-f"] => self.clean_worktrees(true),
+            // A mistyped flag must not start a chain; `/pipeline clean up the parser` may.
+            ["/pipeline", "clean", flag, ..] if flag.starts_with('-') => {
+                self.pipeline_log(None, "usage: /pipeline clean [--force]".into())
+            }
             ["/pipeline", input @ ..] => self.start_pipeline(&input.join(" ")),
             _ => return false,
         }
@@ -1634,6 +1638,20 @@ impl App {
             Phase::Gate => self.open_gate(),
             Phase::Hold => self.open_hold(),
             // Integrating starts again from the base, so it is safe to repeat.
+            // Integrated already, and its pull requests were opening: go on with those. To
+            // integrate again could conflict with what moved since, or ask you twice.
+            Phase::Integrate
+                if self
+                    .chain
+                    .as_ref()
+                    .and_then(|c| c.integration.as_ref())
+                    .is_some_and(|ig| ig.sha.is_some()) =>
+            {
+                if let Some(chain) = &mut self.chain {
+                    chain.shipping = None;
+                }
+                self.after_integration()
+            }
             Phase::Integrate => self.start_integration(),
             // Runs that were out when Hakoniwa stopped were stopped with it: start them again.
             _ => {
@@ -2053,6 +2071,9 @@ impl App {
             (None, None) => Some("worktrees.test isn't set".into()),
         };
         let needs_you = ig.needs_you();
+        if chain.default_branch.is_none() {
+            chain.default_branch = done.ready.default_branch.clone();
+        }
         let short = &done.sha[..done.sha.len().min(12)];
         if !done.ready.notes.is_empty() {
             let shown = self.shown_path(&done.ready.path);
@@ -2065,11 +2086,6 @@ impl App {
             return self.open_hold();
         }
         self.pipeline_log(None, format!("{stage}: integrated at {short}"));
-        if let Some(chain) = &mut self.chain {
-            if chain.default_branch.is_none() {
-                chain.default_branch = done.ready.default_branch;
-            }
-        }
         self.after_integration();
     }
 
@@ -2077,7 +2093,10 @@ impl App {
     /// integrated ticket's pull request opens, one at a time, in merge order; without, their
     /// worktrees go (their work is on their branches and in the integration worktree).
     fn after_integration(&mut self) {
-        let Some(chain) = &self.chain else { return };
+        let Some(chain) = &mut self.chain else { return };
+        // Your Y on a failed suite comes from its hold, which is answered now.
+        chain.phase = Phase::Integrate;
+        self.chain_changed = true;
         if self.stages[chain.stage].ship {
             return self.ship_next_integrated();
         }
@@ -2605,6 +2624,9 @@ impl App {
             n => format!("clean: removed {n} worktrees: {}", removed.join(", ")),
         };
         self.pipeline_log(None, msg);
+        for w in &done.warnings {
+            self.push_log_for(None, format!("[warn] [Pipeline] clean: {}", first_line(w)));
+        }
         for why in &done.kept {
             self.push_log_for(
                 None,
@@ -5725,7 +5747,7 @@ role = "rev"
             .iter()
             .any(|l| l.text.contains("opening pull requests (0/2 open)")));
 
-        // A restart while shipping integrates again, then opens only what isn't open yet.
+        // A restart while shipping opens what isn't open yet, without integrating again.
         app.apply_ship_answer(tag, shipped(1, 1));
         let removed = app
             .take_run_actions()
@@ -5740,12 +5762,9 @@ role = "rev"
         let mut app = pool_app("");
         app.stages[1].ship = true;
         app.resume_pipeline(saved);
-        let replay = integration_asked(&mut app);
-        let merging: Vec<u64> = replay[0].1.tickets.iter().map(|(n, _)| *n).collect();
-        assert_eq!(merging, [1, 3], "#2 stays left out");
-        app.apply_worktree_answer(&replay[0].0, integrated(&[1, 3], None, Some(Ok(()))));
         let ships = ships_asked(&mut app);
         assert_eq!(ships.iter().map(|s| s.1).collect::<Vec<_>>(), [3]);
+        assert!(integration_asked(&mut app).is_empty());
         app.apply_ship_answer(&ships[0].0, shipped(3, 3));
 
         // All open: the stage hands on, each ticket with its pull request; #2 has none.
@@ -5758,6 +5777,43 @@ role = "rev"
             assert!(runs[0].1.contains(part), "{part:?} not in {}", runs[0].1);
         }
         assert!(!runs[0].1.contains("pull/2"));
+    }
+
+    #[test]
+    fn a_shipping_pool_told_to_go_on_past_a_failed_suite_isnt_asked_again_after_a_restart() {
+        let mut app = pool_app("");
+        app.stages[1].ship = true;
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        work_all(&mut app);
+        // Only the integration says what the default branch is; the hold must keep it.
+        app.chain.as_mut().unwrap().default_branch = None;
+        let asked = integration_asked(&mut app);
+        let failed = Err("test 'make test' failed: 1 failed\nmore output".to_string());
+        app.apply_worktree_answer(&asked[0].0, integrated(&[1, 2], None, Some(failed)));
+        app.approve(true);
+        let ships = ships_asked(&mut app);
+        assert_eq!((ships[0].1, ships[0].2.as_str()), (1, "main"));
+        assert!(
+            ships[0].4.contains(
+                "The full suite failed on all of them together (test 'make test' failed: \
+                 1 failed); the pipeline was told to go on anyway."
+            ),
+            "{}",
+            ships[0].4
+        );
+        app.pipeline_status();
+        assert!(app
+            .logs
+            .back()
+            .is_some_and(|l| l.text.contains("opening pull requests (0/2 open)")));
+
+        let saved = app.take_chain_change().unwrap().unwrap();
+        let mut app = pool_app("");
+        app.stages[1].ship = true;
+        app.resume_pipeline(saved);
+        assert!(app.current_approval().is_none(), "you answered already");
+        assert_eq!(ships_asked(&mut app)[0].1, 1);
     }
 
     #[test]
@@ -5790,6 +5846,7 @@ role = "rev"
             crate::worktrees::WorktreeAnswer::Cleaned(Ok(crate::worktrees::Cleaned {
                 removed: vec![PathBuf::from(IG), PathBuf::from(wt_of(4))],
                 kept: vec!["kept /work/.worktrees/issue-5: has changes".into()],
+                warnings: vec!["removed issue-4, but teardown 'x' failed".into()],
             })),
         );
         assert!(has_log(
@@ -5800,6 +5857,23 @@ role = "rev"
             &app,
             "[warn] [Pipeline] clean: kept /work/.worktrees/issue-5: has changes"
         ));
+
+        assert!(has_log(
+            &app,
+            "[warn] [Pipeline] clean: removed issue-4, but teardown 'x' failed"
+        ));
+
+        // -f is --force; another flag starts neither a clean nor a chain; words are a goal.
+        command(&mut app, "/pipeline clean -f");
+        assert!(matches!(
+            app.take_run_actions().as_slice(),
+            [RunAction::CleanWorktrees { request, .. }] if request.force
+        ));
+        command(&mut app, "/pipeline clean --forse");
+        assert!(app.chain.is_none() && app.take_run_actions().is_empty());
+        assert!(has_log(&app, "[Pipeline] usage: /pipeline clean [--force]"));
+        command(&mut app, "/pipeline clean up the parser");
+        assert!(app.chain.is_some());
 
         let mut plain = ticket_app();
         command(&mut plain, "/pipeline clean");
