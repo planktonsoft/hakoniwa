@@ -263,7 +263,7 @@ edits = "allow"                    # edits inside the project skip the gate (def
 trust_antigravity_sandbox = true   # Antigravity's sandboxed commands skip it too (default false)
 ```
 
-**Protected files always ask**, whatever `edits` says: `hakoniwa.toml`, `.env` and `.env.*`, `hooks.json`, `mcp_config.json`, `rust-toolchain(.toml)`, and anything in `.git`, `.hakoniwa`, `.agents`, `.claude`, `.gemini`, `.codex`, `.opencode` or `.vscode`. So do files outside the project, also when a symlink leads there.
+**Protected files always ask**, whatever `edits` says: `hakoniwa.toml`, `.env` and `.env.*`, `hooks.json`, `mcp_config.json`, `rust-toolchain(.toml)`, and anything in `.git`, `.cargo`, `.hakoniwa`, `.agents`, `.claude`, `.gemini`, `.codex`, `.opencode` or `.vscode`. So do files outside the project, also when a symlink leads there.
 
 Only turn on `trust_antigravity_sandbox` if Antigravity's terminal sandbox is on. Its hook doesn't say whether it is; with the sandbox off, every command would skip the gate.
 
