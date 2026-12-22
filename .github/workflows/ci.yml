@@ -79,6 +79,9 @@ jobs:
     permissions:
       contents: read
     env:
+      # Pinned, because each Rust version measures coverage a little differently. After
+      # changing it, run scripts/crap.py with --remeasure on otherwise unchanged code.
+      RUST_VERSION: 1.100.1
       LLVM_COV_VERSION: 0.9.4
       CRAP_VERSION: 0.11.0
     steps:
@@ -86,7 +89,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component llvm-tools-preview && rustup default stable
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component llvm-tools-preview && rustup default "$RUST_VERSION"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -94,7 +97,7 @@ jobs:
             ~/.cargo/git
             ~/crap-tools
             target
-          key: crap-${{ runner.os }}-${{ env.LLVM_COV_VERSION }}-${{ env.CRAP_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          key: crap-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ env.LLVM_COV_VERSION }}-${{ env.CRAP_VERSION }}-${{ hashFiles('Cargo.lock') }}
       - name: Install cargo-llvm-cov and cargo-crap
         run: |
           cargo install --locked --root ~/crap-tools "cargo-llvm-cov@$LLVM_COV_VERSION" "cargo-crap@$CRAP_VERSION"
