@@ -40,6 +40,8 @@ pub struct ApprovalRequest {
     pub tool: Option<String>,
     /// For a shell tool: the whole command. `[A]` allows only that exact command again.
     pub command: Option<String>,
+    /// An edit no `[A]` rule covers: a protected file, or one outside the workspace.
+    pub protected_or_outside: bool,
     /// A `/pipeline` gate: answered inside Hakoniwa, not written to the decisions file.
     pub pipeline: bool,
 }
@@ -781,7 +783,12 @@ impl App {
             if let (Some(idx), true) = (agent_idx, branch != "-") {
                 self.info[idx].branch = Some(branch.clone());
             }
-            if let Some(key) = self.allow_rule_key(agent_idx, tool.as_deref(), command.as_deref()) {
+            if let Some(key) = self.allow_rule_key(
+                agent_idx,
+                tool.as_deref(),
+                command.as_deref(),
+                ev.protected_or_outside,
+            ) {
                 if self.session_allow.contains(&key) {
                     self.push_log_for(agent_idx, format!("[AUTO-APPROVED] {summary}"));
                     if let Some(idx) = agent_idx {
@@ -813,6 +820,7 @@ impl App {
                         run_id: ev.run_id.clone(),
                         tool,
                         command,
+                        protected_or_outside: ev.protected_or_outside,
                         pipeline: false,
                     });
                 }
@@ -834,6 +842,7 @@ impl App {
                     run_id: ev.run_id.clone(),
                     tool,
                     command,
+                    protected_or_outside: ev.protected_or_outside,
                     pipeline: false,
                 });
             }
@@ -3307,6 +3316,7 @@ impl App {
             run_id: None,
             tool: None,
             command: None,
+            protected_or_outside: false,
             pipeline: true,
         });
     }
@@ -3530,16 +3540,18 @@ impl App {
     }
 
     /// The Always Allow rule a request would make, or `None` when it can't make one: no tool,
-    /// or a shell tool without its command. A rule for `Bash: cargo test` must not allow
+    /// a shell tool without its command, or an edit of a protected file or one outside the
+    /// workspace, which is asked about every time. A rule for `Bash: cargo test` must not allow
     /// `Bash: rm -rf ~`, so a shell tool's rule is its exact command.
     fn allow_rule_key(
         &self,
         agent_idx: Option<usize>,
         tool: Option<&str>,
         command: Option<&str>,
+        protected_or_outside: bool,
     ) -> Option<AllowRule> {
         let tool = tool?.trim();
-        if tool.is_empty() {
+        if tool.is_empty() || protected_or_outside {
             return None;
         }
         let command = if crate::hook::is_shell_tool(tool) {
@@ -3563,7 +3575,12 @@ impl App {
     pub fn can_always_allow(&self, req: &ApprovalRequest) -> bool {
         !req.pipeline
             && self
-                .allow_rule_key(req.agent_idx, req.tool.as_deref(), req.command.as_deref())
+                .allow_rule_key(
+                    req.agent_idx,
+                    req.tool.as_deref(),
+                    req.command.as_deref(),
+                    req.protected_or_outside,
+                )
                 .is_some()
     }
 
@@ -3618,9 +3635,12 @@ impl App {
             front.agent_idx,
             front.tool.as_deref(),
             front.command.as_deref(),
+            front.protected_or_outside,
         ) else {
             let agent = front.agent_idx;
-            let why = if front.tool.is_some() {
+            let why = if front.protected_or_outside {
+                "the file is protected or outside the workspace"
+            } else if front.tool.is_some() {
                 "it names no command to always allow"
             } else {
                 "it names no tool to always allow"
@@ -3661,6 +3681,7 @@ impl App {
                         other.agent_idx,
                         other.tool.as_deref(),
                         other.command.as_deref(),
+                        other.protected_or_outside,
                     ) == Some(rule_key.clone());
                 if matches {
                     self.push_log_for(
@@ -7330,6 +7351,30 @@ harness = "claude"
             r#"{"request_id":"e2","agent":"mina","approval":"Wants to edit b.rs","tool":"Edit","branch":"main"}"#,
         ));
         assert!(auto.is_some(), "an Edit rule covers every edit by mina");
+    }
+
+    #[test]
+    fn always_allow_never_covers_a_protected_or_outside_edit() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let edit = |id: &str, file: &str, protected: bool| {
+            event(&format!(
+                r#"{{"request_id":"{id}","agent":"mina","approval":"Wants to edit {file}","tool":"Edit","branch":"main","protected_or_outside":{protected}}}"#
+            ))
+        };
+        // `A` on a protected file approves that edit only.
+        app.apply_event(edit("e1", ".env", true));
+        assert!(!app.can_always_allow(app.current_approval().unwrap()));
+        assert_eq!(app.approve_always()[0].always, None);
+        assert!(app.session_allow.is_empty());
+        assert!(app.logs.iter().any(|l| l.text.contains("is protected")));
+
+        // A rule from a plain file doesn't reach one, waiting or new.
+        app.apply_event(edit("e2", "a.rs", false));
+        app.apply_event(edit("e3", ".env", true));
+        assert_eq!(app.approve_always().len(), 1);
+        assert_eq!(app.approval_count(), 1, ".env still waits");
+        assert!(app.apply_event(edit("e4", ".env", true)).is_none());
+        assert!(app.apply_event(edit("e5", "b.rs", false)).is_some());
     }
 
     #[test]

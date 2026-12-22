@@ -54,15 +54,17 @@ function enqueue(event, payload, gated = false) {
   return queue;
 }
 
-export default async function HakoniwaPlugin() {
+export default async function HakoniwaPlugin(context) {
+  // The project's folder, which relative paths and commands start from.
+  const cwd = context?.directory || process.cwd();
   // Session start and turn end only inform Hakoniwa: queued, never awaited.
-  enqueue("SessionStart", { cwd: process.cwd() });
+  enqueue("SessionStart", { cwd });
   return {
     "tool.execute.before": async (input, output) => {
       const payload = {
         tool_name: input?.tool ?? "",
         tool_input: output?.args ?? input?.args ?? {},
-        cwd: process.cwd(),
+        cwd,
       };
       if (!GATE) {
         enqueue("PreToolUse", payload);
@@ -75,7 +77,7 @@ export default async function HakoniwaPlugin() {
     },
     event: async ({ event }) => {
       if (event?.type === "session.idle") {
-        enqueue("Stop", { cwd: process.cwd() });
+        enqueue("Stop", { cwd });
       }
     },
   };

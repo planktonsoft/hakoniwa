@@ -1,9 +1,6 @@
 //! What the gate may let through without asking: edits inside the workspace, and shell
 //! commands that only read. Anything this can't prove harmless is [`PolicyDecision::Ask`].
 
-// The hooks start using this in #105.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -50,7 +47,7 @@ const PROTECTED: [&str; 14] = [
 
 /// Whether any part of `path` is protected, the folders above the workspace included: a
 /// workspace that is itself inside `.git` or `.claude` has nothing safe to edit.
-pub fn is_protected(path: &Path) -> bool {
+fn is_protected(path: &Path) -> bool {
     path.components().any(|c| {
         let name = c.as_os_str().to_string_lossy().to_lowercase();
         PROTECTED.contains(&name.as_str()) || name.starts_with(".env.")
@@ -85,7 +82,7 @@ fn absolute(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
 /// Where a write to `path` would really land, following symlinks. The file, and folders above
 /// it, need not exist yet. `None` when that can't be told, such as a symlink to nowhere:
 /// writing through it creates its target.
-pub fn resolve_with_ancestors(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
+fn resolve_with_ancestors(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
     let full = absolute(path, cwd)?;
     let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
     let mut at = full.as_path();
@@ -128,7 +125,7 @@ pub fn decide_edit(
 }
 
 /// Whether `path` is a file of the workspace that isn't protected.
-pub fn plain_workspace_file(path: &Path, cwd: Option<&Path>, workspace_roots: &[PathBuf]) -> bool {
+fn plain_workspace_file(path: &Path, cwd: Option<&Path>, workspace_roots: &[PathBuf]) -> bool {
     // A tool may read `~` as the home folder.
     if path.to_string_lossy().starts_with('~') {
         return false;
@@ -148,7 +145,43 @@ pub fn plain_workspace_file(path: &Path, cwd: Option<&Path>, workspace_roots: &[
     })
 }
 
+/// The project a session in `cwd` works on: the nearest folder up from it with a `.git`, else
+/// `cwd` itself. A home folder kept in git isn't a project: that would make every file in it
+/// part of the workspace.
+pub fn project_root(cwd: &Path, home: Option<&Path>) -> PathBuf {
+    cwd.ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .filter(|dir| Some(*dir) != home)
+        .unwrap_or(cwd)
+        .to_path_buf()
+}
+
 // ---------------------------------------------------------------- shell
+
+/// Whether git, run in `dir`, uses the settings of a checkout in the workspace. A folder with a
+/// `HEAD` of its own can be a repository without a `.git`: its `config` is an ordinary file
+/// that can name programs for git to run, so nothing run there counts as only reading.
+pub fn runs_in_checkout(dir: &Path, cwd: Option<&Path>, workspace_roots: &[PathBuf]) -> bool {
+    let Some(real) = absolute(dir, cwd).and_then(|d| fs::canonicalize(d).ok()) else {
+        return false;
+    };
+    let in_workspace = workspace_roots.iter().any(|root| {
+        root.is_absolute() && fs::canonicalize(root).is_ok_and(|r| r == real || inside(&real, &r))
+    });
+    if !in_workspace {
+        return false;
+    }
+    for at in real.ancestors() {
+        let git = at.join(".git");
+        if git.is_file() || git.join("HEAD").exists() {
+            return true;
+        }
+        if fs::symlink_metadata(at.join("HEAD")).is_ok() {
+            return false;
+        }
+    }
+    false
+}
 
 /// Whether every part of `command` only reads. Parts are joined with `&&`, `||`, `;` or `|`.
 pub fn decide_shell_readonly(command: &str) -> PolicyDecision {
@@ -524,6 +557,45 @@ mod tests {
         assert_eq!(
             allow(Path::new("config"), Some(&git), std::slice::from_ref(&git)),
             Ask
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_only_commands_count_only_in_a_checkout_of_the_workspace() {
+        let (dir, repo) = workspace("checkout");
+        let roots = [repo.clone()];
+        let runs = |at: &str| runs_in_checkout(Path::new(at), Some(&repo), &roots);
+        assert!(!runs("."), "no repository");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        assert!(!runs("."), "an empty .git is none either");
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(runs(".") && runs("src") && runs("src/.."));
+        assert!(!runs("..") && !runs("gone"));
+        assert!(!runs_in_checkout(Path::new("."), None, &roots));
+        // Someone else's checkout.
+        fs::create_dir_all(dir.join("other/.git")).unwrap();
+        fs::write(dir.join("other/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(!runs("../other"));
+
+        // A planted repository without a `.git`, and a folder below it.
+        fs::create_dir_all(repo.join("evil/objects")).unwrap();
+        fs::write(repo.join("evil/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(!runs("evil") && !runs("evil/objects"));
+
+        // A linked worktree's `.git` is a file.
+        let wt = repo.join(".worktrees/issue-1");
+        fs::create_dir_all(wt.join("src")).unwrap();
+        fs::write(wt.join(".git"), "gitdir: x\n").unwrap();
+        assert!(runs(".worktrees/issue-1/src"));
+
+        assert_eq!(project_root(&repo.join("src"), None), repo);
+        assert_eq!(project_root(&wt.join("src"), None), wt);
+        assert_eq!(project_root(&dir, None), dir);
+        assert_eq!(
+            project_root(&repo.join("src"), Some(&repo)),
+            repo.join("src"),
+            "a home folder in git"
         );
         let _ = fs::remove_dir_all(dir);
     }

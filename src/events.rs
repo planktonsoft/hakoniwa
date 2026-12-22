@@ -62,6 +62,10 @@ pub struct WireEvent {
     /// remember that exact command rather than every command the tool runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// With `approval` for an edit: the file is protected or outside the workspace (see
+    /// `policy`), or can't be told, so no `[A]` Always Allow rule covers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_or_outside: Option<bool>,
 }
 
 impl Default for WireEvent {
@@ -83,6 +87,7 @@ impl Default for WireEvent {
             run_id: None,
             tool: None,
             command: None,
+            protected_or_outside: None,
         }
     }
 }
@@ -104,6 +109,7 @@ pub struct StudioEvent {
     pub run_id: Option<String>,
     pub tool: Option<String>,
     pub command: Option<String>,
+    pub protected_or_outside: bool,
 }
 
 /// Versioned human sign-off decision written to `.hakoniwa/decisions.jsonl`.
@@ -218,6 +224,7 @@ impl StudioEvent {
             // Kept as sent: Always Allow matches the command the hook will ask about again.
             // It is never drawn as it is; the summary shows it, made visible.
             command: wire.command.filter(|s| !s.trim().is_empty()),
+            protected_or_outside: wire.protected_or_outside.unwrap_or(false),
         })
     }
 }
@@ -753,6 +760,7 @@ mod tests {
             run_id: Some("dev-1f-3".into()),
             tool: Some("Bash".into()),
             command: Some("git push origin main".into()),
+            protected_or_outside: Some(true),
         };
         let line = serde_json::to_string(&full).unwrap();
         assert_eq!(serde_json::from_str::<WireEvent>(&line).unwrap(), full);
