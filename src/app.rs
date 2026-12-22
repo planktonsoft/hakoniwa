@@ -4590,6 +4590,35 @@ role = "Ren"
     }
 
     #[test]
+    fn a_cancelled_run_fails_its_stage_and_says_so() {
+        let mut app = chain_app();
+        command(&mut app, "/pipeline fix login");
+        let tag = runs_asked(&mut app)[0].2.clone();
+        app.apply_run_update(&crate::dispatch::RunUpdate::Finished(
+            crate::dispatch::RunRecord {
+                v: 1,
+                agent: "dev".into(),
+                run_id: None,
+                prompt: String::new(),
+                ok: false,
+                cancelled: true,
+                session_id: None,
+                exit_code: None,
+                result: None,
+                cost_usd: None,
+                error: None,
+                tag: Some(tag),
+            },
+        ));
+        assert_eq!(statuses(&app)[0], Failed);
+        assert!(
+            app.last_log().contains("Mina's run failed: cancelled"),
+            "{}",
+            app.last_log()
+        );
+    }
+
+    #[test]
     fn only_the_chains_own_runs_move_it_on() {
         let mut app = chain_app();
         command(&mut app, "/pipeline fix login");
