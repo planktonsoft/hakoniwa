@@ -346,8 +346,10 @@ fn ensure_gated(tools: &Tools, req: &WorktreeRequest, gate: &Gate) -> Result<Rea
             keep_work(tools, &req.path, req.ticket)?;
         }
         if let Some(teardown) = &req.teardown {
-            if let Err(e) = shell("teardown", teardown, &req.path, &req.env, gate) {
-                notes.push(e);
+            // With the env it was set up with: a new chain may have given it another slot.
+            let run = with_own_env(&req.path, teardown);
+            if let Err(e) = shell("teardown", &run, &req.path, &req.env, gate) {
+                notes.push(e.replace(&run, teardown));
             }
         }
         let _ = git(&["worktree", "unlock", &path]);
@@ -465,6 +467,33 @@ fn mark_set_up(tools: &Tools, path: &Path) -> Result<(), String> {
     fs::write(&marker, "").map_err(|e| format!("{}: {e}", marker.display()))
 }
 
+/// `teardown`, with the env the worktree at `path` was set up with (its `ticket.env`).
+fn with_own_env(path: &Path, teardown: &str) -> String {
+    if path.join(TICKET_ENV_FILE).is_file() {
+        // Grouped, so an `||` or a comment in the teardown stays its own.
+        format!(". ./{TICKET_ENV_FILE} && {{\n{teardown}\n}}")
+    } else {
+        teardown.to_string()
+    }
+}
+
+/// The merge, rebase, cherry-pick or revert under way in the worktree at `path`, if any.
+fn unfinished(tools: &Tools, path: &Path) -> Result<Option<&'static str>, String> {
+    let git_dir = PathBuf::from(run(&tools.git, path, &["rev-parse", "--absolute-git-dir"])?);
+    Ok([
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        // Between two commits of a longer cherry-pick or revert.
+        ("sequencer", "cherry-pick or revert"),
+    ]
+    .into_iter()
+    .find(|(file, _)| git_dir.join(file).exists())
+    .map(|(_, what)| what))
+}
+
 /// Puts what a worktree about to be made again holds on ticket `n`'s branch. An error means
 /// it couldn't without losing or garbling something: the worktree must then stay.
 fn keep_work(tools: &Tools, path: &Path, n: u64) -> Result<(), String> {
@@ -472,8 +501,14 @@ fn keep_work(tools: &Tools, path: &Path, n: u64) -> Result<(), String> {
     let branch = branch_name(n);
     // The log shows the first line, up to 72 characters.
     let kept = |why: &str| format!("it holds unsaved work {why}; commit or discard it");
+    // Committing now would drop the rest of a rebase, or finish a merge behind your back.
+    if let Some(what) = unfinished(tools, path)? {
+        return Err(format!(
+            "it holds an unfinished {what}; finish or abort it there"
+        ));
+    }
     if !git(&["diff", "--name-only", "--diff-filter=U"])?.is_empty() {
-        return Err(kept("and an unfinished merge"));
+        return Err(kept("and unresolved conflicts"));
     }
     // Moving the branch to where the worktree is must not drop commits the branch has.
     let local = format!("refs/heads/{branch}");
@@ -605,14 +640,7 @@ fn clean(tools: &Tools, req: &CleanRequest, gate: &Gate) -> Result<Cleaned, Stri
         // Named as the project was opened, like every other path Hakoniwa shows.
         let path = path.file_name().map_or(path.clone(), |n| dir.join(n));
         // The worktree's own env, as its runs had it.
-        let teardown = req.teardown.as_ref().map(|t| {
-            if path.join(TICKET_ENV_FILE).is_file() {
-                // Grouped, so an `||` or a comment in the teardown stays its own.
-                format!(". ./{TICKET_ENV_FILE} && {{\n{t}\n}}")
-            } else {
-                t.clone()
-            }
-        });
+        let teardown = req.teardown.as_ref().map(|t| with_own_env(&path, t));
         // Failures name the teardown as it was written, not with the env in front.
         let plain = |e: String| match (&teardown, &req.teardown) {
             (Some(run), Some(own)) => e.replace(run.as_str(), own),
@@ -1564,15 +1592,38 @@ mod tests {
         let Err(Failure::Error(e)) = ensure(&tools(), &req) else {
             panic!("made again over an unfinished merge");
         };
-        assert_eq!(
-            e,
-            "it holds unsaved work and an unfinished merge; commit or discard it"
-        );
+        assert_eq!(e, "it holds an unfinished merge; finish or abort it there");
         assert!(e.len() <= 72, "the log cuts it there");
         assert_eq!(fs::read_to_string(wt.join("fix.txt")).unwrap(), before);
 
-        // Nor is the branch moved back over commits only it has.
+        // Nor once its conflicts are resolved and staged, or in a rebase or cherry-pick.
+        let refused = |what: &str| match ensure(&tools(), &req) {
+            Err(Failure::Error(e)) => {
+                assert_eq!(
+                    e,
+                    format!("it holds an unfinished {what}; finish or abort it there")
+                );
+            }
+            other => panic!("{what}: {other:?}"),
+        };
+        fs::write(wt.join("fix.txt"), "resolved").unwrap();
+        git(&wt, &["add", "fix.txt"]);
+        refused("merge");
+        assert_eq!(git(&wt, &["diff", "--cached", "--name-only"]), "fix.txt");
         git(&wt, &["merge", "--abort"]);
+        for (what, args) in [
+            ("rebase", ["rebase", "other"]),
+            ("cherry-pick", ["cherry-pick", "other"]),
+        ] {
+            let id = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+            assert!(run(Path::new("git"), &wt, &[&id[..], &args[..]].concat()).is_err());
+            fs::write(wt.join("fix.txt"), "resolved").unwrap();
+            git(&wt, &["add", "fix.txt"]);
+            refused(what);
+            git(&wt, &[what, "--abort"]);
+        }
+
+        // Nor is the branch moved back over commits only it has.
         let tip = git(&wt, &["rev-parse", "HEAD"]);
         git(&wt, &["switch", "--quiet", "--detach", "HEAD~1"]);
         fs::write(wt.join("draft.txt"), "wip").unwrap();
@@ -1585,6 +1636,30 @@ mod tests {
         );
         assert!(wt.join("draft.txt").exists());
         assert_eq!(git(&project, &["rev-parse", "hakoniwa/issue-7"]), tip);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_leftover_worktree_is_torn_down_with_the_env_it_was_set_up_with() {
+        let (dir, project) = project("oldenv");
+        let marker = dir.join("torn-down");
+        let on = |slot: &str| WorktreeRequest {
+            setup: None,
+            teardown: Some(format!("echo \"$HAKONIWA_SLOT\" >> '{}'", marker.display())),
+            env: vec![("HAKONIWA_SLOT".into(), slot.into())],
+            ..request(&project, 9)
+        };
+        ensure(&tools(), &on("0")).unwrap();
+        ensure(&tools(), &on("3")).unwrap();
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            "0\n",
+            "not the new slot"
+        );
+        let env = project.join(".worktrees/issue-9").join(TICKET_ENV_FILE);
+        assert!(fs::read_to_string(env)
+            .unwrap()
+            .contains("HAKONIWA_SLOT='3'"));
         let _ = fs::remove_dir_all(dir);
     }
 
