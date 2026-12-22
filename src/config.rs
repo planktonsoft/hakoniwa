@@ -61,6 +61,24 @@ impl std::error::Error for ConfigError {
     }
 }
 
+/// The names each value goes by in the config: the first is what Hakoniwa calls it.
+type Names<T> = &'static [(T, &'static [&'static str])];
+
+/// The value that goes by `name`, whatever its case.
+fn named<T: Copy>(name: &str, names: Names<T>) -> Option<T> {
+    names
+        .iter()
+        .find(|(_, all)| all.iter().any(|n| n.eq_ignore_ascii_case(name)))
+        .map(|(value, _)| *value)
+}
+
+fn name_of<T: PartialEq>(value: T, names: Names<T>) -> &'static str {
+    names
+        .iter()
+        .find(|(v, _)| *v == value)
+        .map_or("", |(_, all)| all[0])
+}
+
 /// Constrained isometric workstation inside the virtual office.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Station {
@@ -71,28 +89,26 @@ pub enum Station {
     Lounge,
 }
 
+/// Compared without the `-`, `_` and spaces of `dev-desk`.
+const STATIONS: Names<Station> = &[
+    (Station::Whiteboard, &["Whiteboard", "spec"]),
+    (Station::DevDesk, &["DevDesk", "desk", "dev"]),
+    (Station::ServerRack, &["ServerRack", "server", "rack", "qa"]),
+    (Station::ApprovalGate, &["ApprovalGate", "gate", "approval"]),
+    (Station::Lounge, &["Lounge", "coffee", "coffeelounge"]),
+];
+
 impl Station {
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
-        match raw.trim().to_ascii_lowercase().replace(['-', '_', ' '], "").as_str() {
-            "whiteboard" | "spec" => Ok(Self::Whiteboard),
-            "devdesk" | "desk" | "dev" => Ok(Self::DevDesk),
-            "serverrack" | "server" | "rack" | "qa" => Ok(Self::ServerRack),
-            "approvalgate" | "gate" | "approval" => Ok(Self::ApprovalGate),
-            "lounge" | "coffee" | "coffeelounge" => Ok(Self::Lounge),
-            _ => Err(ConfigError::new(format!(
+        named(raw.trim().replace(['-', '_', ' '], "").as_str(), STATIONS).ok_or_else(|| {
+            ConfigError::new(format!(
                 "invalid station '{raw}' (expected Whiteboard, DevDesk, ServerRack, ApprovalGate, or Lounge)"
-            ))),
-        }
+            ))
+        })
     }
 
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Whiteboard => "Whiteboard",
-            Self::DevDesk => "DevDesk",
-            Self::ServerRack => "ServerRack",
-            Self::ApprovalGate => "ApprovalGate",
-            Self::Lounge => "Lounge",
-        }
+        name_of(self, STATIONS)
     }
 }
 
@@ -143,28 +159,26 @@ pub enum Harness {
     OpenCode,
 }
 
+/// What `harness` takes.
+const HARNESSES: Names<Harness> = &[
+    (Harness::Claude, &["claude", "claude-code"]),
+    (Harness::Gemini, &["gemini", "gemini-cli"]),
+    (Harness::Antigravity, &["antigravity", "agy"]),
+    (Harness::Codex, &["codex", "codex-cli"]),
+    (Harness::OpenCode, &["opencode", "open-code"]),
+];
+
 impl Harness {
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "claude" | "claude-code" => Ok(Self::Claude),
-            "gemini" | "gemini-cli" => Ok(Self::Gemini),
-            "antigravity" | "agy" => Ok(Self::Antigravity),
-            "codex" | "codex-cli" => Ok(Self::Codex),
-            "opencode" | "open-code" => Ok(Self::OpenCode),
-            _ => Err(ConfigError::new(format!(
+        named(raw.trim(), HARNESSES).ok_or_else(|| {
+            ConfigError::new(format!(
                 "unknown harness '{raw}' (expected claude, gemini, antigravity, codex, opencode)"
-            ))),
-        }
+            ))
+        })
     }
 
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Gemini => "gemini",
-            Self::Antigravity => "antigravity",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
-        }
+        name_of(self, HARNESSES)
     }
 }
 
@@ -176,17 +190,21 @@ pub enum AgentStyle {
     Cap,
 }
 
+/// What `style` takes.
+const STYLES: Names<AgentStyle> = &[
+    (AgentStyle::Plain, &["plain", "default", "messy"]),
+    (AgentStyle::Glasses, &["glasses"]),
+    (AgentStyle::Ponytail, &["ponytail"]),
+    (AgentStyle::Cap, &["cap", "hat"]),
+];
+
 impl AgentStyle {
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "plain" | "default" | "messy" => Ok(Self::Plain),
-            "glasses" => Ok(Self::Glasses),
-            "ponytail" => Ok(Self::Ponytail),
-            "cap" | "hat" => Ok(Self::Cap),
-            _ => Err(ConfigError::new(format!(
+        named(raw.trim(), STYLES).ok_or_else(|| {
+            ConfigError::new(format!(
                 "invalid agent style '{raw}' (expected plain, glasses, ponytail, or cap)"
-            ))),
-        }
+            ))
+        })
     }
 }
 
@@ -199,28 +217,36 @@ pub enum WorkProp {
     Mug,
 }
 
+/// What `prop` takes.
+const PROPS: Names<WorkProp> = &[
+    (WorkProp::None, &["none"]),
+    (WorkProp::Notebook, &["notebook", "notes"]),
+    (WorkProp::Headphones, &["headphones"]),
+    (WorkProp::Tablet, &["tablet", "pad"]),
+    (WorkProp::Mug, &["mug", "coffee"]),
+];
+
 impl WorkProp {
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "none" => Ok(Self::None),
-            "notebook" | "notes" => Ok(Self::Notebook),
-            "headphones" => Ok(Self::Headphones),
-            "tablet" | "pad" => Ok(Self::Tablet),
-            "mug" | "coffee" => Ok(Self::Mug),
-            _ => Err(ConfigError::new(format!(
+        named(raw.trim(), PROPS).ok_or_else(|| {
+            ConfigError::new(format!(
                 "invalid agent prop '{raw}' (expected none, notebook, headphones, tablet, or mug)"
-            ))),
-        }
+            ))
+        })
     }
 
+    /// Black for [`WorkProp::None`], which isn't drawn.
     pub fn color(self) -> [u8; 3] {
-        match self {
-            Self::None => [0, 0, 0],
-            Self::Notebook => [245, 238, 220],
-            Self::Headphones => [68, 76, 96],
-            Self::Tablet => [96, 112, 136],
-            Self::Mug => [242, 236, 224],
-        }
+        const COLORS: [(WorkProp, [u8; 3]); 4] = [
+            (WorkProp::Notebook, [245, 238, 220]),
+            (WorkProp::Headphones, [68, 76, 96]),
+            (WorkProp::Tablet, [96, 112, 136]),
+            (WorkProp::Mug, [242, 236, 224]),
+        ];
+        COLORS
+            .iter()
+            .find(|(prop, _)| *prop == self)
+            .map_or([0, 0, 0], |(_, color)| *color)
     }
 }
 
@@ -234,17 +260,24 @@ pub enum StageStatus {
     Failed,
 }
 
+/// What a stage's `status` takes.
+const STATUSES: Names<StageStatus> = &[
+    (StageStatus::Done, &["done", "complete", "completed"]),
+    (
+        StageStatus::Active,
+        &["active", "running", "in_progress", "in-progress"],
+    ),
+    (StageStatus::Pending, &["pending", "todo", "queued"]),
+    (StageStatus::Failed, &["failed", "error"]),
+];
+
 impl StageStatus {
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "done" | "complete" | "completed" => Ok(Self::Done),
-            "active" | "running" | "in_progress" | "in-progress" => Ok(Self::Active),
-            "pending" | "todo" | "queued" => Ok(Self::Pending),
-            "failed" | "error" => Ok(Self::Failed),
-            _ => Err(ConfigError::new(format!(
+        named(raw.trim(), STATUSES).ok_or_else(|| {
+            ConfigError::new(format!(
                 "invalid stage status '{raw}' (expected done, active, pending, or failed)"
-            ))),
-        }
+            ))
+        })
     }
 }
 
@@ -801,297 +834,357 @@ impl StudioConfig {
         let doc =
             Document::parse(text).map_err(|e| ConfigError::with_cause("TOML syntax error", e))?;
         let mut cfg = Self::default();
-
-        if let Some(studio) = doc.get("studio").and_then(Item::as_table) {
-            if let Some(title) = parse_title(studio)? {
-                cfg.title = title;
-            }
-            if let Some(midnight) = opt_bool(studio, "midnight_mode")? {
-                cfg.midnight_mode = midnight;
-            }
-            if let Some(ev) = opt_str(studio, "events_file")? {
-                cfg.events_file = PathBuf::from(ev);
-            }
-            if let Some(dec) = opt_str(studio, "decisions_file")? {
-                cfg.decisions_file = PathBuf::from(dec);
-            }
-            if let Some(bg) = opt_str(studio, "office_bg")? {
-                cfg.office_bg = PathBuf::from(bg);
-            }
-            if let Some(spawn) = opt_bool(studio, "auto_spawn_agents")? {
-                cfg.auto_spawn_agents = spawn;
-            }
-            if let Some(item) = studio.get("idle_lounge_secs") {
-                cfg.idle_lounge_secs = item
-                    .as_integer()
-                    .and_then(|n| u64::try_from(n).ok())
-                    .ok_or_else(|| {
-                        ConfigError::new(
-                            "expected 'idle_lounge_secs' to be a whole number of seconds (0 or more)",
-                        )
-                    })?;
-            }
-            if let Some(item) = studio.get("log_history") {
-                cfg.log_history = item
-                    .as_integer()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .filter(|&n| n >= 1)
-                    .ok_or_else(|| {
-                        ConfigError::new(
-                            "expected 'log_history' to be a number of log entries (1 or more)",
-                        )
-                    })?;
-            }
-            if let Some(item) = studio.get("budget_usd") {
-                let val = item
-                    .as_float()
-                    .or_else(|| item.as_integer().map(|n| n as f64))
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .ok_or_else(|| {
-                        ConfigError::new(
-                            "expected 'budget_usd' to be a positive USD amount (e.g. 5.0)",
-                        )
-                    })?;
-                cfg.budget_usd = Some(val);
-            }
-            if let Some(item) = studio.get("max_parallel_runs") {
-                let n = item
-                    .as_integer()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .filter(|&n| n >= 1)
-                    .ok_or_else(|| {
-                        ConfigError::new(
-                            "expected 'max_parallel_runs' to be a number of runs at once (1 or more)",
-                        )
-                    })?;
-                cfg.max_parallel_runs = Some(n);
-            }
-            if let Some(notify) = opt_bool(studio, "notify")? {
-                cfg.notify = notify;
-            }
-        }
-
-        if let Some(agents_item) = doc.get("agents") {
-            let arr = agents_item
-                .as_array_of_tables()
-                .ok_or_else(|| ConfigError::new("expected [[agents]] array of tables"))?;
-            if arr.is_empty() {
-                return Err(ConfigError::new(
-                    "[[agents]] must contain at least one agent",
-                ));
-            }
-
-            let mut seen_ids = HashSet::new();
-            let mut agents = Vec::with_capacity(arr.len());
-            for (idx, tbl) in arr.iter().enumerate() {
-                let agent = parse_agent_table(idx, tbl)?;
-                if !seen_ids.insert(agent.id.to_ascii_lowercase()) {
-                    return Err(ConfigError::new(format!(
-                        "duplicate agent id '{}' in [[agents]]",
-                        agent.id
-                    )));
-                }
-                agents.push(agent);
-            }
-            cfg.agents = agents;
-        }
-
-        // The demo chain names the demo team. A file with a team of its own but no stages
-        // gets no stages, rather than a chain whose agents it doesn't have.
-        if doc.contains_key("agents") && !doc.contains_key("pipeline") {
-            cfg.pipeline = Vec::new();
-        }
-
-        if let Some(pipe_item) = doc.get("pipeline") {
-            let arr = pipe_item
-                .as_array_of_tables()
-                .ok_or_else(|| ConfigError::new("expected [[pipeline]] array of tables"))?;
-            let mut stages = Vec::with_capacity(arr.len());
-            for (idx, tbl) in arr.iter().enumerate() {
-                let scope = format!("pipeline[{idx}]");
-                let name = req_str(tbl, "name", &scope)?;
-                let status = match opt_str(tbl, "status")? {
-                    Some(s) => StageStatus::parse(&s)?,
-                    None => StageStatus::Pending,
-                };
-                let nonempty = |key: &str| -> Result<Option<String>, ConfigError> {
-                    match opt_str(tbl, key)? {
-                        Some(v) if v.trim().is_empty() => Err(ConfigError::new(format!(
-                            "{scope}.{key} is empty; give a value or leave it out"
-                        ))),
-                        v => Ok(v.map(|v| v.trim().trim_start_matches(['/', '@']).to_string())),
-                    }
-                };
-                let reviewers = match tbl.get("reviewers") {
-                    None => Vec::new(),
-                    Some(item) => item
-                        .as_array()
-                        .and_then(|arr| {
-                            arr.iter()
-                                .map(|v| v.as_str().map(|s| s.trim_start_matches('@').to_string()))
-                                .collect::<Option<Vec<_>>>()
-                        })
-                        .ok_or_else(|| {
-                            ConfigError::new(format!(
-                                "{scope}.reviewers must be a list of agents or roles, like [\"security\"]"
-                            ))
-                        })?,
-                };
-                let max_fix_rounds = match tbl.get("max_fix_rounds") {
-                    None => DEFAULT_FIX_ROUNDS,
-                    Some(_) if reviewers.is_empty() => {
-                        return Err(ConfigError::new(format!(
-                            "{scope}.max_fix_rounds is for a stage with reviewers; add reviewers or leave it out"
-                        )))
-                    }
-                    Some(item) => item
-                        .as_integer()
-                        .and_then(|n| u32::try_from(n).ok())
-                        .filter(|&n| n <= MAX_FIX_ROUNDS)
-                        .ok_or_else(|| {
-                            ConfigError::new(format!(
-                                "{scope}.max_fix_rounds must be a number from 0 to {MAX_FIX_ROUNDS}"
-                            ))
-                        })?,
-                };
-                let per_ticket = opt_bool(tbl, "per_ticket")?.unwrap_or(false);
-                let ship = opt_bool(tbl, "ship")?.unwrap_or(false);
-                if ship && !per_ticket {
-                    return Err(ConfigError::new(format!(
-                        "{scope}.ship needs per_ticket = true: it opens a pull request per ticket"
-                    )));
-                }
-                let (role, pool) = match tbl.get("role") {
-                    Some(item) if item.is_array() => {
-                        let bad = || {
-                            ConfigError::new(format!(
-                                "{scope}.role must be an agent, or a list of agents like [\"mina\", \"kai\"]"
-                            ))
-                        };
-                        let list = item
-                            .as_array()
-                            .and_then(|arr| {
-                                arr.iter()
-                                    .map(|v| {
-                                        v.as_str()
-                                            .map(|s| s.trim().trim_start_matches(['/', '@']))
-                                            .filter(|s| !s.is_empty())
-                                            .map(str::to_string)
-                                    })
-                                    .collect::<Option<Vec<_>>>()
-                            })
-                            .filter(|l| !l.is_empty())
-                            .ok_or_else(bad)?;
-                        let mut seen = HashSet::new();
-                        if let Some(dup) =
-                            list.iter().find(|a| !seen.insert(a.to_ascii_lowercase()))
-                        {
-                            return Err(ConfigError::new(format!(
-                                "{scope}.role lists {dup} twice"
-                            )));
-                        }
-                        if !per_ticket {
-                            return Err(ConfigError::new(format!(
-                                "{scope}.role is a list: a pool needs per_ticket = true, so each agent can take a ticket"
-                            )));
-                        }
-                        (list.first().cloned(), list)
-                    }
-                    _ => (nonempty("role")?, Vec::new()),
-                };
-                let max_parallel = match tbl.get("max_parallel") {
-                    None => None,
-                    Some(_) if !per_ticket => {
-                        return Err(ConfigError::new(format!(
-                            "{scope}.max_parallel is for a per_ticket stage; add per_ticket = true or leave it out"
-                        )))
-                    }
-                    Some(item) => Some(
-                        item.as_integer()
-                            .and_then(|n| u32::try_from(n).ok())
-                            .filter(|&n| n >= 1)
-                            .ok_or_else(|| {
-                                ConfigError::new(format!(
-                                    "{scope}.max_parallel must be a number of tickets (1 or more)"
-                                ))
-                            })?,
-                    ),
-                };
-                stages.push(PipelineStageConfig {
-                    name,
-                    status,
-                    role,
-                    pool,
-                    max_parallel,
-                    skill: nonempty("skill")?,
-                    prompt: match opt_str(tbl, "prompt")? {
-                        Some(p) if p.trim().is_empty() => {
-                            return Err(ConfigError::new(format!(
-                                "{scope}.prompt is empty; give a value or leave it out"
-                            )))
-                        }
-                        p => p.map(|p| p.trim().to_string()),
-                    },
-                    station: opt_str(tbl, "station")?
-                        .map(|s| Station::parse(&s))
-                        .transpose()?,
-                    gate: opt_bool(tbl, "gate")?.unwrap_or(false),
-                    per_ticket,
-                    ship,
-                    reviewers,
-                    max_fix_rounds,
-                });
-            }
-            cfg.pipeline = stages;
-        }
-
-        if let Some(item) = doc.get("permissions") {
-            let tbl = item
-                .as_table()
-                .ok_or_else(|| ConfigError::new("expected a [permissions] table"))?;
-            cfg.permissions = parse_permissions(tbl)?;
-        }
-
-        if let Some(item) = doc.get("worktrees") {
-            let tbl = item
-                .as_table()
-                .ok_or_else(|| ConfigError::new("expected a [worktrees] table"))?;
-            cfg.worktrees = Some(parse_worktrees(tbl)?);
-        }
-        if cfg.worktrees.is_none() {
-            if let Some((i, _)) = cfg.pipeline.iter().enumerate().find(|(_, s)| s.parallel()) {
-                return Err(ConfigError::new(format!(
-                    "pipeline[{i}] works tickets in parallel (a role list or max_parallel), \
-                     which needs a [worktrees] section: each ticket gets a worktree of its own"
-                )));
-            }
-        }
-        // Parallel tickets' pull requests open once they were tested together.
-        let no_suite = cfg.worktrees.as_ref().is_some_and(|w| w.test.is_none());
-        if let Some((i, _)) = cfg
-            .pipeline
-            .iter()
-            .enumerate()
-            .find(|(_, s)| s.ship && s.parallel() && no_suite)
-        {
-            return Err(ConfigError::new(format!(
-                "pipeline[{i}] ships tickets worked in parallel, which needs [worktrees] test: \
-                 your full suite, run on all of them merged together before any pull request \
-                 opens (or test = \"\" to open them without one)"
-            )));
-        }
-
-        cfg.permission_mode = studio_permission_mode(&doc, &cfg.agents)?;
+        read(SECTIONS, &mut cfg, &doc, "")?;
         Ok(cfg)
     }
 }
 
-fn parse_title(studio: &Table) -> Result<Option<String>, ConfigError> {
-    let title = opt_str(studio, "title")?;
-    if title.as_ref().is_some_and(|t| t.trim().is_empty()) {
-        return Err(ConfigError::new("studio.title cannot be empty"));
+/// Reads one key (or a few that belong together) of a table into `T`. The last argument is
+/// the table's name in errors, such as `agents[0]`.
+type Key<T> = fn(&mut T, &Table, &str) -> Result<(), ConfigError>;
+
+/// Reads a table key by key, in order, stopping at the first mistake.
+fn read<T>(keys: &[Key<T>], into: &mut T, tbl: &Table, scope: &str) -> Result<(), ConfigError> {
+    keys.iter().try_for_each(|key| key(into, tbl, scope))
+}
+
+/// Replaces what is in `slot` when the config gives a value.
+fn put<T>(slot: &mut T, value: Option<T>) {
+    if let Some(value) = value {
+        *slot = value;
     }
-    Ok(title)
+}
+
+const SECTIONS: &[Key<StudioConfig>] = &[
+    |cfg, doc, _| match doc.get("studio").and_then(Item::as_table) {
+        Some(studio) => read(STUDIO_KEYS, cfg, studio, "studio"),
+        None => Ok(()),
+    },
+    read_agents,
+    read_pipeline,
+    |cfg, doc, _| {
+        put(
+            &mut cfg.permissions,
+            section(doc, "permissions", parse_permissions)?,
+        );
+        Ok(())
+    },
+    |cfg, doc, _| {
+        cfg.worktrees = section(doc, "worktrees", parse_worktrees)?;
+        Ok(())
+    },
+    check_parallel_stages,
+    |cfg, doc, _| {
+        cfg.permission_mode = studio_permission_mode(doc, &cfg.agents)?;
+        Ok(())
+    },
+];
+
+const STUDIO_KEYS: &[Key<StudioConfig>] = &[
+    |o, t, _| {
+        put(&mut o.title, parse_title(t)?);
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.midnight_mode, opt_bool(t, "midnight_mode")?);
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.events_file, opt_path(t, "events_file")?);
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.decisions_file, opt_path(t, "decisions_file")?);
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.office_bg, opt_path(t, "office_bg")?);
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.auto_spawn_agents, opt_bool(t, "auto_spawn_agents")?);
+        Ok(())
+    },
+    |o, t, _| {
+        let expected = "expected 'idle_lounge_secs' to be a whole number of seconds (0 or more)";
+        put(
+            &mut o.idle_lounge_secs,
+            opt(t, "idle_lounge_secs", |i| int(i, 0..), || expected.into())?,
+        );
+        Ok(())
+    },
+    |o, t, _| {
+        let expected = "expected 'log_history' to be a number of log entries (1 or more)";
+        put(
+            &mut o.log_history,
+            opt(t, "log_history", |i| int(i, 1..), || expected.into())?,
+        );
+        Ok(())
+    },
+    |o, t, _| {
+        let expected = "expected 'budget_usd' to be a positive USD amount (e.g. 5.0)";
+        o.budget_usd = opt(t, "budget_usd", positive_amount, || expected.into())?;
+        Ok(())
+    },
+    |o, t, _| {
+        let expected = "expected 'max_parallel_runs' to be a number of runs at once (1 or more)";
+        o.max_parallel_runs = opt(t, "max_parallel_runs", |i| int(i, 1..), || expected.into())?;
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.notify, opt_bool(t, "notify")?);
+        Ok(())
+    },
+];
+
+/// The table `name`, read by `parse`, if the file has one.
+fn section<T>(
+    doc: &Table,
+    name: &str,
+    parse: fn(&Table) -> Result<T, ConfigError>,
+) -> Result<Option<T>, ConfigError> {
+    let Some(item) = doc.get(name) else {
+        return Ok(None);
+    };
+    let tbl = item
+        .as_table()
+        .ok_or_else(|| ConfigError::new(format!("expected a [{name}] table")))?;
+    parse(tbl).map(Some)
+}
+
+/// The tables of `[[name]]`, if the file has any.
+fn table_array<'a>(
+    doc: &'a Table,
+    name: &str,
+) -> Result<Option<&'a toml_edit::ArrayOfTables>, ConfigError> {
+    let Some(item) = doc.get(name) else {
+        return Ok(None);
+    };
+    item.as_array_of_tables()
+        .map(Some)
+        .ok_or_else(|| ConfigError::new(format!("expected [[{name}]] array of tables")))
+}
+
+fn read_agents(cfg: &mut StudioConfig, doc: &Table, _: &str) -> Result<(), ConfigError> {
+    let Some(tables) = table_array(doc, "agents")? else {
+        return Ok(());
+    };
+    if tables.is_empty() {
+        return Err(ConfigError::new(
+            "[[agents]] must contain at least one agent",
+        ));
+    }
+    cfg.agents = parse_agents(tables)?;
+    // The demo chain names the demo team. A file with a team of its own but no stages
+    // gets no stages, rather than a chain whose agents it doesn't have.
+    cfg.pipeline = Vec::new();
+    Ok(())
+}
+
+fn parse_agents(tables: &toml_edit::ArrayOfTables) -> Result<Vec<AgentConfig>, ConfigError> {
+    let mut seen_ids = HashSet::new();
+    let mut agents = Vec::with_capacity(tables.len());
+    for (idx, tbl) in tables.iter().enumerate() {
+        let agent = parse_agent_table(idx, tbl)?;
+        if !seen_ids.insert(agent.id.to_ascii_lowercase()) {
+            return Err(ConfigError::new(format!(
+                "duplicate agent id '{}' in [[agents]]",
+                agent.id
+            )));
+        }
+        agents.push(agent);
+    }
+    Ok(agents)
+}
+
+fn read_pipeline(cfg: &mut StudioConfig, doc: &Table, _: &str) -> Result<(), ConfigError> {
+    if let Some(tables) = table_array(doc, "pipeline")? {
+        cfg.pipeline = tables
+            .iter()
+            .enumerate()
+            .map(|(idx, tbl)| parse_stage(idx, tbl))
+            .collect::<Result<_, _>>()?;
+    }
+    Ok(())
+}
+
+fn parse_stage(idx: usize, tbl: &Table) -> Result<PipelineStageConfig, ConfigError> {
+    let scope = format!("pipeline[{idx}]");
+    let name = req_str(tbl, "name", &scope)?;
+    let mut stage = PipelineStageConfig::named(&name, StageStatus::Pending);
+    read(STAGE_KEYS, &mut stage, tbl, &scope)?;
+    Ok(stage)
+}
+
+const STAGE_KEYS: &[Key<PipelineStageConfig>] = &[
+    |o, t, _| {
+        put(&mut o.status, opt_with(t, "status", StageStatus::parse)?);
+        Ok(())
+    },
+    |o, t, scope| {
+        let agents = opt(t, "reviewers", str_list, || {
+            format!("{scope}.reviewers must be a list of agents or roles, like [\"security\"]")
+        })?;
+        o.reviewers = agents
+            .unwrap_or_default()
+            .iter()
+            .map(|a| a.trim_start_matches('@').to_string())
+            .collect();
+        Ok(())
+    },
+    read_fix_rounds,
+    |o, t, _| {
+        put(&mut o.per_ticket, opt_bool(t, "per_ticket")?);
+        Ok(())
+    },
+    read_ship,
+    read_role,
+    read_max_parallel,
+    |o, t, scope| {
+        o.skill = bare_name(t, "skill", scope)?;
+        Ok(())
+    },
+    |o, t, scope| {
+        o.prompt = stage_text(t, "prompt", scope)?.map(|p| p.trim().to_string());
+        Ok(())
+    },
+    |o, t, _| {
+        o.station = opt_with(t, "station", Station::parse)?;
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.gate, opt_bool(t, "gate")?);
+        Ok(())
+    },
+];
+
+/// A stage's `key`, which can't be blank.
+fn stage_text(tbl: &Table, key: &str, scope: &str) -> Result<Option<String>, ConfigError> {
+    not_blank(opt_str(tbl, key)?, || {
+        format!("{scope}.{key} is empty; give a value or leave it out")
+    })
+}
+
+/// The name of an agent or skill, without the `@` or `/` it may be written with.
+fn bare_name(tbl: &Table, key: &str, scope: &str) -> Result<Option<String>, ConfigError> {
+    let name = stage_text(tbl, key, scope)?;
+    Ok(name.map(|n| n.trim().trim_start_matches(['/', '@']).to_string()))
+}
+
+fn read_fix_rounds(
+    stage: &mut PipelineStageConfig,
+    tbl: &Table,
+    scope: &str,
+) -> Result<(), ConfigError> {
+    if tbl.contains_key("max_fix_rounds") && stage.reviewers.is_empty() {
+        return Err(ConfigError::new(format!(
+            "{scope}.max_fix_rounds is for a stage with reviewers; add reviewers or leave it out"
+        )));
+    }
+    let rounds = opt(
+        tbl,
+        "max_fix_rounds",
+        |i| int(i, 0..=MAX_FIX_ROUNDS),
+        || format!("{scope}.max_fix_rounds must be a number from 0 to {MAX_FIX_ROUNDS}"),
+    )?;
+    put(&mut stage.max_fix_rounds, rounds);
+    Ok(())
+}
+
+fn read_ship(stage: &mut PipelineStageConfig, tbl: &Table, scope: &str) -> Result<(), ConfigError> {
+    put(&mut stage.ship, opt_bool(tbl, "ship")?);
+    if stage.ship && !stage.per_ticket {
+        return Err(ConfigError::new(format!(
+            "{scope}.ship needs per_ticket = true: it opens a pull request per ticket"
+        )));
+    }
+    Ok(())
+}
+
+/// `role`: an agent, or a list of them, which is the stage's pool.
+fn read_role(stage: &mut PipelineStageConfig, tbl: &Table, scope: &str) -> Result<(), ConfigError> {
+    let Some(list) = tbl.get("role").filter(|i| i.is_array()) else {
+        stage.role = bare_name(tbl, "role", scope)?;
+        return Ok(());
+    };
+    stage.pool = parse_pool(list, scope)?;
+    stage.role = stage.pool.first().cloned();
+    if !stage.per_ticket {
+        return Err(ConfigError::new(format!(
+            "{scope}.role is a list: a pool needs per_ticket = true, so each agent can take a ticket"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_pool(list: &Item, scope: &str) -> Result<Vec<String>, ConfigError> {
+    let pool: Vec<String> = str_list(list)
+        .unwrap_or_default()
+        .iter()
+        .map(|a| a.trim().trim_start_matches(['/', '@']).to_string())
+        .collect();
+    if pool.is_empty() || pool.iter().any(String::is_empty) {
+        return Err(ConfigError::new(format!(
+            "{scope}.role must be an agent, or a list of agents like [\"mina\", \"kai\"]"
+        )));
+    }
+    let mut seen = HashSet::new();
+    match pool.iter().find(|a| !seen.insert(a.to_ascii_lowercase())) {
+        Some(twice) => Err(ConfigError::new(format!(
+            "{scope}.role lists {twice} twice"
+        ))),
+        None => Ok(pool),
+    }
+}
+
+fn read_max_parallel(
+    stage: &mut PipelineStageConfig,
+    tbl: &Table,
+    scope: &str,
+) -> Result<(), ConfigError> {
+    if tbl.contains_key("max_parallel") && !stage.per_ticket {
+        return Err(ConfigError::new(format!(
+            "{scope}.max_parallel is for a per_ticket stage; add per_ticket = true or leave it out"
+        )));
+    }
+    stage.max_parallel = opt(
+        tbl,
+        "max_parallel",
+        |i| int(i, 1..),
+        || format!("{scope}.max_parallel must be a number of tickets (1 or more)"),
+    )?;
+    Ok(())
+}
+
+/// What stages that work tickets in parallel need from `[worktrees]`.
+fn check_parallel_stages(cfg: &mut StudioConfig, _: &Table, _: &str) -> Result<(), ConfigError> {
+    let first = |wanted: fn(&PipelineStageConfig) -> bool| {
+        cfg.pipeline.iter().position(|s| s.parallel() && wanted(s))
+    };
+    let Some(worktrees) = &cfg.worktrees else {
+        return match first(|_| true) {
+            Some(i) => Err(ConfigError::new(format!(
+                "pipeline[{i}] works tickets in parallel (a role list or max_parallel), \
+                 which needs a [worktrees] section: each ticket gets a worktree of its own"
+            ))),
+            None => Ok(()),
+        };
+    };
+    // Parallel tickets' pull requests open once they were tested together.
+    match first(|s| s.ship) {
+        Some(i) if worktrees.test.is_none() => Err(ConfigError::new(format!(
+            "pipeline[{i}] ships tickets worked in parallel, which needs [worktrees] test: \
+             your full suite, run on all of them merged together before any pull request \
+             opens (or test = \"\" to open them without one)"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn parse_title(studio: &Table) -> Result<Option<String>, ConfigError> {
+    not_blank(opt_str(studio, "title")?, || {
+        "studio.title cannot be empty".into()
+    })
 }
 
 fn parse_effort(raw: &str, scope: &str, harness: Option<Harness>) -> Result<String, ConfigError> {
@@ -1116,105 +1209,146 @@ fn parse_effort(raw: &str, scope: &str, harness: Option<Harness>) -> Result<Stri
 fn parse_agent_table(idx: usize, tbl: &Table) -> Result<AgentConfig, ConfigError> {
     let scope = format!("agents[{idx}]");
     let id = req_str(tbl, "id", &scope)?;
-    let name = opt_str(tbl, "name")?.unwrap_or_else(|| id.clone());
-    let role = opt_str(tbl, "role")?.unwrap_or_else(|| "/work".to_string());
-    let station = match (opt_str(tbl, "station")?, opt_str(tbl, "home_station")?) {
-        (Some(_), Some(_)) => {
-            return Err(ConfigError::new(format!(
-                "{scope} sets both 'station' and 'home_station'; use one"
-            )));
-        }
-        (Some(s), None) | (None, Some(s)) => Station::parse(&s)?,
-        (None, None) => Station::DevDesk,
-    };
-    let command = opt_str(tbl, "command")?;
-    let hotkey = match opt_str(tbl, "hotkey")? {
-        Some(h) if h.chars().count() == 1 => h.chars().next(),
-        Some(h) => {
-            return Err(ConfigError::new(format!(
-                "{scope}.hotkey '{h}' must be a single character"
-            )));
-        }
-        None => None,
-    };
-    let hotkey_station = match opt_str(tbl, "hotkey_station")? {
-        Some(s) => Station::parse(&s)?,
-        None => station,
-    };
-    let outfit = match opt_str(tbl, "outfit")? {
-        Some(hex) => HexColor::parse(&hex)?,
-        None => default_outfit_for_index(idx),
-    };
-    let hair = match opt_str(tbl, "hair")? {
-        Some(hex) => HexColor::parse(&hex)?,
-        None => HexColor::from_rgb(42, 46, 62),
-    };
-    let open_cardigan = opt_bool(tbl, "open_cardigan")?.unwrap_or(false);
-    let style = match opt_str(tbl, "style")? {
-        Some(s) => AgentStyle::parse(&s)?,
-        None => AgentStyle::Plain,
-    };
-    let prop = match opt_str(tbl, "prop")? {
-        Some(p) => WorkProp::parse(&p)?,
-        None => WorkProp::None,
-    };
-    let sprite = opt_str(tbl, "sprite")?.map(PathBuf::from);
-    let alert = opt_bool(tbl, "alert")?.unwrap_or(false);
-    let harness = opt_str(tbl, "harness")?
-        .map(|h| Harness::parse(&h))
-        .transpose()
-        .map_err(|e| ConfigError::new(format!("{scope}.harness: {}", e.context)))?;
-    let model = opt_str(tbl, "model")?;
-    let effort = opt_str(tbl, "effort")?
-        .map(|e| parse_effort(&e, &scope, harness))
-        .transpose()?;
-    let permission_mode = agent_permission_mode(tbl, &scope, harness)?;
-    let worktree = match opt_str(tbl, "worktree")? {
-        Some(w) if w.trim().is_empty() => {
-            return Err(ConfigError::new(format!(
-                "{scope}.worktree is empty; give a folder path or leave it out"
-            )));
-        }
-        w => w.map(PathBuf::from),
-    };
-    let skills = match tbl.get("skills") {
-        None => Vec::new(),
-        Some(item) => item
-            .as_array()
-            .and_then(|arr| {
-                arr.iter()
-                    .map(|v| v.as_str().map(str::to_string))
-                    .collect::<Option<Vec<_>>>()
-            })
-            .ok_or_else(|| {
-                ConfigError::new(format!(
-                    "{scope}.skills must be a list of names, like [\"tdd\"]"
-                ))
-            })?,
-    };
-
-    Ok(AgentConfig {
+    let mut agent = AgentConfig {
+        name: id.clone(),
         id,
-        name,
-        role,
-        station,
-        command,
-        hotkey,
-        hotkey_station,
-        outfit,
-        hair,
-        open_cardigan,
-        style,
-        prop,
-        sprite,
-        alert,
-        harness,
-        model,
-        effort,
-        permission_mode,
-        worktree,
-        skills,
-    })
+        role: "/work".to_string(),
+        station: Station::DevDesk,
+        command: None,
+        hotkey: None,
+        hotkey_station: Station::DevDesk,
+        outfit: default_outfit_for_index(idx),
+        hair: HexColor::from_rgb(42, 46, 62),
+        open_cardigan: false,
+        style: AgentStyle::Plain,
+        prop: WorkProp::None,
+        sprite: None,
+        alert: false,
+        harness: None,
+        model: None,
+        effort: None,
+        permission_mode: None,
+        worktree: None,
+        skills: Vec::new(),
+    };
+    read(AGENT_KEYS, &mut agent, tbl, &scope)?;
+    Ok(agent)
+}
+
+const AGENT_KEYS: &[Key<AgentConfig>] = &[
+    |o, t, _| {
+        put(&mut o.name, opt_str(t, "name")?);
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.role, opt_str(t, "role")?);
+        Ok(())
+    },
+    |o, t, scope| {
+        put(&mut o.station, agent_station(t, scope)?);
+        Ok(())
+    },
+    |o, t, _| {
+        o.command = opt_str(t, "command")?;
+        Ok(())
+    },
+    |o, t, scope| {
+        o.hotkey = agent_hotkey(t, scope)?;
+        Ok(())
+    },
+    |o, t, _| {
+        o.hotkey_station = opt_with(t, "hotkey_station", Station::parse)?.unwrap_or(o.station);
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.outfit, opt_with(t, "outfit", HexColor::parse)?);
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.hair, opt_with(t, "hair", HexColor::parse)?);
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.open_cardigan, opt_bool(t, "open_cardigan")?);
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.style, opt_with(t, "style", AgentStyle::parse)?);
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.prop, opt_with(t, "prop", WorkProp::parse)?);
+        Ok(())
+    },
+    |o, t, _| {
+        o.sprite = opt_path(t, "sprite")?;
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.alert, opt_bool(t, "alert")?);
+        Ok(())
+    },
+    |o, t, scope| {
+        let name = opt_str(t, "harness")?;
+        o.harness = name
+            .map(|h| Harness::parse(&h))
+            .transpose()
+            .map_err(|e| ConfigError::new(format!("{scope}.harness: {}", e.context)))?;
+        Ok(())
+    },
+    |o, t, _| {
+        o.model = opt_str(t, "model")?;
+        Ok(())
+    },
+    |o, t, scope| {
+        let level = opt_str(t, "effort")?;
+        o.effort = level
+            .map(|e| parse_effort(&e, scope, o.harness))
+            .transpose()?;
+        Ok(())
+    },
+    |o, t, scope| {
+        o.permission_mode = agent_permission_mode(t, scope, o.harness)?;
+        Ok(())
+    },
+    |o, t, scope| {
+        let folder = not_blank(opt_str(t, "worktree")?, || {
+            format!("{scope}.worktree is empty; give a folder path or leave it out")
+        })?;
+        o.worktree = folder.map(PathBuf::from);
+        Ok(())
+    },
+    |o, t, scope| {
+        let skills = opt(t, "skills", str_list, || {
+            format!("{scope}.skills must be a list of names, like [\"tdd\"]")
+        })?;
+        o.skills = skills.unwrap_or_default();
+        Ok(())
+    },
+];
+
+/// `station`, or its other name `home_station`.
+fn agent_station(tbl: &Table, scope: &str) -> Result<Option<Station>, ConfigError> {
+    let (station, home) = (opt_str(tbl, "station")?, opt_str(tbl, "home_station")?);
+    if station.is_some() && home.is_some() {
+        return Err(ConfigError::new(format!(
+            "{scope} sets both 'station' and 'home_station'; use one"
+        )));
+    }
+    station.or(home).map(|s| Station::parse(&s)).transpose()
+}
+
+fn agent_hotkey(tbl: &Table, scope: &str) -> Result<Option<char>, ConfigError> {
+    let Some(key) = opt_str(tbl, "hotkey")? else {
+        return Ok(None);
+    };
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Ok(Some(c)),
+        _ => Err(ConfigError::new(format!(
+            "{scope}.hotkey '{key}' must be a single character"
+        ))),
+    }
 }
 
 fn default_outfit_for_index(idx: usize) -> HexColor {
@@ -1239,124 +1373,138 @@ fn parse_permissions(tbl: &Table) -> Result<PermissionsConfig, ConfigError> {
             "unknown key 'permissions.{key}' (expected edits or trust_antigravity_sandbox)"
         )));
     }
-    let mut permissions = PermissionsConfig::default();
-    if let Some(edits) = opt_str(tbl, "edits")? {
-        permissions.edits = GateEditPolicy::parse(&edits)?;
-    }
-    if let Some(trust) = opt_bool(tbl, "trust_antigravity_sandbox")? {
-        permissions.trust_antigravity_sandbox = trust;
-    }
-    Ok(permissions)
+    Ok(PermissionsConfig {
+        edits: opt_with(tbl, "edits", GateEditPolicy::parse)?.unwrap_or_default(),
+        trust_antigravity_sandbox: opt_bool(tbl, "trust_antigravity_sandbox")?.unwrap_or_default(),
+    })
 }
 
 fn parse_worktrees(tbl: &Table) -> Result<WorktreesConfig, ConfigError> {
     let mut wt = WorktreesConfig::default();
-    if let Some(dir) = opt_str(tbl, "dir")? {
-        if dir.trim().is_empty() {
-            return Err(ConfigError::new("worktrees.dir cannot be empty"));
-        }
-        wt.dir = PathBuf::from(dir.trim());
-    }
-    if let Some(item) = tbl.get("copy") {
-        let files = item
-            .as_array()
-            .and_then(|arr| {
-                arr.iter()
-                    .map(|v| v.as_str().map(str::to_string))
-                    .collect::<Option<Vec<_>>>()
-            })
-            .ok_or_else(|| {
-                ConfigError::new("worktrees.copy must be a list of files, like [\".env\"]")
-            })?;
-        // Only files inside the project are copied, into the same place in the worktree.
-        for f in &files {
-            let path = Path::new(f);
-            let inside = !f.trim().is_empty()
-                && path.is_relative()
-                && path
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)));
-            if !inside {
-                return Err(ConfigError::new(format!(
-                    "worktrees.copy: '{f}' must be a path inside the project, like \".env\""
-                )));
-            }
-        }
-        wt.copy = files;
-    }
-    if let Some(setup) = opt_str(tbl, "setup")? {
-        if setup.trim().is_empty() {
-            return Err(ConfigError::new(
-                "worktrees.setup cannot be empty; leave it out for no setup",
-            ));
-        }
-        wt.setup = Some(setup);
-    }
-    if let Some(teardown) = opt_str(tbl, "teardown")? {
-        if teardown.trim().is_empty() {
-            return Err(ConfigError::new(
-                "worktrees.teardown cannot be empty; leave it out for no teardown",
-            ));
-        }
-        wt.teardown = Some(teardown);
-    }
-    // `test = ""` says on purpose that there is no suite.
-    wt.test = opt_str(tbl, "test")?;
-    let port = |key: &str, min: i64| -> Result<Option<u16>, ConfigError> {
-        let Some(item) = tbl.get(key) else {
-            return Ok(None);
-        };
-        item.as_integer()
-            .filter(|n| (min..=65_535).contains(n))
-            .map(|n| Some(n as u16))
-            .ok_or_else(|| {
-                ConfigError::new(format!(
-                    "worktrees.{key} must be a whole number from {min} to 65535"
-                ))
-            })
-    };
-    if let Some(base) = port("port_base", 1024)? {
-        wt.port_base = base;
-    }
-    if let Some(block) = port("port_block", 1)? {
-        wt.port_block = block;
-    }
-    if u32::from(wt.port_base) + u32::from(wt.port_block) > 65_536 {
-        return Err(ConfigError::new(
-            "worktrees.port_base + port_block must stay within port 65535",
-        ));
-    }
-    if let Some(item) = tbl.get("env") {
-        let env = item
-            .as_table_like()
-            .ok_or_else(|| ConfigError::new("expected a [worktrees.env] table"))?;
-        for (key, value) in env.iter() {
-            let name_ok = key
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !name_ok {
-                return Err(ConfigError::new(format!(
-                    "worktrees.env: '{key}' isn't a variable name (letters, digits and _)"
-                )));
-            }
-            let value = value
-                .as_str()
-                .ok_or_else(|| ConfigError::new(format!("worktrees.env.{key} must be a string")))?;
-            fill_placeholders(value, |name| {
-                ENV_PLACEHOLDERS.contains(&name).then(String::new)
-            })
-            .map_err(|e| {
-                ConfigError::new(format!(
-                    "worktrees.env.{key}: {e}; it can use {} ({{{{ and }}}} for a brace)",
-                    ENV_PLACEHOLDERS.map(|p| format!("{{{p}}}")).join(", ")
-                ))
-            })?;
-            wt.env.push((key.to_string(), value.to_string()));
-        }
-    }
+    read(WORKTREE_KEYS, &mut wt, tbl, "worktrees")?;
     Ok(wt)
+}
+
+const WORKTREE_KEYS: &[Key<WorktreesConfig>] = &[
+    |o, t, _| {
+        let dir = not_blank(opt_str(t, "dir")?, || {
+            "worktrees.dir cannot be empty".into()
+        })?;
+        put(&mut o.dir, dir.map(|d| PathBuf::from(d.trim())));
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.copy, parse_copy(t)?);
+        Ok(())
+    },
+    |o, t, _| {
+        o.setup = worktree_command(t, "setup")?;
+        Ok(())
+    },
+    |o, t, _| {
+        o.teardown = worktree_command(t, "teardown")?;
+        Ok(())
+    },
+    // `test = ""` says on purpose that there is no suite.
+    |o, t, _| {
+        o.test = opt_str(t, "test")?;
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.port_base, parse_port(t, "port_base", 1024)?);
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.port_block, parse_port(t, "port_block", 1)?);
+        Ok(())
+    },
+    |o, _, _| {
+        if u32::from(o.port_base) + u32::from(o.port_block) > 65_536 {
+            return Err(ConfigError::new(
+                "worktrees.port_base + port_block must stay within port 65535",
+            ));
+        }
+        Ok(())
+    },
+    |o, t, _| {
+        o.env = parse_env(t)?;
+        Ok(())
+    },
+];
+
+fn worktree_command(tbl: &Table, key: &str) -> Result<Option<String>, ConfigError> {
+    not_blank(opt_str(tbl, key)?, || {
+        format!("worktrees.{key} cannot be empty; leave it out for no {key}")
+    })
+}
+
+fn parse_port(tbl: &Table, key: &str, min: u16) -> Result<Option<u16>, ConfigError> {
+    opt(
+        tbl,
+        key,
+        |i| int(i, min..),
+        || format!("worktrees.{key} must be a whole number from {min} to 65535"),
+    )
+}
+
+/// `copy`. Only files inside the project are copied, into the same place in the worktree.
+fn parse_copy(tbl: &Table) -> Result<Option<Vec<String>>, ConfigError> {
+    let files = opt(tbl, "copy", str_list, || {
+        "worktrees.copy must be a list of files, like [\".env\"]".into()
+    })?;
+    match files.iter().flatten().find(|f| !is_inside_path(f)) {
+        Some(f) => Err(ConfigError::new(format!(
+            "worktrees.copy: '{f}' must be a path inside the project, like \".env\""
+        ))),
+        None => Ok(files),
+    }
+}
+
+/// Whether `file` names something below the folder it is relative to.
+fn is_inside_path(file: &str) -> bool {
+    let path = Path::new(file);
+    !file.trim().is_empty()
+        && path.is_relative()
+        && path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// `[worktrees.env]`.
+fn parse_env(tbl: &Table) -> Result<Vec<(String, String)>, ConfigError> {
+    let Some(item) = tbl.get("env") else {
+        return Ok(Vec::new());
+    };
+    item.as_table_like()
+        .ok_or_else(|| ConfigError::new("expected a [worktrees.env] table"))?
+        .iter()
+        .map(|(key, value)| Ok((key.to_string(), parse_env_value(key, value)?)))
+        .collect()
+}
+
+fn parse_env_value(key: &str, value: &Item) -> Result<String, ConfigError> {
+    if !is_variable_name(key) {
+        return Err(ConfigError::new(format!(
+            "worktrees.env: '{key}' isn't a variable name (letters, digits and _)"
+        )));
+    }
+    let value = value
+        .as_str()
+        .ok_or_else(|| ConfigError::new(format!("worktrees.env.{key} must be a string")))?;
+    let known = |name: &str| ENV_PLACEHOLDERS.contains(&name).then(String::new);
+    fill_placeholders(value, known).map_err(|e| {
+        ConfigError::new(format!(
+            "worktrees.env.{key}: {e}; it can use {} ({{{{ and }}}} for a brace)",
+            ENV_PLACEHOLDERS.map(|p| format!("{{{p}}}")).join(", ")
+        ))
+    })?;
+    Ok(value.to_string())
+}
+
+fn is_variable_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// `value` with each `{name}` replaced by `fill(name)`, and `{{` and `}}` by one brace,
@@ -1389,39 +1537,151 @@ pub fn fill_placeholders(
 }
 
 fn req_str(tbl: &Table, key: &str, scope: &str) -> Result<String, ConfigError> {
-    let val = opt_str(tbl, key)?
-        .ok_or_else(|| ConfigError::new(format!("missing required field '{scope}.{key}'")))?;
-    if val.trim().is_empty() {
-        return Err(ConfigError::new(format!(
-            "field '{scope}.{key}' cannot be empty"
-        )));
+    not_blank(opt_str(tbl, key)?, || {
+        format!("field '{scope}.{key}' cannot be empty")
+    })?
+    .ok_or_else(|| ConfigError::new(format!("missing required field '{scope}.{key}'")))
+}
+
+/// `value`, or the error `problem` when it is there but blank.
+fn not_blank(
+    value: Option<String>,
+    problem: impl FnOnce() -> String,
+) -> Result<Option<String>, ConfigError> {
+    match value {
+        Some(v) if v.trim().is_empty() => Err(ConfigError::new(problem())),
+        v => Ok(v),
     }
-    Ok(val)
+}
+
+/// `key` as `convert` reads it, or the error `problem` when it can't.
+fn opt<T>(
+    tbl: &Table,
+    key: &str,
+    convert: impl FnOnce(&Item) -> Option<T>,
+    problem: impl FnOnce() -> String,
+) -> Result<Option<T>, ConfigError> {
+    let Some(item) = tbl.get(key) else {
+        return Ok(None);
+    };
+    match convert(item) {
+        Some(value) => Ok(Some(value)),
+        None => Err(ConfigError::new(problem())),
+    }
+}
+
+/// A whole number within `range`.
+fn int<T: TryFrom<i64> + PartialOrd>(
+    item: &Item,
+    range: impl std::ops::RangeBounds<T>,
+) -> Option<T> {
+    let n = T::try_from(item.as_integer()?).ok()?;
+    range.contains(&n).then_some(n)
+}
+
+fn positive_amount(item: &Item) -> Option<f64> {
+    item.as_float()
+        .or_else(|| item.as_integer().map(|n| n as f64))
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// A list with nothing but strings in it.
+fn str_list(item: &Item) -> Option<Vec<String>> {
+    item.as_array()?
+        .iter()
+        .map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+fn opt_path(tbl: &Table, key: &str) -> Result<Option<PathBuf>, ConfigError> {
+    Ok(opt_str(tbl, key)?.map(PathBuf::from))
+}
+
+/// A string that `parse` turns into a value.
+fn opt_with<T>(
+    tbl: &Table,
+    key: &str,
+    parse: fn(&str) -> Result<T, ConfigError>,
+) -> Result<Option<T>, ConfigError> {
+    opt_str(tbl, key)?.map(|s| parse(&s)).transpose()
 }
 
 fn opt_str(tbl: &Table, key: &str) -> Result<Option<String>, ConfigError> {
-    match tbl.get(key) {
-        None => Ok(None),
-        Some(item) => item
-            .as_str()
-            .map(|s| Some(s.to_string()))
-            .ok_or_else(|| ConfigError::new(format!("expected '{key}' to be a string"))),
-    }
+    let convert = |item: &Item| item.as_str().map(str::to_string);
+    opt(tbl, key, convert, || {
+        format!("expected '{key}' to be a string")
+    })
 }
 
 fn opt_bool(tbl: &Table, key: &str) -> Result<Option<bool>, ConfigError> {
-    match tbl.get(key) {
-        None => Ok(None),
-        Some(item) => item
-            .as_bool()
-            .map(Some)
-            .ok_or_else(|| ConfigError::new(format!("expected '{key}' to be a boolean"))),
-    }
+    opt(tbl, key, Item::as_bool, || {
+        format!("expected '{key}' to be a boolean")
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_name_reads_back_as_its_value() {
+        fn check<T: Copy + PartialEq + fmt::Debug>(
+            names: Names<T>,
+            count: usize,
+            parse: fn(&str) -> Result<T, ConfigError>,
+        ) {
+            assert_eq!(names.len(), count);
+            for (value, all) in names {
+                for name in *all {
+                    let shouted = format!(" {} ", name.to_uppercase());
+                    assert_eq!(parse(&shouted).unwrap(), *value, "{name}");
+                }
+            }
+            assert!(parse("nope").unwrap_err().to_string().contains("'nope'"));
+        }
+        check(STATIONS, 5, Station::parse);
+        check(HARNESSES, 5, Harness::parse);
+        check(STYLES, 4, AgentStyle::parse);
+        check(PROPS, 5, WorkProp::parse);
+        check(STATUSES, 4, StageStatus::parse);
+        assert_eq!(Station::parse("dev-desk").unwrap(), Station::DevDesk);
+    }
+
+    /// The matches here don't compile until a new variant is added to them, a reminder that
+    /// it needs a line in its table too.
+    #[test]
+    fn every_value_has_a_name_and_a_prop_its_color() {
+        for (station, _) in STATIONS {
+            let name = match station {
+                Station::Whiteboard => "Whiteboard",
+                Station::DevDesk => "DevDesk",
+                Station::ServerRack => "ServerRack",
+                Station::ApprovalGate => "ApprovalGate",
+                Station::Lounge => "Lounge",
+            };
+            assert_eq!(station.as_str(), name);
+        }
+        for (harness, _) in HARNESSES {
+            let name = match harness {
+                Harness::Claude => "claude",
+                Harness::Gemini => "gemini",
+                Harness::Antigravity => "antigravity",
+                Harness::Codex => "codex",
+                Harness::OpenCode => "opencode",
+            };
+            assert_eq!(harness.as_str(), name);
+        }
+        for (prop, _) in PROPS {
+            let color = match prop {
+                WorkProp::None => [0, 0, 0],
+                WorkProp::Notebook => [245, 238, 220],
+                WorkProp::Headphones => [68, 76, 96],
+                WorkProp::Tablet => [96, 112, 136],
+                WorkProp::Mug => [242, 236, 224],
+            };
+            assert_eq!(prop.color(), color);
+        }
+    }
 
     #[test]
     fn a_permission_mode_is_the_agents_own_or_the_studios() {
