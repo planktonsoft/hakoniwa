@@ -9,7 +9,7 @@ decisions_file = ".hakoniwa/decisions.jsonl"
 office_bg = "assets/office_bg.png"
 auto_spawn_agents = true   # unknown agent ids in events get their own character
 idle_lounge_secs = 120     # seconds without events before an agent rests in the Lounge (0 = never)
-# max_parallel_runs = 4    # most agent runs, setups and teardowns at once (default: half the cores)
+# max_parallel_runs = 4    # most agent runs, setups, teardowns and suites at once (default: half the cores)
 
 # Valid stations: "Whiteboard", "DevDesk", "ServerRack", "ApprovalGate", "Lounge"
 # Valid styles:   "plain", "glasses", "ponytail", "cap"
@@ -95,7 +95,7 @@ name = "tdd"
 role = "mina"
 skill = "tdd"
 per_ticket = true   # once per open issue labelled ready-for-agent
-ship = true         # each ticket to its own pull request before the next starts
+ship = true         # each ticket to its own pull request before the next starts (a pool: see below)
 reviewers = ["ren"] # each ticket, as Mina finishes it; a block goes back to her
 max_fix_rounds = 2
 
@@ -116,7 +116,7 @@ max_fix_rounds = 2
 # DATABASE_URL = "postgres://localhost:5432/{db_name}"
 #
 # With [worktrees], a per_ticket stage can also have a pool: role = ["mina", "kai"]
-# works two tickets at once (max_parallel caps it), and one failed ticket doesn't stop
+# (add Kai to the [[agents]] first) works two tickets at once (max_parallel caps it), and one failed ticket doesn't stop
 # the others. Then their branches are merged in .worktrees/integration and test runs
 # there; a conflict or a failed suite asks you. The stages after it (like qa below) run
 # in that worktree. With ship = true, each integrated ticket gets its own pull request

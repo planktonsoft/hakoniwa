@@ -191,9 +191,11 @@ test = "npm test"
 
 If a ticket conflicts with the ones before it, or the suite fails, the approval bar asks. `Y` on a conflict integrates again without that ticket. Its issue stays open for a later `/pipeline`; bring its branch up to date with the default branch first. `Y` on a failed suite goes on anyway.
 
+Without `ship`, the merged result is the branch `hakoniwa/integration`. Merge it yourself, and close the issues or take off their `ready-for-agent` label, before the next `/pipeline`: that one starts the branch over, and works every issue that still has the label.
+
 Add `ship = true` to the pool stage and each integrated ticket gets its own pull request into the default branch. Each body says what order to merge them in. A shipping pool needs `test` (`test = ""` opens them without a suite). Each ticket's worktree goes once it's done with. When a chain has ended, `/pipeline clean` removes what is left (`--force` for worktrees with uncommitted changes); branches stay.
 
-To have another agent review a stage's work and send it back until it is right, add `reviewers = ["qa"]` to the stage. Each reviewer ends its reply with `Verdict: block` or `Verdict: pass`. A block sends the work back to the stage's agent with the review, up to `max_fix_rounds` times (2 unless you set it). If it is still blocked after that, or a review has no verdict, the approval bar asks you whether to go on. Reviews and fixes run in the stage agent's folder, so a reviewer sees the changes even if it has a `worktree` of its own. A reviewer on a different harness from the stage's agent gives the most independent check.
+To have another agent review a stage's work and send it back until it is right, add `reviewers = ["qa"]` to the stage. Each reviewer ends its reply with `Verdict: block` or `Verdict: pass`. A block sends the work back to the stage's agent with the review, up to `max_fix_rounds` times (2 unless you set it). If it is still blocked after that, or a review has no verdict, the approval bar asks you whether to go on. Reviews and fixes run where the work was done (the stage agent's folder, or the ticket's worktree), so a reviewer sees the changes even if it has a `worktree` of its own. A reviewer on a different harness from the stage's agent gives the most independent check.
 
 Every stage gets your input as the chain's goal. Give a stage a `skill` or a `prompt` that says what its part is; otherwise the `check` agent above might do the whole job again.
 
@@ -245,6 +247,7 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | A `per_ticket` stage fails with `couldn't list tickets` | Check `gh issue list --label ready-for-agent` works in the project folder (`gh auth login` first). |
 | The log says `.env wasn't copied: git doesn't ignore it` | Add the file to `.gitignore`. Hakoniwa only copies files git ignores, so a secret can't end up in a commit. |
 | The approval bar says `#17 … conflicts with #12 in src/app.rs` | Two tickets changed the same lines. `Y` goes on without #17: its issue stays open, and its worktree and branch `hakoniwa/issue-17` stay. Merge the default branch into that branch (in `.worktrees/issue-17`) and resolve the conflict before a later `/pipeline` picks it up. |
+| A ticket fails with `couldn't get its worktree ready: it holds …` | An earlier run left work in `.worktrees/issue-<n>` that Hakoniwa couldn't save safely, so it left the worktree alone. Finish or abort any merge or rebase there, commit the work to `hakoniwa/issue-<n>` or discard it, then start the pipeline again. |
 | `pipeline[N] ships tickets worked in parallel, which needs [worktrees] test` | A pool stage with `ship = true` opens pull requests only after the tickets were tested together. Set `[worktrees] test` to your full suite, or `test = ""` to open them without one. |
 | `/pipeline clean` says `kept …` | That worktree has uncommitted changes, or its teardown failed. Look at it, then run `/pipeline clean --force` to remove it anyway. |
 | The approval bar says `The integration suite failed: …` | The tickets pass on their own but not together. Look in `.worktrees/integration`, where they are merged, and run the suite there. `Y` goes on anyway; the stage's result says the suite failed. |
@@ -253,7 +256,7 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | The log says `waiting: N runs already going (max_parallel_runs)` | That many runs already go at once; the run starts when one ends. Raise `[studio] max_parallel_runs` if your machine can take more. |
 | A ticket says `not started: the budget ($…) is spent` | `[studio] budget_usd` was reached. Answer `Y` to go on with what was done, raise the budget, and run `/pipeline` again for the rest: they keep their `ready-for-agent` label. |
 | A stage fails with `no free block of ports` | The slots ran past port 65535. Lower `port_base` or `port_block` in `[worktrees]`. |
-| The log says `kept .worktrees/issue-<n>: teardown '…' failed` | Fix what the teardown's output names, then run it yourself in that worktree and remove it with `git worktree remove`. |
+| The log says `kept .worktrees/issue-<n>: teardown '…' failed` | Fix what the teardown's output names, then run `/pipeline clean` once the chain has ended: it runs the teardown again and removes the worktree. |
 | A Gemini run says the folder isn't trusted | Open `gemini` in that folder once and trust it, or set `GEMINI_CLI_TRUST_WORKSPACE=true`. |
 | A Gemini run couldn't write or run a command | Headless Gemini denies tools that need approval. Allow them in Gemini's settings or policies. |
 | Antigravity's agent never moves | Trust the folder in Antigravity, then start a new session. (Runs Hakoniwa starts move without this.) |

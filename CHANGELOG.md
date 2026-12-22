@@ -6,6 +6,22 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+### Added
+
+- Work several tickets at once: a `per_ticket` stage's `role` can name several agents (`role = ["mina", "kai"]`), each working one ticket at a time in a git worktree of its own. `max_parallel` caps the tickets in flight, and one failed ticket doesn't stop the others (#109).
+- `[worktrees]`: each ticket gets its own worktree and branch, with files copied in (`copy`) and a `setup` command run before its agent starts. A restart picks them up again (#101).
+- Each ticket gets its own block of ports, Docker Compose project name and database name, for its runs, `setup` and `teardown`. `[worktrees.env]` adds your own variables (#108).
+- A stage that works tickets in parallel merges them in order on `hakoniwa/integration` and runs `[worktrees] test` on all of them together. A conflict or a failed suite asks you, and later stages run in the merged worktree (#111).
+- `ship = true` on such a stage opens a pull request per ticket into the default branch, each saying what order to merge them in (#113).
+- `/pipeline clean [--force]` removes the worktrees left over once a chain has ended (#113).
+- `[studio] max_parallel_runs` caps the agent runs, setups, teardowns and suites going at once. It defaults to half the machine's cores (#109).
+
+### Changed
+
+- Agent runs over `max_parallel_runs` now wait, `/run` ones included (#109).
+- Once `[studio] budget_usd` is spent, no new fix round starts, and a parallel stage starts no new ticket. It used to be a warning only (#109).
+- A ticket's reviews and fixes run where its work was done, even when the reviewer has a `worktree` of its own (#100).
+
 ## [0.6.0] - 2026-12-21
 
 ### Added

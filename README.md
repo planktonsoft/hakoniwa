@@ -346,17 +346,30 @@ Then type `/pipeline fix the login timeout` in the prompt bar. Each stage runs i
 1. The stage's agent walks to its station and gets the stage's skill on your input (`/to-spec fix the login timeout`), followed by what the previous stage handed on: its result, and its reviewers' findings.
    - A stage's `prompt` says what its agent should do. It follows the skill, or, with no skill, it is the agent's task and your input is given as the chain's goal.
    - A later stage with neither is told which stage it does and that the earlier stages have done theirs. Without that, a `test` stage told only "fix the login timeout" would fix it all over again.
-   - A `per_ticket` stage first lists the project's open GitHub issues labelled `ready-for-agent` (with `gh`), and runs once per issue, oldest first: `/tdd #12 Add a parser`. The runs go to its agent one at a time. The stage is done when every issue's run has finished, and it hands on each issue's result under a `## #12 Add a parser` heading. One failed run fails the stage, naming the issue. With no ready issues, the stage says so and is done. The list is saved with the chain, so a restart reruns only the issues that weren't finished.
-   - With `ship = true`, a `per_ticket` stage takes **each ticket all the way to a pull request before the next starts**, instead of starting them all at once. See *Shipping tickets* below.
-2. Its `reviewers` then each review that result; on a `per_ticket` stage, each issue's, as soon as its run ends. Reviews run in the stage agent's folder, where the work was done, even when a reviewer has a `worktree` of its own. A reviewer lists what must be fixed, then any nits, and ends with `Verdict: block` or `Verdict: pass`.
+   - A `per_ticket` stage first lists the project's open GitHub issues labelled `ready-for-agent` (with `gh`), and runs once per issue, oldest first: `/tdd #12 Add a parser`. The runs go to its agent one at a time, unless the stage has several agents (see *Working the backlog* below). The stage is done when every issue's run has finished, and it hands on each issue's result under a `## #12 Add a parser` heading. With one agent, one failed run fails the stage, naming the issue. With no ready issues, the stage says so and is done. The list is saved with the chain, so a restart reruns only the issues that weren't finished.
+   - With `ship = true`, a one-agent `per_ticket` stage takes **each ticket all the way to a pull request before the next starts**. See *Shipping tickets* below.
+2. Its `reviewers` then each review that result; on a `per_ticket` stage, each issue's, as soon as its run ends. Reviews run where the work was done (the stage agent's folder, or the ticket's worktree with `[worktrees]`), even when a reviewer has a `worktree` of its own. A reviewer lists what must be fixed, then any nits, and ends with `Verdict: block` or `Verdict: pass`.
    - When every reviewer passes it, the work goes on, and the nits are handed on with it.
    - When one blocks it, the stage's agent gets the blocking reviews to fix (only that issue, on a `per_ticket` stage), and then the reviewers look again. The log says `blocked by Ren; back to Mina (fix round 1/2)`.
    - When it is still blocked after `max_fix_rounds` rounds (2 unless set; 0 asks you at the first block), or a reviewer's reply has no `Verdict:` line, the work waits for you. Once the stage's other work is done, the approval bar asks `the tdd review needs you … Go on anyway?`, and the log shows each held piece with the first line of each review. `Y` goes on with the reviews handed on (it answers the stage's own gate too), and `N` stops the chain.
 3. At a `gate` stage, the approval bar asks whether to go on: `Y` starts the next stage, `N` stops the chain.
 
+### Working the backlog (`per_ticket = true`)
+
+A `per_ticket` stage can work your `ready-for-agent` issues in four ways:
+
+| You set | Tickets run | Each works in | You end up with |
+| --- | --- | --- | --- |
+| `per_ticket` | one at a time | the agent's folder | all the changes in that folder |
+| + `ship` | one at a time | the agent's folder | stacked pull requests |
+| + `[worktrees]` | one at a time | its own worktree | a branch per ticket, or stacked pull requests with `ship` |
+| + `[worktrees]` and a pool (`role = ["mina", "kai"]`) | several at once | its own worktree | the tickets merged and tested on `hakoniwa/integration`, plus a separate pull request each with `ship` |
+
+The next three sections cover `ship`, `[worktrees]` and pools. Without `ship`, Hakoniwa opens no pull requests and leaves the issues open and labelled, so the next `/pipeline` would work them again: merge the work and close them, or take the label off, first.
+
 ### Shipping tickets (`ship = true`)
 
-On a `per_ticket` stage, `ship = true` finishes one issue before starting the next:
+On a `per_ticket` stage with one agent, `ship = true` finishes one issue before starting the next (a pool ships differently: see *Several agents on one stage*):
 
 1. Before the first ticket, Hakoniwa stashes anything uncommitted in the stage's agent's folder (its `worktree`, or the project). Usually that's files an earlier stage's agent left in a shared folder. They are kept, not lost, and they don't end up in the first ticket's pull request. The log names the files and the command to get them back (`git -C <folder> stash apply <commit>`). Hakoniwa then fetches and moves the folder to `origin/<default branch>` (detached), so the work starts from an up-to-date base.
 2. The agent works on the ticket. Its prompt says Hakoniwa does the git work: it may commit, but doesn't switch branches, push or open a pull request.
@@ -376,6 +389,7 @@ dir = ".worktrees"     # tickets go to .worktrees/issue-<n> (the default)
 copy = [".env"]        # gitignored files copied from the project into each new worktree
 setup = "npm ci"       # run in each new worktree before any agent works in it
 teardown = "docker compose down -v"   # run in a worktree before Hakoniwa removes it
+test = "npm test"      # the full suite, run on a pool's tickets merged together (see the next section)
 port_base = 20000      # ticket slot s gets ports port_base + s*port_block .. (the default)
 port_block = 10        # ports per slot (the default)
 
@@ -404,12 +418,14 @@ PORT = "{port_base}"
 
   `<project>` is the project folder's name, lower-cased, with anything but letters, digits, `-` and `_` made `-` (`_` in the DB name). `[worktrees.env]` adds your own variables, and can override these. In its values Hakoniwa fills in `{ticket}`, `{slot}`, `{port_base}`, `{db_name}` and `{compose_project}` (a shell doesn't). Write `{{` and `}}` for a literal brace, as in `'${{HOME}}/cache'` or JSON. A set-up ticket keeps the values it started with, even if `hakoniwa.toml` changes before a restart. Hakoniwa sets no `PORT` of its own, so a `PORT` your project sets isn't overridden. Map it, as above, if your app reads one.
 - The same values are written to `.hakoniwa/ticket.env` in the worktree (excluded from git), as `export` lines. Run `. .hakoniwa/ticket.env` in a shell there to get them, for a server you start yourself or a tool that doesn't pass on its harness's variables.
-- Before it makes a ticket's worktree, Hakoniwa checks that nothing else listens on the slot's ports, on `127.0.0.1` and `::1`. If one is taken, by a program outside Hakoniwa, the ticket moves to the next slot, and the log says which port. A slot stays taken until its ticket's worktree is removed, after its teardown. Ports Hakoniwa hands out never overlap: a slot whose block would pass port 65535 fails the stage.
+- Before it makes a ticket's worktree, Hakoniwa checks that nothing else listens on the slot's ports, on `127.0.0.1` and `::1`. If one is taken, by a program outside Hakoniwa, the ticket moves to the next slot, and the log says which port. A slot stays taken until its ticket's worktree is removed, after its teardown. Ports Hakoniwa hands out never overlap: a slot whose block would pass port 65535 fails the stage (with a pool, only its ticket).
 - `teardown` runs with `sh -c` in a worktree before Hakoniwa removes it, and before it makes again one whose setup was cut short. Use it to stop the ticket's containers and drop its database. If it fails before a removal, the worktree is kept and the log says why.
 - The chain saves each ticket's worktree and whether its setup finished. After a restart, a worktree whose setup finished is used again. One whose setup was cut short is removed and made again. One that was deleted is made again on its branch: its commits are still there, but uncommitted work is lost, and the log says so.
-- A setup that fails fails the stage, with the last lines of its output. The worktree is kept for you to look at.
+- A setup that fails fails the stage (with a pool, only its ticket), with the last lines of its output. The worktree is kept for you to look at.
+- A worktree kept from an earlier chain is made again when a new `/pipeline` works its ticket. Uncommitted work in it is first committed to the ticket's branch, so the ticket goes on from there. If that can't be done safely (an unfinished merge, rebase or cherry-pick, or a worktree that isn't on its branch's latest commit), it is left as it is, and the ticket fails with the reason. If its setup never finished, it is made again from scratch.
+- The integration worktree is different: each integration starts it over, so don't keep work there.
 - With `ship = true`, the agent's folder isn't stashed or moved. Each ticket's worktree starts from the ticket before's branch, so the pull requests still stack. A shipped ticket's worktree is removed (its branch stays). If it has files that aren't committed, it is kept and the log says why.
-- Without `ship`, each ticket starts from the default branch on its own branch, and the worktrees stay. Nothing combines the branches yet, so a later stage, in its own folder, doesn't see their work. Combining them is planned (#70).
+- Without `ship`, each ticket starts from the default branch on its own branch, and the worktrees stay. With one agent, nothing combines the branches, so a later stage, in its own folder, doesn't see their work. Give the stage a pool, or `max_parallel = 1`, to have them merged and tested together (next section).
 
 ### Several agents on one stage (`role = [...]`)
 
@@ -436,8 +452,9 @@ reviewers = ["ren"]
 - A **failed suite** asks too: `Y` goes on anyway, `N` stops. The stage's result, which the next stage gets, ends with what was merged, what was left out and how the suite went. Without `test` (or with `test = ""`), no suite runs.
 - A later stage that doesn't work tickets (QA, say) runs in the integration worktree, with its env, so it sees all the tickets together.
 - A restart during integration starts it again from the default branch: it is safe to repeat. Once the pull requests are opening, a restart goes on with those not open yet.
+- The next parallel stage resets `hakoniwa/integration`. Without `ship`, that branch is the stage's combined result, so merge or push it before you run another.
 - `max_parallel` alone (with one agent) turns on the same handling without a pool.
-- Without a list or `max_parallel`, a stage works as described above.
+- Without a list or `max_parallel`, a stage works as described in the sections above.
 - **`ship = true`** on such a stage opens one pull request per integrated ticket, once integration is done, from each ticket's worktree into the default branch. They don't stack: each holds only its own ticket's work. They open one at a time, in merge order. Each body says to merge them in this order (`#12, #15, #17`), at which commit of `hakoniwa/integration` they were tested together, and whether the suite passed or you went on after it failed. A parallel `ship` stage needs `[worktrees] test`. To open the pull requests without a suite, set `test = ""`.
 - **Cleanup.** A ticket's worktree is torn down and removed once its pull request is open, or once integration is done when the stage doesn't ship. Failed, held-out and conflicting tickets keep theirs. So does the integration worktree, for the stages after it.
 - **`/pipeline clean`** removes Hakoniwa's leftover worktrees (`issue-<n>` and `integration` under `[worktrees] dir`), each after its `teardown` with its own env. It only runs when no chain is running. A worktree with uncommitted changes, or whose teardown failed, is kept and named in the log. `/pipeline clean --force` (or `-f`) removes those too, and what isn't committed in them is lost. The log warns when a teardown failed, as what it should have stopped may still run. Branches always stay.
@@ -447,7 +464,7 @@ Two limits apply across everything Hakoniwa runs:
 - **`[studio] max_parallel_runs`** caps the agent runs (pipeline and `/run`), `setup` and `teardown` commands, and the integration's suite, going at once. It defaults to half the machine's cores (at least one), since each ticket usually starts builds and tests of its own. Runs over it wait in order, and the log says `waiting: 4 runs already going (max_parallel_runs)`. Hakoniwa can't see free memory, so set it lower for memory-hungry projects.
 - **`[studio] budget_usd`**: once the runs' reported cost reaches it, no new ticket and no new fix round starts. What is out finishes. A review that would send work back is held instead, and a parallel stage then asks you, listing the tickets it didn't start (`budget spent: 2 tickets not started`). Cost only counts what the harnesses report.
 
-Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending, `▶` active, `✓` done or `✗` failed. A failed run fails its stage and stops the chain. `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs (only the chain's: an agent's own `/run` prompts are left alone). The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
+Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending, `▶` active, `✓` done or `✗` failed. A failed run fails its stage and stops the chain (except a pool's, see above). `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs (only the chain's: an agent's own `/run` prompts are left alone). The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
 
 A `hakoniwa.toml` with its own `[[agents]]` and no `[[pipeline]]` has no stages: the PIPELINE panel is hidden and `/pipeline` says how to add some. Only the demo team, with no `[[agents]]` in the file, comes with the demo chain. Stages run through `/run` (see above), so every stage's agent needs a `harness` that Hakoniwa can start. Stages without a `role` are only shown, and `hakoniwa emit --stage` still updates them.
 
