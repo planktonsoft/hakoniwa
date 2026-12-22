@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::{ConfigError, Harness, PermissionMode, StudioConfig};
+use crate::flags::{Flag, Table};
 use crate::skills::SkillIndex;
 
 /// Set on every agent Hakoniwa starts. Hooks without `--run` (from `hakoniwa connect`) see it
@@ -1818,43 +1819,48 @@ pub struct RunOptions {
     pub config_path: Option<PathBuf>,
 }
 
+#[derive(Default)]
+struct RunArgs {
+    agent: Option<String>,
+    resume: Option<Resume>,
+    config_path: Option<PathBuf>,
+    words: Vec<String>,
+}
+
+const FLAGS: Table<RunArgs> = Table {
+    kind: "run flag",
+    word: Some(|o, word| {
+        o.words.push(word);
+        Ok(())
+    }),
+    flags: &[
+        Flag::value(&["--agent", "-a"], |o, v| {
+            o.agent = Some(v);
+            Ok(())
+        }),
+        Flag::value(&["--resume", "-r"], |o, v| {
+            o.resume = Some(match v.as_str() {
+                "last" => Resume::Last,
+                _ => Resume::Session(v),
+            });
+            Ok(())
+        }),
+        Flag::value(&["--config", "-c"], |o, v| {
+            o.config_path = Some(v.into());
+            Ok(())
+        }),
+        Flag::rest(&["--"], |o, words| o.words.extend(words)),
+    ],
+};
+
 /// Parses the arguments after `run`.
 pub fn parse_args(args: &[String]) -> Result<RunOptions, ConfigError> {
-    let (mut agent, mut resume, mut config_path) = (None, Resume::New, None);
-    let mut words: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        let mut value = || {
-            i += 1;
-            args.get(i)
-                .cloned()
-                .ok_or_else(|| ConfigError::new(format!("missing value after {arg}")))
-        };
-        match arg {
-            "--agent" | "-a" => agent = Some(value()?),
-            "--resume" | "-r" => {
-                resume = match value()?.as_str() {
-                    "last" => Resume::Last,
-                    id => Resume::Session(id.to_string()),
-                }
-            }
-            "--config" | "-c" => config_path = Some(PathBuf::from(value()?)),
-            "--" => {
-                words.extend(args[i + 1..].iter().cloned());
-                break;
-            }
-            flag if flag.starts_with('-') && flag.len() > 1 => {
-                return Err(ConfigError::new(format!(
-                    "unknown run flag '{flag}' (run 'hakoniwa --help' for usage)"
-                )));
-            }
-            word => words.push(word.to_string()),
-        }
-        i += 1;
-    }
-    let agent = agent.ok_or_else(|| ConfigError::new("run needs --agent <id>"))?;
-    let prompt = words.join(" ");
+    let mut opts = RunArgs::default();
+    FLAGS.parse(args, &mut opts)?;
+    let agent = opts
+        .agent
+        .ok_or_else(|| ConfigError::new("run needs --agent <id>"))?;
+    let prompt = opts.words.join(" ");
     if prompt.trim().is_empty() {
         return Err(ConfigError::new(
             "run needs a prompt, like: hakoniwa run --agent dev \"fix the build\"",
@@ -1863,8 +1869,8 @@ pub fn parse_args(args: &[String]) -> Result<RunOptions, ConfigError> {
     Ok(RunOptions {
         agent,
         prompt,
-        resume,
-        config_path,
+        resume: opts.resume.unwrap_or(Resume::New),
+        config_path: opts.config_path,
     })
 }
 

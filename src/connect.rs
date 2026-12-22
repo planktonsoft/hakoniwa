@@ -6,6 +6,7 @@ use std::{fs, path::Path};
 use serde_json::{json, Map, Value};
 
 use crate::config::{ConfigError, HexColor, StudioConfig};
+use crate::flags::{Flag, Table};
 
 /// A coding agent whose settings file `connect` can edit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -442,9 +443,64 @@ fn apply(
     Ok(())
 }
 
+const FLAGS: Table<ConnectOptions> = Table {
+    kind: "flag",
+    word: Some(|o, name| {
+        if !o.targets.is_empty() {
+            return Err(ConfigError::new(format!("unexpected argument '{name}'")));
+        }
+        o.targets = parse_targets(&name)?;
+        Ok(())
+    }),
+    flags: &[
+        Flag::value(&["--agent", "-a"], |o, v| {
+            o.agent = Some(v);
+            Ok(())
+        }),
+        Flag::value(&["--config", "-c"], |o, v| {
+            o.config_path = Some(v.into());
+            Ok(())
+        }),
+        Flag::on(&["--global", "-g"], |o| o.global = true),
+        Flag::on(&["--local", "-l"], |o| o.local = true),
+        Flag::on(&["--gate"], |o| o.gate = true),
+        Flag::on(&["--dry-run", "-n"], |o| o.dry_run = true),
+    ],
+};
+
+const TARGET_NAMES: &[(&[&str], &[Target])] = &[
+    (&["claude", "claude-code"], &[Target::Claude]),
+    (&["gemini", "gemini-cli"], &[Target::Gemini]),
+    (&["antigravity", "agy"], &[Target::Antigravity]),
+    (&["codex", "codex-cli"], &[Target::Codex]),
+    (&["opencode", "open-code"], &[Target::OpenCode]),
+    (
+        &["all"],
+        &[
+            Target::Claude,
+            Target::Gemini,
+            Target::Antigravity,
+            Target::Codex,
+            Target::OpenCode,
+        ],
+    ),
+];
+
+fn parse_targets(raw: &str) -> Result<Vec<Target>, ConfigError> {
+    let name = raw.to_ascii_lowercase();
+    TARGET_NAMES
+        .iter()
+        .find(|(names, _)| names.contains(&name.as_str()))
+        .map(|(_, targets)| targets.to_vec())
+        .ok_or_else(|| {
+            ConfigError::new(format!(
+                "unknown agent '{name}' (expected claude, gemini, antigravity, codex, opencode, or all)"
+            ))
+        })
+}
+
 /// Parses the arguments after `connect` / `disconnect`.
 pub fn parse_args(remove: bool, args: &[String]) -> Result<ConnectOptions, ConfigError> {
-    let mut targets = None;
     let mut opts = ConnectOptions {
         remove,
         targets: Vec::new(),
@@ -455,84 +511,46 @@ pub fn parse_args(remove: bool, args: &[String]) -> Result<ConnectOptions, Confi
         dry_run: false,
         config_path: None,
     };
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        let mut value = || {
-            i += 1;
-            args.get(i)
-                .cloned()
-                .ok_or_else(|| ConfigError::new(format!("missing value after {arg}")))
-        };
-        match arg {
-            "--agent" | "-a" => opts.agent = Some(value()?),
-            "--config" | "-c" => opts.config_path = Some(value()?.into()),
-            "--global" | "-g" => opts.global = true,
-            "--local" | "-l" => opts.local = true,
-            "--gate" => opts.gate = true,
-            "--dry-run" | "-n" => opts.dry_run = true,
-            flag if flag.starts_with('-') => {
-                return Err(ConfigError::new(format!(
-                    "unknown flag '{flag}' (run 'hakoniwa --help' for usage)"
-                )));
-            }
-            name if targets.is_none() => {
-                targets = Some(match name.to_ascii_lowercase().as_str() {
-                    "claude" | "claude-code" => vec![Target::Claude],
-                    "gemini" | "gemini-cli" => vec![Target::Gemini],
-                    "antigravity" | "agy" => vec![Target::Antigravity],
-                    "codex" | "codex-cli" => vec![Target::Codex],
-                    "opencode" | "open-code" => vec![Target::OpenCode],
-                    "all" => vec![
-                        Target::Claude,
-                        Target::Gemini,
-                        Target::Antigravity,
-                        Target::Codex,
-                        Target::OpenCode,
-                    ],
-                    other => {
-                        return Err(ConfigError::new(format!(
-                            "unknown agent '{other}' (expected claude, gemini, antigravity, codex, opencode, or all)"
-                        )));
-                    }
-                });
-            }
-            extra => {
-                return Err(ConfigError::new(format!("unexpected argument '{extra}'")));
-            }
-        }
-        i += 1;
+    FLAGS.parse(args, &mut opts)?;
+    match conflict(&opts) {
+        Some(problem) => Err(ConfigError::new(problem)),
+        None => Ok(opts),
     }
-    opts.targets = targets.ok_or_else(|| {
-        ConfigError::new(
-            "name the agent to connect: claude, gemini, antigravity, codex, opencode, or all",
-        )
-    })?;
-    if opts.agent.is_some() && opts.targets.len() > 1 {
-        return Err(ConfigError::new(
-            "--agent needs one target; connect each agent separately",
-        ));
-    }
+}
+
+/// The first thing wrong with the options taken together.
+fn conflict(opts: &ConnectOptions) -> Option<&'static str> {
     // Antigravity's project file is already the personal choice: `--local` means it too.
-    if opts.local
-        && opts
-            .targets
-            .iter()
-            .any(|t| matches!(t, Target::Gemini | Target::Codex | Target::OpenCode))
-    {
-        return Err(ConfigError::new(
+    let no_local = opts
+        .targets
+        .iter()
+        .any(|t| matches!(t, Target::Gemini | Target::Codex | Target::OpenCode));
+    let conflicts = [
+        (
+            opts.targets.is_empty(),
+            "name the agent to connect: claude, gemini, antigravity, codex, opencode, or all",
+        ),
+        (
+            opts.agent.is_some() && opts.targets.len() > 1,
+            "--agent needs one target; connect each agent separately",
+        ),
+        (
+            opts.local && no_local,
             "--local is only for claude (.claude/settings.local.json) and antigravity (.agents/hooks.json)",
-        ));
-    }
-    if opts.gate && opts.remove {
-        return Err(ConfigError::new(
+        ),
+        (
+            opts.gate && opts.remove,
             "--gate is for connect; disconnect removes the gated hooks too",
-        ));
-    }
-    if opts.local && opts.global {
-        return Err(ConfigError::new("use --local or --global, not both"));
-    }
-    Ok(opts)
+        ),
+        (
+            opts.local && opts.global,
+            "use --local or --global, not both",
+        ),
+    ];
+    conflicts
+        .iter()
+        .find(|(wrong, _)| *wrong)
+        .map(|(_, problem)| *problem)
 }
 
 /// Outfit colours for agents added by `connect`, tried in order until one is unused.

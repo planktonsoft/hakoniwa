@@ -7,6 +7,7 @@ mod demo;
 mod diff;
 mod dispatch;
 mod events;
+mod flags;
 mod gate;
 mod hook;
 mod micro_studio;
