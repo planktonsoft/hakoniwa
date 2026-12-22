@@ -141,22 +141,28 @@ pub fn request(
     branch: &str,
     timeout: Duration,
 ) -> Result<Outcome, ConfigError> {
-    request_with_tool(
-        events, decisions, agent, summary, branch, None, None, timeout,
-    )
+    let tool = GatedTool::default();
+    request_with_tool(events, decisions, agent, summary, branch, tool, timeout)
 }
 
-/// Like [`request`], also attaching the `tool` name, and for a shell tool its whole
-/// `command`, so `[A]` Always Allow can remember them.
-#[allow(clippy::too_many_arguments)]
+/// The tool call a request is about, so `[A]` Always Allow can remember it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GatedTool<'a> {
+    pub name: Option<&'a str>,
+    /// For a shell tool: its whole command.
+    pub command: Option<&'a str>,
+    /// For an edit: see [`WireEvent::protected_or_outside`].
+    pub protected_or_outside: Option<bool>,
+}
+
+/// Like [`request`], also saying which tool call it is about.
 pub fn request_with_tool(
     events: &Path,
     decisions: &Path,
     agent: &str,
     summary: &str,
     branch: &str,
-    tool: Option<&str>,
-    command: Option<&str>,
+    tool: GatedTool,
     timeout: Duration,
 ) -> Result<Outcome, ConfigError> {
     let alive = alive_file(events);
@@ -174,8 +180,9 @@ pub fn request_with_tool(
             run_id: std::env::var(crate::dispatch::RUN_ENV)
                 .ok()
                 .filter(|r| !r.is_empty()),
-            tool: tool.map(str::to_string),
-            command: command.map(str::to_string),
+            tool: tool.name.map(str::to_string),
+            command: tool.command.map(str::to_string),
+            protected_or_outside: tool.protected_or_outside,
             ..WireEvent::default()
         },
     )?;

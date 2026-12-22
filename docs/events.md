@@ -32,6 +32,7 @@ Every field is optional, but an event needs at least one *action*: `station`, `r
 | `request_id` | string | With `approval`: ties the request to its answer in `decisions.jsonl`. A request whose id is already queued isn't added twice. |
 | `withdraw` | bool | With `request_id`: the asker stopped waiting, so drop that request. |
 | `run_id` | string | With `approval`: the Hakoniwa run that asks (`HAKONIWA_RUN_ID`). When that run ends, its requests are dropped. |
+| `protected_or_outside` | bool | With `approval` for an edit: the file is protected or outside the project, so `A` approves this request only. |
 | `resolve` | bool | Answer the oldest request: `true` approves, `false` rejects, as `Y` / `N` would. |
 
 Blank lines and lines starting with `#` are skipped. A line that isn't valid is logged as a

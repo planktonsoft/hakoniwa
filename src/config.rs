@@ -497,8 +497,6 @@ pub struct StudioConfig {
 }
 
 /// `[permissions]`: what `hakoniwa hook --gate` lets through without asking.
-// Read by the hooks from #105 on.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PermissionsConfig {
     /// Edits to files of the workspace that aren't protected (see `policy`).

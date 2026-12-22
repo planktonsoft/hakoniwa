@@ -16,10 +16,13 @@ Each release's section here becomes its notes on the GitHub release.
 - A stage that works tickets in parallel merges them in order on `hakoniwa/integration` and runs `[worktrees] test` on all of them together. A conflict or a failed suite asks you, and later stages run in the merged worktree (#111).
 - `ship = true` on such a stage opens a pull request per ticket into the default branch, each saying what order to merge them in (#113).
 - `/pipeline clean [--force]` removes the worktrees left over once a chain has ended (#113).
+- `[permissions]`: with `edits = "allow"`, the gate no longer asks before Gemini CLI, Antigravity or OpenCode edits a file inside the project. Protected files, such as `.env`, `.git` and `hakoniwa.toml`, always ask. `trust_antigravity_sandbox = true` leaves sandboxed commands to Antigravity. Without either setting, edits and commands ask as before (#103, #105).
 - `[studio] max_parallel_runs` caps the agent runs, setups, teardowns and suites going at once. It defaults to half the machine's cores (#109).
 
 ### Changed
 
+- The gate no longer asks before Gemini CLI, Antigravity or OpenCode runs a command that only reads, such as `git status` or `git diff --stat` (#105).
+- `A` on an edit no longer covers protected files or files outside the project; those are asked about every time, for Claude Code and Codex too (#105).
 - Agent runs over `max_parallel_runs` now wait, `/run` ones included (#109).
 - Once `[studio] budget_usd` is spent, no new fix round starts, and a parallel stage starts no new ticket. It used to be a warning only (#109).
 - A ticket's reviews and fixes run where its work was done, even when the reviewer has a `worktree` of its own (#100).

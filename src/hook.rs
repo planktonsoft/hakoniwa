@@ -8,8 +8,11 @@
 
 use serde_json::Value;
 
-use crate::config::{ConfigError, Station};
+use std::path::{Path, PathBuf};
+
+use crate::config::{ConfigError, GateEditPolicy, PermissionsConfig, Station, StudioConfig};
 use crate::events::WireEvent;
+use crate::policy::{self, PolicyDecision};
 
 /// Which coding agent sent the payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +211,19 @@ pub fn run_hook(stdin: &str, opts: &HookOptions) -> String {
                 opts.config_path.as_deref(),
             )
         };
+        let mut reply = reply;
+        let mut protected_or_outside = None;
+        if let (Some(_), Some(_), Some(v)) = (opts.gate, &reply.ask, &payload) {
+            // A config that can't be read leaves everything asking.
+            let permissions = StudioConfig::load_or_default(opts.config_path.as_deref())
+                .map(|c| c.permissions)
+                .unwrap_or_default();
+            let call = ToolCall::new(v, harness);
+            protected_or_outside = call.protected_or_outside();
+            if event.as_deref() != Some("PermissionRequest") && call.skips_gate(permissions) {
+                reply.ask = None;
+            }
+        }
         // A request waits for Y/N when the gate is on and Hakoniwa is open.
         if let (Some(timeout), Some(ask)) = (opts.gate, &reply.ask) {
             let events = events()?;
@@ -223,8 +239,11 @@ pub fn run_hook(stdin: &str, opts: &HookOptions) -> String {
                     &agent,
                     ask,
                     &branch,
-                    reply.tool.as_deref(),
-                    reply.command.as_deref(),
+                    crate::gate::GatedTool {
+                        name: reply.tool.as_deref(),
+                        command: reply.command.as_deref(),
+                        protected_or_outside,
+                    },
                     timeout,
                 )?;
                 // An approved tool call goes on to its station, as an ungated one would.
@@ -448,6 +467,186 @@ pub fn classify(
     })
 }
 
+/// A tool call about to be gated, for the policy that may let it through.
+///
+/// The agent writes the arguments, and its harness reads only the ones it knows. So a path or
+/// command is looked for under every spelling, and each one found counts: a harmless
+/// `file_path` must not hide the `TargetFile` that is really written.
+struct ToolCall<'a> {
+    harness: Harness,
+    tool: &'a str,
+    input: &'a Value,
+    cwd: Option<&'a Path>,
+    /// The folders the agent works in.
+    roots: Vec<PathBuf>,
+}
+
+const PATH_KEYS: [&str; 7] = [
+    "filepath",
+    "absolutepath",
+    "notebookpath",
+    "path",
+    "targetfile",
+    "file",
+    "absolutefilepath",
+];
+const COMMAND_KEYS: [&str; 3] = ["command", "commandline", "cmd"];
+/// Where a shell tool runs its command, if not in the session's folder.
+const FOLDER_KEYS: [&str; 5] = ["cwd", "dirpath", "directory", "workdir", "workingdirectory"];
+
+impl<'a> ToolCall<'a> {
+    fn new(v: &'a Value, harness: Harness) -> Self {
+        let cwd = v.get("cwd").and_then(Value::as_str).map(Path::new);
+        let named: Vec<PathBuf> = match harness {
+            Harness::Antigravity => v
+                .get("workspacePaths")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let roots = if named.is_empty() {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            cwd.map(|c| policy::project_root(c, home.as_deref()))
+                .into_iter()
+                .collect()
+        } else {
+            named
+        };
+        Self {
+            harness,
+            tool: tool_name(v).unwrap_or_default(),
+            input: field(v, &["tool_input", "toolInput"])
+                .or_else(|| v.get("toolCall").and_then(|c| c.get("args")))
+                .unwrap_or(&Value::Null),
+            cwd,
+            roots,
+        }
+    }
+
+    /// The arguments whose name is one of `keys`, ignoring case and underscores.
+    fn args(&self, keys: &[&str]) -> Vec<&'a Value> {
+        self.input
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| keys.contains(&k.replace('_', "").to_lowercase().as_str()))
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    /// Like [`Self::args`], as text. `None` when one of them isn't.
+    fn texts(&self, keys: &[&str]) -> Option<Vec<&'a str>> {
+        self.args(keys).into_iter().map(Value::as_str).collect()
+    }
+
+    /// The files an edit changes, or `None` when that can't be told.
+    fn edited_files(&self) -> Option<Vec<&'a str>> {
+        let mut files = self.texts(&PATH_KEYS)?;
+        for patch in self.args(&["patchtext", "patch", "input", "command"]) {
+            // Codex can send the call as an argument list, the patch its last part.
+            let text = match patch {
+                Value::Array(parts) => parts.last()?.as_str()?,
+                other => other.as_str()?,
+            };
+            files.extend(patched_files(text)?);
+        }
+        (!files.is_empty()).then_some(files)
+    }
+
+    /// Whether the policy, with this `edits` setting, allows an edit of every file it names.
+    fn edits_allowed(&self, edits: GateEditPolicy) -> bool {
+        let allowed = |file: &&str| {
+            policy::decide_edit(Path::new(file), self.cwd, &self.roots, edits)
+                == PolicyDecision::Allow
+        };
+        self.edited_files()
+            .is_some_and(|files| files.iter().all(allowed))
+    }
+
+    /// For an edit: whether it touches a file no Always Allow rule may cover.
+    fn protected_or_outside(&self) -> Option<bool> {
+        (kind(self.tool) == Some(Station::DevDesk))
+            .then(|| !self.edits_allowed(GateEditPolicy::Allow))
+    }
+
+    /// Whether a call by a harness that doesn't say when it would ask can go on to that
+    /// harness's own rules, without asking here.
+    fn skips_gate(&self, permissions: PermissionsConfig) -> bool {
+        if !matches!(
+            self.harness,
+            Harness::Gemini | Harness::Antigravity | Harness::OpenCode
+        ) {
+            return false;
+        }
+        match kind(self.tool) {
+            Some(Station::DevDesk) => self.edits_allowed(permissions.edits),
+            Some(Station::ServerRack) => {
+                self.only_reads()
+                    || (permissions.trust_antigravity_sandbox && self.stays_in_agy_sandbox())
+            }
+            _ => false,
+        }
+    }
+
+    fn only_reads(&self) -> bool {
+        let (Some(commands), Some(folders)) = (self.texts(&COMMAND_KEYS), self.texts(&FOLDER_KEYS))
+        else {
+            return false;
+        };
+        let [command] = commands[..] else {
+            return false;
+        };
+        let here = |dir: &Path| policy::runs_in_checkout(dir, self.cwd, &self.roots);
+        policy::decide_shell_readonly(command) == PolicyDecision::Allow
+            && match folders[..] {
+                [] => self.cwd.is_some_and(here),
+                _ => folders.iter().all(|f| here(Path::new(f))),
+            }
+    }
+
+    /// A command Antigravity runs under its own sandbox, if that is on: `BypassSandbox` is
+    /// absent or `false`.
+    fn stays_in_agy_sandbox(&self) -> bool {
+        self.harness == Harness::Antigravity
+            && self.tool == "run_command"
+            && self.input.is_object()
+            && self
+                .args(&["bypasssandbox"])
+                .iter()
+                .all(|v| **v == Value::Bool(false))
+    }
+}
+
+/// The files an `apply_patch` patch names. `None` for a header it doesn't know, or no file.
+fn patched_files(patch: &str) -> Option<Vec<&str>> {
+    let mut files = Vec::new();
+    for line in patch.lines() {
+        let Some(header) = line.trim().strip_prefix("***").map(str::trim) else {
+            continue;
+        };
+        match patched_file(header) {
+            // Also when indented: Codex takes that as a header after an added or deleted file.
+            Some(file) => files.push(file),
+            // Any other indented one is a line of the file, such as a Markdown rule.
+            None if line.starts_with(char::is_whitespace) => {}
+            None if ["Begin Patch", "End Patch", "End of File"].contains(&header) => {}
+            None => return None,
+        }
+    }
+    (!files.is_empty()).then_some(files)
+}
+
+fn patched_file(header: &str) -> Option<&str> {
+    ["Add File:", "Update File:", "Delete File:", "Move to:"]
+        .iter()
+        .find_map(|h| header.strip_prefix(h))
+        .map(str::trim)
+}
+
 /// An Antigravity `Stop` that ended in an error rather than a finished answer.
 fn turn_failed(v: &Value) -> bool {
     v.get("terminationReason").and_then(Value::as_str) == Some("ERROR")
@@ -479,6 +678,8 @@ fn file_arg(input: &Value) -> Option<&str> {
         input,
         &[
             "file_path",
+            // OpenCode's spelling.
+            "filePath",
             "absolute_path",
             "notebook_path",
             "path",
@@ -1325,6 +1526,300 @@ mod tests {
         assert_eq!(run_hook(claude, &gemini), "{}");
         clear_alive(&alive_file(&events));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A project with a git checkout in it, by its real path.
+    fn checkout(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hakoniwa_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(dir.join("repo/src")).unwrap();
+        std::fs::write(dir.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let repo = dir.join("repo");
+        (dir, repo)
+    }
+
+    /// A tool call as each harness sends it, from a session in `repo`.
+    fn call(harness: Harness, repo: &Path, tool: &str, args: Value) -> Value {
+        use serde_json::json;
+        match harness {
+            Harness::Antigravity => json!({
+                "conversationId": "c", "workspacePaths": [repo], "cwd": repo,
+                "toolCall": { "name": tool, "args": args },
+            }),
+            _ => json!({ "tool_name": tool, "tool_input": args, "cwd": repo }),
+        }
+    }
+
+    fn permissions(edits: GateEditPolicy, trust_antigravity_sandbox: bool) -> PermissionsConfig {
+        PermissionsConfig {
+            edits,
+            trust_antigravity_sandbox,
+        }
+    }
+
+    #[test]
+    fn read_only_commands_skip_the_gate_and_others_ask() {
+        use serde_json::json;
+        let (dir, repo) = checkout("policy_shell");
+        std::fs::create_dir_all(repo.join("evil")).unwrap();
+        std::fs::write(repo.join("evil/HEAD"), "").unwrap();
+        let skips = |harness, tool: &str, args: Value| {
+            ToolCall::new(&call(harness, &repo, tool, args), harness)
+                .skips_gate(PermissionsConfig::default())
+        };
+        for (harness, tool, command, folder) in [
+            (Harness::Antigravity, "run_command", "CommandLine", "Cwd"),
+            (Harness::Gemini, "run_shell_command", "command", "dir_path"),
+            (Harness::OpenCode, "bash", "command", "workdir"),
+        ] {
+            let status = "git status && git diff --stat";
+            assert!(skips(harness, tool, json!({ command: status })));
+            assert!(skips(
+                harness,
+                tool,
+                json!({ command: status, folder: "src" })
+            ));
+            for (args, why) in [
+                (json!({ command: "git push" }), "not a read"),
+                (json!({ command: "git status; rm x" }), "one part isn't"),
+                (json!({ command: status, folder: "/" }), "outside"),
+                (
+                    json!({ command: status, folder: "evil" }),
+                    "planted repository",
+                ),
+                (json!({ command: status, folder: 1 }), "unreadable folder"),
+                (json!({ command: [status] }), "a list"),
+                (json!({ command: "rm x", "cmd": status }), "two commands"),
+                (json!({}), "no command"),
+            ] {
+                assert!(!skips(harness, tool, args), "{harness:?}: {why}");
+            }
+        }
+        // Claude and Codex ask only what their own rules left open.
+        assert!(!skips(
+            Harness::Claude,
+            "Bash",
+            json!({ "command": "git status" })
+        ));
+        assert!(!skips(
+            Harness::Codex,
+            "shell",
+            json!({ "command": "git status" })
+        ));
+        let nowhere = json!({ "tool_name": "bash", "tool_input": { "command": "git status" } });
+        let nowhere = ToolCall::new(&nowhere, Harness::OpenCode);
+        assert!(!nowhere.skips_gate(PermissionsConfig::default()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn antigravity_commands_go_to_its_sandbox_only_when_you_trust_it() {
+        use serde_json::json;
+        let (dir, repo) = checkout("policy_sandbox");
+        let skips = |harness, tool: &str, args: Value, trust: bool| {
+            ToolCall::new(&call(harness, &repo, tool, args), harness)
+                .skips_gate(permissions(GateEditPolicy::Ask, trust))
+        };
+        let agy = |args: Value, trust| skips(Harness::Antigravity, "run_command", args, trust);
+        let build = json!({ "CommandLine": "cargo build" });
+        let inside = json!({ "CommandLine": "cargo build", "BypassSandbox": false });
+        assert!(!agy(build.clone(), false) && !agy(inside.clone(), false));
+        assert!(agy(build, true) && agy(inside, true));
+        for bypass in [json!(true), json!("false"), json!(null), json!(0)] {
+            let args = json!({ "CommandLine": "cargo build", "BypassSandbox": bypass });
+            assert!(!agy(args, true), "{bypass}");
+        }
+        for unreadable in [json!(null), json!("cargo build"), json!([])] {
+            assert!(!agy(unreadable.clone(), true), "{unreadable}");
+        }
+        let both = json!({ "CommandLine": "x", "BypassSandbox": false, "bypassSandbox": true });
+        assert!(!agy(both, true));
+        let gemini = json!({ "command": "cargo build" });
+        assert!(!skips(Harness::Gemini, "run_shell_command", gemini, true));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plain_workspace_edits_skip_the_gate_only_with_edits_allow() {
+        use serde_json::json;
+        let (dir, repo) = checkout("policy_edits");
+        for (harness, tool, key) in [
+            (Harness::Antigravity, "write_to_file", "TargetFile"),
+            (Harness::Gemini, "write_file", "file_path"),
+            (Harness::OpenCode, "edit", "filePath"),
+        ] {
+            let check = |args: Value, edits| {
+                let v = call(harness, &repo, tool, args);
+                let c = ToolCall::new(&v, harness);
+                (
+                    c.skips_gate(permissions(edits, false)),
+                    c.protected_or_outside(),
+                )
+            };
+            let plain = json!({ key: repo.join("src/new.rs") });
+            assert_eq!(
+                check(plain.clone(), GateEditPolicy::Allow),
+                (true, Some(false))
+            );
+            assert_eq!(check(plain, GateEditPolicy::Ask), (false, Some(false)));
+            for args in [
+                json!({ key: ".env" }),
+                json!({ key: repo.join(".git/config") }),
+                json!({ key: "hakoniwa.toml" }),
+                json!({ key: ".agents/hooks.json" }),
+                json!({ key: "../other.rs" }),
+                json!({ key: 1 }),
+                json!({}),
+                // The harness reads one of these; the other must not hide it.
+                json!({ "file_path": "a.rs", "TargetFile": ".env", "filePath": ".env" }),
+            ] {
+                let got = check(args.clone(), GateEditPolicy::Allow);
+                assert_eq!(got, (false, Some(true)), "{harness:?}: {args}");
+            }
+        }
+        // Claude's and Codex's edits always go on to the gate, saying what they touch.
+        for (harness, tool, args, protected) in [
+            (
+                Harness::Claude,
+                "Edit",
+                json!({ "file_path": "src/a.rs" }),
+                false,
+            ),
+            (
+                Harness::Claude,
+                "Write",
+                json!({ "file_path": ".env" }),
+                true,
+            ),
+            (
+                Harness::Codex,
+                "apply_patch",
+                json!({ "command": ["apply_patch", "*** Begin Patch\n*** Update File: src/a.rs\n*** End Patch"] }),
+                false,
+            ),
+        ] {
+            let v = call(harness, &repo, tool, args);
+            let c = ToolCall::new(&v, harness);
+            assert!(!c.skips_gate(permissions(GateEditPolicy::Allow, true)));
+            assert_eq!(c.protected_or_outside(), Some(protected), "{tool}");
+        }
+        // From a subfolder, the whole checkout is the workspace.
+        let v = call(
+            Harness::Claude,
+            &repo.join("src"),
+            "Edit",
+            json!({ "file_path": repo.join("b.rs") }),
+        );
+        assert_eq!(
+            ToolCall::new(&v, Harness::Claude).protected_or_outside(),
+            Some(false)
+        );
+        let v = call(Harness::Claude, &repo, "Bash", json!({ "command": "ls" }));
+        assert_eq!(
+            ToolCall::new(&v, Harness::Claude).protected_or_outside(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_patch_is_judged_by_every_file_it_names() {
+        let patch = |lines: &str| format!("*** Begin Patch\n{lines}\n*** End Patch");
+        let named =
+            patch("*** Update File: a.rs\n@@\n-x\n+y\n*** Move to: b/c.rs\n*** Add File: d.rs\n+z");
+        assert_eq!(patched_files(&named).unwrap(), ["a.rs", "b/c.rs", "d.rs"]);
+        let rule = patch("*** Update File: a.md\n@@\n ***\n \t*** note\n-x\n+y");
+        assert_eq!(patched_files(&rule).unwrap(), ["a.md"], "lines of the file");
+        // Codex takes the indented line for a header here.
+        let indented = patch("*** Add File: a.rs\n+x\n *** Update File: .env\n@@\n+y");
+        assert_eq!(patched_files(&indented).unwrap(), ["a.rs", ".env"]);
+        for unknown in [
+            patch(""),
+            patch("*** Copy File: a.rs"),
+            patch("*** Update File: a.rs\n*** Link: .env"),
+            "+just a line".to_string(),
+        ] {
+            assert_eq!(patched_files(&unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn what_the_policy_lets_through_is_shown_but_not_asked() {
+        use crate::gate::{alive_file, clear_alive, mark_alive, tests::answer_next_request};
+        use std::time::Duration;
+        let (dir, repo) = checkout("policy_hook");
+        let (events, decisions) = (dir.join("events.jsonl"), dir.join("decisions.jsonl"));
+        let config = dir.join("team.toml");
+        mark_alive(&alive_file(&events)).unwrap();
+        let opts = HookOptions {
+            agent: Some("ren".to_string()),
+            env_agent: None,
+            harness: Harness::Antigravity,
+            event: Some("PreToolUse".to_string()),
+            problems: Vec::new(),
+            events_path: Some(events.clone()),
+            config_path: Some(config.clone()),
+            verbose: false,
+            gate: Some(Duration::from_secs(10)),
+            decisions_path: Some(decisions.clone()),
+            from_run: false,
+            env_run: false,
+        };
+        let run = |tool: &str, args: Value| {
+            run_hook(
+                &call(Harness::Antigravity, &repo, tool, args).to_string(),
+                &opts,
+            )
+        };
+        let asked = || {
+            let text = std::fs::read_to_string(&events).unwrap_or_default();
+            text.matches("\"approval\"").count()
+        };
+        let allow = r#"{"decision":"allow"}"#;
+        std::fs::write(
+            &config,
+            "[permissions]\nedits = \"allow\"\ntrust_antigravity_sandbox = true\n",
+        )
+        .unwrap();
+        for (tool, args) in [
+            (
+                "run_command",
+                serde_json::json!({ "CommandLine": "git status" }),
+            ),
+            (
+                "run_command",
+                serde_json::json!({ "CommandLine": "cargo build" }),
+            ),
+            (
+                "write_to_file",
+                serde_json::json!({ "TargetFile": repo.join("a.rs") }),
+            ),
+        ] {
+            // `allow` leaves agy's own checks on, unlike an approval's `auto_approve`.
+            assert_eq!(run(tool, args), allow);
+        }
+        assert_eq!(asked(), 0);
+        let posted = std::fs::read_to_string(&events).unwrap();
+        assert!(posted.contains("Ran git status") && posted.contains("Edited a.rs"));
+
+        let human = answer_next_request(events.clone(), decisions.clone(), true);
+        let env = serde_json::json!({ "TargetFile": repo.join(".env") });
+        assert_eq!(run("write_to_file", env), r#"{"decision":"auto_approve"}"#);
+        human.join().unwrap();
+        assert_eq!(asked(), 1);
+        let posted = std::fs::read_to_string(&events).unwrap();
+        assert!(posted.contains("\"protected_or_outside\":true"), "{posted}");
+
+        // Settings it can't read leave edits asking.
+        std::fs::write(&config, "[permissions]\nedits = \"alow\"\n").unwrap();
+        let human = answer_next_request(events.clone(), decisions.clone(), false);
+        let plain = serde_json::json!({ "TargetFile": repo.join("a.rs") });
+        assert!(run("write_to_file", plain).contains("deny"));
+        human.join().unwrap();
+        clear_alive(&alive_file(&events));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
