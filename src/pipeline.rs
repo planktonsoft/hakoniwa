@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{ConfigError, Harness, PipelineStageConfig};
 use crate::skills::{Skill, SkillIndex, Source};
 
-pub const STATE_VERSION: u32 = 1;
+/// Version 2 added ticket worktrees; a version 1 file still loads.
+pub const STATE_VERSION: u32 = 2;
 
 /// Runs a pipeline starts carry a tag with this prefix.
 pub const TAG_PREFIX: &str = "pipeline:";
@@ -194,6 +195,16 @@ pub struct TicketRun {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<String>,
+    /// With `[worktrees]`: the ticket's own worktree, where all its runs work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<PathBuf>,
+    /// Whether the worktree's setup finished. Until it has, no agent works in it, so a
+    /// restart can safely make it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup_completed: bool,
+    /// The tag of the worktree request it is waiting for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparing: Option<String>,
 }
 
 impl TicketRun {
@@ -206,6 +217,9 @@ impl TicketRun {
             review: Review::default(),
             branch: None,
             pr: None,
+            worktree: None,
+            setup_completed: false,
+            preparing: None,
         }
     }
 }
@@ -230,6 +244,9 @@ pub struct PipelineState {
     /// Runs still out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting: Vec<Pending>,
+    /// Runs that start once their ticket's worktree is ready (their tags are placeholders).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parked: Vec<Pending>,
     /// A `per_ticket` stage's tickets, once listed (oldest first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tickets: Option<Vec<TicketRun>>,
@@ -257,6 +274,7 @@ impl PipelineState {
             result: None,
             review: Review::default(),
             waiting: Vec::new(),
+            parked: Vec::new(),
             tickets: None,
             listing: None,
             shipping: None,
@@ -509,15 +527,17 @@ pub fn load(path: &Path) -> Result<Option<PipelineState>, ConfigError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ConfigError::new(format!("{}: {e}", path.display()))),
     };
-    let state: PipelineState = serde_json::from_str(&text)
+    let mut state: PipelineState = serde_json::from_str(&text)
         .map_err(|e| ConfigError::new(format!("{}: {e}", path.display())))?;
-    if state.v != STATE_VERSION {
+    // Version 1 had no worktrees; everything since is optional, so it reads as it is.
+    if !(1..=STATE_VERSION).contains(&state.v) {
         return Err(ConfigError::new(format!(
-            "{}: version {} (this Hakoniwa reads {STATE_VERSION})",
+            "{}: version {} (this Hakoniwa reads up to {STATE_VERSION})",
             path.display(),
             state.v
         )));
     }
+    state.v = STATE_VERSION;
     Ok(Some(state))
 }
 
@@ -735,15 +755,26 @@ mod tests {
                 },
                 branch: Some("hakoniwa/issue-9".into()),
                 pr: Some("https://github.com/o/r/pull/1".into()),
+                worktree: Some("/work/.worktrees/issue-9".into()),
+                setup_completed: true,
+                preparing: None,
             },
             TicketRun {
-                tag: Some("pipeline:1:3".into()),
+                preparing: Some("pipeline:1:3".into()),
                 ..TicketRun::new(Ticket {
                     number: 12,
                     title: "Add a parser".into(),
                 })
             },
         ]);
+        s.parked.push(Pending {
+            tag: "parked".into(),
+            agent: "dev".into(),
+            prompt: "/tdd #12 Add a parser".into(),
+            kind: Some(RunKind::Work),
+            ticket: Some(12),
+            folder: None,
+        });
         save(&path, Some(&s)).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains(r#""number": 12"#), "{text}");
@@ -761,6 +792,17 @@ mod tests {
         .unwrap();
         let old = load(&path).unwrap().unwrap();
         assert_eq!((old.tickets, old.listing), (None, None));
+        assert_eq!(old.v, STATE_VERSION, "saved again as the current version");
+
+        // A version 1 ticket has no worktree and no finished setup.
+        fs::write(
+            &path,
+            r#"{"v":1,"input":"x","stage":0,"phase":"main","outputs":[],"serial":1,
+                "tickets":[{"number":4,"title":"T","rounds":0,"passed":false}]}"#,
+        )
+        .unwrap();
+        let t = &load(&path).unwrap().unwrap().tickets.unwrap()[0];
+        assert_eq!((&t.worktree, t.setup_completed), (&None, false));
         let _ = fs::remove_dir_all(dir);
     }
 }

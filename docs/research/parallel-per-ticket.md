@@ -350,6 +350,7 @@ From #70, plus the owner's reply:
 6. Should spending the budget stop new work (proposed), or stay a warning as today?
 7. Should the per-ticket env also set a conventional `PORT`? It helps simple apps, but it could override a `PORT` the project sets on purpose.
 8. Keep ticket worktrees under the repo (`.worktrees/`, excluded via `info/exclude`) or outside it (`../<repo>.worktrees/`)? Outside avoids tools that scan the repo tree picking up N copies of it.
+   **Answered (step 3):** under the repo, `<dir>/issue-<n>` with `dir = ".worktrees"` by default, excluded via `info/exclude`. Ticket worktrees are opt-in: only a `[worktrees]` section turns them on, so a config without one behaves as before. With `ship`, each ticket's worktree starts from the ticket before's branch, so the pull requests still stack.
 
 ## Sources
 

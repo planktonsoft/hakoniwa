@@ -98,6 +98,12 @@ ship = true         # each ticket to its own pull request before the next starts
 reviewers = ["ren"] # each ticket, as Mina finishes it; a block goes back to her
 max_fix_rounds = 2
 
+# To work each ticket in a git worktree of its own (.worktrees/issue-<n>), instead of
+# Mina's folder, add this. setup runs in each new worktree before she starts.
+# [worktrees]
+# copy = [".env"]
+# setup = "cargo fetch"
+
 [[pipeline]]
 name = "qa"
 role = "ren"

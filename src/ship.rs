@@ -107,7 +107,7 @@ impl Tools {
 
 /// Runs `program args` in `dir`, returning trimmed stdout, or an error naming the command
 /// with the program's own message.
-fn run(program: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run(program: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new(program)
         .args(args)
         .current_dir(dir)

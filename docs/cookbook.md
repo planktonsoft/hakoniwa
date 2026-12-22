@@ -146,6 +146,16 @@ To work through your GitHub backlog, add `per_ticket = true` to a stage. It then
 
 To finish each issue before the next one starts, add `ship = true` next to `per_ticket = true`. Each ticket is then worked on, reviewed and fixed, and then Hakoniwa commits it to its own branch, pushes it and opens a pull request that closes the issue. Only then does the next ticket start, on top of that work. The pull requests stack (each goes into the one before), so merge them in order. Anything uncommitted in the agent's folder when the stage starts is stashed first, and the log says how to get it back.
 
+To keep each issue's work apart, add a `[worktrees]` section. Each ticket then gets its own git worktree, `.worktrees/issue-<n>`, on branch `hakoniwa/issue-<n>`, and its work, reviews and fixes all run there. A fresh worktree has no dependencies and none of your gitignored files, so tell Hakoniwa what to copy in and how to set it up:
+
+```toml
+[worktrees]
+copy = [".env"]
+setup = "npm ci"
+```
+
+The setup runs once per new worktree, before the agent starts. If Hakoniwa stops during setup, the worktree is made again from scratch on the next start. With `ship = true` the pull requests still stack, and each worktree is removed once its pull request is open.
+
 To have another agent review a stage's work and send it back until it is right, add `reviewers = ["qa"]` to the stage. Each reviewer ends its reply with `Verdict: block` or `Verdict: pass`. A block sends the work back to the stage's agent with the review, up to `max_fix_rounds` times (2 unless you set it). If it is still blocked after that, or a review has no verdict, the approval bar asks you whether to go on. Reviews and fixes run in the stage agent's folder, so a reviewer sees the changes even if it has a `worktree` of its own. A reviewer on a different harness from the stage's agent gives the most independent check.
 
 Every stage gets your input as the chain's goal. Give a stage a `skill` or a `prompt` that says what its part is; otherwise the `check` agent above might do the whole job again.
@@ -196,6 +206,8 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | A `ship` stage fails with `stashing them failed` | Git couldn't stash the folder's changes (for example, no `user.name` is set). Commit or stash them yourself, then start the pipeline again. |
 | A `ship` stage fails with `couldn't tell origin's default branch` | Run `git remote set-head origin --auto` in the agent's folder. |
 | A `per_ticket` stage fails with `couldn't list tickets` | Check `gh issue list --label ready-for-agent` works in the project folder (`gh auth login` first). |
+| The log says `.env wasn't copied: git doesn't ignore it` | Add the file to `.gitignore`. Hakoniwa only copies files git ignores, so a secret can't end up in a commit. |
+| A stage fails with `couldn't get its worktree ready: setup '…' failed` | Run the setup command yourself in the worktree the log names (`.worktrees/issue-<n>`), fix it, and start the pipeline again: the worktree is made again from scratch. |
 | A Gemini run says the folder isn't trusted | Open `gemini` in that folder once and trust it, or set `GEMINI_CLI_TRUST_WORKSPACE=true`. |
 | A Gemini run couldn't write or run a command | Headless Gemini denies tools that need approval. Allow them in Gemini's settings or policies. |
 | Antigravity's agent never moves | Trust the folder in Antigravity, then start a new session. (Runs Hakoniwa starts move without this.) |

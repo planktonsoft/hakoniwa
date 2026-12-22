@@ -942,7 +942,7 @@ pub fn ensure_worktree(
 }
 
 /// Adds `patterns` to the git exclude file of the checkout at `dir`, once each.
-fn exclude_from_git(dir: &Path, patterns: &[String]) -> Result<(), ConfigError> {
+pub(crate) fn exclude_from_git(dir: &Path, patterns: &[String]) -> Result<(), ConfigError> {
     let file = PathBuf::from(git(dir, &["rev-parse", "--git-path", "info/exclude"])?);
     let file = if file.is_absolute() {
         file
@@ -2012,6 +2012,8 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
                     RunAction::Cancel { agent } => {
                         d.cancel(&agent);
                     }
+                    // Each worktree is made at once here, so nothing is left to cancel.
+                    RunAction::CancelWorktree { .. } => {}
                     RunAction::ListTickets { tag } => {
                         let list = crate::tickets::list_ready(&dir.join("fake-gh"), dir);
                         app.apply_ticket_list(&tag, list);
@@ -2025,10 +2027,26 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
                         tag,
                         agent,
                         request,
+                        folder,
                     } => {
-                        let answer = agent_folder(&cfg, dir, &agent)
+                        let answer = folder
+                            .map_or_else(|| agent_folder(&cfg, dir, &agent), Ok)
                             .and_then(|f| crate::ship::ship(&ship_tools(dir), &f, &request));
                         app.apply_ship_answer(&tag, crate::ship::ShipAnswer::Shipped(answer));
+                    }
+                    RunAction::PrepareWorktree { tag, request } => {
+                        let answer = crate::worktrees::ensure(&ship_tools(dir), &request);
+                        app.apply_worktree_answer(
+                            &tag,
+                            crate::worktrees::WorktreeAnswer::Ready(answer),
+                        );
+                    }
+                    RunAction::RemoveWorktree { tag, project, path } => {
+                        let answer = crate::worktrees::remove(&ship_tools(dir), &project, &path);
+                        app.apply_worktree_answer(
+                            &tag,
+                            crate::worktrees::WorktreeAnswer::Removed(answer),
+                        );
                     }
                 }
             }
@@ -2038,7 +2056,8 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
             if app.current_approval().is_some_and(|r| r.pipeline) {
                 app.approve(answer);
             }
-            if app.chain.is_none() {
+            // Like the app's loop, which goes on after the chain: the last git work runs too.
+            if app.chain.is_none() && !app.has_run_actions() {
                 return (app, prompts);
             }
             assert!(
@@ -2283,6 +2302,180 @@ esac"#,
         assert!(calls.contains("issue edit 20 --remove-label ready-for-agent"));
         assert!(calls.contains("issue edit 21 --remove-label ready-for-agent"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A git repository at `dir` whose `origin` (beside it) has `main` with one commit.
+    /// Its `.fake-writes` makes the fake harness leave a change in every folder it runs in.
+    fn repo_with_origin(dir: &Path) -> PathBuf {
+        let origin = dir.with_extension("origin.git");
+        let _ = fs::remove_dir_all(&origin);
+        git(
+            dir,
+            &[
+                "init",
+                "--quiet",
+                "--bare",
+                "-b",
+                "main",
+                &origin.to_string_lossy(),
+            ],
+        )
+        .unwrap();
+        let g = |args: &[&str]| git(dir, args).unwrap();
+        g(&["init", "--quiet", "-b", "main"]);
+        g(&["config", "user.name", "Test"]);
+        g(&["config", "user.email", "test@example.com"]);
+        fs::write(dir.join(".fake-writes"), "").unwrap();
+        g(&["add", ".fake-writes"]);
+        g(&["commit", "--quiet", "-m", "first"]);
+        g(&["remote", "add", "origin", &origin.to_string_lossy()]);
+        g(&["push", "--quiet", "origin", "main"]);
+        g(&["remote", "set-head", "origin", "--auto"]);
+        origin
+    }
+
+    #[test]
+    fn with_worktrees_each_ticket_is_set_up_worked_and_reviewed_in_its_own() {
+        const TICKETS: &str = r#"
+[worktrees]
+setup = "pwd > setup-ran"
+
+[[agents]]
+id = "dev"
+name = "Mina"
+role = "dev"
+harness = "claude"
+worktree = "wt-mina"
+
+[[agents]]
+id = "ren"
+name = "Ren"
+role = "qa"
+harness = "claude"
+
+[[pipeline]]
+name = "tdd"
+role = "dev"
+per_ticket = true
+reviewers = ["qa"]
+"#;
+        let dir = temp_dir("ticket-worktrees");
+        let origin = repo_with_origin(&dir);
+        crate::tickets::tests::fake_gh(
+            &dir,
+            r#"echo '[{"number":21,"title":"Add a parser"},{"number":20,"title":"Fix login"}]'"#,
+        );
+        let (app, prompts) = drive_pipeline(&dir, TICKETS, "work the backlog", true);
+        use crate::config::StageStatus::Done;
+        let statuses: Vec<_> = app.pipeline.iter().map(|s| s.status).collect();
+        assert_eq!(statuses, [Done], "{:?}", app.logs);
+        assert_eq!(
+            prompts.len(),
+            4,
+            "a work run and a review per ticket: {prompts:?}"
+        );
+
+        let real = dir.canonicalize().unwrap();
+        let wt = |n: u64| real.join(format!(".worktrees/issue-{n}"));
+        for n in [20, 21] {
+            let cwd = format!("cwd={}", wt(n).display());
+            let here: Vec<String> = calls(&dir)
+                .iter()
+                .filter(|c| c[0].ends_with(&cwd))
+                .map(|c| c[0].split(' ').next().unwrap().to_string())
+                .collect();
+            assert_eq!(here, ["agent=dev", "agent=ren"], "#{n}: {:?}", calls(&dir));
+            assert_eq!(
+                fs::read_to_string(wt(n).join("setup-ran")).unwrap().trim(),
+                wt(n).display().to_string(),
+                "set up in its worktree before the work"
+            );
+            assert_eq!(
+                git(&wt(n), &["branch", "--show-current"]).unwrap(),
+                format!("hakoniwa/issue-{n}")
+            );
+            // Each starts from origin's main, not from the ticket before.
+            assert!(fs::read_to_string(wt(n).join("work-log.txt"))
+                .unwrap()
+                .contains(&format!("#{n}")));
+            assert!(!fs::read_to_string(wt(n).join("work-log.txt"))
+                .unwrap()
+                .contains(&format!("#{}", 41 - n)));
+        }
+        assert!(
+            !dir.join("wt-mina").exists(),
+            "Mina's own worktree isn't used"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&origin);
+    }
+
+    #[test]
+    fn with_worktrees_a_ship_stage_stacks_its_tickets_and_removes_each_worktree_once_shipped() {
+        const SHIP: &str = r#"
+[worktrees]
+dir = ".tickets"
+
+[[agents]]
+id = "dev"
+name = "Mina"
+role = "dev"
+harness = "claude"
+
+[[pipeline]]
+name = "tdd"
+role = "dev"
+per_ticket = true
+ship = true
+"#;
+        let dir = temp_dir("ship-worktrees");
+        let origin = repo_with_origin(&dir);
+        // Left in the project by someone: it stays, since tickets don't work there.
+        fs::write(dir.join("mine.txt"), "draft").unwrap();
+        crate::tickets::tests::fake_gh(
+            &dir,
+            r#"printf '%s\n' "$*" >> "$(dirname "$0")/gh-calls.log"
+case "$1 $2" in
+  'issue list') echo '[{"number":21,"title":"Add a parser"},{"number":20,"title":"Fix login"}]' ;;
+  'pr create') echo "https://github.com/o/r/pull/$6" | sed 's|hakoniwa/issue-||' ;;
+esac"#,
+        );
+        let (app, prompts) = drive_pipeline(&dir, SHIP, "work the backlog", true);
+        use crate::config::StageStatus::Done;
+        let statuses: Vec<_> = app.pipeline.iter().map(|s| s.status).collect();
+        assert_eq!(statuses, [Done], "{:?}", app.logs);
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+
+        let real = dir.canonicalize().unwrap();
+        let cwds: Vec<String> = calls(&dir).iter().map(|c| c[0].clone()).collect();
+        assert!(cwds[0].ends_with(&format!("cwd={}", real.join(".tickets/issue-20").display())));
+        assert!(cwds[1].ends_with(&format!("cwd={}", real.join(".tickets/issue-21").display())));
+        let calls = fs::read_to_string(dir.join("gh-calls.log")).unwrap();
+        assert!(calls.contains("pr create --base main --head hakoniwa/issue-20 --title Fix login"));
+        assert!(calls.contains(
+            "pr create --base hakoniwa/issue-20 --head hakoniwa/issue-21 --title Add a parser"
+        ));
+        let g = |args: &[&str]| git(&dir, args).unwrap();
+        assert_eq!(
+            g(&[
+                "log",
+                "--format=%s",
+                "origin/main..origin/hakoniwa/issue-21"
+            ]),
+            "Add a parser\nFix login",
+            "stacked on the ticket before"
+        );
+        // Shipped: the worktrees are gone, the branches stay, the project is as it was.
+        assert!(!dir.join(".tickets/issue-20").exists());
+        assert!(!dir.join(".tickets/issue-21").exists());
+        assert_eq!(g(&["branch", "--show-current"]), "main");
+        assert_eq!(fs::read_to_string(dir.join("mine.txt")).unwrap(), "draft");
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.text.contains("removed its worktree .tickets/issue-21")));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&origin);
     }
 
     #[test]

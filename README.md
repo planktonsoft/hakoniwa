@@ -364,6 +364,27 @@ On a `per_ticket` stage, `ship = true` finishes one issue before starting the ne
 
 The stage hands on each ticket's result with its pull request link. A git or `gh` failure (a rejected push, say) fails the stage and names the ticket. Pull requests already open stay open. A ticket that left no changes fails too, because there is nothing to open. After a restart, a ship step that was under way is repeated. An existing pull request for the branch is reused, not opened twice.
 
+### A worktree per ticket (`[worktrees]`)
+
+With a `[worktrees]` section, a `per_ticket` stage works each ticket in a git worktree of its own instead of its agent's folder. Without one, nothing changes.
+
+```toml
+[worktrees]
+dir = ".worktrees"     # tickets go to .worktrees/issue-<n> (the default)
+copy = [".env"]        # gitignored files copied from the project into each new worktree
+setup = "npm ci"       # run in each new worktree before any agent works in it
+```
+
+- Each ticket gets `<dir>/issue-<n>` on branch `hakoniwa/issue-<n>`. A new branch starts from an up-to-date `origin/<default branch>`, or the project's `HEAD` when the repository has no `origin` (not with `ship`). A branch that already exists, from an earlier run perhaps, is used as it is and never reset. `<dir>` is added to `.git/info/exclude`, so the worktrees don't show in the project's `git status`.
+- The `copy` files are copied, then `setup` runs with `sh -c` in the new worktree. Only then does the agent start. The worktree is locked while the chain uses it. Worktrees are got ready one at a time.
+- Only `copy` files that git ignores are copied. Any other file would be committed with the ticket's work (with `ship`, pushed in its pull request), so it is left out and the log says to add it to `.gitignore`.
+- `/pipeline stop`, or a stage that fails, cancels the worktrees still waiting to be made. One already being set up finishes first.
+- The ticket's work run, its reviews and its fix rounds all run in its worktree. The agent's own folder isn't touched.
+- The chain saves each ticket's worktree and whether its setup finished. After a restart, a worktree whose setup finished is used again. One whose setup was cut short is removed and made again. One that was deleted is made again on its branch: its commits are still there, but uncommitted work is lost, and the log says so.
+- A setup that fails fails the stage, with the last lines of its output. The worktree is kept for you to look at.
+- With `ship = true`, the agent's folder isn't stashed or moved. Each ticket's worktree starts from the ticket before's branch, so the pull requests still stack. A shipped ticket's worktree is removed (its branch stays). If it has files that aren't committed, it is kept and the log says why.
+- Without `ship`, each ticket starts from the default branch on its own branch, and the worktrees stay. Nothing combines the branches yet, so a later stage, in its own folder, doesn't see their work. Combining them is planned (#70).
+
 Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending, `▶` active, `✓` done or `✗` failed. A failed run fails its stage and stops the chain. `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs. The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
 
 A `hakoniwa.toml` with its own `[[agents]]` and no `[[pipeline]]` has no stages: the PIPELINE panel is hidden and `/pipeline` says how to add some. Only the demo team, with no `[[agents]]` in the file, comes with the demo chain. Stages run through `/run` (see above), so every stage's agent needs a `harness` that Hakoniwa can start. Stages without a `role` are only shown, and `hakoniwa emit --stage` still updates them.
