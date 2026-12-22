@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{ConfigError, GateEditPolicy, PermissionsConfig, Station, StudioConfig};
 use crate::events::WireEvent;
+use crate::gate::Outcome;
 use crate::policy::{self, PolicyDecision};
 
 /// Which coding agent sent the payload.
@@ -26,17 +27,44 @@ pub enum Harness {
 }
 
 impl Harness {
+    const NAMES: [(&'static str, Self); 11] = [
+        ("auto", Self::Auto),
+        ("claude", Self::Claude),
+        ("claude-code", Self::Claude),
+        ("gemini", Self::Gemini),
+        ("gemini-cli", Self::Gemini),
+        ("antigravity", Self::Antigravity),
+        ("agy", Self::Antigravity),
+        ("codex", Self::Codex),
+        ("codex-cli", Self::Codex),
+        ("opencode", Self::OpenCode),
+        ("open-code", Self::OpenCode),
+    ];
+
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self::Auto),
-            "claude" | "claude-code" => Ok(Self::Claude),
-            "gemini" | "gemini-cli" => Ok(Self::Gemini),
-            "antigravity" | "agy" => Ok(Self::Antigravity),
-            "codex" | "codex-cli" => Ok(Self::Codex),
-            "opencode" | "open-code" => Ok(Self::OpenCode),
-            _ => Err(ConfigError::new(format!(
-                "invalid --harness '{raw}' (expected auto, claude, gemini, antigravity, codex, or opencode)"
-            ))),
+        let name = raw.trim().to_ascii_lowercase();
+        Self::NAMES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, harness)| *harness)
+            .ok_or_else(|| {
+                ConfigError::new(format!(
+                    "invalid --harness '{raw}' (expected auto, claude, gemini, antigravity, codex, or opencode)"
+                ))
+            })
+    }
+
+    /// Tells no hook when it would ask you, so the gate asks about its edits and shell
+    /// commands. Claude and Codex ask through `PermissionRequest`.
+    fn is_gated_per_tool(self) -> bool {
+        matches!(self, Self::Gemini | Self::Antigravity | Self::OpenCode)
+    }
+
+    /// `Auto` told from the payload.
+    fn known(self, payload: &Value) -> Self {
+        match self {
+            Self::Auto => detect_harness(payload),
+            other => other,
         }
     }
 }
@@ -184,97 +212,129 @@ pub fn run_hook(stdin: &str, opts: &HookOptions) -> String {
     for problem in &opts.problems {
         eprintln!("hakoniwa hook: {problem}");
     }
-    // The harness and event come from the flags first, so the reply is right even when the
-    // payload can't be read.
-    let payload = serde_json::from_str::<Value>(stdin).ok();
-    let harness = match (opts.harness, &payload) {
-        (Harness::Auto, Some(v)) => detect_harness(v),
-        (h, _) => h,
-    };
-    let event = opts
-        .event
-        .clone()
-        .or_else(|| payload.as_ref().and_then(event_name).map(String::from));
-    let no_op = no_op_reply(harness, event.as_deref());
+    let call = HookCall::new(stdin, opts);
+    let no_op = no_op_reply(call.harness, call.event.as_deref());
 
     // An agent Hakoniwa started carries its own `--run` hooks. Hooks from `connect` in the
     // same project fire too; they stand down so each event and request shows up once.
     if opts.env_run && !opts.from_run {
         return no_op;
     }
-    let result = (|| -> Result<HookReply, ConfigError> {
-        let agent = resolve_agent_id(opts.env_agent.as_deref(), opts.agent.as_deref(), harness);
-        let reply = classify(stdin, &agent, harness, event.as_deref())?;
-        let events = || {
-            crate::events::resolve_events_path(
-                opts.events_path.clone(),
-                opts.config_path.as_deref(),
-            )
+    let answer = call.answer().unwrap_or_else(|e| {
+        if opts.verbose {
+            eprintln!("hakoniwa hook: {e}");
+        }
+        None
+    });
+    answer.unwrap_or(no_op)
+}
+
+/// One hook call, with what its flags and payload say about where it comes from.
+struct HookCall<'a> {
+    stdin: &'a str,
+    opts: &'a HookOptions,
+    payload: Option<Value>,
+    harness: Harness,
+    event: Option<String>,
+    agent: String,
+}
+
+impl<'a> HookCall<'a> {
+    fn new(stdin: &'a str, opts: &'a HookOptions) -> Self {
+        // The harness and event come from the flags first, so the reply is right even when
+        // the payload can't be read.
+        let payload = serde_json::from_str::<Value>(stdin).ok();
+        let harness = payload
+            .as_ref()
+            .map_or(opts.harness, |v| opts.harness.known(v));
+        let named = || payload.as_ref().and_then(event_name).map(String::from);
+        Self {
+            stdin,
+            opts,
+            harness,
+            event: opts.event.clone().or_else(named),
+            agent: resolve_agent_id(opts.env_agent.as_deref(), opts.agent.as_deref(), harness),
+            payload,
+        }
+    }
+
+    /// Posts the event, or asks at the gate. `Some` is the gate's own answer; `None` leaves
+    /// the harness's no-op.
+    fn answer(&self) -> Result<Option<String>, ConfigError> {
+        let reply = classify(self.stdin, &self.agent, self.harness, self.event.as_deref())?;
+        let outcome = self.ask_at_gate(&reply)?;
+        if self.goes_on(outcome) {
+            self.post(&reply)?;
+        }
+        Ok(outcome
+            .map(|o| gate_reply(self.harness, o))
+            .filter(|r| r != "{}"))
+    }
+
+    /// Whether the call goes on to its station: the gate wasn't asked, or it approved a tool
+    /// call, which then runs as an ungated one would.
+    fn goes_on(&self, outcome: Option<Outcome>) -> bool {
+        outcome.is_none_or(|o| o == Outcome::Approved && self.harness.is_gated_per_tool())
+    }
+
+    fn events_path(&self) -> Result<PathBuf, ConfigError> {
+        crate::events::resolve_events_path(
+            self.opts.events_path.clone(),
+            self.opts.config_path.as_deref(),
+        )
+    }
+
+    fn post(&self, reply: &HookReply) -> Result<(), ConfigError> {
+        let Some(event) = &reply.event else {
+            return Ok(());
         };
-        let mut reply = reply;
-        let mut protected_or_outside = None;
-        if let (Some(_), Some(_), Some(v)) = (opts.gate, &reply.ask, &payload) {
-            // A config that can't be read leaves everything asking.
-            let permissions = StudioConfig::load_or_default(opts.config_path.as_deref())
-                .map(|c| c.permissions)
-                .unwrap_or_default();
-            let call = ToolCall::new(v, harness);
-            protected_or_outside = call.protected_or_outside();
-            if event.as_deref() != Some("PermissionRequest") && call.skips_gate(permissions) {
-                reply.ask = None;
-            }
+        crate::events::append_wire_event(&self.events_path()?, event)
+    }
+
+    /// Asks in Hakoniwa. `None` when there is nothing to ask, the policy lets the call
+    /// through, or Hakoniwa isn't open.
+    fn ask_at_gate(&self, reply: &HookReply) -> Result<Option<Outcome>, ConfigError> {
+        let (Some(timeout), Some(ask)) = (self.opts.gate, &reply.ask) else {
+            return Ok(None);
+        };
+        let call = ToolCall::new(self.payload.as_ref().unwrap_or(&Value::Null), self.harness);
+        if self.policy_allows(&call) {
+            return Ok(None);
         }
-        // A request waits for Y/N when the gate is on and Hakoniwa is open.
-        if let (Some(timeout), Some(ask)) = (opts.gate, &reply.ask) {
-            let events = events()?;
-            if crate::gate::is_alive(&crate::gate::alive_file(&events)) {
-                let decisions = crate::events::resolve_decisions_path(
-                    opts.decisions_path.clone(),
-                    opts.config_path.as_deref(),
-                )?;
-                let branch = branch_of(stdin);
-                let outcome = crate::gate::request_with_tool(
-                    &events,
-                    &decisions,
-                    &agent,
-                    ask,
-                    &branch,
-                    crate::gate::GatedTool {
-                        name: reply.tool.as_deref(),
-                        command: reply.command.as_deref(),
-                        protected_or_outside,
-                    },
-                    timeout,
-                )?;
-                // An approved tool call goes on to its station, as an ungated one would.
-                if outcome == crate::gate::Outcome::Approved
-                    && !matches!(harness, Harness::Claude | Harness::Codex)
-                {
-                    if let Some(event) = &reply.event {
-                        crate::events::append_wire_event(&events, event)?;
-                    }
-                }
-                return Ok(HookReply {
-                    stdout: gate_reply(harness, outcome),
-                    ..reply
-                });
-            }
+        let events = self.events_path()?;
+        if !crate::gate::is_alive(&crate::gate::alive_file(&events)) {
+            return Ok(None);
         }
-        if let Some(event) = &reply.event {
-            crate::events::append_wire_event(&events()?, event)?;
-        }
-        Ok(reply)
-    })();
-    match result {
-        // Only the gate gives a real answer; everything else is the no-op.
-        Ok(reply) if reply.stdout != "{}" => reply.stdout,
-        Ok(_) => no_op,
-        Err(e) => {
-            if opts.verbose {
-                eprintln!("hakoniwa hook: {e}");
-            }
-            no_op
-        }
+        let tool = crate::gate::GatedTool {
+            name: reply.tool.as_deref(),
+            command: reply.command.as_deref(),
+            protected_or_outside: call.protected_or_outside(),
+        };
+        self.wait_for_answer(&events, ask, tool, timeout).map(Some)
+    }
+
+    /// Waits for Y/N.
+    fn wait_for_answer(
+        &self,
+        events: &Path,
+        ask: &str,
+        tool: crate::gate::GatedTool,
+        timeout: std::time::Duration,
+    ) -> Result<Outcome, ConfigError> {
+        let decisions = crate::events::resolve_decisions_path(
+            self.opts.decisions_path.clone(),
+            self.opts.config_path.as_deref(),
+        )?;
+        let branch = branch_of(self.stdin);
+        crate::gate::request_with_tool(events, &decisions, &self.agent, ask, &branch, tool, timeout)
+    }
+
+    fn policy_allows(&self, call: &ToolCall) -> bool {
+        // A config that can't be read leaves everything asking.
+        let permissions = StudioConfig::load_or_default(self.opts.config_path.as_deref())
+            .map(|c| c.permissions)
+            .unwrap_or_default();
+        self.event.as_deref() != Some("PermissionRequest") && call.skips_gate(permissions)
     }
 }
 
@@ -295,22 +355,22 @@ const REJECTED: &str = "Rejected in the Hakoniwa approval gate";
 ///   under `--approval-mode auto_edit` they still ask before shell commands).
 /// - Antigravity (`PreToolUse`): `auto_approve` runs it without agy's own prompt, `deny`
 ///   blocks it, and `allow` keeps agy's normal checks.
-fn gate_reply(harness: Harness, outcome: crate::gate::Outcome) -> String {
-    use crate::gate::Outcome;
-    let deny = || serde_json::json!({ "decision": "deny", "reason": REJECTED }).to_string();
-    match (harness, outcome) {
-        (Harness::Gemini | Harness::Antigravity | Harness::OpenCode, Outcome::Rejected) => deny(),
-        (Harness::Gemini | Harness::OpenCode, _) => "{}".to_string(),
-        (Harness::Antigravity, Outcome::Approved) => r#"{"decision":"auto_approve"}"#.to_string(),
-        (Harness::Antigravity, Outcome::NoAnswer) => r#"{"decision":"allow"}"#.to_string(),
-        _ => claude_permission_reply(outcome),
+fn gate_reply(harness: Harness, outcome: Outcome) -> String {
+    if !harness.is_gated_per_tool() {
+        return claude_permission_reply(outcome);
+    }
+    match (outcome, harness) {
+        (Outcome::Rejected, _) => {
+            serde_json::json!({ "decision": "deny", "reason": REJECTED }).to_string()
+        }
+        (Outcome::Approved, Harness::Antigravity) => r#"{"decision":"auto_approve"}"#.to_string(),
+        _ => no_op_reply(harness, Some("PreToolUse")),
     }
 }
 
 /// Claude Code's answer to a `PermissionRequest` hook. `{}` makes no decision, so Claude
 /// shows its own prompt.
-fn claude_permission_reply(outcome: crate::gate::Outcome) -> String {
-    use crate::gate::Outcome;
+fn claude_permission_reply(outcome: Outcome) -> String {
     let decision = match outcome {
         Outcome::Approved => serde_json::json!({ "behavior": "allow" }),
         Outcome::Rejected => serde_json::json!({
@@ -373,83 +433,15 @@ pub fn classify(
     harness: Harness,
     event: Option<&str>,
 ) -> Result<HookReply, ConfigError> {
-    let v: Value = serde_json::from_str(payload)
-        .map_err(|e| ConfigError::with_cause("hook payload is not JSON", e))?;
-    if !v.is_object() {
-        return Err(ConfigError::new("hook payload is not a JSON object"));
-    }
+    let v = parse_payload(payload)?;
     let name = event
         .or_else(|| event_name(&v))
         .ok_or_else(|| ConfigError::new("hook payload has no event name (pass --event)"))?;
-    let antigravity = match harness {
-        Harness::Auto => detect_harness(&v) == Harness::Antigravity,
-        h => h == Harness::Antigravity,
-    };
-
+    let harness = harness.known(&v);
     let tool = tool_name(&v);
-    let input = field(&v, &["tool_input", "toolInput"])
-        .or_else(|| v.get("toolCall").and_then(|c| c.get("args")))
-        .cloned()
-        .unwrap_or(Value::Null);
-
-    let classified = match name {
-        "PreToolUse" | "BeforeTool" => tool.map(|t| tool_event(t, &input)),
-        "PermissionRequest" => Some((
-            Station::ApprovalGate,
-            true,
-            tool.map(|t| permission_log(t, &input))
-                .unwrap_or_else(|| "Waiting for approval".to_string()),
-        )),
-        "Notification" => Some(notification_event(&v)),
-        "Stop" if antigravity && turn_failed(&v) => {
-            Some((Station::Lounge, false, "Turn failed".to_string()))
-        }
-        "Stop" | "AfterAgent" => Some((Station::Lounge, false, "Turn complete".to_string())),
-        // Antigravity has no prompt event: its first model call of a turn stands in for one.
-        // proto3 JSON leaves a 0 out, so a missing `invocationNum` is the first call too.
-        "PreInvocation" if antigravity => {
-            let first = v.get("invocationNum").and_then(Value::as_u64).unwrap_or(0) == 0;
-            first.then(|| {
-                (
-                    Station::Whiteboard,
-                    false,
-                    "Reading a new prompt".to_string(),
-                )
-            })
-        }
-        // `antigravity` also covers an agy payload sent without `--harness`.
-        "SessionStart" if antigravity || matches!(harness, Harness::Codex | Harness::OpenCode) => {
-            Some((Station::Lounge, false, "Session started".to_string()))
-        }
-        "SessionEnd" => Some((Station::Lounge, false, "Session ended".to_string())),
-        "UserPromptSubmit" | "BeforeAgent" => Some((
-            Station::Whiteboard,
-            false,
-            "Reading a new prompt".to_string(),
-        )),
-        _ => None,
-    };
-
-    // Gemini, Antigravity, and OpenCode tell no hook when they would ask, so their edits and
-    // shell commands are what the gate asks about. Claude and Codex ask through `PermissionRequest`.
-    let gated_harness = match harness {
-        Harness::Auto => detect_harness(&v),
-        h => h,
-    };
-    let ask = match (name, &classified) {
-        ("PermissionRequest", Some((_, _, log))) => Some(clean_log(log)),
-        ("PreToolUse" | "BeforeTool", Some(_))
-            if matches!(
-                gated_harness,
-                Harness::Gemini | Harness::Antigravity | Harness::OpenCode
-            ) =>
-        {
-            tool.filter(|t| changes_things(t))
-                .map(|t| clean_log(&permission_log(t, &input)))
-        }
-        _ => None,
-    };
-    let event = classified.map(|(station, alert, log)| WireEvent {
+    let input = tool_input(&v);
+    let moment = tool_moment(name, tool, input).or_else(|| session_moment(name, &v, harness));
+    let event = moment.map(|(station, alert, log)| WireEvent {
         agent: Some(agent.to_string()),
         station: Some(station.as_str().to_string()),
         alert: Some(alert),
@@ -459,12 +451,117 @@ pub fn classify(
     Ok(HookReply {
         event,
         stdout: "{}".to_string(),
-        ask,
+        ask: gate_question(name, harness, tool, input).map(|q| clean_log(&q)),
         tool: tool.map(str::to_string),
         command: tool
             .filter(|t| is_shell_tool(t))
-            .and_then(|_| full_command(&input)),
+            .and_then(|_| full_command(input)),
     })
+}
+
+fn parse_payload(payload: &str) -> Result<Value, ConfigError> {
+    let v: Value = serde_json::from_str(payload)
+        .map_err(|e| ConfigError::with_cause("hook payload is not JSON", e))?;
+    if v.is_object() {
+        Ok(v)
+    } else {
+        Err(ConfigError::new("hook payload is not a JSON object"))
+    }
+}
+
+/// Where the agent goes, whether it raises its alert, and what the log says.
+type Moment = (Station, bool, String);
+
+/// A tool call, or a request to be allowed one.
+fn tool_moment(name: &str, tool: Option<&str>, input: &Value) -> Option<Moment> {
+    match name {
+        "PreToolUse" | "BeforeTool" => tool.map(|t| tool_event(t, input)),
+        "PermissionRequest" => Some((
+            Station::ApprovalGate,
+            true,
+            permission_question(tool, input),
+        )),
+        _ => None,
+    }
+}
+
+/// Anything else a session reports.
+fn session_moment(name: &str, v: &Value, harness: Harness) -> Option<Moment> {
+    match name {
+        "Notification" => Some(notification_event(v)),
+        "Stop" | "AfterAgent" => Some(lounge(turn_end(v, harness))),
+        "SessionEnd" => Some(lounge("Session ended")),
+        _ => start_moment(name, v, harness),
+    }
+}
+
+/// The start of a session or a turn.
+fn start_moment(name: &str, v: &Value, harness: Harness) -> Option<Moment> {
+    let prompt = || {
+        let log = "Reading a new prompt".to_string();
+        (Station::Whiteboard, false, log)
+    };
+    match name {
+        "UserPromptSubmit" | "BeforeAgent" => Some(prompt()),
+        // Antigravity has no prompt event: its first model call of a turn stands in for one.
+        "PreInvocation" => is_first_agy_call(v, harness).then(prompt),
+        "SessionStart" => matches!(
+            harness,
+            Harness::Antigravity | Harness::Codex | Harness::OpenCode
+        )
+        .then(|| lounge("Session started")),
+        _ => None,
+    }
+}
+
+fn is_first_agy_call(v: &Value, harness: Harness) -> bool {
+    // proto3 JSON leaves a 0 out, so a missing `invocationNum` is the first call too.
+    let number = v.get("invocationNum").and_then(Value::as_u64);
+    harness == Harness::Antigravity && number.unwrap_or(0) == 0
+}
+
+fn lounge(log: &str) -> Moment {
+    (Station::Lounge, false, log.to_string())
+}
+
+fn turn_end(v: &Value, harness: Harness) -> &'static str {
+    if harness == Harness::Antigravity && turn_failed(v) {
+        "Turn failed"
+    } else {
+        "Turn complete"
+    }
+}
+
+fn permission_question(tool: Option<&str>, input: &Value) -> String {
+    tool.map(|t| permission_log(t, input))
+        .unwrap_or_else(|| "Waiting for approval".to_string())
+}
+
+/// What the gate would ask about this event.
+fn gate_question(
+    name: &str,
+    harness: Harness,
+    tool: Option<&str>,
+    input: &Value,
+) -> Option<String> {
+    match name {
+        "PermissionRequest" => Some(permission_question(tool, input)),
+        "PreToolUse" | "BeforeTool" => tool
+            .filter(|t| harness.is_gated_per_tool() && changes_things(t))
+            .map(|t| permission_log(t, input)),
+        _ => None,
+    }
+}
+
+/// The folders open in Antigravity.
+fn workspace_paths(v: &Value) -> Vec<PathBuf> {
+    v.get("workspacePaths")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// A tool call about to be gated, for the policy that may let it through.
@@ -497,31 +594,18 @@ const FOLDER_KEYS: [&str; 5] = ["cwd", "dirpath", "directory", "workdir", "worki
 impl<'a> ToolCall<'a> {
     fn new(v: &'a Value, harness: Harness) -> Self {
         let cwd = v.get("cwd").and_then(Value::as_str).map(Path::new);
-        let named: Vec<PathBuf> = match harness {
-            Harness::Antigravity => v
-                .get("workspacePaths")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(PathBuf::from)
-                .collect(),
+        let mut roots = match harness {
+            Harness::Antigravity => workspace_paths(v),
             _ => Vec::new(),
         };
-        let roots = if named.is_empty() {
+        if roots.is_empty() {
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            cwd.map(|c| policy::project_root(c, home.as_deref()))
-                .into_iter()
-                .collect()
-        } else {
-            named
-        };
+            roots.extend(cwd.map(|c| policy::project_root(c, home.as_deref())));
+        }
         Self {
             harness,
             tool: tool_name(v).unwrap_or_default(),
-            input: field(v, &["tool_input", "toolInput"])
-                .or_else(|| v.get("toolCall").and_then(|c| c.get("args")))
-                .unwrap_or(&Value::Null),
+            input: tool_input(v),
             cwd,
             roots,
         }
@@ -547,12 +631,7 @@ impl<'a> ToolCall<'a> {
     fn edited_files(&self) -> Option<Vec<&'a str>> {
         let mut files = self.texts(&PATH_KEYS)?;
         for patch in self.args(&["patchtext", "patch", "input", "command"]) {
-            // Codex can send the call as an argument list, the patch its last part.
-            let text = match patch {
-                Value::Array(parts) => parts.last()?.as_str()?,
-                other => other.as_str()?,
-            };
-            files.extend(patched_files(text)?);
+            files.extend(patch_text(patch).and_then(patched_files)?);
         }
         (!files.is_empty()).then_some(files)
     }
@@ -576,36 +655,33 @@ impl<'a> ToolCall<'a> {
     /// Whether a call by a harness that doesn't say when it would ask can go on to that
     /// harness's own rules, without asking here.
     fn skips_gate(&self, permissions: PermissionsConfig) -> bool {
-        if !matches!(
-            self.harness,
-            Harness::Gemini | Harness::Antigravity | Harness::OpenCode
-        ) {
-            return false;
-        }
-        match kind(self.tool) {
-            Some(Station::DevDesk) => self.edits_allowed(permissions.edits),
-            Some(Station::ServerRack) => {
-                self.only_reads()
-                    || (permissions.trust_antigravity_sandbox && self.stays_in_agy_sandbox())
+        self.harness.is_gated_per_tool()
+            && match kind(self.tool) {
+                Some(Station::DevDesk) => self.edits_allowed(permissions.edits),
+                Some(Station::ServerRack) => self.command_allowed(permissions),
+                _ => false,
             }
-            _ => false,
-        }
+    }
+
+    fn command_allowed(&self, permissions: PermissionsConfig) -> bool {
+        self.only_reads() || (permissions.trust_antigravity_sandbox && self.stays_in_agy_sandbox())
     }
 
     fn only_reads(&self) -> bool {
-        let (Some(commands), Some(folders)) = (self.texts(&COMMAND_KEYS), self.texts(&FOLDER_KEYS))
-        else {
-            return false;
-        };
-        let [command] = commands[..] else {
-            return false;
-        };
+        // Two commands: which one runs is up to the harness.
+        let commands = self.texts(&COMMAND_KEYS).unwrap_or_default();
+        commands.len() == 1
+            && policy::decide_shell_readonly(commands[0]) == PolicyDecision::Allow
+            && self.runs_in_checkout()
+    }
+
+    fn runs_in_checkout(&self) -> bool {
         let here = |dir: &Path| policy::runs_in_checkout(dir, self.cwd, &self.roots);
-        policy::decide_shell_readonly(command) == PolicyDecision::Allow
-            && match folders[..] {
-                [] => self.cwd.is_some_and(here),
-                _ => folders.iter().all(|f| here(Path::new(f))),
-            }
+        match self.texts(&FOLDER_KEYS).as_deref() {
+            None => false,
+            Some([]) => self.cwd.is_some_and(here),
+            Some(folders) => folders.iter().all(|f| here(Path::new(f))),
+        }
     }
 
     /// A command Antigravity runs under its own sandbox, if that is on: `BypassSandbox` is
@@ -620,24 +696,29 @@ impl<'a> ToolCall<'a> {
     }
 }
 
+/// The patch in an argument. Codex can send the call as a list, the patch its last part.
+fn patch_text(arg: &Value) -> Option<&str> {
+    arg.as_array()
+        .map_or(Some(arg), |parts| parts.last())
+        .and_then(Value::as_str)
+}
+
 /// The files an `apply_patch` patch names. `None` for a header it doesn't know, or no file.
 fn patched_files(patch: &str) -> Option<Vec<&str>> {
-    let mut files = Vec::new();
-    for line in patch.lines().map(str::trim) {
-        let Some(header) = line.strip_prefix("***").map(str::trim) else {
-            continue;
-        };
-        if ["Begin Patch", "End Patch", "End of File"].contains(&header) {
-            continue;
-        }
-        files.push(
-            ["Add File:", "Update File:", "Delete File:", "Move to:"]
-                .iter()
-                .find_map(|h| header.strip_prefix(h))?
-                .trim(),
-        );
-    }
+    let files: Vec<&str> = patch
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("***").map(str::trim))
+        .filter(|header| !["Begin Patch", "End Patch", "End of File"].contains(header))
+        .map(patched_file)
+        .collect::<Option<_>>()?;
     (!files.is_empty()).then_some(files)
+}
+
+fn patched_file(header: &str) -> Option<&str> {
+    ["Add File:", "Update File:", "Delete File:", "Move to:"]
+        .iter()
+        .find_map(|h| header.strip_prefix(h))
+        .map(str::trim)
 }
 
 /// An Antigravity `Stop` that ended in an error rather than a finished answer.
@@ -657,6 +738,12 @@ fn tool_name(v: &Value) -> Option<&str> {
     field(v, &["tool_name", "toolName"])
         .or_else(|| v.get("toolCall").and_then(|c| c.get("name")))
         .and_then(Value::as_str)
+}
+
+fn tool_input(v: &Value) -> &Value {
+    field(v, &["tool_input", "toolInput"])
+        .or_else(|| v.get("toolCall").and_then(|c| c.get("args")))
+        .unwrap_or(&Value::Null)
 }
 
 /// A string argument of the tool, by any of its spellings.
@@ -763,31 +850,24 @@ fn changes_things(tool: &str) -> bool {
     matches!(kind(tool), Some(Station::DevDesk | Station::ServerRack))
 }
 
-fn tool_event(tool: &str, input: &Value) -> (Station, bool, String) {
-    let log = match kind(tool) {
-        Some(Station::Whiteboard) => {
-            // A search names the folder it looked in too; the search term says more.
-            if let Some(q) = query_arg(input) {
-                format!("Searched \"{q}\"")
-            } else if let Some(file) = file_arg(input) {
-                format!("Read {file}")
-            } else if let Some(url) = arg(input, &["url", "Url"]) {
-                format!("Fetched {url}")
-            } else {
-                format!("Used {tool}")
-            }
-        }
-        Some(Station::DevDesk) => match file_arg(input) {
-            Some(file) => format!("Edited {file}"),
-            None => format!("Used {tool}"),
-        },
-        Some(_) => match command_arg(input) {
-            Some(cmd) => format!("Ran {cmd}"),
-            None => format!("Used {tool}"),
-        },
-        None => format!("Used {tool}"),
+fn tool_event(tool: &str, input: &Value) -> Moment {
+    let kind = kind(tool);
+    let log = match kind {
+        Some(Station::Whiteboard) => read_log(input),
+        Some(Station::DevDesk) => file_arg(input).map(|file| format!("Edited {file}")),
+        Some(_) => command_arg(input).map(|cmd| format!("Ran {cmd}")),
+        None => None,
     };
-    (kind(tool).unwrap_or(Station::DevDesk), false, log)
+    let log = log.unwrap_or_else(|| format!("Used {tool}"));
+    (kind.unwrap_or(Station::DevDesk), false, log)
+}
+
+fn read_log(input: &Value) -> Option<String> {
+    // A search names the folder it looked in too; the search term says more.
+    let searched = query_arg(input).map(|q| format!("Searched \"{q}\""));
+    searched
+        .or_else(|| file_arg(input).map(|file| format!("Read {file}")))
+        .or_else(|| arg(input, &["url", "Url"]).map(|url| format!("Fetched {url}")))
 }
 
 fn permission_log(tool: &str, input: &Value) -> String {
