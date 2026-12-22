@@ -6,6 +6,26 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
+### Added
+
+- `[permissions]`: with `edits = "allow"`, the gate no longer asks before Gemini CLI, Antigravity or OpenCode edits a file inside the project. Protected files, such as `.env`, `.git` and `hakoniwa.toml`, always ask. `trust_antigravity_sandbox = true` leaves sandboxed commands to Antigravity. Without either setting, edits and commands ask as before (#103, #105).
+- `S` on a shell request widens what `A` allows, from the exact command to a prefix such as `cargo test …` (#106).
+- Always Allow rules are kept between sessions, in `~/.local/state/hakoniwa`, outside the project. All worktrees of a project share them, and `hakoniwa hook --gate` answers from them by itself (#106).
+- `permission_mode` (`"accept-edits"` or `"auto"`), on `[studio]` or an agent: Claude, Gemini and Antigravity runs that Hakoniwa starts can edit files without asking. The default changes nothing (#104).
+
+### Changed
+
+- The gate no longer asks before Gemini CLI, Antigravity or OpenCode runs a command that only reads, such as `git status` or `git diff --stat` (#105).
+- `A` on an edit no longer covers protected files or files outside the project; those are asked about every time, for Claude Code and Codex too (#105).
+- `A` on an edit covers every edit tool of that agent, not only the one it used (#106).
+- A command that could run another, such as one with `&&`, `|`, `$` or `sudo`, can no longer be an Always Allow rule: `A` approves it once (#106).
+
+### Security
+
+- When a request names more than one command or file, the approval bar shows them all. It used to show only the first, though the agent's tool might use another (#119).
+
 ## [0.7.0] - 2026-12-22
 
 ### Added
@@ -16,18 +36,10 @@ Each release's section here becomes its notes on the GitHub release.
 - A stage that works tickets in parallel merges them in order on `hakoniwa/integration` and runs `[worktrees] test` on all of them together. A conflict or a failed suite asks you, and later stages run in the merged worktree (#111).
 - `ship = true` on such a stage opens a pull request per ticket into the default branch, each saying what order to merge them in (#113).
 - `/pipeline clean [--force]` removes the worktrees left over once a chain has ended (#113).
-- `[permissions]`: with `edits = "allow"`, the gate no longer asks before Gemini CLI, Antigravity or OpenCode edits a file inside the project. Protected files, such as `.env`, `.git` and `hakoniwa.toml`, always ask. `trust_antigravity_sandbox = true` leaves sandboxed commands to Antigravity. Without either setting, edits and commands ask as before (#103, #105).
-- `S` on a shell request widens what `A` allows, from the exact command to a prefix such as `cargo test …` (#106).
-- Always Allow rules are kept between sessions, in `~/.local/state/hakoniwa`, outside the project. All worktrees of a project share them, and `hakoniwa hook --gate` answers from them by itself (#106).
-- `permission_mode` (`"accept-edits"` or `"auto"`), on `[studio]` or an agent: Claude, Gemini and Antigravity runs that Hakoniwa starts can edit files without asking. The default changes nothing (#104).
 - `[studio] max_parallel_runs` caps the agent runs, setups, teardowns and suites going at once. It defaults to half the machine's cores (#109).
 
 ### Changed
 
-- The gate no longer asks before Gemini CLI, Antigravity or OpenCode runs a command that only reads, such as `git status` or `git diff --stat` (#105).
-- `A` on an edit no longer covers protected files or files outside the project; those are asked about every time, for Claude Code and Codex too (#105).
-- `A` on an edit covers every edit tool of that agent, not only the one it used (#106).
-- A command that could run another, such as one with `&&`, `|`, `$` or `sudo`, can no longer be an Always Allow rule: `A` approves it once (#106).
 - Agent runs over `max_parallel_runs` now wait, `/run` ones included (#109).
 - Once `[studio] budget_usd` is spent, no new fix round starts, and a parallel stage starts no new ticket. It used to be a warning only (#109).
 - A ticket's reviews and fixes run where its work was done, even when the reviewer has a `worktree` of its own (#100).
@@ -128,7 +140,8 @@ Each release's section here becomes its notes on the GitHub release.
 - `hakoniwa connect` and `hakoniwa disconnect` for Claude Code and Gemini CLI.
 - Install with Homebrew: `brew install planktonsoft/tap/hakoniwa`.
 
-[Unreleased]: https://github.com/planktonsoft/hakoniwa/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/planktonsoft/hakoniwa/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.4.0...v0.5.0
