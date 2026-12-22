@@ -23,7 +23,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -1001,6 +1001,13 @@ pub enum RunUpdate {
         agent: String,
         waiting: usize,
     },
+    /// The agent was free, but `limit` runs already go at once (`max_parallel_runs`): the
+    /// prompt waits for one to end, with `ahead` others before it.
+    Capped {
+        agent: String,
+        ahead: usize,
+        limit: usize,
+    },
     Started {
         agent: String,
         prompt: String,
@@ -1026,6 +1033,71 @@ pub enum RunUpdate {
         error: String,
         tag: Option<String>,
     },
+}
+
+/// `[studio] max_parallel_runs`: how many runs may go at once, shared by the dispatcher
+/// (agent runs) and the worktree worker (setup and teardown commands).
+#[derive(Debug)]
+pub struct RunCap {
+    limit: usize,
+    used: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl RunCap {
+    pub fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit: limit.max(1),
+            used: Mutex::new(0),
+            freed: Condvar::new(),
+        })
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// How many runs go now.
+    #[cfg(test)]
+    pub fn used(&self) -> usize {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes a place if one is free, without waiting.
+    pub fn try_take(&self) -> bool {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        if *used < self.limit {
+            *used += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Waits for a free place and takes it; it is given back when the guard drops.
+    pub fn take(self: &Arc<Self>) -> CapGuard {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        while *used >= self.limit {
+            used = self.freed.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used += 1;
+        CapGuard(Arc::clone(self))
+    }
+
+    pub fn give_back(&self) {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(1);
+        self.freed.notify_one();
+    }
+}
+
+/// A place taken with [`RunCap::take`], given back on drop.
+pub struct CapGuard(Arc<RunCap>);
+
+impl Drop for CapGuard {
+    fn drop(&mut self) {
+        self.0.give_back();
+    }
 }
 
 enum Msg {
@@ -1061,6 +1133,9 @@ pub struct Dispatcher {
     own_group: bool,
     active: HashMap<String, Active>,
     queues: HashMap<String, VecDeque<RunSpec>>,
+    /// With a cap: runs whose agent was free, waiting for a place, first come first served.
+    cap: Option<Arc<RunCap>>,
+    capped: VecDeque<RunSpec>,
     last_session: HashMap<String, String>,
     serial: u64,
     tx: mpsc::Sender<Msg>,
@@ -1079,6 +1154,8 @@ impl Dispatcher {
             own_group,
             active: HashMap::new(),
             queues: HashMap::new(),
+            cap: None,
+            capped: VecDeque::new(),
             serial: 0,
             tx,
             rx,
@@ -1087,22 +1164,61 @@ impl Dispatcher {
         }
     }
 
+    /// Runs at most `cap.limit()` runs at once, counting what else holds the cap.
+    pub fn with_cap(mut self, cap: Arc<RunCap>) -> Self {
+        self.cap = Some(cap);
+        self
+    }
+
+    /// Whether the agent has a run going, or one waiting for a place under the cap.
+    fn busy(&self, agent: &str) -> bool {
+        self.active.contains_key(agent) || self.capped.iter().any(|s| s.agent_id == agent)
+    }
+
     /// Starts `spec`, or queues it behind the agent's current run.
     pub fn submit(&mut self, spec: RunSpec) {
         let agent = spec.agent_id.clone();
-        if self.active.contains_key(&agent) {
+        if self.busy(&agent) {
             let queue = self.queues.entry(agent.clone()).or_default();
             queue.push_back(spec);
             let waiting = queue.len();
             self.updates.push(RunUpdate::Queued { agent, waiting });
         } else {
-            self.start(spec);
+            self.admit(spec);
+        }
+    }
+
+    /// Starts `spec` if the cap has a place for it; else it waits for one.
+    fn admit(&mut self, spec: RunSpec) {
+        let Some(cap) = &self.cap else {
+            return self.start(spec);
+        };
+        if self.capped.is_empty() && cap.try_take() {
+            return self.start(spec);
+        }
+        let (ahead, limit) = (self.capped.len(), cap.limit());
+        self.updates.push(RunUpdate::Capped {
+            agent: spec.agent_id.clone(),
+            ahead,
+            limit,
+        });
+        self.capped.push_back(spec);
+    }
+
+    /// Starts the runs waiting for the cap, oldest first, while it has places.
+    fn start_capped(&mut self) {
+        while !self.capped.is_empty() && self.cap.as_ref().is_some_and(|c| c.try_take()) {
+            if let Some(spec) = self.capped.pop_front() {
+                self.start(spec);
+            }
         }
     }
 
     /// Stops the agent's run and drops its queue. Returns whether there was anything to stop.
     pub fn cancel(&mut self, agent: &str) -> bool {
-        let dropped = self.queues.remove(agent).map_or(0, |q| q.len());
+        let before = self.capped.len();
+        self.capped.retain(|s| s.agent_id != agent);
+        let dropped = self.queues.remove(agent).map_or(0, |q| q.len()) + before - self.capped.len();
         match self.active.get_mut(agent) {
             Some(a) => {
                 if a.cancelled_at.is_none() {
@@ -1117,12 +1233,16 @@ impl Dispatcher {
 
     /// Stops the run tagged `tag`, or drops it from its agent's queue, and leaves the agent's
     /// other runs alone. Returns whether there was anything to stop.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "parallel per_ticket stages (#70) cancel by tag")
-    )]
     pub fn cancel_tag(&mut self, tag: &str) -> bool {
         let mut found = false;
+        let freed: Vec<String> = self
+            .capped
+            .iter()
+            .filter(|s| s.tag.as_deref() == Some(tag))
+            .map(|s| s.agent_id.clone())
+            .collect();
+        self.capped.retain(|s| s.tag.as_deref() != Some(tag));
+        found |= !freed.is_empty();
         for queue in self.queues.values_mut() {
             let before = queue.len();
             queue.retain(|s| s.tag.as_deref() != Some(tag));
@@ -1138,19 +1258,28 @@ impl Dispatcher {
                 found = true;
             }
         }
+        // An agent whose waiting run went is free for its next one.
+        for agent in freed {
+            if !self.busy(&agent) {
+                self.start_next(&agent);
+            }
+        }
         found
     }
 
     /// Whether the agent is running, and how many prompts wait behind it.
     pub fn status(&self, agent: &str) -> (bool, usize) {
+        let capped = self.capped.iter().filter(|s| s.agent_id == agent).count();
         (
             self.active.contains_key(agent),
-            self.queues.get(agent).map_or(0, VecDeque::len),
+            self.queues.get(agent).map_or(0, VecDeque::len) + capped,
         )
     }
 
     /// Reads the runs' output and returns what happened since the last call.
     pub fn poll(&mut self) -> Vec<RunUpdate> {
+        // A place may have come free outside the dispatcher (a setup ended).
+        self.start_capped();
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Line(serial, line) => {
@@ -1263,6 +1392,7 @@ impl Dispatcher {
     /// Stops every run (recording each as cancelled) and drops the queues. Called on quit.
     pub fn shutdown(&mut self) {
         self.queues.clear();
+        self.capped.clear();
         for a in self.active.values_mut() {
             a.cancelled_at.get_or_insert_with(Instant::now);
             signal(&mut a.child, self.own_group, false);
@@ -1290,12 +1420,16 @@ impl Dispatcher {
                 self.active.insert(spec.agent_id.clone(), active);
             }
             Err(error) => {
+                if let Some(cap) = &self.cap {
+                    cap.give_back();
+                }
                 self.updates.push(RunUpdate::Failed {
                     agent: spec.agent_id.clone(),
                     prompt: spec.prompt.clone(),
                     error,
                     tag: spec.tag.clone(),
                 });
+                self.start_capped();
                 self.start_next(&spec.agent_id);
             }
         }
@@ -1307,7 +1441,7 @@ impl Dispatcher {
             self.queues.remove(agent);
         }
         if let Some(spec) = next {
-            self.start(spec);
+            self.admit(spec);
         }
     }
 
@@ -1477,6 +1611,9 @@ impl Dispatcher {
         let Some(mut a) = self.active.remove(agent) else {
             return;
         };
+        if let Some(cap) = &self.cap {
+            cap.give_back();
+        }
         let status = wait_or_kill(&mut a.child, self.own_group, Duration::from_secs(5));
         let harness = a.spec.harness.unwrap_or(Harness::Claude);
         let emitted_stop = a.emitted_stop;
@@ -1507,6 +1644,7 @@ impl Dispatcher {
             self.last_session.insert(rec.agent.clone(), s.clone());
         }
         self.updates.push(RunUpdate::Finished(rec));
+        self.start_capped();
         self.start_next(agent);
     }
 
@@ -1763,7 +1901,10 @@ pub fn run_cli(opts: &RunOptions) -> Result<i32, ConfigError> {
                         rec.exit_code.filter(|&c| c != 0).unwrap_or(1)
                     });
                 }
-                RunUpdate::Queued { .. } | RunUpdate::Output { .. } | RunUpdate::Usage { .. } => {}
+                RunUpdate::Queued { .. }
+                | RunUpdate::Capped { .. }
+                | RunUpdate::Output { .. }
+                | RunUpdate::Usage { .. } => {}
             }
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1987,6 +2128,9 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
         let mut app = App::from_config(&cfg);
         app.set_project_dir(dir.to_path_buf());
         let mut d = Dispatcher::new(paths(dir), true);
+        if let Some(n) = cfg.max_parallel_runs {
+            d = d.with_cap(RunCap::new(n));
+        }
         app.input = format!("/pipeline {input}");
         app.submit_command();
         let mut prompts = Vec::new();
@@ -2011,6 +2155,9 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
                     }
                     RunAction::Cancel { agent } => {
                         d.cancel(&agent);
+                    }
+                    RunAction::CancelRun { tag } => {
+                        d.cancel_tag(&tag);
                     }
                     RunAction::ListTickets { tag } => {
                         let list = crate::tickets::list_ready(&dir.join("fake-gh"), dir);
@@ -2425,6 +2572,87 @@ reviewers = ["qa"]
             !dir.join("wt-mina").exists(),
             "Mina's own worktree isn't used"
         );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&origin);
+    }
+
+    #[test]
+    fn a_pool_works_the_backlog_under_the_run_cap_and_a_failed_ticket_waits_for_you() {
+        const POOL: &str = r#"
+[studio]
+max_parallel_runs = 1
+
+[worktrees]
+port_base = 43000
+
+[[agents]]
+id = "dev"
+name = "Mina"
+harness = "claude"
+
+[[agents]]
+id = "kai"
+name = "Kai"
+harness = "claude"
+
+[[agents]]
+id = "ren"
+name = "Ren"
+role = "qa"
+harness = "claude"
+
+[[pipeline]]
+name = "tdd"
+role = ["dev", "kai"]
+per_ticket = true
+reviewers = ["qa"]
+"#;
+        let dir = temp_dir("pool");
+        let origin = repo_with_origin(&dir);
+        // The fake harness fails a prompt that mentions "fail".
+        crate::tickets::tests::fake_gh(
+            &dir,
+            r#"echo '[{"number":20,"title":"Fix login"},{"number":21,"title":"Add a parser"},{"number":22,"title":"Make the import fail"}]'"#,
+        );
+        let (app, _) = drive_pipeline(&dir, POOL, "work the backlog", true);
+        let statuses: Vec<_> = app.pipeline.iter().map(|s| s.status).collect();
+        assert_eq!(
+            statuses,
+            [crate::config::StageStatus::Done],
+            "{:?}",
+            app.logs
+        );
+        let logs: Vec<&str> = app.logs.iter().map(|l| l.text.as_str()).collect();
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("[warn] [Pipeline] #22 Make the import fail failed: ")),
+            "{logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("[GATE] Pipeline: tdd needs you. ")
+                    && l.contains("#22 Make the import fail: Mina's run failed: ")),
+            "{logs:?}"
+        );
+        assert!(logs.contains(&"[Pipeline] tdd: going on without what failed"));
+
+        let real = dir.canonicalize().unwrap();
+        let in_worktree = |n: u64| -> Vec<String> {
+            let cwd = format!(
+                "cwd={}",
+                real.join(format!(".worktrees/issue-{n}")).display()
+            );
+            calls(&dir)
+                .iter()
+                .filter(|c| c[0].ends_with(&cwd))
+                .map(|c| c[0].split(' ').next().unwrap().to_string())
+                .collect()
+        };
+        // Both pool agents took a ticket; each ticket was worked once, in its worktree.
+        assert_eq!(in_worktree(20), ["agent=dev", "agent=ren"]);
+        assert_eq!(in_worktree(21), ["agent=kai", "agent=ren"]);
+        let failed = in_worktree(22);
+        assert_eq!(failed.len(), 1, "worked, failed, not reviewed: {failed:?}");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&origin);
     }
@@ -3083,6 +3311,56 @@ prompt = "Run the tests."
         assert!(second_call
             .windows(2)
             .any(|w| w == ["arg=--resume", &format!("arg={first_session}")]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cap_holds_runs_past_it_in_order_and_counts_what_else_holds_it() {
+        let dir = temp_dir("cap");
+        let cap = RunCap::new(1);
+        let mut d = Dispatcher::new(paths(&dir), true).with_cap(cap.clone());
+        d.submit(spec("mina", "one"));
+        d.submit(spec("ren", "two"));
+        d.submit(spec("kai", "three"));
+        assert_eq!(cap.used(), 1);
+        assert_eq!(d.status("ren"), (false, 1), "waiting for a place");
+        let updates = settle(&mut d, 3);
+        for (agent, ahead) in [("ren", 0), ("kai", 1)] {
+            assert!(
+                updates.contains(&RunUpdate::Capped {
+                    agent: agent.into(),
+                    ahead,
+                    limit: 1
+                }),
+                "{updates:?}"
+            );
+        }
+        let order: Vec<&str> = finished(&updates)
+            .iter()
+            .map(|r| r.prompt.as_str())
+            .collect();
+        assert_eq!(order, ["one", "two", "three"], "first come, first served");
+        assert_eq!(cap.used(), 0, "every place given back");
+
+        // A place held outside the dispatcher (a setup command) holds runs back too.
+        let place = cap.take();
+        let mut first = spec("mina", "four");
+        first.tag = Some("t4".into());
+        d.submit(first);
+        d.submit(spec("mina", "five"));
+        assert_eq!(d.status("mina"), (false, 2));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!d
+            .poll()
+            .iter()
+            .any(|u| matches!(u, RunUpdate::Started { .. })));
+        // Its waiting run cancelled by tag, the agent's next takes its turn.
+        assert!(d.cancel_tag("t4"));
+        assert_eq!(d.status("mina"), (false, 1));
+        drop(place);
+        let updates = settle(&mut d, 1);
+        assert_eq!(finished(&updates)[0].prompt, "five");
+        assert_eq!(cap.used(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

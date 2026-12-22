@@ -343,11 +343,14 @@ From #70, plus the owner's reply:
 ## 8. Open questions for the owner
 
 1. Pool only (`role = [..]`), or do you also want `parallel = 3` copies of one agent soon? Copies need synthetic agent ids and avatars (2.1).
+   **Answered (step 5):** a named pool only. Copies may come later as sugar over named agents.
 2. Integration *inside* the per_ticket stage (`Phase::Integrate`, as proposed), or as its own `[[pipeline]]` stage kind with no agent? A separate stage reuses the gate code, but it needs a stage with no `role`.
 3. On conflict, is "Y = go on without the conflicting ticket, which keeps `ready-for-agent`" right? Or should a conflict always send the ticket back to its agent for a rebase round on top of the integration branch?
 4. Should a non-parallel QA stage after a parallel stage run in the integration worktree automatically? Proposed: yes, when the previous stage integrated.
 5. Default `max_parallel_runs`: `cores / 2`, or a fixed small number (2)? Should a Linux-only free-memory check exist, given that std can't see memory?
+   **Answered (step 5):** `max(1, available_parallelism / 2)`, falling back to 1. No memory check; memory-heavy projects set it by hand.
 6. Should spending the budget stop new work (proposed), or stay a warning as today?
+   **Answered (step 5):** stop new work. Built in step 5 with the pool (`role` as a list, `max_parallel`), `[studio] max_parallel_runs` (one cap shared by the dispatcher's FIFO and the worktree worker's setup and teardown), the budget stop (no new ticket in a parallel stage, no fix round in any stage), the per-ticket failure policy (2.7) and per-tag cancel for `/pipeline stop`. Not yet: `ship` with parallelism (refused at load until steps 6 and 7), and the budget stop for a serial `ship` stage's next ticket.
 7. Should the per-ticket env also set a conventional `PORT`? It helps simple apps, but it could override a `PORT` the project sets on purpose.
    **Answered (step 4):** no. Hakoniwa sets only `HAKONIWA_PORT_BASE` and `HAKONIWA_PORT_COUNT`. A project that wants `PORT` maps it with `[worktrees.env] PORT = "{port_base}"`. Built in step 4: the env table in 2.4, `ticket.env`, `[worktrees.env]`, the port-block probe (a busy slot is skipped and remembered), `port_base`/`port_block`, and `teardown` (before a worktree is removed or made again; a failed one keeps the worktree). Slots are not yet capped by `max_parallel_runs`, which comes with the parallel scheduler.
 8. Keep ticket worktrees under the repo (`.worktrees/`, excluded via `info/exclude`) or outside it (`../<repo>.worktrees/`)? Outside avoids tools that scan the repo tree picking up N copies of it.

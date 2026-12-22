@@ -256,8 +256,15 @@ try it out. Don't change the code; report what fails.";
 pub struct PipelineStageConfig {
     pub name: String,
     pub status: StageStatus,
-    /// Who does the stage when `/pipeline` runs: an agent id, name or role.
+    /// Who does the stage when `/pipeline` runs: an agent id, name or role. With a pool,
+    /// its first agent, who stands for the stage in the log and at its gate.
     pub role: Option<String>,
+    /// `role = ["mina", "kai"]`: the pool of a `per_ticket` stage, each agent working one
+    /// ticket at a time. Empty when `role` is a single agent.
+    pub pool: Vec<String>,
+    /// How many of a `per_ticket` stage's tickets may be in flight at once (default: the
+    /// pool's size).
+    pub max_parallel: Option<u32>,
     /// The skill the stage runs (`tdd` sends `/tdd <input>`).
     pub skill: Option<String>,
     /// What the stage's agent should do, in its own words (after the skill, if any).
@@ -279,6 +286,31 @@ pub struct PipelineStageConfig {
     pub max_fix_rounds: u32,
 }
 
+impl PipelineStageConfig {
+    /// Whether the stage works its tickets in parallel: it has a pool or a `max_parallel`.
+    /// A stage without either works as it always has.
+    pub fn parallel(&self) -> bool {
+        !self.pool.is_empty() || self.max_parallel.is_some()
+    }
+
+    /// Who may work the stage's tickets: the pool, or the one agent.
+    pub fn workers(&self) -> Vec<String> {
+        if self.pool.is_empty() {
+            self.role.iter().cloned().collect()
+        } else {
+            self.pool.clone()
+        }
+    }
+
+    /// How many tickets may be in flight at once.
+    pub fn ticket_limit(&self) -> usize {
+        match self.max_parallel {
+            Some(n) => n as usize,
+            None => self.workers().len().max(1),
+        }
+    }
+}
+
 /// Fix rounds a reviewed stage gets when `max_fix_rounds` isn't set.
 pub const DEFAULT_FIX_ROUNDS: u32 = 2;
 /// The most fix rounds a stage can ask for.
@@ -291,6 +323,8 @@ impl PipelineStageConfig {
             name: name.to_string(),
             status,
             role: None,
+            pool: Vec::new(),
+            max_parallel: None,
             skill: None,
             prompt: None,
             station: None,
@@ -446,8 +480,12 @@ pub struct StudioConfig {
     pub idle_lounge_secs: u64,
     /// Activity log entries kept for scrolling back (at least 1).
     pub log_history: usize,
-    /// Optional soft USD spend limit for the studio session (warns in the header when approached/exceeded).
+    /// Optional USD spend limit for the studio session: the header warns as it is approached,
+    /// and once it is spent a pipeline starts no new ticket or fix round.
     pub budget_usd: Option<f64>,
+    /// `[studio] max_parallel_runs`: the most agent runs, setups and teardowns at once.
+    /// `None` means [`default_run_cap`].
+    pub max_parallel_runs: Option<usize>,
     /// Emit terminal notifications (OSC 9 / bell) when approvals arrive or pipelines finish.
     pub notify: bool,
     pub agents: Vec<AgentConfig>,
@@ -475,6 +513,12 @@ pub struct WorktreesConfig {
     /// `[worktrees.env]`: more variables for each ticket, with [`ENV_PLACEHOLDERS`]
     /// filled in.
     pub env: Vec<(String, String)>,
+}
+
+/// `[studio] max_parallel_runs` when it isn't set: half the machine's cores, at least one.
+/// Each ticket usually starts builds and tests of its own, so one run per core is too many.
+pub fn default_run_cap() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
 }
 
 /// What a `[worktrees.env]` value may name in braces, filled in per ticket.
@@ -507,6 +551,7 @@ impl Default for StudioConfig {
             idle_lounge_secs: 120,
             log_history: DEFAULT_LOG_HISTORY,
             budget_usd: None,
+            max_parallel_runs: None,
             notify: true,
             agents: vec![
                 AgentConfig {
@@ -689,6 +734,18 @@ impl StudioConfig {
                     })?;
                 cfg.budget_usd = Some(val);
             }
+            if let Some(item) = studio.get("max_parallel_runs") {
+                let n = item
+                    .as_integer()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| {
+                        ConfigError::new(
+                            "expected 'max_parallel_runs' to be a number of runs at once (1 or more)",
+                        )
+                    })?;
+                cfg.max_parallel_runs = Some(n);
+            }
             if let Some(notify) = opt_bool(studio, "notify")? {
                 cfg.notify = notify;
             }
@@ -784,10 +841,74 @@ impl StudioConfig {
                         "{scope}.ship needs per_ticket = true: it opens a pull request per ticket"
                     )));
                 }
+                let (role, pool) = match tbl.get("role") {
+                    Some(item) if item.is_array() => {
+                        let bad = || {
+                            ConfigError::new(format!(
+                                "{scope}.role must be an agent, or a list of agents like [\"mina\", \"kai\"]"
+                            ))
+                        };
+                        let list = item
+                            .as_array()
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .map(|v| {
+                                        v.as_str()
+                                            .map(|s| s.trim().trim_start_matches(['/', '@']))
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string)
+                                    })
+                                    .collect::<Option<Vec<_>>>()
+                            })
+                            .filter(|l| !l.is_empty())
+                            .ok_or_else(bad)?;
+                        let mut seen = HashSet::new();
+                        if let Some(dup) =
+                            list.iter().find(|a| !seen.insert(a.to_ascii_lowercase()))
+                        {
+                            return Err(ConfigError::new(format!(
+                                "{scope}.role lists {dup} twice"
+                            )));
+                        }
+                        if !per_ticket {
+                            return Err(ConfigError::new(format!(
+                                "{scope}.role is a list: a pool needs per_ticket = true, so each agent can take a ticket"
+                            )));
+                        }
+                        (list.first().cloned(), list)
+                    }
+                    _ => (nonempty("role")?, Vec::new()),
+                };
+                let max_parallel = match tbl.get("max_parallel") {
+                    None => None,
+                    Some(_) if !per_ticket => {
+                        return Err(ConfigError::new(format!(
+                            "{scope}.max_parallel is for a per_ticket stage; add per_ticket = true or leave it out"
+                        )))
+                    }
+                    Some(item) => Some(
+                        item.as_integer()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .filter(|&n| n >= 1)
+                            .ok_or_else(|| {
+                                ConfigError::new(format!(
+                                    "{scope}.max_parallel must be a number of tickets (1 or more)"
+                                ))
+                            })?,
+                    ),
+                };
+                if ship && (!pool.is_empty() || max_parallel.is_some()) {
+                    return Err(ConfigError::new(format!(
+                        "{scope}: ship with a pool or max_parallel isn't supported yet (it needs the \
+                         integration step, #70); use one agent, or leave ship out"
+                    )));
+                }
                 stages.push(PipelineStageConfig {
                     name,
                     status,
-                    role: nonempty("role")?,
+                    role,
+                    pool,
+                    max_parallel,
                     skill: nonempty("skill")?,
                     prompt: match opt_str(tbl, "prompt")? {
                         Some(p) if p.trim().is_empty() => {
@@ -815,6 +936,14 @@ impl StudioConfig {
                 .as_table()
                 .ok_or_else(|| ConfigError::new("expected a [worktrees] table"))?;
             cfg.worktrees = Some(parse_worktrees(tbl)?);
+        }
+        if cfg.worktrees.is_none() {
+            if let Some((i, _)) = cfg.pipeline.iter().enumerate().find(|(_, s)| s.parallel()) {
+                return Err(ConfigError::new(format!(
+                    "pipeline[{i}] works tickets in parallel (a role list or max_parallel), \
+                     which needs a [worktrees] section: each ticket gets a worktree of its own"
+                )));
+            }
         }
 
         Ok(cfg)
@@ -1305,6 +1434,89 @@ effort = " Minimal"
             );
         }
         assert!(StudioConfig::parse_toml("worktrees = 3\n").is_err());
+    }
+
+    #[test]
+    fn a_pool_max_parallel_and_the_run_cap() {
+        let team = r#"
+[[agents]]
+id = "mina"
+harness = "claude"
+[[agents]]
+id = "kai"
+harness = "codex"
+"#;
+        let parse = |rest: &str| StudioConfig::parse_toml(&format!("{team}{rest}"));
+        let cfg = parse(
+            r#"
+[studio]
+max_parallel_runs = 3
+[worktrees]
+[[pipeline]]
+name = "tdd"
+role = ["@mina", "kai"]
+per_ticket = true
+[[pipeline]]
+name = "one"
+role = "mina"
+per_ticket = true
+max_parallel = 1
+[[pipeline]]
+name = "plain"
+role = "mina"
+per_ticket = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.max_parallel_runs, Some(3));
+        let [pool, one, plain] = &cfg.pipeline[..] else {
+            panic!()
+        };
+        assert_eq!(
+            pool.role.as_deref(),
+            Some("mina"),
+            "the first stands for the stage"
+        );
+        assert_eq!(pool.pool, ["mina", "kai"]);
+        assert_eq!(pool.workers(), ["mina", "kai"]);
+        assert_eq!((pool.ticket_limit(), pool.parallel()), (2, true));
+        assert_eq!(one.max_parallel, Some(1));
+        assert_eq!((one.ticket_limit(), one.parallel()), (1, true));
+        assert_eq!(plain.workers(), ["mina"]);
+        assert!(!plain.parallel(), "a stage without either works as before");
+        assert_eq!(StudioConfig::default().max_parallel_runs, None);
+        assert!(default_run_cap() >= 1);
+
+        let err = |rest: &str| parse(rest).unwrap_err().to_string();
+        let stage = |extra: &str| format!("[worktrees]\n[[pipeline]]\nname = \"tdd\"\n{extra}\n");
+        assert!(err(&stage("role = [\"mina\", \"kai\"]"))
+            .contains("pipeline[0].role is a list: a pool needs per_ticket = true"));
+        assert!(err(&stage("role = []\nper_ticket = true")).contains("pipeline[0].role must be"));
+        assert!(err(&stage("role = [\"mina\", 3]\nper_ticket = true"))
+            .contains("pipeline[0].role must be"));
+        assert!(
+            err(&stage("role = [\"mina\", \"Mina\"]\nper_ticket = true"))
+                .contains("pipeline[0].role lists Mina twice")
+        );
+        assert!(err(&stage("role = \"mina\"\nmax_parallel = 2"))
+            .contains("pipeline[0].max_parallel is for a per_ticket stage"));
+        assert!(err(&stage(
+            "role = \"mina\"\nper_ticket = true\nmax_parallel = 0"
+        ))
+        .contains("pipeline[0].max_parallel must be a number of tickets (1 or more)"));
+        assert!(err(&stage(
+            "role = [\"mina\", \"kai\"]\nper_ticket = true\nship = true"
+        ))
+        .contains("pipeline[0]: ship with a pool or max_parallel isn't supported yet"));
+        assert!(err("[[pipeline]]\nname = \"tdd\"\nrole = [\"mina\", \"kai\"]\nper_ticket = true\n")
+            .contains("pipeline[0] works tickets in parallel (a role list or max_parallel), which needs a [worktrees] section"));
+        for bad in ["0", "-1", "\"4\"", "1.5"] {
+            assert!(
+                err(&format!("[studio]\nmax_parallel_runs = {bad}\n"))
+                    .contains("max_parallel_runs"),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

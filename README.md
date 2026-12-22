@@ -73,6 +73,8 @@ auto_spawn_agents = true     # an unknown agent id in an event gets its own char
 idle_lounge_secs = 120       # quiet this long -> walk to the Lounge (0 = never)
 log_history = 200            # activity log entries kept for scrolling back
 notify = true                # desktop notification and bell on approvals and pipeline stops
+budget_usd = 20.0            # optional: the header warns near it; once spent, no new ticket or fix round
+max_parallel_runs = 4        # most agent runs, setups and teardowns at once (default: half the cores)
 
 [[agents]]
 id = "sora"
@@ -407,7 +409,33 @@ PORT = "{port_base}"
 - With `ship = true`, the agent's folder isn't stashed or moved. Each ticket's worktree starts from the ticket before's branch, so the pull requests still stack. A shipped ticket's worktree is removed (its branch stays). If it has files that aren't committed, it is kept and the log says why.
 - Without `ship`, each ticket starts from the default branch on its own branch, and the worktrees stay. Nothing combines the branches yet, so a later stage, in its own folder, doesn't see their work. Combining them is planned (#70).
 
-Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending, `▶` active, `✓` done or `✗` failed. A failed run fails its stage and stops the chain. `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs. The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
+### Several agents on one stage (`role = [...]`)
+
+With `[worktrees]`, a `per_ticket` stage can have a **pool**: a list of agents, each working one ticket at a time, in its own worktree.
+
+```toml
+[[pipeline]]
+name = "tdd"
+role = ["mina", "kai"]   # the pool; Mina, the first, stands for the stage in the log and at its gate
+skill = "tdd"
+per_ticket = true
+max_parallel = 2         # tickets in flight at once (default: the pool's size)
+reviewers = ["ren"]
+```
+
+- Tickets start in order, while a pool agent is free and fewer than `max_parallel` are in flight. A ticket is in flight from its start until its review settles. Its agent is free again once its work run ends, so it can take the next ticket while a reviewer looks at the last one.
+- Fix rounds go back to the agent that did the ticket, and wait behind whatever that agent is doing.
+- One ticket's failure doesn't stop the others. A failed work or fix run, a failed setup or no free ports takes that ticket out, and the log says why. Its worktree and branch stay. A failed review run counts as no verdict. Once everything is in, the approval bar lists the failed and held tickets: `Y` goes on without what failed, `N` stops the chain.
+- `max_parallel` alone (with one agent) turns on the same handling without a pool.
+- Without a list or `max_parallel`, a stage works as described above.
+- `ship` with a pool or `max_parallel` isn't supported yet: the pull requests can't stack when tickets start at the same time. It comes with the step that combines the branches (#70).
+
+Two limits apply across everything Hakoniwa runs:
+
+- **`[studio] max_parallel_runs`** caps the agent runs (pipeline and `/run`), `setup` and `teardown` commands going at once. It defaults to half the machine's cores (at least one), since each ticket usually starts builds and tests of its own. Runs over it wait in order, and the log says `waiting: 4 runs already going (max_parallel_runs)`. Hakoniwa can't see free memory, so set it lower for memory-hungry projects.
+- **`[studio] budget_usd`**: once the runs' reported cost reaches it, no new ticket and no new fix round starts. What is out finishes. A review that would send work back is held instead, and a parallel stage then asks you, listing the tickets it didn't start (`budget spent: 2 tickets not started`). Cost only counts what the harnesses report.
+
+Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending, `▶` active, `✓` done or `✗` failed. A failed run fails its stage and stops the chain. `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs (only the chain's: an agent's own `/run` prompts are left alone). The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
 
 A `hakoniwa.toml` with its own `[[agents]]` and no `[[pipeline]]` has no stages: the PIPELINE panel is hidden and `/pipeline` says how to add some. Only the demo team, with no `[[agents]]` in the file, comes with the demo chain. Stages run through `/run` (see above), so every stage's agent needs a `harness` that Hakoniwa can start. Stages without a `role` are only shown, and `hakoniwa emit --stage` still updates them.
 

@@ -395,15 +395,24 @@ pub struct Worktrees {
 }
 
 impl Worktrees {
-    pub fn new(tools: Tools) -> Self {
+    /// With `cap`, a job that runs a setup or teardown command waits for a place under
+    /// `[studio] max_parallel_runs`, like an agent run.
+    pub fn with_cap(tools: Tools, cap: Option<std::sync::Arc<crate::dispatch::RunCap>>) -> Self {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             for job in inbox {
+                let runs_a_command = match &job {
+                    Job::Ensure(_, req) => req.setup.is_some() || req.teardown.is_some(),
+                    Job::Remove(_, r) => r.teardown.is_some(),
+                };
+                let place = cap.as_ref().filter(|_| runs_a_command).map(|c| c.take());
                 let (tag, answer) = match job {
                     Job::Ensure(tag, req) => (tag, WorktreeAnswer::Ready(ensure(&tools, &req))),
                     Job::Remove(tag, r) => (tag, WorktreeAnswer::Removed(remove(&tools, &r))),
                 };
+                // Given back before the answer goes, so the next run can start on it.
+                drop(place);
                 if tx.send((tag, answer)).is_err() {
                     break;
                 }
@@ -795,6 +804,30 @@ mod tests {
             "ticket.env stays out of git"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_teardown_waits_for_a_place_under_the_run_cap() {
+        let dir = std::env::temp_dir().join(format!("hakoniwa-wt-cap-{}", std::process::id()));
+        let cap = crate::dispatch::RunCap::new(1);
+        let place = cap.take();
+        let w = Worktrees::with_cap(tools(), Some(cap.clone()));
+        let mut r = removal(&dir, &dir.join("gone"));
+        r.teardown = Some("true".into());
+        w.remove("t".into(), r);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(w.poll().is_empty(), "a run holds the only place");
+        drop(place);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some((tag, _)) = w.poll().pop() {
+                assert_eq!(tag, "t");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "never ran");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(cap.used(), 0, "given back once done");
     }
 
     #[test]

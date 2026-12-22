@@ -9,6 +9,7 @@ decisions_file = ".hakoniwa/decisions.jsonl"
 office_bg = "assets/office_bg.png"
 auto_spawn_agents = true   # unknown agent ids in events get their own character
 idle_lounge_secs = 120     # seconds without events before an agent rests in the Lounge (0 = never)
+# max_parallel_runs = 4    # most agent runs, setups and teardowns at once (default: half the cores)
 
 # Valid stations: "Whiteboard", "DevDesk", "ServerRack", "ApprovalGate", "Lounge"
 # Valid styles:   "plain", "glasses", "ponytail", "cap"
@@ -112,6 +113,10 @@ max_fix_rounds = 2
 # [worktrees.env]                       # your own; {…} filled in by Hakoniwa
 # PORT = "{port_base}"
 # DATABASE_URL = "postgres://localhost:5432/{db_name}"
+#
+# With [worktrees], a per_ticket stage can also have a pool: role = ["mina", "kai"]
+# works two tickets at once (max_parallel caps it), and one failed ticket doesn't stop
+# the others. Not with ship = true yet.
 
 [[pipeline]]
 name = "qa"
