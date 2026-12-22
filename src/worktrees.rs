@@ -121,25 +121,35 @@ pub fn ticket_env(
         ("COMPOSE_PROJECT_NAME".into(), compose.clone()),
         ("HAKONIWA_DB_NAME".into(), db.clone()),
     ];
-    let fill = |value: &str| {
-        value
-            .replace("{ticket}", &ticket.to_string())
-            .replace("{slot}", &slot.to_string())
-            .replace("{port_base}", &port_base.to_string())
-            .replace("{db_name}", &db)
-            .replace("{compose_project}", &compose)
+    let lookup = |name: &str| match name {
+        "ticket" => Some(ticket.to_string()),
+        "slot" => Some(slot.to_string()),
+        "port_base" => Some(port_base.to_string()),
+        "db_name" => Some(db.clone()),
+        "compose_project" => Some(compose.clone()),
+        _ => None,
     };
     for (key, value) in &cfg.env {
         env.retain(|(k, _)| k != key);
-        env.push((key.clone(), fill(value)));
+        // The config was checked when it was loaded; a value that still won't fill in
+        // goes as written.
+        let filled = crate::config::fill_placeholders(value, lookup).unwrap_or(value.clone());
+        env.push((key.clone(), filled));
     }
     Some(env)
 }
 
-/// The first port from `first` on (`count` of them) that something already listens on.
+/// The first port from `first` on (`count` of them) that something already listens on,
+/// on IPv4 or IPv6 loopback (a dev server on macOS often takes `::1` only).
 pub fn busy_port(first: u16, count: u16) -> Option<u16> {
-    (first..=first.saturating_add(count - 1))
-        .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_err())
+    use std::net::{Ipv6Addr, TcpListener};
+    let last = first.saturating_add(count.checked_sub(1)?);
+    (first..=last).find(|&p| {
+        TcpListener::bind(("127.0.0.1", p)).is_err()
+            // A machine without IPv6 can't bind ::1 at all; only a taken port counts.
+            || TcpListener::bind((Ipv6Addr::LOCALHOST, p))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+    })
 }
 
 /// `env` as a file a shell can `source`: `KEY='value'` lines.
@@ -233,6 +243,14 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, Failure> {
         },
         Base::Branch(_) => None,
     };
+    // Keep the worktrees out of the main checkout's `git status`, and each worktree's
+    // ticket.env (which can hold secrets from [worktrees.env]) out of its own, before
+    // anything is written.
+    let mut patterns = vec![format!("/{TICKET_ENV_FILE}")];
+    if let Some(parent) = req.path.parent() {
+        patterns.extend(exclude_pattern(project, parent));
+    }
+    crate::dispatch::exclude_from_git(project, &patterns).map_err(|e| e.to_string())?;
     if is_worktree && req.setup_completed {
         write_env(&req.path, &req.env)?;
         return Ok(Ready {
@@ -275,13 +293,14 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, Failure> {
         }
     }
 
+    // A new slot's ports are checked before git is touched, so a busy one costs nothing.
+    if let Some((first, count)) = req.probe {
+        if let Some(port) = busy_port(first, count) {
+            return Err(Failure::PortBusy(port));
+        }
+    }
     if let Some(parent) = req.path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        // Keep the worktrees out of the main checkout's `git status`.
-        // And each worktree's ticket.env out of its own.
-        let mut patterns = vec![format!("/{TICKET_ENV_FILE}")];
-        patterns.extend(exclude_pattern(project, parent));
-        crate::dispatch::exclude_from_git(project, &patterns).map_err(|e| e.to_string())?;
     }
     let reason = format!("hakoniwa #{}", req.ticket);
     let lock = ["worktree", "add", "--quiet", "--lock", "--reason", &reason];
@@ -308,11 +327,6 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, Failure> {
         notes.push(format!("made on a new branch {branch} from {start}"));
     }
 
-    if let Some((first, count)) = req.probe {
-        if let Some(port) = busy_port(first, count) {
-            return Err(Failure::PortBusy(port));
-        }
-    }
     write_env(&req.path, &req.env)?;
     for f in &req.copy {
         let from = project.join(f);
@@ -850,6 +864,51 @@ mod tests {
     }
 
     #[test]
+    fn busy_port_checks_both_loopbacks_and_an_empty_block() {
+        assert_eq!(busy_port(20_000, 0), None, "no ports, nothing busy");
+        let v4 = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let p = v4.local_addr().unwrap().port();
+        assert_eq!(busy_port(p, 1), Some(p));
+        drop(v4);
+        // Only where the machine has IPv6.
+        if let Ok(v6) = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) {
+            let p = v6.local_addr().unwrap().port();
+            assert_eq!(busy_port(p, 1), Some(p), "a server on ::1 alone is found");
+        }
+    }
+
+    #[test]
+    fn a_reused_worktree_keeps_its_ticket_env_out_of_git() {
+        let (dir, project) = project("reuse-env");
+        // A worktree made before ticket.env was excluded.
+        let wt = project.join(".worktrees/issue-6");
+        git(
+            &project,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "hakoniwa/issue-6",
+                wt.to_str().unwrap(),
+            ],
+        );
+        let req = WorktreeRequest {
+            setup_completed: true,
+            env: vec![("DATABASE_URL".into(), "postgres://secret".into())],
+            ..request(&project, 6)
+        };
+        ensure(&tools(), &req).unwrap();
+        assert!(wt.join(TICKET_ENV_FILE).exists());
+        assert_eq!(
+            git(&wt, &["status", "--porcelain", "--untracked-files=all"]),
+            "",
+            "its ticket.env can't be committed"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_busy_port_is_found_before_setup_and_the_env_reaches_setup_and_its_file() {
         let (dir, project) = project("ports");
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -864,14 +923,28 @@ mod tests {
             probe: Some((port, 1)),
             ..request(&project, 4)
         };
-        assert_eq!(ensure(&tools(), &req), Err(Failure::PortBusy(port)));
+        let teardown = WorktreeRequest {
+            teardown: Some("echo torn >> ../../torn-down".into()),
+            ..req.clone()
+        };
+        assert_eq!(ensure(&tools(), &teardown), Err(Failure::PortBusy(port)));
         assert!(
-            !req.path.join("setup-saw").exists(),
-            "no setup on a busy slot"
+            !req.path.exists(),
+            "a busy slot touches no git: no worktree made"
         );
+        assert!(!git(&project, &["worktree", "list"]).contains("issue-4"));
 
         drop(listener);
-        let ready = ensure(&tools(), &req).unwrap();
+        let ready = ensure(&tools(), &teardown).unwrap();
+        assert!(
+            !project.join("torn-down").exists(),
+            "nothing to tear down after a busy slot"
+        );
+        assert!(
+            !ready.notes.iter().any(|n| n.contains("made again")),
+            "{:?}",
+            ready.notes
+        );
         assert_eq!(
             fs::read_to_string(ready.path.join("setup-saw")).unwrap(),
             "4\n"

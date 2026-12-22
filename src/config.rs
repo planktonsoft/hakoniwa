@@ -1045,26 +1045,48 @@ fn parse_worktrees(tbl: &Table) -> Result<WorktreesConfig, ConfigError> {
             let value = value
                 .as_str()
                 .ok_or_else(|| ConfigError::new(format!("worktrees.env.{key} must be a string")))?;
-            for name in placeholders(value) {
-                if !ENV_PLACEHOLDERS.contains(&name) {
-                    return Err(ConfigError::new(format!(
-                        "worktrees.env.{key}: unknown {{{name}}}; it can use {}",
-                        ENV_PLACEHOLDERS.map(|p| format!("{{{p}}}")).join(", ")
-                    )));
-                }
-            }
+            fill_placeholders(value, |name| {
+                ENV_PLACEHOLDERS.contains(&name).then(String::new)
+            })
+            .map_err(|e| {
+                ConfigError::new(format!(
+                    "worktrees.env.{key}: {e}; it can use {} ({{{{ and }}}} for a brace)",
+                    ENV_PLACEHOLDERS.map(|p| format!("{{{p}}}")).join(", ")
+                ))
+            })?;
             wt.env.push((key.to_string(), value.to_string()));
         }
     }
     Ok(wt)
 }
 
-/// The names in braces in `value`: `{ticket}` and `{db_name}` in `postgres://h/{db_name}`.
-pub fn placeholders(value: &str) -> impl Iterator<Item = &str> {
-    value
-        .split('{')
-        .skip(1)
-        .filter_map(|rest| rest.split_once('}').map(|(name, _)| name))
+/// `value` with each `{name}` replaced by `fill(name)`, and `{{` and `}}` by one brace,
+/// so JSON or `${HOME}` can be written as `{{"a":1}}` or `${{HOME}}`. Fails on a name
+/// `fill` doesn't know, an unclosed `{`, or a lone `}`.
+pub fn fill_placeholders(
+    value: &str,
+    fill: impl Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(i) = rest.find(['{', '}']) {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        if let Some(after) = tail.strip_prefix("{{").or_else(|| tail.strip_prefix("}}")) {
+            out.push_str(&tail[..1]);
+            rest = after;
+        } else if tail.starts_with('}') {
+            return Err("a lone } (write }} for one)".into());
+        } else {
+            let Some((name, after)) = tail[1..].split_once('}') else {
+                return Err(format!("{tail} has no closing }} (write {{{{ for a brace)"));
+            };
+            out.push_str(&fill(name).ok_or_else(|| format!("unknown {{{name}}}"))?);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 fn req_str(tbl: &Table, key: &str, scope: &str) -> Result<String, ConfigError> {
@@ -1349,6 +1371,17 @@ APP_PORT = "{port_base}"
         assert!(err("port_block = 0").contains("port_block"));
         assert!(err("port_base = 65530\nport_block = 10").contains("65535"));
         assert!(err("[worktrees.env]\nURL = \"{tiket}\"").contains("unknown {tiket}"));
+        assert!(err("[worktrees.env]\nURL = \"{port_base\"").contains("has no closing }"));
+        assert!(err("[worktrees.env]\nURL = \"a}b\"").contains("a lone }"));
+        assert!(StudioConfig::parse_toml(
+            "[worktrees.env]\nJ = '{{\"a\":1}}'\nH = '${{HOME}}/{ticket}'\n"
+        )
+        .is_ok());
+        let known = |n: &str| (n == "ticket").then(|| "7".to_string());
+        assert_eq!(
+            fill_placeholders(r#"{{"t":{ticket}}} ${{HOME}}"#, known).unwrap(),
+            r#"{"t":7} ${HOME}"#
+        );
         assert!(err("[worktrees.env]\n\"2X\" = \"a\"").contains("isn't a variable name"));
         assert!(err("[worktrees.env]\nN = 3").contains("must be a string"));
     }
