@@ -386,6 +386,8 @@ PORT = "{port_base}"
 
 - Each ticket gets `<dir>/issue-<n>` on branch `hakoniwa/issue-<n>`. A new branch starts from an up-to-date `origin/<default branch>`, or the project's `HEAD` when the repository has no `origin` (not with `ship`). A branch that already exists, from an earlier run perhaps, is used as it is and never reset. `<dir>` is added to `.git/info/exclude`, so the worktrees don't show in the project's `git status`.
 - The `copy` files are copied, then `setup` runs with `sh -c` in the new worktree. Only then does the agent start. The worktree is locked while the chain uses it. Worktrees are got ready one at a time.
+- Only `copy` files that git ignores are copied. Any other file would be committed with the ticket's work (with `ship`, pushed in its pull request), so it is left out and the log says to add it to `.gitignore`.
+- `/pipeline stop`, or a stage that fails, cancels the worktrees still waiting to be made. One already being set up finishes first.
 - The ticket's work run, its reviews and its fix rounds all run in its worktree. The agent's own folder isn't touched.
 - Each ticket takes a **slot**, the lowest one no other ticket holds, and keeps it until its worktree is removed. Its setup, teardown, work run, reviews and fix rounds all get the same variables:
 

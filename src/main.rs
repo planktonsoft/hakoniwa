@@ -286,6 +286,7 @@ fn run_tui(
                         };
                         shipper.ship(tag, dir, request)
                     }
+                    app::RunAction::CancelWorktree { tag } => worktree_worker.cancel(tag),
                     app::RunAction::PrepareWorktree { tag, request } => {
                         worktree_worker.ensure(tag, request)
                     }
