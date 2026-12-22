@@ -269,6 +269,21 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_is_missing_or_has_no_git_says_so() {
+        let dir = std::env::temp_dir().join(format!("hakoniwa-no-git-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let error = |res: DiffResult| {
+            assert!(res.lines.is_empty() && res.branch.is_empty());
+            res.error.unwrap()
+        };
+        assert!(error(collect_diff(&dir)).contains("does not exist yet"));
+        fs::create_dir_all(&dir).unwrap();
+        // What git says, in whatever language.
+        assert!(!error(collect_diff(&dir)).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn worker_collects_diff_from_a_git_repo_without_blocking() {
         let dir = std::env::temp_dir().join(format!("hakoniwa-diff-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
