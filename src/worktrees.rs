@@ -134,12 +134,8 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, String> {
     if let Some(parent) = req.path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         // Keep the worktrees out of the main checkout's `git status`.
-        if let Ok(rel) = parent.strip_prefix(project) {
-            if !rel.as_os_str().is_empty() {
-                let pattern = format!("/{}/", rel.to_string_lossy().trim_end_matches('/'));
-                crate::dispatch::exclude_from_git(project, &[pattern])
-                    .map_err(|e| e.to_string())?;
-            }
+        if let Some(pattern) = exclude_pattern(project, parent) {
+            crate::dispatch::exclude_from_git(project, &[pattern]).map_err(|e| e.to_string())?;
         }
     }
     let reason = format!("hakoniwa #{}", req.ticket);
@@ -171,6 +167,15 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, String> {
         let from = project.join(f);
         if !from.is_file() {
             notes.push(format!("{f} isn't in the project, so it wasn't copied"));
+            continue;
+        }
+        // A file git doesn't ignore would be committed with the ticket's work, and would
+        // keep its worktree from being removed: a `.env` must never end up in a commit.
+        if run(&tools.git, &req.path, &["check-ignore", "-q", "--", f]).is_err() {
+            notes.push(format!(
+                "{f} wasn't copied: git doesn't ignore it, so it would be committed; \
+                 add it to .gitignore"
+            ));
             continue;
         }
         let to = req.path.join(f);
@@ -226,19 +231,51 @@ enum Job {
     Remove(String, PathBuf, PathBuf),
 }
 
+/// The `.git/info/exclude` line that hides `dir` (inside `project`) from the main
+/// checkout's `git status`: `/.worktrees/`. `None` when `dir` is the project itself or
+/// outside it (`../wt`), where there is nothing to hide.
+fn exclude_pattern(project: &Path, dir: &Path) -> Option<String> {
+    use std::path::Component;
+    let rel = dir.strip_prefix(project).ok()?;
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| format!("/{}/", parts.join("/")))
+}
+
 /// Does the worktree work off the UI thread, one request at a time, so two setups never
 /// run at once.
 pub struct Worktrees {
     jobs: mpsc::Sender<Job>,
     rx: mpsc::Receiver<(String, WorktreeAnswer)>,
+    /// Tags of queued jobs not to do after all: their chain stopped.
+    cancelled: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl Worktrees {
     pub fn new(tools: Tools) -> Self {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (tx, rx) = mpsc::channel();
+        let cancelled = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::<
+            String,
+        >::new()));
+        let skip = std::sync::Arc::clone(&cancelled);
         std::thread::spawn(move || {
             for job in inbox {
+                let tag = match &job {
+                    Job::Ensure(tag, _) | Job::Remove(tag, ..) => tag.clone(),
+                };
+                if skip.lock().unwrap_or_else(|e| e.into_inner()).remove(&tag) {
+                    continue; // no worktree made or set up for a chain that stopped
+                }
                 let (tag, answer) = match job {
                     Job::Ensure(tag, req) => (tag, WorktreeAnswer::Ready(ensure(&tools, &req))),
                     Job::Remove(tag, project, path) => (
@@ -251,7 +288,19 @@ impl Worktrees {
                 }
             }
         });
-        Self { jobs, rx }
+        Self {
+            jobs,
+            rx,
+            cancelled,
+        }
+    }
+
+    /// Drops the job tagged `tag` if it hasn't started. One already going finishes.
+    pub fn cancel(&self, tag: String) {
+        self.cancelled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tag);
     }
 
     /// Gets `req`'s worktree ready; the answer comes back from [`Worktrees::poll`] with `tag`.
@@ -341,14 +390,17 @@ mod tests {
     #[test]
     fn a_new_worktree_starts_from_origins_default_branch_locked_copied_and_set_up() {
         let (dir, project) = project("new");
+        commit(&project, ".gitignore", ".env\n");
+        git(&project, &["push", "-q", "origin", "main"]);
         fs::write(project.join(".env"), "SECRET=1").unwrap();
+        fs::write(project.join("local.toml"), "token = 1").unwrap();
         // origin moved on since the clone: the worktree starts from where it is now.
         git(&dir, &["clone", "-q", "origin.git", "other"]);
         commit(&dir.join("other"), "NEWS", "second");
         git(&dir.join("other"), &["push", "-q", "origin", "main"]);
 
         let req = WorktreeRequest {
-            copy: vec![".env".into(), "missing.toml".into()],
+            copy: vec![".env".into(), "missing.toml".into(), "local.toml".into()],
             ..request(&project, 7)
         };
         let ready = ensure(&tools(), &req).unwrap();
@@ -372,8 +424,21 @@ mod tests {
                 &project,
                 &["status", "--porcelain", "--untracked-files=all"]
             ),
-            "?? .env",
+            "?? local.toml",
             "the worktrees don't make the main checkout look dirty"
+        );
+        // A file git doesn't ignore isn't copied: it would be committed.
+        assert!(!wt.join("local.toml").exists());
+        assert!(
+            ready.notes.iter().any(|n| n
+                == "local.toml wasn't copied: git doesn't ignore it, so it would be committed; add it to .gitignore"),
+            "{:?}",
+            ready.notes
+        );
+        assert_eq!(
+            git(wt, &["status", "--porcelain", "--untracked-files=all"]),
+            "?? setup-ran",
+            "the copied .env stays out of the ticket's commits"
         );
         assert!(
             ready
@@ -383,6 +448,41 @@ mod tests {
             "{:?}",
             ready.notes
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_exclude_line_names_the_folder_inside_the_project_or_nothing() {
+        let p = Path::new("/work");
+        let line = |d: &str| exclude_pattern(p, &p.join(d));
+        assert_eq!(line(".worktrees").as_deref(), Some("/.worktrees/"));
+        assert_eq!(line("./.worktrees").as_deref(), Some("/.worktrees/"));
+        assert_eq!(line("a/./b/").as_deref(), Some("/a/b/"));
+        assert_eq!(line("a/../b").as_deref(), Some("/b/"));
+        assert_eq!(line("../wt"), None, "outside the project");
+        assert_eq!(line("."), None);
+        assert_eq!(exclude_pattern(p, Path::new("/elsewhere/wt")), None);
+    }
+
+    #[test]
+    fn a_job_cancelled_before_it_starts_is_never_done() {
+        let (dir, project) = project("cancel");
+        let w = Worktrees::new(tools());
+        let mut first = request(&project, 1);
+        first.setup = Some("sleep 0.3".into());
+        w.ensure("one".into(), first);
+        w.ensure("two".into(), request(&project, 2));
+        w.cancel("two".into());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut tags = Vec::new();
+        while std::time::Instant::now() < deadline && tags.is_empty() {
+            tags.extend(w.poll().into_iter().map(|(t, _)| t));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        tags.extend(w.poll().into_iter().map(|(t, _)| t));
+        assert_eq!(tags, ["one"]);
+        assert!(!project.join(".worktrees/issue-2").exists(), "never made");
         let _ = fs::remove_dir_all(dir);
     }
 

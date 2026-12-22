@@ -112,6 +112,8 @@ pub enum RunAction {
         tag: String,
         request: crate::worktrees::WorktreeRequest,
     },
+    /// Don't get the worktree asked for with `tag` ready, if that hasn't started.
+    CancelWorktree { tag: String },
     /// Remove a shipped ticket's worktree. The answer comes back the same way.
     RemoveWorktree {
         tag: String,
@@ -2181,7 +2183,11 @@ impl App {
     /// next stage, or to you, when the review loop left some of it held.
     fn check_settled(&mut self) {
         let Some(chain) = &mut self.chain else { return };
-        if !chain.waiting.is_empty() || chain.listing.is_some() || chain.shipping.is_some() {
+        if !chain.waiting.is_empty()
+            || !chain.parked.is_empty()
+            || chain.listing.is_some()
+            || chain.shipping.is_some()
+        {
             return;
         }
         if self.stages[chain.stage].ship && chain.tickets.is_some() {
@@ -2592,6 +2598,16 @@ impl App {
     fn cancel_chain_runs(&mut self) {
         let Some(chain) = &mut self.chain else { return };
         chain.parked.clear();
+        // Worktrees asked for and not yet made aren't made.
+        let preparing: Vec<String> = chain
+            .tickets
+            .iter_mut()
+            .flatten()
+            .filter_map(|t| t.preparing.take())
+            .collect();
+        for tag in preparing {
+            self.run_actions.push(RunAction::CancelWorktree { tag });
+        }
         let agents: Vec<String> = chain.waiting.drain(..).map(|p| p.agent).collect();
         for agent in agents {
             self.run_actions.push(RunAction::Cancel { agent });
@@ -3483,6 +3499,7 @@ role = "Ren"
                 | RunAction::PrepareTickets { .. }
                 | RunAction::ShipTicket { .. }
                 | RunAction::PrepareWorktree { .. }
+                | RunAction::CancelWorktree { .. }
                 | RunAction::RemoveWorktree { .. } => None,
             })
             .collect()
@@ -4238,6 +4255,42 @@ role = "qa"
         let rerun = runs_with_folders(&mut app);
         assert_eq!(rerun.len(), 1);
         assert_eq!((rerun[0].0.as_str(), &rerun[0].2), ("sec", &wt));
+    }
+
+    #[test]
+    fn with_worktrees_a_stop_or_a_failed_setup_cancels_the_worktrees_still_queued() {
+        let cancelled = |app: &mut App| -> Vec<String> {
+            app.take_run_actions()
+                .into_iter()
+                .filter_map(|a| match a {
+                    RunAction::CancelWorktree { tag } => Some(tag),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut app = worktree_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(9, "A"), ticket(12, "B")]));
+        let asked = worktrees_asked(&mut app);
+        assert_eq!(asked.len(), 2);
+        command(&mut app, "/pipeline stop");
+        let tags: Vec<String> = asked.iter().map(|(t, _)| t.clone()).collect();
+        assert_eq!(cancelled(&mut app), tags);
+
+        let mut app = worktree_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(9, "A"), ticket(12, "B")]));
+        let asked = worktrees_asked(&mut app);
+        app.apply_worktree_answer(
+            &asked[0].0,
+            crate::worktrees::WorktreeAnswer::Ready(Err("setup 'make deps' failed".into())),
+        );
+        assert!(app.chain.is_none());
+        assert_eq!(
+            cancelled(&mut app),
+            [asked[1].0.clone()],
+            "#12's isn't made"
+        );
     }
 
     #[test]

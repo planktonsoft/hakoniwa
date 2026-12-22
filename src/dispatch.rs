@@ -2012,6 +2012,8 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
                     RunAction::Cancel { agent } => {
                         d.cancel(&agent);
                     }
+                    // Each worktree is made at once here, so nothing is left to cancel.
+                    RunAction::CancelWorktree { .. } => {}
                     RunAction::ListTickets { tag } => {
                         let list = crate::tickets::list_ready(&dir.join("fake-gh"), dir);
                         app.apply_ticket_list(&tag, list);
