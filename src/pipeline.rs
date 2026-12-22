@@ -396,18 +396,22 @@ impl PipelineState {
     /// The integration's section of a parallel stage's result, once it is done.
     pub fn integration_note(&self) -> Option<String> {
         let ig = self.integration.as_ref()?;
-        let sha = ig.sha.as_deref()?;
         let list = |ns: &[u64]| {
             ns.iter()
                 .map(|n| format!("#{n}"))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let mut out = format!(
-            "## Integration\nOn {} at {}: ",
-            crate::worktrees::INTEGRATION_BRANCH,
-            &sha[..sha.len().min(12)]
-        );
+        let mut out = match ig.sha.as_deref() {
+            Some(sha) => format!(
+                "## Integration\nOn {} at {}: ",
+                crate::worktrees::INTEGRATION_BRANCH,
+                &sha[..sha.len().min(12)]
+            ),
+            // Every ticket was left out: nothing was integrated.
+            None if !ig.skipped.is_empty() => "## Integration\n".to_string(),
+            None => return None,
+        };
         if ig.merged.is_empty() {
             out.push_str("nothing merged.");
         } else {

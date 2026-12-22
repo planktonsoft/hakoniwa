@@ -511,7 +511,9 @@ pub struct Integrated {
 /// `-c` options naming Hakoniwa as the committer, when git has no identity in `dir` (a
 /// fresh machine or CI): a merge commit can't be made without one.
 fn identity(tools: &Tools, dir: &Path) -> Vec<&'static str> {
-    if run(&tools.git, dir, &["config", "user.email"]).is_ok() {
+    let set =
+        |key: &str| run(&tools.git, dir, &["config", key]).is_ok_and(|v| !v.trim().is_empty());
+    if set("user.name") && set("user.email") {
         return Vec::new();
     }
     vec![
@@ -522,12 +524,22 @@ fn identity(tools: &Tools, dir: &Path) -> Vec<&'static str> {
     ]
 }
 
-/// Commits what ticket `n` left uncommitted in its worktree. `true` when there was some.
+/// Commits what ticket `n` left uncommitted in its worktree, on its branch. `true` when
+/// there was some. If its agent left the worktree on another branch or a detached HEAD,
+/// the ticket's branch is moved there first, as shipping does: that is where its work is.
 fn commit_leftovers(tools: &Tools, dir: &Path, n: u64) -> Result<bool, String> {
     if !dir.join(".git").exists() {
         return Ok(false); // its folder is gone; its branch has what was committed
     }
     let git = |args: &[&str]| run(&tools.git, dir, args);
+    let branch = branch_name(n);
+    if git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .as_deref()
+        != Some(&branch)
+    {
+        git(&["switch", "--quiet", "-C", &branch])?;
+    }
     git(&["add", "--all"])?;
     if git(&["diff", "--cached", "--quiet"]).is_ok() {
         return Ok(false);
@@ -564,7 +576,13 @@ fn integrate_gated(
             notes.push(format!("committed what #{n} left uncommitted"));
         }
     }
-    let mut ready = ensure_gated(tools, &req.worktree, gate)?;
+    // Setup runs once the tickets are merged, so it sees what they changed (dependencies,
+    // migrations) and `git clean` doesn't undo it.
+    let made = WorktreeRequest {
+        setup: None,
+        ..req.worktree.clone()
+    };
+    let mut ready = ensure_gated(tools, &made, gate)?;
     notes.append(&mut ready.notes);
     let dir = ready.path.clone();
     let git = |args: &[&str]| run(&tools.git, &dir, args);
@@ -612,6 +630,10 @@ fn integrate_gated(
             break;
         }
         merged.push(*n);
+    }
+    if let (None, Some(setup)) = (&conflict, &req.worktree.setup) {
+        shell("setup", setup, &dir, &req.worktree.env, gate)?;
+        notes.push(format!("set up with '{setup}'"));
     }
     let test = match (&conflict, req.test.as_deref().map(str::trim)) {
         (None, Some(cmd)) if !cmd.is_empty() => {
@@ -1126,7 +1148,9 @@ mod tests {
             tickets.push((n, ensure(&tools(), &req).unwrap().path));
         }
         commit(&tickets[0].1, "a.txt", "one");
-        // #2 left its work uncommitted: it is committed before the merge.
+        // #2 left its work uncommitted, on a detached HEAD: it is committed on its branch
+        // before the merge.
+        git(&tickets[1].1, &["switch", "--quiet", "--detach"]);
         fs::write(tickets[1].1.join("b.txt"), "two").unwrap();
         // #3 adds the same file as #1, differently.
         commit(&tickets[2].1, "a.txt", "three");
@@ -1134,14 +1158,13 @@ mod tests {
             worktree: WorktreeRequest {
                 path: project.join(".worktrees/integration"),
                 branch: Some(INTEGRATION_BRANCH.into()),
-                setup: None,
+                // Setup sees the merged tickets, and what it makes is there for the suite.
+                setup: Some("test -f a.txt && test -f b.txt && touch set-up".into()),
                 env: vec![("HAKONIWA_TICKET".into(), "integration".into())],
                 ..request(&project, 0)
             },
             tickets: tickets.clone(),
-            test: Some(
-                "test -f a.txt && test -f b.txt && echo \"$HAKONIWA_TICKET\" > tested".into(),
-            ),
+            test: Some("test -f set-up && echo \"$HAKONIWA_TICKET\" > tested".into()),
         };
         let wt = req.worktree.path.clone();
 
@@ -1154,7 +1177,12 @@ mod tests {
                 paths: vec!["a.txt".into()]
             })
         );
-        assert_eq!(done.test, None, "no suite on a conflict");
+        assert_eq!(done.test, None, "no setup or suite on a conflict");
+        assert!(!req.worktree.path.join("set-up").exists());
+        assert_eq!(
+            git(&tickets[1].1, &["branch", "--show-current"]),
+            "hakoniwa/issue-2"
+        );
         assert!(
             done.ready
                 .notes
@@ -1205,12 +1233,27 @@ mod tests {
         let req = IntegrateRequest {
             tickets: tickets[1..2].to_vec(),
             test: None,
-            ..req
+            worktree: WorktreeRequest {
+                setup: None,
+                ..req.worktree
+            },
         };
         integrate(&tools(), &req).unwrap();
         let merges = git(&wt, &["log", "--merges", "--format=%s"]);
         assert_eq!(merges, "Merge #2 (hakoniwa/issue-2)");
         assert!(!wt.join("a.txt").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_identity_is_lent_unless_both_name_and_email_are_set() {
+        let (dir, project) = project("identity");
+        git(&project, &["config", "user.name", "Someone"]);
+        git(&project, &["config", "user.email", "someone@example.com"]);
+        assert!(identity(&tools(), &project).is_empty());
+        // An email without a name still can't commit.
+        git(&project, &["config", "user.name", ""]);
+        assert!(identity(&tools(), &project).contains(&"user.name=Hakoniwa"));
         let _ = fs::remove_dir_all(dir);
     }
 
