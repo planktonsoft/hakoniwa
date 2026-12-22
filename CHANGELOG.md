@@ -6,10 +6,12 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
 ### Added
 
 - Work several tickets at once: a `per_ticket` stage's `role` can name several agents (`role = ["mina", "kai"]`), each working one ticket at a time in a git worktree of its own. `max_parallel` caps the tickets in flight, and one failed ticket doesn't stop the others (#109).
-- `[worktrees]`: each ticket gets its own worktree and branch, with files copied in (`copy`) and a `setup` command run before its agent starts. A restart picks them up again (#101).
+- `[worktrees]`: each ticket gets its own worktree and branch, with files copied in (`copy`) and a `setup` command run before its agent starts. A restart picks them up again (#101), and a new chain first commits work left in one to its ticket's branch, or leaves the worktree alone and says why (#114).
 - Each ticket gets its own block of ports, Docker Compose project name and database name, for its runs, `setup` and `teardown`. `[worktrees.env]` adds your own variables (#108).
 - A stage that works tickets in parallel merges them in order on `hakoniwa/integration` and runs `[worktrees] test` on all of them together. A conflict or a failed suite asks you, and later stages run in the merged worktree (#111).
 - `ship = true` on such a stage opens a pull request per ticket into the default branch, each saying what order to merge them in (#113).
@@ -118,7 +120,8 @@ Each release's section here becomes its notes on the GitHub release.
 - `hakoniwa connect` and `hakoniwa disconnect` for Claude Code and Gemini CLI.
 - Install with Homebrew: `brew install planktonsoft/tap/hakoniwa`.
 
-[Unreleased]: https://github.com/planktonsoft/hakoniwa/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/planktonsoft/hakoniwa/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.3.0...v0.4.0
