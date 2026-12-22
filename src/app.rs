@@ -1992,12 +1992,13 @@ impl App {
             _ => crate::worktrees::Base::Default { or_head: !ship },
         };
         let path = self.project_dir.join(&wt.dir).join(format!("issue-{n}"));
-        // A slot is held by every ticket of the stage with a worktree not yet removed.
+        // A slot is held by every ticket of the stage with a worktree not yet removed: a
+        // removed one gives its slot back.
         let held: Vec<u32> = chain
             .tickets
             .iter()
             .flatten()
-            .filter(|t| t.ticket.number != n && t.pr.is_none())
+            .filter(|t| t.ticket.number != n)
             .filter_map(|t| t.slot)
             .collect();
         let busy = chain.busy_slots.clone();
@@ -2015,7 +2016,13 @@ impl App {
                 .unwrap_or(0)
         });
         let heading = t.ticket.heading();
-        let Some(env) = crate::worktrees::ticket_env(&wt, &self.project_dir, n, slot, &path) else {
+        // A ticket already set up keeps the env its services started with, even if
+        // hakoniwa.toml changed since.
+        let saved = (t.setup_completed && !t.env.is_empty())
+            .then(|| t.env.clone().into_iter().collect::<Vec<_>>());
+        let Some(env) =
+            saved.or_else(|| crate::worktrees::ticket_env(&wt, &self.project_dir, n, slot, &path))
+        else {
             if self.stages[i].parallel() {
                 return self.fail_ticket(
                     n,
@@ -2087,6 +2094,16 @@ impl App {
             .and_then(|c| self.stage_agent(c.stage).ok());
         let ready = match answer {
             WorktreeAnswer::Removed(Ok(path)) => {
+                // Gone, with what ran in it: its slot is free for the next ticket.
+                if let Some(t) = self
+                    .chain
+                    .iter_mut()
+                    .flat_map(|c| c.tickets.iter_mut().flatten())
+                    .find(|t| t.worktree.as_deref() == Some(path.as_path()))
+                {
+                    t.slot = None;
+                    self.chain_changed = true;
+                }
                 let shown = self.shown_path(&path);
                 return self.pipeline_log(agent, format!("removed its worktree {shown}"));
             }
@@ -4696,10 +4713,13 @@ role = "qa"
         );
         assert_eq!(saved.busy_slots, [0]);
         let mut app = worktree_app();
+        // Even with hakoniwa.toml changed meanwhile, a set-up ticket keeps its env.
+        app.worktrees.as_mut().unwrap().port_base = 30_000;
         app.resume_pipeline(saved);
         let check = worktrees_asked(&mut app);
         let nine = check.iter().find(|(_, r)| r.ticket == 9).unwrap();
         assert_eq!(slot(&nine.1).as_deref(), Some("2"));
+        assert_eq!(env_of(&nine.1.env, "HAKONIWA_PORT_BASE"), Some("20020"));
         assert_eq!(nine.1.probe, None);
     }
 
@@ -5147,9 +5167,16 @@ role = "rev"
         );
         assert_eq!(
             env_of(&next[0].env, "HAKONIWA_SLOT"),
-            Some("0"),
-            "a shipped ticket's slot is free again"
+            Some("1"),
+            "#9's slot is held until its worktree, and what ran in it, is gone"
         );
+        app.apply_worktree_answer(
+            "removed",
+            crate::worktrees::WorktreeAnswer::Removed(Ok("/work/.worktrees/issue-9".into())),
+        );
+        let saved = app.take_chain_change().unwrap().unwrap();
+        let slots: Vec<_> = saved.tickets.unwrap().iter().map(|t| t.slot).collect();
+        assert_eq!(slots, [None, Some(1)], "then it is free again");
     }
 
     #[test]
