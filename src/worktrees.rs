@@ -283,6 +283,8 @@ pub enum WorktreeAnswer {
     Integrated(Result<Integrated, Failure>),
     /// The worktree that was removed, or why it was kept.
     Removed(Result<PathBuf, String>),
+    /// What `/pipeline clean` removed and kept.
+    Cleaned(Result<Cleaned, String>),
 }
 
 /// Gets a ticket's worktree ready: made (or repaired) by the module's table, files
@@ -458,6 +460,8 @@ pub struct Removal {
     pub path: PathBuf,
     pub teardown: Option<String>,
     pub env: Vec<(String, String)>,
+    /// Removed even with changes in it, or after a failed teardown (`/pipeline clean --force`).
+    pub force: bool,
 }
 
 /// Runs the teardown, then unlocks and removes a worktree that is done with. A failed
@@ -465,22 +469,129 @@ pub struct Removal {
 /// with changes or untracked files; it is then kept too, locked again, for you to look at.
 #[cfg(test)]
 pub fn remove(tools: &Tools, r: &Removal) -> Result<PathBuf, String> {
-    remove_gated(tools, r, &Gate::default())
+    remove_gated(tools, r, &Gate::default()).map(|(path, _)| path)
 }
 
-fn remove_gated(tools: &Tools, r: &Removal, gate: &Gate) -> Result<PathBuf, String> {
+/// [`remove`], with the teardown waiting on `gate`. The worktree removed and, when forced past
+/// a failed teardown, how that failed.
+fn remove_gated(
+    tools: &Tools,
+    r: &Removal,
+    gate: &Gate,
+) -> Result<(PathBuf, Option<String>), String> {
     let (project, path) = (&r.project, &r.path);
     let git = |args: &[&str]| run(&tools.git, project, args);
     let p = path.to_string_lossy();
+    let mut failed = None;
     if let Some(teardown) = &r.teardown {
-        shell("teardown", teardown, path, &r.env, gate).map_err(|e| format!("kept {p}: {e}"))?;
+        match shell("teardown", teardown, path, &r.env, gate) {
+            Err(e) if !r.force || e.starts_with("cancelled") => {
+                return Err(format!("kept {p}: {e}"))
+            }
+            Err(e) => failed = Some(e),
+            Ok(()) => {}
+        }
     }
     let _ = git(&["worktree", "unlock", &p]);
-    if let Err(e) = git(&["worktree", "remove", &p]) {
+    let remove: &[&str] = if r.force {
+        &["worktree", "remove", "--force"]
+    } else {
+        &["worktree", "remove"]
+    };
+    if let Err(e) = git(&[remove, &[&p]].concat()) {
         let _ = git(&["worktree", "lock", "--reason", "hakoniwa: kept", &p]);
         return Err(format!("kept {p}: {e}"));
     }
-    Ok(path.to_path_buf())
+    Ok((path.to_path_buf(), failed))
+}
+
+/// `/pipeline clean`: every Hakoniwa worktree under `dir` to remove.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CleanRequest {
+    pub project: PathBuf,
+    /// `[worktrees] dir`, relative to the project.
+    pub dir: PathBuf,
+    pub teardown: Option<String>,
+    pub force: bool,
+}
+
+/// What `/pipeline clean` did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cleaned {
+    pub removed: Vec<PathBuf>,
+    /// Each kept, and why.
+    pub kept: Vec<String>,
+    /// Removed by force although the teardown failed: what it started may still run.
+    pub warnings: Vec<String>,
+}
+
+/// Removes every Hakoniwa worktree (`issue-<n>`, `integration`) under the request's `dir`,
+/// each after its teardown, which gets the worktree's own env from its `ticket.env`. One
+/// with changes, or whose teardown failed, is kept unless `force`. Branches stay.
+#[cfg(test)]
+pub fn clean_now(tools: &Tools, req: &CleanRequest) -> Result<Cleaned, String> {
+    clean(tools, req, &Gate::default())
+}
+
+fn clean(tools: &Tools, req: &CleanRequest, gate: &Gate) -> Result<Cleaned, String> {
+    let project = &req.project;
+    run(&tools.git, project, &["worktree", "prune"])?;
+    let list = run(&tools.git, project, &["worktree", "list", "--porcelain"])?;
+    // Git lists resolved paths; the project may have been opened through a symlink.
+    let dir = project.join(&req.dir);
+    let resolved = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+    let mut out = Cleaned::default();
+    for line in list.lines() {
+        let Some(path) = line.strip_prefix("worktree ") else {
+            continue;
+        };
+        let path = PathBuf::from(path);
+        let ours = path.parent().is_some_and(|p| p == resolved)
+            && path.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n == "integration"
+                    || n.strip_prefix("issue-")
+                        .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            });
+        if !ours {
+            continue;
+        }
+        // Named as the project was opened, like every other path Hakoniwa shows.
+        let path = path.file_name().map_or(path.clone(), |n| dir.join(n));
+        // The worktree's own env, as its runs had it.
+        let teardown = req.teardown.as_ref().map(|t| {
+            if path.join(TICKET_ENV_FILE).is_file() {
+                // Grouped, so an `||` or a comment in the teardown stays its own.
+                format!(". ./{TICKET_ENV_FILE} && {{\n{t}\n}}")
+            } else {
+                t.clone()
+            }
+        });
+        // Failures name the teardown as it was written, not with the env in front.
+        let plain = |e: String| match (&teardown, &req.teardown) {
+            (Some(run), Some(own)) => e.replace(run.as_str(), own),
+            _ => e,
+        };
+        let removal = Removal {
+            project: project.clone(),
+            path: path.clone(),
+            teardown: teardown.clone(),
+            env: Vec::new(),
+            force: req.force,
+        };
+        match remove_gated(tools, &removal, gate) {
+            Ok((p, failed)) => {
+                if let Some(e) = failed {
+                    let name = p.file_name().unwrap_or_default().to_string_lossy();
+                    out.warnings
+                        .push(format!("removed {name}, but {}", plain(e)));
+                }
+                out.removed.push(p);
+            }
+            Err(e) => out.kept.push(plain(e)),
+        }
+    }
+    Ok(out)
 }
 
 /// The stage's tickets to integrate, in the order they are merged.
@@ -656,6 +767,7 @@ enum Job {
     Ensure(String, WorktreeRequest),
     Remove(String, Removal),
     Integrate(String, IntegrateRequest),
+    Clean(String, CleanRequest),
 }
 
 /// The `.git/info/exclude` line that hides `dir` (inside `project`) from the main
@@ -700,9 +812,10 @@ impl Worktrees {
         std::thread::spawn(move || {
             for job in inbox {
                 let tag = match &job {
-                    Job::Ensure(tag, _) | Job::Remove(tag, ..) | Job::Integrate(tag, _) => {
-                        tag.clone()
-                    }
+                    Job::Ensure(tag, _)
+                    | Job::Remove(tag, ..)
+                    | Job::Integrate(tag, _)
+                    | Job::Clean(tag, _) => tag.clone(),
                 };
                 if skip.lock().unwrap_or_else(|e| e.into_inner()).remove(&tag) {
                     continue; // no worktree made or set up for a chain that stopped
@@ -715,10 +828,13 @@ impl Worktrees {
                 };
                 let answer = match &job {
                     Job::Ensure(_, req) => WorktreeAnswer::Ready(ensure_gated(&tools, req, &gate)),
-                    Job::Remove(_, r) => WorktreeAnswer::Removed(remove_gated(&tools, r, &gate)),
+                    Job::Remove(_, r) => WorktreeAnswer::Removed(
+                        remove_gated(&tools, r, &gate).map(|(path, _)| path),
+                    ),
                     Job::Integrate(_, r) => {
                         WorktreeAnswer::Integrated(integrate_gated(&tools, r, &gate))
                     }
+                    Job::Clean(_, r) => WorktreeAnswer::Cleaned(clean(&tools, r, &gate)),
                 };
                 // Cancelled while it went: its answer is for a chain that stopped.
                 skip.lock().unwrap_or_else(|e| e.into_inner()).remove(&tag);
@@ -750,6 +866,11 @@ impl Worktrees {
     /// Removes the worktree at `path`; the answer comes back with `tag`.
     pub fn remove(&self, tag: String, removal: Removal) {
         let _ = self.jobs.send(Job::Remove(tag, removal));
+    }
+
+    /// `/pipeline clean`; the answer comes back the same way.
+    pub fn clean(&self, tag: String, request: CleanRequest) {
+        let _ = self.jobs.send(Job::Clean(tag, request));
     }
 
     /// Integrates a stage's tickets ([`integrate`]); the answer comes back the same way.
@@ -849,6 +970,7 @@ mod tests {
             path: path.to_path_buf(),
             teardown: None,
             env: Vec::new(),
+            force: false,
         }
     }
 
@@ -1242,6 +1364,92 @@ mod tests {
         let merges = git(&wt, &["log", "--merges", "--format=%s"]);
         assert_eq!(merges, "Merge #2 (hakoniwa/issue-2)");
         assert!(!wt.join("a.txt").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clean_removes_hakoniwas_worktrees_keeps_changed_ones_unless_forced_and_leaves_branches() {
+        let (dir, project) = project("clean");
+        let marker = dir.join("torn-down");
+        for n in [1, 2] {
+            let req = WorktreeRequest {
+                setup: None,
+                env: vec![("HAKONIWA_TICKET".into(), n.to_string())],
+                ..request(&project, n)
+            };
+            ensure(&tools(), &req).unwrap();
+        }
+        // #2 has work nobody committed.
+        fs::write(project.join(".worktrees/issue-2/draft.txt"), "wip").unwrap();
+        // Not Hakoniwa's: left alone.
+        let mine = project.join(".worktrees/mine");
+        git(
+            &project,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "mine",
+                mine.to_str().unwrap(),
+            ],
+        );
+        let req = CleanRequest {
+            project: project.clone(),
+            dir: PathBuf::from(".worktrees"),
+            teardown: Some(format!(
+                "true || true; echo \"$HAKONIWA_TICKET\" >> '{}' # done",
+                marker.display()
+            )),
+            force: false,
+        };
+        let done = clean_now(&tools(), &req).unwrap();
+        assert_eq!(done.removed, [project.join(".worktrees/issue-1")]);
+        assert_eq!(done.kept.len(), 1, "{:?}", done.kept);
+        assert!(done.kept[0].starts_with(&format!(
+            "kept {}",
+            project.join(".worktrees/issue-2").display()
+        )));
+        assert!(project.join(".worktrees/issue-2/draft.txt").exists());
+        assert!(mine.exists());
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            "1\n2\n",
+            "each with its own env"
+        );
+
+        // A failed teardown keeps it, unless forced.
+        let failing = CleanRequest {
+            teardown: Some("exit 1".into()),
+            ..req.clone()
+        };
+        let done = clean_now(&tools(), &failing).unwrap();
+        assert!(done.removed.is_empty() && done.kept.len() == 1, "{done:?}");
+        assert!(
+            done.kept[0].contains("teardown 'exit 1' failed"),
+            "{done:?}"
+        );
+        // Opened through a symlink (as temp folders are on macOS), git lists the resolved
+        // path; the answer still names it as the project was opened.
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+        let forced = CleanRequest {
+            project: link.clone(),
+            force: true,
+            ..failing
+        };
+        let done = clean_now(&tools(), &forced).unwrap();
+        assert_eq!(done.removed, [link.join(".worktrees/issue-2")]);
+        assert_eq!(done.warnings.len(), 1);
+        assert!(
+            done.warnings[0].starts_with("removed issue-2, but teardown 'exit 1' failed"),
+            "{:?}",
+            done.warnings
+        );
+        assert!(done.kept.is_empty());
+        assert!(mine.exists());
+        let branches = git(&project, &["branch", "--list", "hakoniwa/*"]);
+        assert!(branches.contains("hakoniwa/issue-1") && branches.contains("hakoniwa/issue-2"));
         let _ = fs::remove_dir_all(dir);
     }
 

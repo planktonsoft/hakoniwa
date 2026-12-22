@@ -179,7 +179,7 @@ per_ticket = true
 reviewers = ["ren"]
 ```
 
-A ticket whose run fails doesn't stop the others: when they are all in, the approval bar lists what failed, and `Y` goes on without it. `[studio] max_parallel_runs` caps how many runs go at once across the whole office (half your cores unless you set it), and `[studio] budget_usd` stops new tickets and fix rounds once it is spent. Pools don't combine with `ship = true` yet.
+A ticket whose run fails doesn't stop the others: when they are all in, the approval bar lists what failed, and `Y` goes on without it. `[studio] max_parallel_runs` caps how many runs go at once across the whole office (half your cores unless you set it), and `[studio] budget_usd` stops new tickets and fix rounds once it is spent.
 
 Then the stage merges the tickets' branches, in ticket order, in `.worktrees/integration`, and runs your full suite there. A QA stage after it runs in that worktree too, so it checks all the tickets together:
 
@@ -190,6 +190,8 @@ test = "npm test"
 ```
 
 If a ticket conflicts with the ones before it, or the suite fails, the approval bar asks. `Y` on a conflict integrates again without that ticket. Its issue stays open for a later `/pipeline`; bring its branch up to date with the default branch first. `Y` on a failed suite goes on anyway.
+
+Add `ship = true` to the pool stage and each integrated ticket gets its own pull request into the default branch. Each body says what order to merge them in. A shipping pool needs `test` (`test = ""` opens them without a suite). Each ticket's worktree goes once it's done with. When a chain has ended, `/pipeline clean` removes what is left (`--force` for worktrees with uncommitted changes); branches stay.
 
 To have another agent review a stage's work and send it back until it is right, add `reviewers = ["qa"]` to the stage. Each reviewer ends its reply with `Verdict: block` or `Verdict: pass`. A block sends the work back to the stage's agent with the review, up to `max_fix_rounds` times (2 unless you set it). If it is still blocked after that, or a review has no verdict, the approval bar asks you whether to go on. Reviews and fixes run in the stage agent's folder, so a reviewer sees the changes even if it has a `worktree` of its own. A reviewer on a different harness from the stage's agent gives the most independent check.
 
@@ -243,6 +245,8 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | A `per_ticket` stage fails with `couldn't list tickets` | Check `gh issue list --label ready-for-agent` works in the project folder (`gh auth login` first). |
 | The log says `.env wasn't copied: git doesn't ignore it` | Add the file to `.gitignore`. Hakoniwa only copies files git ignores, so a secret can't end up in a commit. |
 | The approval bar says `#17 … conflicts with #12 in src/app.rs` | Two tickets changed the same lines. `Y` goes on without #17: its issue stays open, and its worktree and branch `hakoniwa/issue-17` stay. Merge the default branch into that branch (in `.worktrees/issue-17`) and resolve the conflict before a later `/pipeline` picks it up. |
+| `pipeline[N] ships tickets worked in parallel, which needs [worktrees] test` | A pool stage with `ship = true` opens pull requests only after the tickets were tested together. Set `[worktrees] test` to your full suite, or `test = ""` to open them without one. |
+| `/pipeline clean` says `kept …` | That worktree has uncommitted changes, or its teardown failed. Look at it, then run `/pipeline clean --force` to remove it anyway. |
 | The approval bar says `The integration suite failed: …` | The tickets pass on their own but not together. Look in `.worktrees/integration`, where they are merged, and run the suite there. `Y` goes on anyway; the stage's result says the suite failed. |
 | A stage fails with `couldn't get its worktree ready: setup '…' failed` | Run the setup command yourself in the worktree the log names (`.worktrees/issue-<n>`), fix it, and start the pipeline again: the worktree is made again from scratch. |
 | The log says `port … of slot … is in use by another program; trying the next slot` | Another program listens on one of that ticket's ports. Nothing is wrong: the ticket uses the next block. To keep the usual ports, stop that program, or move every ticket's ports with `port_base`. |

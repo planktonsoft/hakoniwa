@@ -299,6 +299,10 @@ Validation (PROPOSAL): `max_parallel >= 1`. A list `role` needs `per_ticket`. `m
 - Held, failed and conflicting tickets keep their worktree and branch for you to inspect.
 - `/pipeline clean` removes the worktrees of the chain that ended, with `--force` only when you ask for it. The branches stay. Deleting `hakoniwa/issue-<n>` is up to you or GitHub, after the merge.
 
+**Built (step 7):**
+- A shipped ticket's worktree is torn down and removed once its pull request is open. A non-shipping parallel stage removes each integrated ticket's worktree once its integration is done (or once you go on past a failed suite). The integration worktree stays for the stages after it.
+- `/pipeline clean` runs only when no chain is running. It removes every `issue-<n>` and `integration` worktree under `[worktrees] dir`, each after `teardown` with the env from its own `ticket.env`. Other worktrees are left alone. One with changes, or whose teardown failed, is kept and named. `--force` removes it anyway (`git worktree remove --force`, past a failed teardown).
+
 **Failure modes:**
 
 | Failure | Handling |
@@ -337,7 +341,11 @@ From #70, plus the owner's reply:
 4. **Slots and env.** Slot allocation with the port-block probe, the env table, `ticket.env`, `[worktrees.env]` expansion, and teardown.
 5. **The pool and the caps.** `role` as a list, `max_parallel`, `[studio] max_parallel_runs` with a global FIFO in the dispatcher, the budget stop, and the per-ticket failure policy (2.7).
 6. **The integration step.** `Phase::Integrate`, ordered merges, the `test` command, holds on conflict or failure.
-7. **Parallel ship.** Reuse `ship()` per ticket worktree into the default branch after integration, with the "merge in this order" PR body. Then cleanup and `/pipeline clean`.
+7. **Parallel ship.** Reuse `ship()` per ticket worktree into the default branch after integration, with the "merge in this order" PR body. Then cleanup and `/pipeline clean`. **Built:**
+   - pull requests open one at a time, in merge order, each into the default branch (not stacked);
+   - each body names the merge order, the integration commit and how the suite went;
+   - a restart while they open goes on with those not yet open, without integrating again;
+   - a parallel `ship` stage needs `[worktrees] test` (or `test = ""`) at load.
 8. **Docs.** README pipeline section, `docs/cookbook.md`, and the `hakoniwa.toml` comments.
 
 ## 8. Open questions for the owner
@@ -359,7 +367,7 @@ From #70, plus the owner's reply:
 5. Default `max_parallel_runs`: `cores / 2`, or a fixed small number (2)? Should a Linux-only free-memory check exist, given that std can't see memory?
    **Answered (step 5):** `max(1, available_parallelism / 2)`, falling back to 1. No memory check; memory-heavy projects set it by hand.
 6. Should spending the budget stop new work (proposed), or stay a warning as today?
-   **Answered (step 5):** stop new work. Built in step 5 with the pool (`role` as a list, `max_parallel`), `[studio] max_parallel_runs` (one cap shared by the dispatcher's FIFO and the worktree worker's setup and teardown), the budget stop (no new ticket in a parallel stage, no fix round in any stage), the per-ticket failure policy (2.7) and per-tag cancel for `/pipeline stop`. Not yet: `ship` with parallelism (refused at load until steps 6 and 7), and the budget stop for a serial `ship` stage's next ticket.
+   **Answered (step 5):** stop new work. Built in step 5 with the pool (`role` as a list, `max_parallel`), `[studio] max_parallel_runs` (one cap shared by the dispatcher's FIFO and the worktree worker's setup and teardown), the budget stop (no new ticket in a parallel stage, no fix round in any stage), the per-ticket failure policy (2.7) and per-tag cancel for `/pipeline stop`. Not yet: the budget stop for a serial `ship` stage's next ticket. (`ship` with parallelism came in step 7.)
 7. Should the per-ticket env also set a conventional `PORT`? It helps simple apps, but it could override a `PORT` the project sets on purpose.
    **Answered (step 4):** no. Hakoniwa sets only `HAKONIWA_PORT_BASE` and `HAKONIWA_PORT_COUNT`. A project that wants `PORT` maps it with `[worktrees.env] PORT = "{port_base}"`. Built in step 4: the env table in 2.4, `ticket.env`, `[worktrees.env]`, the port-block probe (a busy slot is skipped and remembered), `port_base`/`port_block`, and `teardown` (before a worktree is removed or made again; a failed one keeps the worktree). Slots are not yet capped by `max_parallel_runs`, which comes with the parallel scheduler.
 8. Keep ticket worktrees under the repo (`.worktrees/`, excluded via `info/exclude`) or outside it (`../<repo>.worktrees/`)? Outside avoids tools that scan the repo tree picking up N copies of it.

@@ -296,6 +296,9 @@ fn run_tui(
                     app::RunAction::Integrate { tag, request } => {
                         worktree_worker.integrate(tag, request)
                     }
+                    app::RunAction::CleanWorktrees { tag, request } => {
+                        worktree_worker.clean(tag, request)
+                    }
                 }
             }
             for update in dispatcher.poll() {
