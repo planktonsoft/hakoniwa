@@ -1,6 +1,6 @@
 # Parallel `per_ticket` stages: one worktree, one env and one slot per ticket
 
-> **Status:** design spec for issue #70, not built yet. It folds in the owner's reply on #70: a recorded `setup_completed` per ticket, a separate ordered integration step, per-ticket env and port allocation, and a machine-level concurrency cap. The open questions at the end need an answer before step 3 of the implementation order.
+> **Status:** built, in the order of section 7 (pull requests #97, #100, #101, #108, #109, #111 and #113). The README's *Pipeline* section says how it works now; this page keeps the design and its reasons, and section 8 says where the answers changed it. Sections 1 to 5 describe the code before the work and the proposal, so their file and line references are to `c514366`. It folds in the owner's reply on #70: a recorded `setup_completed` per ticket, a separate ordered integration step, per-ticket env and port allocation, and a machine-level concurrency cap.
 
 Research date: 2026-12-20. Code checked: `planktonsoft/hakoniwa` at **`c514366`** (merge of #90, `main`). Tools checked: git **2.43.0** (local experiments), rustc **1.97.0** (std source read at tag `1.97.0`), git docs at `git/git@2b8f67cf`, Docker docs at `docker/docs@093ee5b6`.
 
@@ -322,16 +322,18 @@ Validation (PROPOSAL): `max_parallel >= 1`. A list `role` needs `per_ticket`. `m
 
 From #70, plus the owner's reply:
 
-- [ ] With a pool of N agents and `max_parallel = N`, N tickets run at once, up to `[studio] max_parallel_runs`. Each runs in `.worktrees/issue-<n>` on `hakoniwa/issue-<n>`.
-- [ ] Reviews and fix rounds for ticket N run in ticket N's worktree with ticket N's env, whatever the reviewer's own `worktree` is. Fix rounds go back to the agent that did the ticket.
-- [ ] Each ticket's setup command runs once, with its env, before its work run. `setup_completed` is saved only after it succeeds.
-- [ ] Each in-flight ticket has distinct `HAKONIWA_PORT_BASE`, `COMPOSE_PROJECT_NAME` and `HAKONIWA_DB_NAME`, and they stay the same across a restart.
-- [ ] `max_parallel_runs` defaults from `available_parallelism` and caps agent runs, setup commands and the integration suite together.
-- [ ] After all tickets settle, the integration step merges their branches in ticket order and runs the full suite. A conflict or failure holds at the gate, naming the ticket (and the paths, for a conflict).
-- [ ] With `ship = true`, PRs open only after integration passes or you answer Y: one per ticket, into the default branch, not stacked.
-- [ ] A restart resumes every ticket still out. A ticket with `setup_completed = false` gets a rebuilt worktree. A ticket with `true` keeps its worktree and reruns its pending run there.
-- [ ] One ticket's failed run fails only that ticket. The stage holds at the end with the failures listed.
-- [ ] A single-agent `per_ticket` stage without `max_parallel` behaves exactly as today, including serial `ship` with stacked PRs.
+- [x] With a pool of N agents and `max_parallel = N`, N tickets run at once, up to `[studio] max_parallel_runs`. Each runs in `.worktrees/issue-<n>` on `hakoniwa/issue-<n>`.
+- [x] Reviews and fix rounds for ticket N run in ticket N's worktree with ticket N's env, whatever the reviewer's own `worktree` is. Fix rounds go back to the agent that did the ticket.
+- [x] Each ticket's setup command runs once, with its env, before its work run. `setup_completed` is saved only after it succeeds.
+- [x] Each in-flight ticket has distinct `HAKONIWA_PORT_BASE`, `COMPOSE_PROJECT_NAME` and `HAKONIWA_DB_NAME`, and they stay the same across a restart.
+- [x] `max_parallel_runs` defaults from `available_parallelism` and caps agent runs, setup commands and the integration suite together.
+- [x] After all tickets settle, the integration step merges their branches in ticket order and runs the full suite. A conflict or failure holds at the gate, naming the ticket (and the paths, for a conflict).
+- [x] With `ship = true`, PRs open only after integration passes or you answer Y: one per ticket, into the default branch, not stacked.
+- [x] A restart resumes every ticket still out. A ticket with `setup_completed = false` gets a rebuilt worktree. A ticket with `true` keeps its worktree and reruns its pending run there.
+- [x] One ticket's failed run fails only that ticket. The stage holds at the end with the failures listed.
+- [x] A single-agent `per_ticket` stage without `max_parallel` behaves exactly as today, including serial `ship` with stacked PRs.
+
+**Known gap:** a failed or left-out ticket's worktree is kept, but the next `/pipeline` that works the ticket removes it and makes it again on its branch, because the new chain hasn't recorded its setup. Commits survive; uncommitted changes don't. The README says to commit first.
 
 ## 7. Implementation order (PR-sized)
 
@@ -346,7 +348,7 @@ From #70, plus the owner's reply:
    - each body names the merge order, the integration commit and how the suite went;
    - a restart re-integrates, then opens only those not yet open;
    - a parallel `ship` stage needs `[worktrees] test` (or `test = ""`) at load.
-8. **Docs.** README pipeline section, `docs/cookbook.md`, and the `hakoniwa.toml` comments.
+8. **Docs.** README pipeline section, `docs/cookbook.md`, and the `hakoniwa.toml` comments. **Built.**
 
 ## 8. Open questions for the owner
 
