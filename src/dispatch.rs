@@ -1947,8 +1947,10 @@ case "$prompt" in
 esac
 echo '{"type":"assistant","message":{"content":[]}}'
 first=$(printf '%s\n' "$prompt" | head -n 1)
-# A folder that asks for it gets a change from every run, for the ship tests.
-[ -f .fake-writes ] && printf '%s\n' "$first" >> work-log.txt
+# A folder that asks for it gets a change from every run, for the ship tests: in a file of
+# its ticket's own with .fake-writes-own, so parallel tickets don't conflict.
+if [ -f .fake-writes-own ]; then printf '%s\n' "$first" >> "work-$HAKONIWA_TICKET.txt"
+elif [ -f .fake-writes ]; then printf '%s\n' "$first" >> work-log.txt; fi
 echo '{"type":"result","subtype":"success","is_error":false,"result":"Did: '"$first"'","session_id":"sess-'"$$"'","total_cost_usd":0.25}'
 "#;
         fake_bin(dir, "fake-claude", script)
@@ -2198,6 +2200,13 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
                         app.apply_worktree_answer(
                             &tag,
                             crate::worktrees::WorktreeAnswer::Integrated(answer),
+                        );
+                    }
+                    RunAction::CleanWorktrees { tag, request } => {
+                        let answer = crate::worktrees::clean_now(&ship_tools(dir), &request);
+                        app.apply_worktree_answer(
+                            &tag,
+                            crate::worktrees::WorktreeAnswer::Cleaned(answer),
                         );
                     }
                     RunAction::RemoveWorktree { tag, removal } => {
@@ -2776,6 +2785,122 @@ esac"#,
             "20\n21\n",
             "each torn down, with its env, before it went"
         );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&origin);
+    }
+
+    #[test]
+    fn a_shipping_pool_opens_a_pull_request_per_integrated_ticket_then_clean_removes_the_rest() {
+        const SHIP: &str = r#"
+[worktrees]
+port_base = 44000
+teardown = "echo \"$HAKONIWA_TICKET\" >> ../../torn-down"
+test = "test -f work-20.txt && test -f work-21.txt"
+
+[[agents]]
+id = "dev"
+name = "Mina"
+harness = "claude"
+
+[[agents]]
+id = "kai"
+name = "Kai"
+harness = "claude"
+
+[[pipeline]]
+name = "tdd"
+role = ["dev", "kai"]
+per_ticket = true
+ship = true
+"#;
+        let dir = temp_dir("ship-pool");
+        let origin = repo_with_origin(&dir);
+        let g = |args: &[&str]| git(&dir, args).unwrap();
+        fs::write(dir.join(".fake-writes-own"), "").unwrap();
+        g(&["add", ".fake-writes-own"]);
+        g(&[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "own",
+        ]);
+        g(&["push", "-q", "origin", "main"]);
+        crate::tickets::tests::fake_gh(
+            &dir,
+            r#"printf '%s\n' "$*" >> "$(dirname "$0")/gh-calls.log"
+case "$1 $2" in
+  'issue list') echo '[{"number":21,"title":"Add a parser"},{"number":20,"title":"Fix login"}]' ;;
+  'pr create') echo "https://github.com/o/r/pull/$6" | sed 's|hakoniwa/issue-||' ;;
+esac"#,
+        );
+        let (mut app, _) = drive_pipeline(&dir, SHIP, "work the backlog", true);
+        let statuses: Vec<_> = app.pipeline.iter().map(|s| s.status).collect();
+        assert_eq!(
+            statuses,
+            [crate::config::StageStatus::Done],
+            "{:?}",
+            app.logs
+        );
+
+        // One pull request each, into main, opened after both passed the suite together.
+        let calls = fs::read_to_string(dir.join("gh-calls.log")).unwrap();
+        for n in [20, 21] {
+            assert!(
+                calls.contains(&format!("pr create --base main --head hakoniwa/issue-{n}")),
+                "{calls}"
+            );
+            assert_eq!(
+                g(&[
+                    "diff",
+                    "--name-only",
+                    "origin/main",
+                    &format!("origin/hakoniwa/issue-{n}")
+                ]),
+                format!("work-{n}.txt"),
+                "only its own work"
+            );
+        }
+        assert!(
+            calls.contains("Merge in this order: #20, #21. The full suite passed"),
+            "{calls}"
+        );
+        let shipped = calls.find("--head hakoniwa/issue-20").unwrap();
+        assert!(
+            shipped < calls.find("--head hakoniwa/issue-21").unwrap(),
+            "in merge order"
+        );
+
+        // Shipped tickets' worktrees went, torn down with their env; the integration's stays.
+        assert!(!dir.join(".worktrees/issue-20").exists());
+        assert!(!dir.join(".worktrees/issue-21").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("torn-down")).unwrap(),
+            "20\n21\n"
+        );
+        assert!(dir.join(".worktrees/integration").exists());
+
+        // /pipeline clean takes the rest, with its own env for the teardown; branches stay.
+        app.input = "/pipeline clean".into();
+        app.submit_command();
+        for action in app.take_run_actions() {
+            if let crate::app::RunAction::CleanWorktrees { tag, request } = action {
+                let answer = crate::worktrees::clean_now(&ship_tools(&dir), &request);
+                app.apply_worktree_answer(&tag, crate::worktrees::WorktreeAnswer::Cleaned(answer));
+            }
+        }
+        assert!(!dir.join(".worktrees/integration").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("torn-down")).unwrap(),
+            "20\n21\nintegration\n"
+        );
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.text == "[Pipeline] clean: removed .worktrees/integration"));
+        assert!(g(&["branch", "--list", "hakoniwa/*"]).contains("hakoniwa/integration"));
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&origin);
     }

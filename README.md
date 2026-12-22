@@ -438,7 +438,9 @@ reviewers = ["ren"]
 - A restart during integration starts it again from the default branch: it is safe to repeat.
 - `max_parallel` alone (with one agent) turns on the same handling without a pool.
 - Without a list or `max_parallel`, a stage works as described above.
-- `ship` with a pool or `max_parallel` isn't supported yet: one pull request per ticket, opened after integration, comes in the next step of #70.
+- **`ship = true`** on such a stage opens one pull request per integrated ticket, once integration is done, from each ticket's worktree into the default branch. They don't stack: each holds only its own ticket's work. They open one at a time, in merge order. Each body says to merge them in this order (`#12, #15, #17`), at which commit of `hakoniwa/integration` they were tested together, and whether the suite passed or you went on after it failed. A parallel `ship` stage needs `[worktrees] test`. To open the pull requests without a suite, set `test = ""`.
+- **Cleanup.** A ticket's worktree is torn down and removed once its pull request is open, or once integration is done when the stage doesn't ship. Failed, held-out and conflicting tickets keep theirs. So does the integration worktree, for the stages after it.
+- **`/pipeline clean`** removes Hakoniwa's leftover worktrees (`issue-<n>` and `integration` under `[worktrees] dir`), each after its `teardown` with its own env. It only runs when no chain is running. A worktree with uncommitted changes, or whose teardown failed, is kept and named in the log. `/pipeline clean --force` removes those too, and what isn't committed in them is lost. Branches always stay.
 
 Two limits apply across everything Hakoniwa runs:
 
@@ -497,6 +499,7 @@ A skill is copied into `.agents/skills/<name>/` (which Gemini reads) and linked 
 - `/run @agent <prompt>`, `/resume @agent <prompt>`, `/cancel @agent`: start, continue or stop an agent's work (see below)
 - `/move <agent> <station>`, `/gate [agent]`, `/coffee`, `/quit` (plus custom agent `command`s); each also as `/hk:name`
 - `/pipeline <what to do>`, `/pipeline stop`: run the pipeline's stages in turn (see above)
+- `/pipeline clean [--force]`: remove the ticket and integration worktrees left over
 - `/skill … @agent`: run a skill (see above) · typing `/` or `@` lists what fits: `↑`/`↓` choose, `Tab` fills it in
 - `z` or `b`: Zoom: hide the side panels so the office fills the window
 - `p`: Cycle render mode (`Diorama` → `Native Pixel` → `HD Halfblocks` → `HD Kitty` → `HD Sixel` → `HD iTerm2`)

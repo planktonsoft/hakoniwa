@@ -901,12 +901,6 @@ impl StudioConfig {
                             })?,
                     ),
                 };
-                if ship && (!pool.is_empty() || max_parallel.is_some()) {
-                    return Err(ConfigError::new(format!(
-                        "{scope}: ship with a pool or max_parallel isn't supported yet (it needs the \
-                         integration step, #70); use one agent, or leave ship out"
-                    )));
-                }
                 stages.push(PipelineStageConfig {
                     name,
                     status,
@@ -948,6 +942,20 @@ impl StudioConfig {
                      which needs a [worktrees] section: each ticket gets a worktree of its own"
                 )));
             }
+        }
+        // Parallel tickets' pull requests open once they were tested together.
+        let no_suite = cfg.worktrees.as_ref().is_some_and(|w| w.test.is_none());
+        if let Some((i, _)) = cfg
+            .pipeline
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.ship && s.parallel() && no_suite)
+        {
+            return Err(ConfigError::new(format!(
+                "pipeline[{i}] ships tickets worked in parallel, which needs [worktrees] test: \
+                 your full suite, run on all of them merged together before any pull request \
+                 opens (or test = \"\" to open them without one)"
+            )));
         }
 
         Ok(cfg)
@@ -1532,10 +1540,17 @@ per_ticket = true
             "role = \"mina\"\nper_ticket = true\nmax_parallel = 0"
         ))
         .contains("pipeline[0].max_parallel must be a number of tickets (1 or more)"));
-        assert!(err(&stage(
-            "role = [\"mina\", \"kai\"]\nper_ticket = true\nship = true"
-        ))
-        .contains("pipeline[0]: ship with a pool or max_parallel isn't supported yet"));
+        let ship = "[[pipeline]]\nname = \"tdd\"\nrole = [\"mina\", \"kai\"]\nper_ticket = true\nship = true\n";
+        assert!(err(&format!("[worktrees]\n{ship}")).contains(
+            "pipeline[0] ships tickets worked in parallel, which needs [worktrees] test"
+        ));
+        for test in ["cargo test", ""] {
+            assert!(
+                StudioConfig::parse_toml(&format!("[worktrees]\ntest = \"{test}\"\n{ship}"))
+                    .is_ok(),
+                "{test:?}"
+            );
+        }
         assert!(err("[[pipeline]]\nname = \"tdd\"\nrole = [\"mina\", \"kai\"]\nper_ticket = true\n")
             .contains("pipeline[0] works tickets in parallel (a role list or max_parallel), which needs a [worktrees] section"));
         for bad in ["0", "-1", "\"4\"", "1.5"] {

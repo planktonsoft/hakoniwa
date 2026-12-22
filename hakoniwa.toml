@@ -119,7 +119,9 @@ max_fix_rounds = 2
 # works two tickets at once (max_parallel caps it), and one failed ticket doesn't stop
 # the others. Then their branches are merged in .worktrees/integration and test runs
 # there; a conflict or a failed suite asks you. The stages after it (like qa below) run
-# in that worktree. Not with ship = true yet.
+# in that worktree. With ship = true, each integrated ticket gets its own pull request
+# into the default branch (test is then required; test = "" opens them without a suite).
+# /pipeline clean removes the worktrees left over once a chain has ended.
 
 [[pipeline]]
 name = "qa"

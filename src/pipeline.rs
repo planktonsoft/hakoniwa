@@ -497,14 +497,54 @@ pub fn ship_review_note(base_branch: &str) -> String {
 /// The body of a ticket's pull request: it closes the issue, says what the work did and
 /// what its reviewers said, and, when it is stacked, what to merge first.
 pub fn pr_body(t: &TicketRun, goal: &str, stacked_on: Option<&TicketRun>) -> String {
-    let mut out = format!("Closes #{}.", t.ticket.number);
-    if let Some(prev) = stacked_on {
-        out.push_str(&format!(
-            "\n\nStacked on {} (`{}`): merge that first. When its branch is deleted after \
+    let note = stacked_on.map(|prev| {
+        format!(
+            "Stacked on {} (`{}`): merge that first. When its branch is deleted after \
              the merge, GitHub moves this pull request onto the branch it merged into.",
             prev.pr.as_deref().unwrap_or("the ticket before"),
             prev.branch.as_deref().unwrap_or("?"),
-        ));
+        )
+    });
+    body_with(t, goal, note)
+}
+
+/// The body of a pull request for a ticket worked in parallel: into the default branch, with
+/// the order the integrated tickets merge in and how the suite went on all of them.
+pub fn integrated_pr_body(t: &TicketRun, goal: &str, ig: &Integration) -> String {
+    let order = ig
+        .merged
+        .iter()
+        .map(|n| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sha = ig.sha.as_deref().unwrap_or("?");
+    let sha = &sha[..sha.len().min(12)];
+    let suite = match ig.test.as_deref() {
+        Some("passed") => "The full suite passed on all of them together.".to_string(),
+        Some(t) if t.starts_with("failed") => format!(
+            "The full suite {t} on all of them together; the pipeline was told to go on anyway."
+        ),
+        _ => "No suite ran on them together (`[worktrees] test` is empty).".to_string(),
+    };
+    let note = if ig.merged.len() > 1 {
+        format!(
+            "Worked in parallel with other tickets and integrated with them on `{}` at \
+             `{sha}`. Merge in this order: {order}. {suite}",
+            crate::worktrees::INTEGRATION_BRANCH
+        )
+    } else {
+        format!(
+            "Integrated on `{}` at `{sha}`. {suite}",
+            crate::worktrees::INTEGRATION_BRANCH
+        )
+    };
+    body_with(t, goal, Some(note))
+}
+
+fn body_with(t: &TicketRun, goal: &str, note: Option<String>) -> String {
+    let mut out = format!("Closes #{}.", t.ticket.number);
+    if let Some(note) = note {
+        out.push_str(&format!("\n\n{note}"));
     }
     out.push_str(&format!("\n\nPart of: {}", goal.trim()));
     if let Some(result) = t.result.as_deref().filter(|r| !r.trim().is_empty()) {

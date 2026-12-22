@@ -116,6 +116,12 @@ pub enum RunAction {
     },
     /// Don't get the worktree asked for with `tag` ready, if that hasn't started.
     CancelWorktree { tag: String },
+    /// `/pipeline clean`: remove every Hakoniwa worktree. The answer comes back with
+    /// [`App::apply_worktree_answer`].
+    CleanWorktrees {
+        tag: String,
+        request: crate::worktrees::CleanRequest,
+    },
     /// Merge a parallel stage's tickets in order and run the suite. The answer comes back
     /// with [`App::apply_worktree_answer`] and this tag.
     Integrate {
@@ -1021,6 +1027,8 @@ impl App {
             ["/quit"] => self.should_quit = true,
             ["/pipeline"] => self.pipeline_status(),
             ["/pipeline", "stop"] => self.stop_pipeline(),
+            ["/pipeline", "clean"] => self.clean_worktrees(false),
+            ["/pipeline", "clean", "--force"] => self.clean_worktrees(true),
             ["/pipeline", input @ ..] => self.start_pipeline(&input.join(" ")),
             _ => return false,
         }
@@ -1600,6 +1608,7 @@ impl App {
         self.chain = Some(state);
         self.chain_changed = true;
         let shipping = self.stages[self.chain.as_ref().map_or(0, |c| c.stage)].ship
+            && !self.parallel()
             && self.chain.as_ref().is_some_and(|c| c.tickets.is_some());
         match phase {
             // The git work that was out is asked for again; a ship step is safe to repeat.
@@ -2056,10 +2065,171 @@ impl App {
             return self.open_hold();
         }
         self.pipeline_log(None, format!("{stage}: integrated at {short}"));
+        if let Some(chain) = &mut self.chain {
+            if chain.default_branch.is_none() {
+                chain.default_branch = done.ready.default_branch;
+            }
+        }
+        self.after_integration();
+    }
+
+    /// The integration passed (or you went on past its failed suite). With `ship`, each
+    /// integrated ticket's pull request opens, one at a time, in merge order; without, their
+    /// worktrees go (their work is on their branches and in the integration worktree).
+    fn after_integration(&mut self) {
+        let Some(chain) = &self.chain else { return };
+        if self.stages[chain.stage].ship {
+            return self.ship_next_integrated();
+        }
+        let merged = chain
+            .integration
+            .as_ref()
+            .map_or(Vec::new(), |ig| ig.merged.clone());
+        for n in merged {
+            self.remove_ticket_worktree(n);
+        }
+        self.integrated_stage_done();
+    }
+
+    /// Ends a parallel stage once its integration is done. Your Y on a failed suite was its
+    /// gate already.
+    fn integrated_stage_done(&mut self) {
         let Some(chain) = &mut self.chain else { return };
         chain.phase = Phase::Main;
         chain.result = Some(chain.tickets_result());
+        self.chain_changed = true;
+        if chain
+            .integration
+            .as_ref()
+            .is_some_and(|ig| ig.test_failed())
+        {
+            self.record_output();
+            return self.advance();
+        }
         self.finish_stage();
+    }
+
+    /// The next integrated ticket without a pull request, in merge order.
+    fn next_to_ship(&self) -> Option<TicketRun> {
+        let chain = self.chain.as_ref()?;
+        let ig = chain.integration.as_ref()?;
+        ig.merged.iter().find_map(|n| {
+            chain
+                .tickets
+                .iter()
+                .flatten()
+                .find(|t| t.ticket.number == *n && t.pr.is_none())
+                .cloned()
+        })
+    }
+
+    /// Opens the next integrated ticket's pull request, into the default branch: they don't
+    /// stack, since they started together. Once all are open, the stage ends.
+    fn ship_next_integrated(&mut self) {
+        let Some(t) = self.next_to_ship() else {
+            return self.integrated_stage_done();
+        };
+        let stage_agent = self
+            .chain
+            .as_ref()
+            .and_then(|c| self.stage_agent(c.stage).ok());
+        let idx = t
+            .agent
+            .as_deref()
+            .and_then(|a| self.find_agent_index(a))
+            .or(stage_agent);
+        let agent = idx.map_or_else(String::new, |i| self.agents[i].id.clone());
+        let Some(chain) = &mut self.chain else { return };
+        let Some(ig) = chain.integration.clone() else {
+            return;
+        };
+        let Some(base_branch) = chain.default_branch.clone() else {
+            return self.fail_stage(
+                "can't open the pull requests: origin's default branch isn't known; run \
+                 git remote set-head origin --auto"
+                    .into(),
+            );
+        };
+        let request = crate::ship::ShipRequest {
+            ticket: t.ticket.number,
+            title: t.ticket.title.trim().to_string(),
+            body: crate::pipeline::integrated_pr_body(&t, &chain.input, &ig),
+            base_branch: base_branch.clone(),
+        };
+        let tag = chain.next_tag();
+        chain.shipping = Some(tag.clone());
+        self.chain_changed = true;
+        self.run_actions.push(RunAction::ShipTicket {
+            tag,
+            agent,
+            request,
+            folder: t.worktree.clone(),
+        });
+        self.pipeline_log(
+            idx,
+            format!(
+                "{}: opening its pull request into {base_branch}",
+                t.ticket.heading()
+            ),
+        );
+    }
+
+    /// Tears down and removes ticket `n`'s worktree, now that it is done with.
+    fn remove_ticket_worktree(&mut self, n: u64) {
+        let Some(path) = self
+            .chain
+            .iter()
+            .flat_map(|c| c.tickets.iter().flatten())
+            .find(|t| t.ticket.number == n)
+            .and_then(|t| t.worktree.clone())
+        else {
+            return;
+        };
+        let removal = crate::worktrees::Removal {
+            project: self.project_dir.clone(),
+            path,
+            teardown: self.worktrees.as_ref().and_then(|w| w.teardown.clone()),
+            env: self.ticket_env(Some(n)),
+            force: false,
+        };
+        if let Some(chain) = &mut self.chain {
+            let tag = chain.next_tag();
+            self.run_actions
+                .push(RunAction::RemoveWorktree { tag, removal });
+        }
+    }
+
+    /// `/pipeline clean`: removes every Hakoniwa worktree, when no chain runs.
+    fn clean_worktrees(&mut self, force: bool) {
+        if let Some(chain) = &self.chain {
+            let name = self.stages[chain.stage].name.clone();
+            return self.pipeline_log(
+                None,
+                format!("can't clean while the chain runs ({name}); /pipeline stop first"),
+            );
+        }
+        let Some(wt) = &self.worktrees else {
+            return self.pipeline_log(
+                None,
+                "nothing to clean: hakoniwa.toml has no [worktrees] section".into(),
+            );
+        };
+        let request = crate::worktrees::CleanRequest {
+            project: self.project_dir.clone(),
+            dir: wt.dir.clone(),
+            teardown: wt.teardown.clone(),
+            force,
+        };
+        let shown = wt.dir.display().to_string();
+        self.run_actions.push(RunAction::CleanWorktrees {
+            tag: "pipeline-clean".into(),
+            request,
+        });
+        let how = if force { ", --force" } else { "" };
+        self.pipeline_log(
+            None,
+            format!("cleaning the worktrees under {shown} (teardown first{how}; branches stay)"),
+        );
     }
 
     /// Whether the current stage works each ticket in a worktree of its own.
@@ -2205,9 +2375,11 @@ impl App {
         let Some(chain) = &mut self.chain else { return };
         let i = chain.stage;
         let ship = self.stages[i].ship;
-        // A ship stage's tickets stack, each on the one before's branch.
+        // A serial ship stage's tickets stack, each on the one before's branch; parallel
+        // ones all start from the default branch.
+        let stacks = ship && !self.stages[i].parallel();
         let base = match chain.last_shipped().and_then(|t| t.branch.clone()) {
-            Some(b) if ship => crate::worktrees::Base::Branch(b),
+            Some(b) if stacks => crate::worktrees::Base::Branch(b),
             _ => crate::worktrees::Base::Default { or_head: !ship },
         };
         let path = self.project_dir.join(&wt.dir).join(format!("issue-{n}"));
@@ -2333,6 +2505,7 @@ impl App {
             }
             WorktreeAnswer::Ready(r) => r,
             WorktreeAnswer::Integrated(r) => return self.integration_done(tag, r),
+            WorktreeAnswer::Cleaned(r) => return self.cleaned(r),
         };
         let Some(chain) = &mut self.chain else { return };
         let Some(t) = chain
@@ -2411,6 +2584,39 @@ impl App {
                 }
                 self.pipeline_log(Some(idx), format!("{heading} → {name}"));
             }
+        }
+    }
+
+    /// What `/pipeline clean` did.
+    fn cleaned(&mut self, answer: Result<crate::worktrees::Cleaned, String>) {
+        let done = match answer {
+            Ok(done) => done,
+            Err(e) => {
+                return self.push_log_for(
+                    None,
+                    format!("[warn] [Pipeline] couldn't clean: {}", first_line(&e)),
+                )
+            }
+        };
+        let removed: Vec<String> = done.removed.iter().map(|p| self.shown_path(p)).collect();
+        let msg = match removed.len() {
+            0 => "clean: no worktrees removed".to_string(),
+            1 => format!("clean: removed {}", removed[0]),
+            n => format!("clean: removed {n} worktrees: {}", removed.join(", ")),
+        };
+        self.pipeline_log(None, msg);
+        for why in &done.kept {
+            self.push_log_for(
+                None,
+                format!("[warn] [Pipeline] clean: {}", first_line(why)),
+            );
+        }
+        if !done.kept.is_empty() {
+            self.pipeline_log(
+                None,
+                "/pipeline clean --force removes them anyway; what isn't committed in them is lost"
+                    .into(),
+            );
         }
     }
 
@@ -2719,7 +2925,8 @@ impl App {
         {
             return;
         }
-        if self.stages[chain.stage].ship && chain.tickets.is_some() {
+        let parallel = self.stages[chain.stage].parallel();
+        if self.stages[chain.stage].ship && !parallel && chain.tickets.is_some() {
             return self.continue_tickets();
         }
         let reviewed = !self.stages[chain.stage].reviewers.is_empty();
@@ -2887,12 +3094,16 @@ impl App {
                 self.fail_stage(format!("couldn't get the folder ready: {}", first_line(&e)))
             }
             ShipAnswer::Shipped(result) => {
-                let Some(current) = self
-                    .chain
-                    .as_ref()
-                    .and_then(|c| c.current_ticket())
-                    .map(|t| t.ticket.clone())
-                else {
+                let parallel = self.parallel();
+                let current = if parallel {
+                    self.next_to_ship().map(|t| t.ticket)
+                } else {
+                    self.chain
+                        .as_ref()
+                        .and_then(|c| c.current_ticket())
+                        .map(|t| t.ticket.clone())
+                };
+                let Some(current) = current else {
                     return;
                 };
                 let shipped = match result {
@@ -2905,31 +3116,20 @@ impl App {
                         ))
                     }
                 };
-                let mut done_with = None;
                 if let Some(t) = self.ticket_mut(Some(current.number)) {
                     t.branch = Some(shipped.branch);
                     t.pr = Some(shipped.url.clone());
-                    done_with = t.worktree.clone();
                 }
-                if let Some(path) = done_with {
-                    let removal = crate::worktrees::Removal {
-                        project: self.project_dir.clone(),
-                        path,
-                        teardown: self.worktrees.as_ref().and_then(|w| w.teardown.clone()),
-                        env: self.ticket_env(Some(current.number)),
-                    };
-                    if let Some(chain) = &mut self.chain {
-                        let tag = chain.next_tag();
-                        self.run_actions
-                            .push(RunAction::RemoveWorktree { tag, removal });
-                    }
-                }
+                self.remove_ticket_worktree(current.number);
                 self.pipeline_log(
                     agent,
                     format!("{}: pull request {}", current.heading(), shipped.url),
                 );
                 if let Some(w) = shipped.warning {
                     self.push_log_for(agent, format!("[warn] {}", first_line(&w)));
+                }
+                if parallel {
+                    return self.ship_next_integrated();
                 }
                 self.continue_tickets();
             }
@@ -3085,7 +3285,7 @@ impl App {
         match (chain.phase, accepted) {
             (Phase::Gate, true) => self.advance(),
             // On a ship stage, your Y ships the held ticket and the next one starts.
-            (Phase::Hold, true) if self.stages[i].ship => {
+            (Phase::Hold, true) if self.stages[i].ship && !self.stages[i].parallel() => {
                 let Some(chain) = &mut self.chain else { return };
                 chain.phase = Phase::Main;
                 let current = chain.current_ticket().map(|t| t.ticket.number);
@@ -3128,10 +3328,7 @@ impl App {
                     None,
                     format!("{name}: going on although the integration suite failed"),
                 );
-                let Some(chain) = &mut self.chain else { return };
-                chain.result = Some(chain.tickets_result());
-                self.record_output();
-                self.advance();
+                self.after_integration();
             }
             // Held or failed tickets on a parallel stage: the rest are integrated first.
             (Phase::Hold, true) if self.stages[i].parallel() && self.worktrees.is_some() => {
@@ -3216,7 +3413,7 @@ impl App {
             Some(chain) => {
                 let stage = &self.stages[chain.stage].name;
                 let reviewed = !self.stages[chain.stage].reviewers.is_empty();
-                let ship = self.stages[chain.stage].ship;
+                let ship = self.stages[chain.stage].ship && !self.stages[chain.stage].parallel();
                 let doing = match (chain.phase, &chain.tickets) {
                     (Phase::Main, _) if chain.listing.is_some() => "listing tickets".to_string(),
                     (Phase::Main | Phase::Hold, Some(ts)) if ship => {
@@ -3253,6 +3450,11 @@ impl App {
                     (Phase::Main, None) => "working".to_string(),
                     (Phase::Review, _) => "in review".to_string(),
                     (Phase::Gate, _) => "waiting at the gate".to_string(),
+                    (Phase::Integrate, Some(ts)) if chain.shipping.is_some() => {
+                        let open = ts.iter().filter(|t| t.pr.is_some()).count();
+                        let all = chain.integration.as_ref().map_or(0, |ig| ig.merged.len());
+                        format!("opening pull requests ({open}/{all} open)")
+                    }
                     (Phase::Integrate, _) => "integrating its tickets".to_string(),
                     (Phase::Hold, _)
                         if chain.integration.as_ref().is_some_and(|ig| ig.needs_you()) =>
@@ -3268,7 +3470,9 @@ impl App {
                     chain.input
                 )
             }
-            None => "usage: /pipeline <what to do> · /pipeline stop".into(),
+            None => {
+                "usage: /pipeline <what to do> · /pipeline stop · /pipeline clean [--force]".into()
+            }
         };
         self.pipeline_log(None, msg);
     }
@@ -4183,7 +4387,8 @@ role = "Ren"
                 | RunAction::PrepareWorktree { .. }
                 | RunAction::CancelWorktree { .. }
                 | RunAction::RemoveWorktree { .. }
-                | RunAction::Integrate { .. } => None,
+                | RunAction::Integrate { .. }
+                | RunAction::CleanWorktrees { .. } => None,
             })
             .collect()
     }
@@ -5371,8 +5576,17 @@ role = "rev"
             &app,
             "[Pipeline] tdd: going on although the integration suite failed"
         ));
-        let runs: Vec<_> = app
-            .take_run_actions()
+        let actions = app.take_run_actions();
+        // Not shipping: the integrated tickets' worktrees go; #2's, left out, stays.
+        let removed: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                RunAction::RemoveWorktree { removal, .. } => Some(removal.path.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(removed, [1, 3].map(|n| PathBuf::from(wt_of(n))));
+        let runs: Vec<_> = actions
             .into_iter()
             .filter_map(|a| match a {
                 RunAction::Run {
@@ -5401,6 +5615,150 @@ role = "rev"
         ] {
             assert!(prompt.contains(part), "{part:?} not in {prompt}");
         }
+    }
+
+    /// The pull requests the app asked to open: `(tag, ticket, base, folder, body)`.
+    fn ships_asked(app: &mut App) -> Vec<(String, u64, String, Option<PathBuf>, String)> {
+        git_asked(app)
+            .into_iter()
+            .filter_map(|a| match a {
+                RunAction::ShipTicket {
+                    tag,
+                    request,
+                    folder,
+                    ..
+                } => Some((
+                    tag,
+                    request.ticket,
+                    request.base_branch,
+                    folder,
+                    request.body,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_shipping_pool_opens_each_integrated_tickets_pull_request_in_order_into_main() {
+        let mut app = pool_app("");
+        app.stages[1].ship = true;
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(
+            &list,
+            Ok(vec![ticket(1, "A"), ticket(2, "B"), ticket(3, "C")]),
+        );
+        work_all(&mut app);
+        let asked = integration_asked(&mut app);
+        app.apply_worktree_answer(&asked[0].0, integrated(&[1, 3], Some((2, "x.rs")), None));
+        app.approve(true);
+        let again = integration_asked(&mut app);
+        app.apply_worktree_answer(&again[0].0, integrated(&[1, 3], None, Some(Ok(()))));
+
+        // #1 first, into main, from its worktree, with the order and the suite in its body.
+        let ships = ships_asked(&mut app);
+        assert_eq!(ships.len(), 1, "one at a time");
+        let (tag, n, base, folder, body) = &ships[0];
+        assert_eq!((*n, base.as_str()), (1, "main"));
+        assert_eq!(folder.as_deref(), Some(std::path::Path::new(&wt_of(1))));
+        assert!(
+            body.starts_with("Closes #1.\n\nWorked in parallel"),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "Merge in this order: #1, #3. The full suite passed on all of them together."
+            ),
+            "{body}"
+        );
+        app.pipeline_status();
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.text.contains("opening pull requests (0/2 open)")));
+
+        // A restart while shipping integrates again, then opens only what isn't open yet.
+        app.apply_ship_answer(tag, shipped(1, 1));
+        let removed = app
+            .take_run_actions()
+            .iter()
+            .filter(|a| matches!(a, RunAction::RemoveWorktree { removal, .. } if removal.path == wt_of(1)))
+            .count();
+        assert_eq!(
+            removed, 1,
+            "#1's worktree goes once its pull request is open"
+        );
+        let saved = app.take_chain_change().unwrap().unwrap();
+        let mut app = pool_app("");
+        app.stages[1].ship = true;
+        app.resume_pipeline(saved);
+        let replay = integration_asked(&mut app);
+        let merging: Vec<u64> = replay[0].1.tickets.iter().map(|(n, _)| *n).collect();
+        assert_eq!(merging, [1, 3], "#2 stays left out");
+        app.apply_worktree_answer(&replay[0].0, integrated(&[1, 3], None, Some(Ok(()))));
+        let ships = ships_asked(&mut app);
+        assert_eq!(ships.iter().map(|s| s.1).collect::<Vec<_>>(), [3]);
+        app.apply_ship_answer(&ships[0].0, shipped(3, 3));
+
+        // All open: the stage hands on, each ticket with its pull request; #2 has none.
+        let runs = runs_asked(&mut app);
+        assert_eq!(runs[0].0, "rev");
+        for part in [
+            "Pull request: https://github.com/o/r/pull/1",
+            "Pull request: https://github.com/o/r/pull/3",
+        ] {
+            assert!(runs[0].1.contains(part), "{part:?} not in {}", runs[0].1);
+        }
+        assert!(!runs[0].1.contains("pull/2"));
+    }
+
+    #[test]
+    fn pipeline_clean_runs_only_when_no_chain_does() {
+        let mut app = pool_app("");
+        command(&mut app, "/pipeline build the parser");
+        app.take_run_actions();
+        command(&mut app, "/pipeline clean");
+        assert!(has_log(
+            &app,
+            "[Pipeline] can't clean while the chain runs (spec); /pipeline stop first"
+        ));
+        command(&mut app, "/pipeline stop");
+        app.take_run_actions();
+        command(&mut app, "/pipeline clean --force");
+        let asked: Vec<_> = app
+            .take_run_actions()
+            .into_iter()
+            .filter_map(|a| match a {
+                RunAction::CleanWorktrees { request, .. } => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].force);
+        assert_eq!(asked[0].dir, PathBuf::from(".worktrees"));
+        assert_eq!(asked[0].teardown, None);
+        app.apply_worktree_answer(
+            "pipeline-clean",
+            crate::worktrees::WorktreeAnswer::Cleaned(Ok(crate::worktrees::Cleaned {
+                removed: vec![PathBuf::from(IG), PathBuf::from(wt_of(4))],
+                kept: vec!["kept /work/.worktrees/issue-5: has changes".into()],
+            })),
+        );
+        assert!(has_log(
+            &app,
+            "[Pipeline] clean: removed 2 worktrees: .worktrees/integration, .worktrees/issue-4"
+        ));
+        assert!(has_log(
+            &app,
+            "[warn] [Pipeline] clean: kept /work/.worktrees/issue-5: has changes"
+        ));
+
+        let mut plain = ticket_app();
+        command(&mut plain, "/pipeline clean");
+        assert!(has_log(
+            &plain,
+            "[Pipeline] nothing to clean: hakoniwa.toml has no [worktrees] section"
+        ));
     }
 
     #[test]
