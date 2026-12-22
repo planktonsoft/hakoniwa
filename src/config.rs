@@ -507,6 +507,9 @@ pub struct WorktreesConfig {
     pub setup: Option<String>,
     /// Run as `sh -c` in a worktree before it is removed (to stop what setup started).
     pub teardown: Option<String>,
+    /// The full suite, run as `sh -c` in the integration worktree once a parallel stage's
+    /// tickets are merged. `None` or empty: no suite.
+    pub test: Option<String>,
     /// Slot `s` gets ports `port_base + s * port_block` onwards, `port_block` of them.
     pub port_base: u16,
     pub port_block: u16,
@@ -532,6 +535,7 @@ impl Default for WorktreesConfig {
             copy: Vec::new(),
             setup: None,
             teardown: None,
+            test: None,
             port_base: 20_000,
             port_block: 10,
             env: Vec::new(),
@@ -1132,6 +1136,8 @@ fn parse_worktrees(tbl: &Table) -> Result<WorktreesConfig, ConfigError> {
         }
         wt.teardown = Some(teardown);
     }
+    // `test = ""` says on purpose that there is no suite.
+    wt.test = opt_str(tbl, "test")?;
     let port = |key: &str, min: i64| -> Result<Option<u16>, ConfigError> {
         let Some(item) = tbl.get(key) else {
             return Ok(None);

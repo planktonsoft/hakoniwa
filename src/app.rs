@@ -116,6 +116,12 @@ pub enum RunAction {
     },
     /// Don't get the worktree asked for with `tag` ready, if that hasn't started.
     CancelWorktree { tag: String },
+    /// Merge a parallel stage's tickets in order and run the suite. The answer comes back
+    /// with [`App::apply_worktree_answer`] and this tag.
+    Integrate {
+        tag: String,
+        request: crate::worktrees::IntegrateRequest,
+    },
     /// Remove a shipped ticket's worktree. The answer comes back the same way.
     RemoveWorktree {
         tag: String,
@@ -1614,6 +1620,8 @@ impl App {
             Phase::Main if rerun.is_empty() => self.begin_stage(),
             Phase::Gate => self.open_gate(),
             Phase::Hold => self.open_hold(),
+            // Integrating starts again from the base, so it is safe to repeat.
+            Phase::Integrate => self.start_integration(),
             // Runs that were out when Hakoniwa stopped were stopped with it: start them again.
             _ => {
                 let worktrees = self.ticket_worktrees();
@@ -1668,6 +1676,9 @@ impl App {
         chain.review = Review::default();
         chain.tickets = None;
         chain.listing = None;
+        if stage.per_ticket {
+            chain.integration = None;
+        }
         self.chain_changed = true;
         if stage.per_ticket {
             // The tickets are listed now, so ones an earlier stage just filed are in.
@@ -1684,7 +1695,19 @@ impl App {
             );
         }
         let prompt = self.stage_prompt_for(idx, &input);
-        self.dispatch_stage_run(idx, prompt, RunKind::Work, None, None, Vec::new());
+        // After a parallel stage, in the worktree where its tickets were merged together.
+        let (folder, env) = match self.integration_place() {
+            Some((path, env)) => {
+                let shown = self.shown_path(&path);
+                self.pipeline_log(
+                    Some(idx),
+                    format!("{}: working in the integration worktree {shown}", stage.name),
+                );
+                (Some(path), env)
+            }
+            None => (None, Vec::new()),
+        };
+        self.dispatch_stage_run(idx, prompt, RunKind::Work, None, folder, env);
     }
 
     /// The current stage's prompt for agent `idx`, on `input`.
@@ -1813,7 +1836,7 @@ impl App {
     fn ticket_env(&self, ticket: Option<u64>) -> Vec<(String, String)> {
         let n = match ticket {
             Some(n) => n,
-            None => return Vec::new(),
+            None => return self.integration_place().map(|(_, env)| env).unwrap_or_default(),
         };
         self.chain
             .iter()
@@ -1836,11 +1859,185 @@ impl App {
                 .find(|t| t.ticket.number == n)
                 .and_then(|t| t.worktree.clone())
         });
-        own.or_else(|| {
-            self.stage_agent(chain.stage)
-                .ok()
-                .map(|idx| self.agent_dir(idx))
-        })
+        own.or_else(|| ticket.is_none().then(|| self.integration_place().map(|(p, _)| p)).flatten())
+            .or_else(|| {
+                self.stage_agent(chain.stage)
+                    .ok()
+                    .map(|idx| self.agent_dir(idx))
+            })
+    }
+
+    /// Where a stage that doesn't work tickets runs after a parallel stage integrated: the
+    /// integration worktree, with its env.
+    fn integration_place(&self) -> Option<(PathBuf, Vec<(String, String)>)> {
+        let chain = self.chain.as_ref()?;
+        if self.stages[chain.stage].per_ticket {
+            return None;
+        }
+        let ig = chain.integration.as_ref()?;
+        ig.sha.as_ref()?;
+        let path = ig.worktree.clone()?;
+        Some((path, ig.env.clone().into_iter().collect()))
+    }
+
+    /// Once a parallel stage's tickets settled: merges the ones done, in ticket order, in the
+    /// integration worktree, then runs `[worktrees] test` there. Each time starts again from
+    /// the base, leaving out the tickets you chose to go on without.
+    fn start_integration(&mut self) {
+        let Some(wt) = self.worktrees.clone() else {
+            return self.finish_stage();
+        };
+        let Some(chain) = &mut self.chain else { return };
+        let i = chain.stage;
+        let stage = self.stages[i].name.clone();
+        let mut ig = chain.integration.take().unwrap_or_default();
+        let tickets: Vec<(u64, PathBuf)> = chain
+            .tickets
+            .iter()
+            .flatten()
+            .filter(|t| t.failed.is_none() && t.result.is_some())
+            .filter(|t| !ig.skipped.contains(&t.ticket.number))
+            .filter_map(|t| Some((t.ticket.number, t.worktree.clone()?)))
+            .collect();
+        ig.tag = None;
+        ig.conflict = None;
+        ig.test = None;
+        ig.sha = None;
+        ig.merged.clear();
+        if tickets.is_empty() {
+            chain.integration = Some(ig).filter(|ig| !ig.skipped.is_empty());
+            chain.phase = Phase::Main;
+            chain.result = Some(chain.tickets_result());
+            self.chain_changed = true;
+            self.pipeline_log(None, format!("{stage}: no tickets to integrate"));
+            return self.finish_stage();
+        }
+        let path = self.project_dir.join(&wt.dir).join("integration");
+        let held: Vec<u32> = chain
+            .tickets
+            .iter()
+            .flatten()
+            .filter_map(|t| t.slot)
+            .collect();
+        let slot = ig.slot.unwrap_or_else(|| {
+            (0..)
+                .find(|s| !held.contains(s) && !chain.busy_slots.contains(s))
+                .unwrap_or(0)
+        });
+        let saved = (ig.setup_completed && !ig.env.is_empty())
+            .then(|| ig.env.clone().into_iter().collect::<Vec<_>>());
+        let Some(env) = saved.or_else(|| {
+            crate::worktrees::integration_env(&wt, &self.project_dir, slot, &path)
+        }) else {
+            return self.fail_stage(format!(
+                "integration: no free block of ports: slot {slot} would go past port 65535 \
+                 (see worktrees.port_base and port_block)"
+            ));
+        };
+        let tag = chain.next_tag();
+        let probe = (!ig.setup_completed)
+            .then(|| crate::worktrees::slot_ports(&wt, slot).map(|p| (p, wt.port_block)))
+            .flatten();
+        ig.tag = Some(tag.clone());
+        ig.slot = Some(slot);
+        ig.env = env.iter().cloned().collect();
+        let request = crate::worktrees::IntegrateRequest {
+            worktree: crate::worktrees::WorktreeRequest {
+                project: self.project_dir.clone(),
+                ticket: 0,
+                path: path.clone(),
+                base: crate::worktrees::Base::Default { or_head: true },
+                copy: wt.copy,
+                setup: wt.setup,
+                setup_completed: ig.setup_completed,
+                teardown: wt.teardown,
+                env,
+                probe,
+                branch: Some(crate::worktrees::INTEGRATION_BRANCH.into()),
+            },
+            tickets: tickets.clone(),
+            test: wt.test,
+        };
+        chain.integration = Some(ig);
+        chain.phase = Phase::Integrate;
+        self.chain_changed = true;
+        self.run_actions.push(RunAction::Integrate { tag, request });
+        let list = tickets
+            .iter()
+            .map(|(n, _)| format!("#{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.pipeline_log(
+            None,
+            format!(
+                "{stage}: integrating {list} in {} (slot {slot})",
+                self.shown_path(&path)
+            ),
+        );
+    }
+
+    /// How integrating went: the stage goes on, or holds for you on a conflict or a failed
+    /// suite.
+    fn integration_done(
+        &mut self,
+        tag: &str,
+        answer: Result<crate::worktrees::Integrated, crate::worktrees::Failure>,
+    ) {
+        let Some(chain) = &mut self.chain else { return };
+        let Some(ig) = chain
+            .integration
+            .as_mut()
+            .filter(|ig| ig.tag.as_deref() == Some(tag))
+        else {
+            return; // for a chain that stopped meanwhile
+        };
+        ig.tag = None;
+        self.chain_changed = true;
+        let stage = self.stages[chain.stage].name.clone();
+        let done = match answer {
+            Ok(done) => done,
+            Err(crate::worktrees::Failure::PortBusy(port)) => {
+                let slot = ig.slot.take();
+                chain.busy_slots.extend(slot);
+                let slot = slot.map_or("?".into(), |s| s.to_string());
+                self.pipeline_log(
+                    None,
+                    format!(
+                        "{stage}: port {port} of slot {slot} is in use by another program; \
+                         integrating on the next slot"
+                    ),
+                );
+                return self.start_integration();
+            }
+            Err(crate::worktrees::Failure::Error(e)) => {
+                return self.fail_stage(format!("couldn't integrate: {}", first_line(&e)));
+            }
+        };
+        ig.worktree = Some(done.ready.path.clone());
+        ig.setup_completed = true;
+        ig.merged = done.merged;
+        ig.sha = Some(done.sha.clone());
+        ig.conflict = done.conflict;
+        ig.test = match (&done.test, &ig.conflict) {
+            (Some(Ok(())), _) => Some("passed".into()),
+            (Some(Err(e)), _) => Some(format!("failed: {e}")),
+            (None, Some(_)) => None,
+            (None, None) => Some("worktrees.test isn't set".into()),
+        };
+        let needs_you = ig.needs_you();
+        let short = &done.sha[..done.sha.len().min(12)];
+        if !done.ready.notes.is_empty() {
+            let shown = self.shown_path(&done.ready.path);
+            self.pipeline_log(None, format!("integration: {shown} {}", done.ready.notes.join("; ")));
+        }
+        if needs_you {
+            return self.open_hold();
+        }
+        self.pipeline_log(None, format!("{stage}: integrated at {short}"));
+        let Some(chain) = &mut self.chain else { return };
+        chain.phase = Phase::Main;
+        chain.result = Some(chain.tickets_result());
+        self.finish_stage();
     }
 
     /// Whether the current stage works each ticket in a worktree of its own.
@@ -2000,6 +2197,7 @@ impl App {
             .flatten()
             .filter(|t| t.ticket.number != n)
             .filter_map(|t| t.slot)
+            .chain(chain.integration.as_ref().and_then(|ig| ig.slot))
             .collect();
         let busy = chain.busy_slots.clone();
         let Some(t) = chain
@@ -2062,6 +2260,7 @@ impl App {
             teardown: wt.teardown,
             env,
             probe,
+            branch: None,
         };
         self.chain_changed = true;
         self.run_actions
@@ -2111,6 +2310,7 @@ impl App {
                 return self.push_log_for(agent, format!("[warn] {}", first_line(&e)));
             }
             WorktreeAnswer::Ready(r) => r,
+            WorktreeAnswer::Integrated(r) => return self.integration_done(tag, r),
         };
         let Some(chain) = &mut self.chain else { return };
         let Some(t) = chain
@@ -2501,7 +2701,7 @@ impl App {
         }
         let reviewed = !self.stages[chain.stage].reviewers.is_empty();
         if self.stages[chain.stage].parallel() && chain.tickets.is_some() {
-            if !chain.parked.is_empty() {
+            if !chain.parked.is_empty() || chain.phase != Phase::Main {
                 return;
             }
             let ts = chain.tickets.as_ref().map_or(&[][..], |t| &t[..]);
@@ -2533,7 +2733,7 @@ impl App {
             chain.result = Some(chain.tickets_result());
             self.chain_changed = true;
             return if chain.held().is_empty() {
-                self.finish_stage()
+                self.start_integration()
             } else {
                 self.open_hold()
             };
@@ -2741,6 +2941,40 @@ impl App {
         chain.phase = Phase::Hold;
         self.chain_changed = true;
         let stage = self.stages[chain.stage].name.clone();
+        if let Some(ig) = chain.integration.as_ref().filter(|ig| ig.needs_you()) {
+            let heading = |n: u64| {
+                chain
+                    .tickets
+                    .iter()
+                    .flatten()
+                    .find(|t| t.ticket.number == n)
+                    .map_or(format!("#{n}"), |t| t.ticket.heading())
+            };
+            let summary = if let Some(c) = &ig.conflict {
+                let before = if ig.merged.is_empty() {
+                    "the default branch".to_string()
+                } else {
+                    ig.merged
+                        .iter()
+                        .map(|n| format!("#{n}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                format!(
+                    "Pipeline: {stage} needs you. {} conflicts with {before} in {}. \
+                     Go on without #{}? Its issue stays open and its worktree and branch stay.",
+                    heading(c.ticket),
+                    c.paths.join(", "),
+                    c.ticket
+                )
+            } else {
+                format!(
+                    "Pipeline: {stage} needs you. The integration suite {}. Go on anyway?",
+                    ig.test.as_deref().unwrap_or("failed")
+                )
+            };
+            return self.ask_at_gate(summary);
+        }
         let failed = chain.tickets.iter().flatten().any(|t| t.failed.is_some());
         let mut lines = Vec::new();
         let mut items = Vec::new();
@@ -2839,6 +3073,53 @@ impl App {
                 self.chain_changed = true;
                 self.pipeline_log(None, format!("{name}: shipping the held ticket anyway"));
                 self.continue_tickets();
+            }
+            // A conflict: integrate again without that ticket.
+            (Phase::Hold, true)
+                if chain
+                    .integration
+                    .as_ref()
+                    .is_some_and(|ig| ig.conflict.is_some()) =>
+            {
+                let Some(chain) = &mut self.chain else { return };
+                let Some(ig) = chain.integration.as_mut() else {
+                    return;
+                };
+                let Some(c) = ig.conflict.take() else { return };
+                ig.skipped.push(c.ticket);
+                self.chain_changed = true;
+                self.pipeline_log(
+                    None,
+                    format!("{name}: integrating again without #{}", c.ticket),
+                );
+                self.start_integration();
+            }
+            // A failed suite: your Y is the stage's gate too.
+            (Phase::Hold, true)
+                if chain
+                    .integration
+                    .as_ref()
+                    .is_some_and(|ig| ig.test_failed()) =>
+            {
+                self.pipeline_log(
+                    None,
+                    format!("{name}: going on although the integration suite failed"),
+                );
+                let Some(chain) = &mut self.chain else { return };
+                chain.result = Some(chain.tickets_result());
+                self.record_output();
+                self.advance();
+            }
+            // Held or failed tickets on a parallel stage: the rest are integrated first.
+            (Phase::Hold, true) if self.stages[i].parallel() && self.worktrees.is_some() => {
+                let failed = chain.tickets.iter().flatten().any(|t| t.failed.is_some());
+                let how = if failed {
+                    "going on without what failed"
+                } else {
+                    "going on with the held review"
+                };
+                self.pipeline_log(None, format!("{name}: {how}"));
+                self.start_integration();
             }
             // Your Y on held work is the stage's gate too: it goes on.
             (Phase::Hold, true) => {
@@ -2949,6 +3230,12 @@ impl App {
                     (Phase::Main, None) => "working".to_string(),
                     (Phase::Review, _) => "in review".to_string(),
                     (Phase::Gate, _) => "waiting at the gate".to_string(),
+                    (Phase::Integrate, _) => "integrating its tickets".to_string(),
+                    (Phase::Hold, _)
+                        if chain.integration.as_ref().is_some_and(|ig| ig.needs_you()) =>
+                    {
+                        "waiting for you on the integration".to_string()
+                    }
                     (Phase::Hold, _) => "waiting for you on its review".to_string(),
                 };
                 format!(
@@ -2974,7 +3261,8 @@ impl App {
             .flatten()
             .filter_map(|t| t.preparing.take())
             .collect();
-        for tag in preparing {
+        let integrating = chain.integration.as_mut().and_then(|ig| ig.tag.take());
+        for tag in preparing.into_iter().chain(integrating) {
             self.run_actions.push(RunAction::CancelWorktree { tag });
         }
         // By tag, so an agent's own `/run` prompts are left alone.

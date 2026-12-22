@@ -30,6 +30,59 @@ pub enum Phase {
     Gate,
     /// Waiting for Y/N on work the review loop couldn't settle.
     Hold,
+    /// A parallel stage's tickets are being merged and tested together.
+    Integrate,
+}
+
+/// A ticket whose branch didn't merge in the integration: it and what it conflicted in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conflict {
+    pub ticket: u64,
+    pub paths: Vec<String>,
+}
+
+/// A parallel stage's integration: its tickets merged, in order, on
+/// [`crate::worktrees::INTEGRATION_BRANCH`] in a worktree of its own, then tested together.
+/// A later stage that doesn't work tickets runs there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Integration {
+    /// The tag of the integration the chain is waiting for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup_completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// The tickets merged, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<u64>,
+    /// Tickets that conflicted, which you chose to go on without.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<u64>,
+    /// The ticket that conflicts now, waiting for you.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<Conflict>,
+    /// The suite: `passed`, `failed: <tail>`, or why it didn't run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<String>,
+    /// Where the integration branch ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+}
+
+impl Integration {
+    /// Whether it ended on something you decide: a conflict, or a failed suite.
+    pub fn needs_you(&self) -> bool {
+        self.conflict.is_some() || self.test_failed()
+    }
+
+    pub fn test_failed(&self) -> bool {
+        self.test.as_deref().is_some_and(|t| t.starts_with("failed"))
+    }
 }
 
 /// What a run of the chain does.
@@ -279,6 +332,10 @@ pub struct PipelineState {
     /// On a `ship` stage: the default branch, once the folder is ready for the first ticket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
+    /// The last parallel stage's integration, once it started; later stages that don't
+    /// work tickets run in its worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<Integration>,
     /// Makes each run's tag unique.
     pub serial: u64,
 }
@@ -300,6 +357,7 @@ impl PipelineState {
             listing: None,
             shipping: None,
             default_branch: None,
+            integration: None,
             serial: 0,
         }
     }
@@ -328,8 +386,48 @@ impl PipelineState {
                 }
                 out
             })
+            .chain(self.integration_note())
             .collect::<Vec<_>>()
             .join("\n\n")
+    }
+
+    /// The integration's section of a parallel stage's result, once it is done.
+    pub fn integration_note(&self) -> Option<String> {
+        let ig = self.integration.as_ref()?;
+        let sha = ig.sha.as_deref()?;
+        let list = |ns: &[u64]| {
+            ns.iter()
+                .map(|n| format!("#{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut out = format!(
+            "## Integration\nOn {} at {}: ",
+            crate::worktrees::INTEGRATION_BRANCH,
+            &sha[..sha.len().min(12)]
+        );
+        if ig.merged.is_empty() {
+            out.push_str("nothing merged.");
+        } else {
+            out.push_str(&format!("merged {} in that order.", list(&ig.merged)));
+        }
+        if !ig.skipped.is_empty() {
+            out.push_str(&format!(
+                "\nLeft out, as they conflicted: {}. Their issues stay open; each branch \
+                 starts from the old default branch, so bring it up to date before working \
+                 on it again.",
+                list(&ig.skipped)
+            ));
+        }
+        match ig.test.as_deref() {
+            Some("passed") => out.push_str("\nThe suite passed on all of them together."),
+            Some(t) if t.starts_with("failed") => {
+                out.push_str(&format!("\nThe suite {t}. You chose to go on anyway."))
+            }
+            Some(t) => out.push_str(&format!("\nThe suite didn't run: {t}.")),
+            None => {}
+        }
+        Some(out)
     }
 
     /// On a `ship` stage: the ticket being worked on, the first without a pull request.
