@@ -161,11 +161,13 @@ fn says_no_more(rule: &AllowPattern, claudes: &Value) -> bool {
     match rule {
         AllowPattern::ShellExact(yours) => is_exact_rule(command, yours),
         AllowPattern::ShellPrefix(words) => is_prefix_rule(command, words),
-        AllowPattern::Tool(name) => {
-            tool.to_lowercase() == *name && claudes["ruleContent"].is_null()
-        }
+        AllowPattern::Tool(name) => is_tool_rule(claudes, tool, name),
         AllowPattern::WorkspaceEdits => false,
     }
+}
+
+fn is_tool_rule(claudes: &Value, tool: &str, name: &str) -> bool {
+    tool.to_lowercase() == name && claudes["ruleContent"].is_null()
 }
 
 /// Claude reads a `*` as a wildcard.
