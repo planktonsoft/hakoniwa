@@ -3159,12 +3159,23 @@ impl App {
     }
 
     /// The review loop left work held: you decide whether the chain goes on with it.
+    /// The integration that waits for your answer: only the parallel stage that made it
+    /// asks about it. A later stage that runs in its worktree has holds of its own.
+    fn integration_asking(&self) -> Option<&crate::pipeline::Integration> {
+        let chain = self.chain.as_ref()?;
+        if !self.stages[chain.stage].parallel() {
+            return None;
+        }
+        chain.integration.as_ref().filter(|ig| ig.needs_you())
+    }
+
     fn open_hold(&mut self) {
+        let asking = self.integration_asking().is_some();
         let Some(chain) = &mut self.chain else { return };
         chain.phase = Phase::Hold;
         self.chain_changed = true;
         let stage = self.stages[chain.stage].name.clone();
-        if let Some(ig) = chain.integration.as_ref().filter(|ig| ig.needs_you()) {
+        if let Some(ig) = chain.integration.as_ref().filter(|_| asking) {
             let heading = |n: u64| {
                 chain
                     .tickets
@@ -3299,9 +3310,8 @@ impl App {
             }
             // A conflict: integrate again without that ticket.
             (Phase::Hold, true)
-                if chain
-                    .integration
-                    .as_ref()
+                if self
+                    .integration_asking()
                     .is_some_and(|ig| ig.conflict.is_some()) =>
             {
                 let Some(chain) = &mut self.chain else { return };
@@ -3318,12 +3328,7 @@ impl App {
                 self.start_integration();
             }
             // A failed suite: your Y is the stage's gate too.
-            (Phase::Hold, true)
-                if chain
-                    .integration
-                    .as_ref()
-                    .is_some_and(|ig| ig.test_failed()) =>
-            {
+            (Phase::Hold, true) if self.integration_asking().is_some_and(|ig| ig.test_failed()) => {
                 self.pipeline_log(
                     None,
                     format!("{name}: going on although the integration suite failed"),
@@ -3456,9 +3461,7 @@ impl App {
                         format!("opening pull requests ({open}/{all} open)")
                     }
                     (Phase::Integrate, _) => "integrating its tickets".to_string(),
-                    (Phase::Hold, _)
-                        if chain.integration.as_ref().is_some_and(|ig| ig.needs_you()) =>
-                    {
+                    (Phase::Hold, _) if self.integration_asking().is_some() => {
                         "waiting for you on the integration".to_string()
                     }
                     (Phase::Hold, _) => "waiting for you on its review".to_string(),
@@ -5615,6 +5618,51 @@ role = "rev"
         ] {
             assert!(prompt.contains(part), "{part:?} not in {prompt}");
         }
+
+        // That stage's own hold is about its own work, not the suite you already answered.
+        app.chain.as_mut().unwrap().result = Some("QA: 2 bugs".into());
+        app.open_hold();
+        let hold = app.current_approval().unwrap().summary.clone();
+        assert!(!hold.contains("integration"), "{hold}");
+        app.pipeline_status();
+        assert!(app
+            .logs
+            .back()
+            .is_some_and(|l| l.text.contains("waiting for you on its review")));
+        app.approve(true);
+        assert!(!has_log(
+            &app,
+            "[Pipeline] test: going on although the integration suite failed"
+        ));
+    }
+
+    #[test]
+    fn a_stage_whose_every_ticket_conflicted_still_says_which_were_left_out() {
+        let mut app = pool_app("");
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        work_all(&mut app);
+        // #1 conflicts with what is on main already; then #2 does too.
+        for n in [1, 2] {
+            let asked = integration_asked(&mut app);
+            app.apply_worktree_answer(&asked[0].0, integrated(&[], Some((n, "x.rs")), None));
+            app.approve(true);
+        }
+        assert!(has_log(&app, "[Pipeline] tdd: no tickets to integrate"));
+        // The next stage hears what was left out.
+        let prompt = app
+            .take_run_actions()
+            .into_iter()
+            .find_map(|a| match a {
+                RunAction::Run { prompt, .. } => Some(prompt),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            prompt
+                .contains("## Integration\nnothing merged.\nLeft out, as they conflicted: #1, #2."),
+            "{prompt}"
+        );
     }
 
     /// The pull requests the app asked to open: `(tag, ticket, base, folder, body)`.

@@ -429,9 +429,9 @@ reviewers = ["ren"]
 - Fix rounds go back to the agent that did the ticket, and wait behind whatever that agent is doing.
 - One ticket's failure doesn't stop the others. A failed work or fix run, a failed setup or no free ports takes that ticket out, and the log says why. Its worktree and branch stay. A failed review run counts as no verdict. Once everything is in, the approval bar lists the failed and held tickets: `Y` goes on without what failed, `N` stops the chain.
 - **Integration.** Once every ticket is in, the tickets done are combined before the stage ends:
-  1. Each ticket's uncommitted work is committed on its branch.
-  2. In `.worktrees/integration`, on branch `hakoniwa/integration`, from an up-to-date default branch, the ticket branches are merged in ticket order (`git merge --no-ff`). That worktree gets `setup` and a slot and env of its own (`HAKONIWA_TICKET=integration`).
-  3. `[worktrees] test` (your full suite) runs there.
+  1. Each ticket's uncommitted work is committed on its branch (moved to where the agent left its worktree, if that was elsewhere).
+  2. In `.worktrees/integration`, on branch `hakoniwa/integration`, from an up-to-date default branch, the ticket branches are merged in ticket order (`git merge --no-ff`). That worktree gets a slot and env of its own (`HAKONIWA_TICKET=integration`).
+  3. `setup` runs there once the merges are done, so it picks up dependencies or migrations the tickets added. Then `[worktrees] test` (your full suite) runs.
 - A ticket that **conflicts** with the ones merged before it stops the merge, which is undone. The approval bar names it and the files: `Y` integrates again without it, `N` stops the chain. A ticket left out keeps its issue open (with `ready-for-agent`), its worktree and its branch. That branch still starts from the old default branch, so bring it up to date before a later `/pipeline` works on it again. Sending it back to its agent instead is #110.
 - A **failed suite** asks too: `Y` goes on anyway, `N` stops. The stage's result, which the next stage gets, ends with what was merged, what was left out and how the suite went. Without `test` (or with `test = ""`), no suite runs.
 - A later stage that doesn't work tickets (QA, say) runs in the integration worktree, with its env, so it sees all the tickets together.
