@@ -613,6 +613,7 @@ impl<'a> ToolCall<'a> {
     fn stays_in_agy_sandbox(&self) -> bool {
         self.harness == Harness::Antigravity
             && self.tool == "run_command"
+            && self.input.is_object()
             && self
                 .args(&["bypasssandbox"])
                 .iter()
@@ -623,21 +624,27 @@ impl<'a> ToolCall<'a> {
 /// The files an `apply_patch` patch names. `None` for a header it doesn't know, or no file.
 fn patched_files(patch: &str) -> Option<Vec<&str>> {
     let mut files = Vec::new();
-    for line in patch.lines().map(str::trim) {
-        let Some(header) = line.strip_prefix("***").map(str::trim) else {
+    for line in patch.lines() {
+        let Some(header) = line.trim().strip_prefix("***").map(str::trim) else {
             continue;
         };
-        if ["Begin Patch", "End Patch", "End of File"].contains(&header) {
-            continue;
+        match patched_file(header) {
+            // Also when indented: Codex takes that as a header after an added or deleted file.
+            Some(file) => files.push(file),
+            // Any other indented one is a line of the file, such as a Markdown rule.
+            None if line.starts_with(char::is_whitespace) => {}
+            None if ["Begin Patch", "End Patch", "End of File"].contains(&header) => {}
+            None => return None,
         }
-        files.push(
-            ["Add File:", "Update File:", "Delete File:", "Move to:"]
-                .iter()
-                .find_map(|h| header.strip_prefix(h))?
-                .trim(),
-        );
     }
     (!files.is_empty()).then_some(files)
+}
+
+fn patched_file(header: &str) -> Option<&str> {
+    ["Add File:", "Update File:", "Delete File:", "Move to:"]
+        .iter()
+        .find_map(|h| header.strip_prefix(h))
+        .map(str::trim)
 }
 
 /// An Antigravity `Stop` that ended in an error rather than a finished answer.
@@ -1624,6 +1631,9 @@ mod tests {
             let args = json!({ "CommandLine": "cargo build", "BypassSandbox": bypass });
             assert!(!agy(args, true), "{bypass}");
         }
+        for unreadable in [json!(null), json!("cargo build"), json!([])] {
+            assert!(!agy(unreadable.clone(), true), "{unreadable}");
+        }
         let both = json!({ "CommandLine": "x", "BypassSandbox": false, "bypassSandbox": true });
         assert!(!agy(both, true));
         let gemini = json!({ "command": "cargo build" });
@@ -1720,6 +1730,11 @@ mod tests {
         let named =
             patch("*** Update File: a.rs\n@@\n-x\n+y\n*** Move to: b/c.rs\n*** Add File: d.rs\n+z");
         assert_eq!(patched_files(&named).unwrap(), ["a.rs", "b/c.rs", "d.rs"]);
+        let rule = patch("*** Update File: a.md\n@@\n ***\n \t*** note\n-x\n+y");
+        assert_eq!(patched_files(&rule).unwrap(), ["a.md"], "lines of the file");
+        // Codex takes the indented line for a header here.
+        let indented = patch("*** Add File: a.rs\n+x\n *** Update File: .env\n@@\n+y");
+        assert_eq!(patched_files(&indented).unwrap(), ["a.rs", ".env"]);
         for unknown in [
             patch(""),
             patch("*** Copy File: a.rs"),
