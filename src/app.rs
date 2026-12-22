@@ -1492,9 +1492,13 @@ impl App {
                     stage.name, self.agents[idx].name
                 ));
             }
-            if !out.contains(&idx) {
-                out.push(idx);
+            if out.contains(&idx) {
+                return Err(format!(
+                    "stage {}: its role list names {} twice",
+                    stage.name, self.agents[idx].name
+                ));
             }
+            out.push(idx);
         }
         Ok(out)
     }
@@ -1740,7 +1744,9 @@ impl App {
             if let Some(chain) = &mut self.chain {
                 chain.tickets = Some(tickets.into_iter().map(TicketRun::new).collect());
             }
-            return self.fill_pool();
+            self.fill_pool();
+            // With the budget already spent, none started: ask you at once.
+            return self.check_settled();
         }
         if self.stages[i].ship && self.worktrees.is_some() {
             // One at a time, each in its own worktree: the agent's folder isn't touched.
@@ -2286,7 +2292,8 @@ impl App {
                     if !more {
                         self.review_done(ticket);
                     }
-                    return;
+                    // The ticket may have been the last in flight: the next one starts.
+                    return self.fill_pool();
                 }
                 return self.fail_ticket(n, format!("{who}'s run failed: {why}"));
             }
@@ -4971,6 +4978,56 @@ role = "rev"
         );
         app.approve(false);
         assert!(app.chain.is_none());
+    }
+
+    #[test]
+    fn a_failed_review_of_the_last_ticket_in_flight_still_starts_the_next() {
+        let mut app = pool_app("");
+        app.stages[1].max_parallel = Some(1);
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        assert_eq!(ready_all(&mut app), [1]);
+        let (one, _) = run_of(&runs_with_folders(&mut app), "dev");
+        finish(&mut app, "dev", &one, true, "Did A.");
+        let (r1, _) = run_of(&runs_with_folders(&mut app), "rev");
+        finish(&mut app, "rev", &r1, false, "rate limited");
+        assert_eq!(ready_all(&mut app), [2], "#1 waits for you; #2 starts");
+    }
+
+    #[test]
+    fn a_pool_stage_reached_with_the_budget_spent_asks_you_at_once() {
+        let mut app = pool_app("budget_usd = 1.0");
+        let list = up_to_tickets(&mut app);
+        app.apply_run_update(&crate::dispatch::RunUpdate::Usage {
+            agent: "dev".into(),
+            usage: crate::dispatch::UsageStats {
+                cost_usd: 1.5,
+                ..Default::default()
+            },
+        });
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        assert!(worktrees_asked(&mut app).is_empty());
+        assert!(has_log(
+            &app,
+            "[Pipeline] budget spent: 2 tickets not started"
+        ));
+        let gate = app.current_approval().unwrap().summary.clone();
+        assert!(
+            gate.contains("#1 A: not started: the budget ($1.00) is spent"),
+            "{gate}"
+        );
+    }
+
+    #[test]
+    fn a_pool_that_names_one_agent_twice_is_refused() {
+        let mut app = pool_app("");
+        app.stages[1].pool = vec!["dev".into(), "Mina".into()];
+        command(&mut app, "/pipeline build the parser");
+        assert!(app.chain.is_none());
+        assert!(has_log(
+            &app,
+            "[Pipeline] can't start: stage tdd: its role list names Mina twice"
+        ));
     }
 
     #[test]
