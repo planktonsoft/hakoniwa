@@ -346,7 +346,7 @@ From #70, plus the owner's reply:
 7. **Parallel ship.** Reuse `ship()` per ticket worktree into the default branch after integration, with the "merge in this order" PR body. Then cleanup and `/pipeline clean`. **Built:**
    - pull requests open one at a time, in merge order, each into the default branch (not stacked);
    - each body names the merge order, the integration commit and how the suite went;
-   - a restart re-integrates, then opens only those not yet open;
+   - a restart while they open goes on with those not yet open, without integrating again;
    - a parallel `ship` stage needs `[worktrees] test` (or `test = ""`) at load.
 8. **Docs.** README pipeline section, `docs/cookbook.md`, and the `hakoniwa.toml` comments. **Built.**
 

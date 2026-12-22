@@ -523,13 +523,16 @@ pub fn integrated_pr_body(t: &TicketRun, goal: &str, ig: &Integration) -> String
         .join(", ");
     let sha = ig.sha.as_deref().unwrap_or("?");
     let sha = &sha[..sha.len().min(12)];
-    let suite = match ig.test.as_deref() {
-        Some("passed") => "The full suite passed on all of them together.".to_string(),
-        Some(t) if t.starts_with("failed") => format!(
-            "The full suite {t} on all of them together; the pipeline was told to go on anyway."
+    let suite =
+        match ig.test.as_deref() {
+            Some("passed") => "The full suite passed on all of them together.".to_string(),
+            Some(t) if t.starts_with("failed") => format!(
+            "The full suite failed on all of them together ({}); the pipeline was told to go on \
+             anyway.",
+            t.trim_start_matches("failed: ").lines().next().unwrap_or("").trim()
         ),
-        _ => "No suite ran on them together (`[worktrees] test` is empty).".to_string(),
-    };
+            _ => "No suite ran on them together (`[worktrees] test` is empty).".to_string(),
+        };
     let note = if ig.merged.len() > 1 {
         format!(
             "Worked in parallel with other tickets and integrated with them on `{}` at \
