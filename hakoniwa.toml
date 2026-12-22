@@ -107,6 +107,7 @@ max_fix_rounds = 2
 # copy = [".env"]
 # setup = "cargo fetch"
 # teardown = "docker compose down -v"   # before a worktree is removed
+# test = "cargo test"                   # the full suite, on all of a pool's tickets merged
 # port_base = 20000                     # slot s gets port_base + s*port_block ..
 # port_block = 10
 #
@@ -116,7 +117,9 @@ max_fix_rounds = 2
 #
 # With [worktrees], a per_ticket stage can also have a pool: role = ["mina", "kai"]
 # works two tickets at once (max_parallel caps it), and one failed ticket doesn't stop
-# the others. Not with ship = true yet.
+# the others. Then their branches are merged in .worktrees/integration and test runs
+# there; a conflict or a failed suite asks you. The stages after it (like qa below) run
+# in that worktree. Not with ship = true yet.
 
 [[pipeline]]
 name = "qa"
