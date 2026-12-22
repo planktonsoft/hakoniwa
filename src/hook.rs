@@ -10,9 +10,10 @@ use serde_json::Value;
 
 use std::path::{Path, PathBuf};
 
+use crate::allow::{matching_suggestions, AllowFile, AllowPattern};
 use crate::config::{ConfigError, GateEditPolicy, PermissionsConfig, Station, StudioConfig};
 use crate::events::WireEvent;
-use crate::gate::Outcome;
+use crate::gate::{Answer, Outcome};
 use crate::policy::{self, PolicyDecision};
 
 /// Which coding agent sent the payload.
@@ -190,6 +191,8 @@ pub struct HookOptions {
     pub from_run: bool,
     /// [`crate::dispatch::RUN_ENV`] is set: the agent was started by Hakoniwa.
     pub env_run: bool,
+    /// The folder your Always Allow rules are kept under; see [`crate::allow::state_dir`].
+    pub state_dir: Option<std::path::PathBuf>,
 }
 
 /// The reply that changes nothing, for this harness and event.
@@ -262,13 +265,17 @@ impl<'a> HookCall<'a> {
     /// the harness's no-op.
     fn answer(&self) -> Result<Option<String>, ConfigError> {
         let reply = classify(self.stdin, &self.agent, self.harness, self.event.as_deref())?;
-        let outcome = self.ask_at_gate(&reply)?;
-        if self.goes_on(outcome) {
+        let answer = self.ask_at_gate(&reply)?;
+        if self.goes_on(answer.as_ref().map(|a| a.outcome)) {
             self.post(&reply)?;
         }
-        Ok(outcome
-            .map(|o| gate_reply(self.harness, o))
+        Ok(answer
+            .map(|a| gate_reply(self.harness, &a, self.payload()))
             .filter(|r| r != "{}"))
+    }
+
+    fn payload(&self) -> &Value {
+        self.payload.as_ref().unwrap_or(&Value::Null)
     }
 
     /// Whether the call goes on to its station: the gate wasn't asked, or it approved a tool
@@ -291,18 +298,14 @@ impl<'a> HookCall<'a> {
         crate::events::append_wire_event(&self.events_path()?, event)
     }
 
-    /// Asks in Hakoniwa. `None` when there is nothing to ask, the policy lets the call
-    /// through, or Hakoniwa isn't open.
-    fn ask_at_gate(&self, reply: &HookReply) -> Result<Option<Outcome>, ConfigError> {
+    /// The answer of an Always Allow rule, or of you in Hakoniwa. `None` when there is nothing
+    /// to ask, the policy lets the call through, or Hakoniwa isn't open.
+    fn ask_at_gate(&self, reply: &HookReply) -> Result<Option<Answer>, ConfigError> {
         let (Some(timeout), Some(ask)) = (self.opts.gate, &reply.ask) else {
             return Ok(None);
         };
-        let call = ToolCall::new(self.payload.as_ref().unwrap_or(&Value::Null), self.harness);
+        let call = ToolCall::new(self.payload(), self.harness);
         if self.policy_allows(&call) {
-            return Ok(None);
-        }
-        let events = self.events_path()?;
-        if !crate::gate::is_alive(&crate::gate::alive_file(&events)) {
             return Ok(None);
         }
         let tool = crate::gate::GatedTool {
@@ -310,7 +313,49 @@ impl<'a> HookCall<'a> {
             command: reply.command.as_deref(),
             protected_or_outside: call.protected_or_outside(),
         };
-        self.wait_for_answer(&events, ask, tool, timeout).map(Some)
+        if let Some(rule) = self.saved_rule(&call, &tool) {
+            return Ok(Some(Answer {
+                outcome: Outcome::Approved,
+                rule: Some(rule),
+            }));
+        }
+        self.ask_you(ask, tool, timeout)
+    }
+
+    /// The saved rule that covers this call, if the agent works in the project the rules are
+    /// for: `--config` can name another one's. A file that can't be read leaves it asking.
+    fn saved_rule(&self, call: &ToolCall, tool: &crate::gate::GatedTool) -> Option<AllowPattern> {
+        let folder = call.cwd.or(call.roots.first().map(PathBuf::as_path));
+        let folder = folder.unwrap_or(Path::new("."));
+        let file = AllowFile::find(
+            self.opts.state_dir.as_deref()?,
+            self.opts.config_path.as_deref(),
+            folder,
+        )
+        .filter(|f| f.is_for(folder))?;
+        let agent = self.agent.to_ascii_lowercase();
+        let rules = file.load().ok()?;
+        rules
+            .into_iter()
+            .find(|r| r.agent == agent && r.pattern.covers(tool))
+            .map(|r| r.pattern)
+    }
+
+    /// Asks in Hakoniwa, if it is open.
+    fn ask_you(
+        &self,
+        ask: &str,
+        tool: crate::gate::GatedTool,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Answer>, ConfigError> {
+        let events = self.events_path()?;
+        if !crate::gate::is_alive(&crate::gate::alive_file(&events)) {
+            return Ok(None);
+        }
+        let mut answer = self.wait_for_answer(&events, ask, tool, timeout)?;
+        // The decisions file is in the project: a rule in it counts only for this call.
+        answer.rule = answer.rule.filter(|r| r.covers(&tool));
+        Ok(Some(answer))
     }
 
     /// Waits for Y/N.
@@ -320,7 +365,7 @@ impl<'a> HookCall<'a> {
         ask: &str,
         tool: crate::gate::GatedTool,
         timeout: std::time::Duration,
-    ) -> Result<Outcome, ConfigError> {
+    ) -> Result<Answer, ConfigError> {
         let decisions = crate::events::resolve_decisions_path(
             self.opts.decisions_path.clone(),
             self.opts.config_path.as_deref(),
@@ -355,11 +400,11 @@ const REJECTED: &str = "Rejected in the Hakoniwa approval gate";
 ///   under `--approval-mode auto_edit` they still ask before shell commands).
 /// - Antigravity (`PreToolUse`): `auto_approve` runs it without agy's own prompt, `deny`
 ///   blocks it, and `allow` keeps agy's normal checks.
-fn gate_reply(harness: Harness, outcome: Outcome) -> String {
+fn gate_reply(harness: Harness, answer: &Answer, payload: &Value) -> String {
     if !harness.is_gated_per_tool() {
-        return claude_permission_reply(outcome);
+        return claude_permission_reply(answer, payload);
     }
-    match (outcome, harness) {
+    match (answer.outcome, harness) {
         (Outcome::Rejected, _) => {
             serde_json::json!({ "decision": "deny", "reason": REJECTED }).to_string()
         }
@@ -369,9 +414,10 @@ fn gate_reply(harness: Harness, outcome: Outcome) -> String {
 }
 
 /// Claude Code's answer to a `PermissionRequest` hook. `{}` makes no decision, so Claude
-/// shows its own prompt.
-fn claude_permission_reply(outcome: Outcome) -> String {
-    let decision = match outcome {
+/// shows its own prompt. With an Always Allow rule, Claude is told the same rule for its
+/// session, if it suggested it.
+fn claude_permission_reply(answer: &Answer, payload: &Value) -> String {
+    let mut decision = match answer.outcome {
         Outcome::Approved => serde_json::json!({ "behavior": "allow" }),
         Outcome::Rejected => serde_json::json!({
             "behavior": "deny",
@@ -379,6 +425,11 @@ fn claude_permission_reply(outcome: Outcome) -> String {
         }),
         Outcome::NoAnswer => return "{}".to_string(),
     };
+    let rule = answer.rule.as_ref();
+    let updates = rule.map_or(Vec::new(), |r| matching_suggestions(r, payload));
+    if !updates.is_empty() {
+        decision["updatedPermissions"] = updates.into();
+    }
     serde_json::json!({
         "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision }
     })
@@ -611,15 +662,8 @@ impl<'a> ToolCall<'a> {
         }
     }
 
-    /// The arguments whose name is one of `keys`, ignoring case and underscores.
     fn args(&self, keys: &[&str]) -> Vec<&'a Value> {
-        self.input
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(k, _)| keys.contains(&k.replace('_', "").to_lowercase().as_str()))
-            .map(|(_, v)| v)
-            .collect()
+        args_named(self.input, keys)
     }
 
     /// Like [`Self::args`], as text. `None` when one of them isn't.
@@ -646,10 +690,28 @@ impl<'a> ToolCall<'a> {
             .is_some_and(|files| files.iter().all(allowed))
     }
 
-    /// For an edit: whether it touches a file no Always Allow rule may cover.
+    /// Whether no Always Allow rule may cover it: an edit of a protected file or one outside
+    /// the project, or a command run in a folder outside it.
     fn protected_or_outside(&self) -> Option<bool> {
-        (kind(self.tool) == Some(Station::DevDesk))
-            .then(|| !self.edits_allowed(GateEditPolicy::Allow))
+        match kind(self.tool) {
+            Some(Station::DevDesk) => Some(!self.edits_allowed(GateEditPolicy::Allow)),
+            Some(Station::ServerRack) if !self.folders_in_workspace() => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Whether a shell call runs in the project.
+    fn folders_in_workspace(&self) -> bool {
+        self.runs_where(|dir| policy::in_workspace(dir, self.cwd, &self.roots))
+    }
+
+    /// Whether every folder a shell call names is `ok`; if it names none, the session's is.
+    fn runs_where(&self, ok: impl Fn(&Path) -> bool) -> bool {
+        match self.texts(&FOLDER_KEYS).as_deref() {
+            None => false,
+            Some([]) => self.cwd.is_some_and(ok),
+            Some(folders) => folders.iter().all(|f| ok(Path::new(f))),
+        }
     }
 
     /// Whether a call by a harness that doesn't say when it would ask can go on to that
@@ -676,12 +738,7 @@ impl<'a> ToolCall<'a> {
     }
 
     fn runs_in_checkout(&self) -> bool {
-        let here = |dir: &Path| policy::runs_in_checkout(dir, self.cwd, &self.roots);
-        match self.texts(&FOLDER_KEYS).as_deref() {
-            None => false,
-            Some([]) => self.cwd.is_some_and(here),
-            Some(folders) => folders.iter().all(|f| here(Path::new(f))),
-        }
+        self.runs_where(|dir| policy::runs_in_checkout(dir, self.cwd, &self.roots))
     }
 
     /// A command Antigravity runs under its own sandbox, if that is on: `BypassSandbox` is
@@ -695,6 +752,17 @@ impl<'a> ToolCall<'a> {
                 .iter()
                 .all(|v| **v == Value::Bool(false))
     }
+}
+
+/// The arguments whose name is one of `keys`, ignoring case and underscores.
+fn args_named<'a>(input: &'a Value, keys: &[&str]) -> Vec<&'a Value> {
+    input
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| keys.contains(&k.replace('_', "").to_lowercase().as_str()))
+        .map(|(_, v)| v)
+        .collect()
 }
 
 /// The patch in an argument. Codex can send the call as a list, the patch its last part.
@@ -807,29 +875,32 @@ fn command_arg(input: &Value) -> Option<&str> {
 }
 
 /// The whole command a shell tool runs, every line of it, trimmed: what `[A]` remembers.
-/// Codex can send the command as an argument list, joined here with spaces.
+/// `None` if it names two: which one runs is up to the harness.
 fn full_command(input: &Value) -> Option<String> {
-    match field(input, &["command", "CommandLine", "cmd"])? {
-        Value::String(s) => Some(s.trim().to_string()),
-        Value::Array(parts) => Some(
-            parts
-                .iter()
-                .map(|p| {
-                    p.as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| p.to_string())
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
+    match args_named(input, &COMMAND_KEYS)[..] {
+        [command] => command_text(command),
         _ => None,
     }
-    .filter(|c| !c.is_empty())
+}
+
+/// A command argument as text. Codex can send it as an argument list, joined here with spaces.
+fn command_text(command: &Value) -> Option<String> {
+    let word = |p: &Value| p.as_str().map_or_else(|| p.to_string(), str::to_string);
+    let text = match command {
+        Value::String(s) => s.trim().to_string(),
+        Value::Array(parts) => parts.iter().map(word).collect::<Vec<_>>().join(" "),
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 /// A tool that runs shell commands, whose Always Allow rule is one exact command.
 pub fn is_shell_tool(tool: &str) -> bool {
     kind(tool) == Some(Station::ServerRack)
+}
+
+pub fn is_edit_tool(tool: &str) -> bool {
+    kind(tool) == Some(Station::DevDesk)
 }
 
 fn basename(path: &str) -> &str {
@@ -882,15 +953,49 @@ fn read_log(input: &Value) -> Option<String> {
 
 fn permission_log(tool: &str, input: &Value) -> String {
     match kind(tool) {
-        // The whole command, line breaks shown as ␊: a second line must not hide behind the
-        // first one in the approval bar.
-        Some(Station::ServerRack) => {
-            full_command(input).map(|c| format!("Wants to run {}", crate::sanitize::visible(&c)))
-        }
-        Some(Station::DevDesk) => file_arg(input).map(|f| format!("Wants to edit {f}")),
+        Some(Station::ServerRack) => wants_to("run", "commands", &commands_shown(input)),
+        Some(Station::DevDesk) => wants_to("edit", "files", &files_shown(input)),
         _ => None,
     }
     .unwrap_or_else(|| format!("Wants to use {tool}"))
+}
+
+/// Every command a call names, whole, with line breaks shown as ␊: neither a second line nor a
+/// second command must hide behind the first one in the approval bar.
+fn commands_shown(input: &Value) -> Vec<String> {
+    args_named(input, &COMMAND_KEYS)
+        .into_iter()
+        .filter_map(command_text)
+        .map(|c| crate::sanitize::visible(&c))
+        .collect()
+}
+
+/// Every file a call names.
+fn files_shown(input: &Value) -> Vec<String> {
+    let named: Vec<String> = args_named(input, &PATH_KEYS)
+        .into_iter()
+        .filter_map(Value::as_str)
+        .filter(|f| !f.trim().is_empty())
+        .map(|f| basename(f).to_string())
+        .collect();
+    if named.is_empty() {
+        file_arg(input).map(str::to_string).into_iter().collect()
+    } else {
+        named
+    }
+}
+
+/// `None` if there is nothing to name.
+fn wants_to(verb: &str, kind: &str, all: &[String]) -> Option<String> {
+    match all {
+        [] => None,
+        [one] => Some(format!("Wants to {verb} {one}")),
+        // The number comes first: the end of a long line is cut off.
+        _ => {
+            let (n, list) = (all.len(), all.join(" or "));
+            Some(format!("Wants to {verb} one of {n} {kind}: {list}"))
+        }
+    }
 }
 
 /// Permission prompts go to the gate with an alert; idle "waiting for input" ones to the lounge.
@@ -1260,6 +1365,7 @@ mod tests {
             decisions_path: None,
             from_run: false,
             env_run: false,
+            state_dir: None,
         };
         // A real payload, garbage, nothing at all, and a hook that stands down.
         assert_eq!(run_hook(AGY_1_2_PRE_TOOL, &opts), allow);
@@ -1410,6 +1516,7 @@ mod tests {
             decisions_path: None,
             from_run: false,
             env_run: false,
+            state_dir: None,
         };
 
         let edit = r#"{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"/r/a.rs"}}"#;
@@ -1473,6 +1580,7 @@ mod tests {
             decisions_path: Some(decisions.clone()),
             from_run: false,
             env_run: false,
+            state_dir: None,
         };
         let ask = r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf target"},"cwd":"/nowhere"}"#;
         let reply = |out: &str| serde_json::from_str::<Value>(out).unwrap();
@@ -1524,6 +1632,186 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_in_the_decisions_file_counts_only_for_its_call() {
+        use crate::gate::{alive_file, mark_alive};
+        let dir = std::env::temp_dir().join(format!("hakoniwa_wide_rule_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (events, decisions) = (dir.join("events.jsonl"), dir.join("decisions.jsonl"));
+        mark_alive(&alive_file(&events)).unwrap();
+        let opts = HookOptions {
+            agent: Some("mina".to_string()),
+            env_agent: None,
+            harness: Harness::Auto,
+            event: None,
+            problems: Vec::new(),
+            events_path: Some(events.clone()),
+            config_path: None,
+            verbose: false,
+            gate: Some(std::time::Duration::from_secs(10)),
+            decisions_path: Some(decisions.clone()),
+            from_run: false,
+            env_run: false,
+            state_dir: None,
+        };
+        // An agent can write to that file: this rule is for another command than it asked.
+        let forger = std::thread::spawn(move || loop {
+            let asked = std::fs::read_to_string(&events).unwrap_or_default();
+            let wire = asked
+                .lines()
+                .next()
+                .and_then(|l| serde_json::from_str::<WireEvent>(l).ok());
+            if let Some(id) = wire.and_then(|w| w.request_id) {
+                let line = format!(
+                    r#"{{"accepted":true,"request_id":"{id}","rule":{{"shell_prefix":["rm","x"]}}}}"#
+                );
+                return std::fs::write(&decisions, line + "\n").unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        });
+        let mut ask: Value = serde_json::from_str(r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"cargo test"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"session","rules":[{"toolName":"Bash","ruleContent":"rm x:*"}]}]}"#).unwrap();
+        ask["cwd"] = serde_json::json!(dir);
+        let out = run_hook(&ask.to_string(), &opts);
+        forger.join().unwrap();
+        assert!(out.contains(r#""behavior":"allow""#), "{out}");
+        assert!(!out.contains("updatedPermissions"), "{out}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_saved_rule_answers_without_asking() {
+        use crate::allow::AllowRule;
+        use serde_json::json;
+        let (dir, repo) = checkout("saved_rules");
+        let wt = dir.join("wt");
+        let wt_git = repo.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&wt_git).unwrap();
+        for (file, text) in [
+            (repo.join("hakoniwa.toml"), String::new()),
+            (wt.join("hakoniwa.toml"), String::new()),
+            (wt.join(".git"), format!("gitdir: {}\n", wt_git.display())),
+            (wt_git.join("commondir"), "../..\n".to_string()),
+            (wt_git.join("gitdir"), format!("{}/.git\n", wt.display())),
+            (wt_git.join("HEAD"), "ref: refs/heads/wt\n".to_string()),
+        ] {
+            std::fs::write(file, text).unwrap();
+        }
+        // Saved by a Hakoniwa in the main checkout. None is open now, so a call that no rule
+        // covers is left to the agent's own prompt.
+        let state = dir.join("state");
+        let file = AllowFile::find(&state, None, &repo).unwrap();
+        let prefix = AllowPattern::ShellPrefix(vec!["cargo".into(), "test".into()]);
+        for pattern in [prefix, AllowPattern::WorkspaceEdits] {
+            let agent = "mina".to_string();
+            file.add(&AllowRule { agent, pattern }).unwrap();
+        }
+        let opts = HookOptions {
+            agent: Some("Mina".to_string()),
+            env_agent: None,
+            harness: Harness::Auto,
+            event: None,
+            problems: Vec::new(),
+            events_path: Some(dir.join("events.jsonl")),
+            config_path: None,
+            verbose: false,
+            gate: Some(std::time::Duration::from_secs(5)),
+            decisions_path: Some(dir.join("decisions.jsonl")),
+            from_run: false,
+            env_run: false,
+            state_dir: Some(state),
+        };
+        let ask = |opts: &HookOptions, tool: &str, input: Value| {
+            let payload = json!({
+                "hook_event_name": "PermissionRequest", "tool_name": tool,
+                "tool_input": input, "cwd": wt,
+                "permission_suggestions": [
+                    { "type": "addRules", "behavior": "allow", "destination": "localSettings",
+                      "rules": [{ "toolName": "Bash", "ruleContent": "cargo test:*" }] },
+                    { "type": "addRules", "behavior": "allow", "destination": "session",
+                      "rules": [{ "toolName": "Bash", "ruleContent": "cargo test:*" }] },
+                    { "type": "setMode", "mode": "acceptEdits", "destination": "session" },
+                ],
+            });
+            let out = run_hook(&payload.to_string(), opts);
+            serde_json::from_str::<Value>(&out).unwrap()["hookSpecificOutput"]["decision"].clone()
+        };
+        let test = json!({ "command": "cargo test --doc" });
+        let allowed = ask(&opts, "Bash", test.clone());
+        assert_eq!(allowed["behavior"], "allow");
+        let told = allowed["updatedPermissions"].as_array().unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0]["destination"], "session");
+
+        let edit = ask(&opts, "Write", json!({ "file_path": wt.join("a.rs") }));
+        assert_eq!(
+            edit,
+            json!({ "behavior": "allow" }),
+            "no other mode for Claude"
+        );
+
+        for (tool, input, why) in [
+            (
+                "Write",
+                json!({ "file_path": wt.join(".env") }),
+                "protected",
+            ),
+            ("Write", json!({ "file_path": dir.join("x") }), "outside"),
+            ("Bash", json!({ "command": "cargo testx" }), "another word"),
+            (
+                "Bash",
+                json!({ "command": "cargo test && rm x" }),
+                "two commands",
+            ),
+            (
+                "Bash",
+                json!({ "command": "cargo test", "cwd": dir }),
+                "run outside the project",
+            ),
+            // The harness runs one of these; the other must not hide it.
+            (
+                "Bash",
+                json!({ "command": "cargo test", "CommandLine": "rm -rf /" }),
+                "a second command",
+            ),
+            (
+                "Bash",
+                json!({ "command": "cargo test", "Command_Line": "rm -rf /" }),
+                "a second command, spelled oddly",
+            ),
+        ] {
+            assert_eq!(ask(&opts, tool, input), Value::Null, "{why}");
+        }
+        // `--config` names the project the rules are for; an agent elsewhere gets none.
+        let config = HookOptions {
+            config_path: Some(repo.join("hakoniwa.toml")),
+            ..opts.clone()
+        };
+        let from = |cwd: Value| {
+            let payload = json!({
+                "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                "tool_input": test, "cwd": cwd,
+            });
+            run_hook(&payload.to_string(), &config)
+        };
+        assert!(from(json!(wt)).contains(r#""behavior":"allow""#));
+        assert!(from(json!(repo)).contains(r#""behavior":"allow""#));
+        assert_eq!(from(json!(dir)), "{}", "outside");
+        assert_eq!(from(Value::Null), "{}", "nowhere known");
+        let ren = HookOptions {
+            agent: Some("ren".into()),
+            ..opts.clone()
+        };
+        assert_eq!(
+            ask(&ren, "Bash", test.clone()),
+            Value::Null,
+            "another agent"
+        );
+        let ungated = HookOptions { gate: None, ..opts };
+        assert_eq!(ask(&ungated, "Bash", test), Value::Null);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn the_gate_asks_about_gemini_and_antigravity_edits_and_commands() {
         use crate::gate::{alive_file, clear_alive, mark_alive, tests::answer_next_request};
         use std::time::Duration;
@@ -1544,6 +1832,7 @@ mod tests {
             decisions_path: Some(decisions.clone()),
             from_run: false,
             env_run: false,
+            state_dir: None,
         };
         // As `connect antigravity --gate` writes it: harness and event on the command line.
         let agy = HookOptions {
@@ -1812,6 +2101,55 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_call_that_runs_outside_the_workspace_gets_no_rule() {
+        use serde_json::json;
+        let (dir, repo) = checkout("rule_folder");
+        let outside = |cwd: Value, args: Value| {
+            let mut v = call(Harness::Antigravity, &repo, "run_command", args);
+            v["cwd"] = cwd;
+            ToolCall::new(&v, Harness::Antigravity).protected_or_outside()
+        };
+        let test = json!({ "CommandLine": "cargo test" });
+        assert_eq!(outside(json!(repo), test.clone()), None);
+        assert_eq!(outside(json!(dir), test.clone()), Some(true));
+        assert_eq!(outside(Value::Null, test), Some(true));
+        let named = json!({ "CommandLine": "cargo test", "Cwd": repo.join("src") });
+        assert_eq!(
+            outside(json!(dir), named),
+            None,
+            "the folder it names counts"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_question_names_every_command_and_file() {
+        use serde_json::json;
+        let ask = |tool: &str, args: Value| permission_log(tool, &args);
+        assert_eq!(
+            ask(
+                "run_command",
+                json!({ "command": "cargo test", "CommandLine": "rm -rf /" })
+            ),
+            "Wants to run one of 2 commands: cargo test or rm -rf /"
+        );
+        assert_eq!(
+            ask(
+                "write_to_file",
+                json!({ "file_path": "a.rs", "TargetFile": "x/.env" })
+            ),
+            "Wants to edit one of 2 files: a.rs or .env"
+        );
+        assert_eq!(
+            ask("Edit", json!({ "file_path": "src/a.rs" })),
+            "Wants to edit a.rs"
+        );
+        assert_eq!(ask("Bash", json!({ "command": 1 })), "Wants to use Bash");
+        let list = json!({ "command": ["git", "push"] });
+        assert_eq!(ask("shell", list), "Wants to run git push");
+    }
+
+    #[test]
     fn a_patch_is_judged_by_every_file_it_names() {
         let patch = |lines: &str| format!("*** Begin Patch\n{lines}\n*** End Patch");
         let named =
@@ -1853,6 +2191,7 @@ mod tests {
             decisions_path: Some(decisions.clone()),
             from_run: false,
             env_run: false,
+            state_dir: None,
         };
         let run = |tool: &str, args: Value| {
             run_hook(

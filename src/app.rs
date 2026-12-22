@@ -1,10 +1,11 @@
 //! Pure studio state machine driven by keyboard commands and external `StudioEvent`s.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
+    allow::{AllowFile, AllowPattern, AllowRule},
     config::{AgentConfig, PipelineStageConfig, StageStatus, Station, StudioConfig},
     diff::{DiffLine, DiffResult},
     dispatch::UsageStats,
@@ -24,10 +25,6 @@ pub struct PipelineStage {
     pub status: StageStatus,
 }
 
-/// An `[A]` Always Allow rule for this session: `(agent, tool, command)`, agent and tool
-/// lowercased. A shell tool's rule names one exact command; any other tool's names none.
-pub type AllowRule = (String, String, Option<String>);
-
 pub struct ApprovalRequest {
     pub summary: String,
     pub branch: String,
@@ -38,12 +35,36 @@ pub struct ApprovalRequest {
     pub run_id: Option<String>,
     /// Tool name that triggered this permission request, used by `[A]` Always Allow.
     pub tool: Option<String>,
-    /// For a shell tool: the whole command. `[A]` allows only that exact command again.
+    /// For a shell tool: the whole command.
     pub command: Option<String>,
     /// An edit no `[A]` rule covers: a protected file, or one outside the workspace.
     pub protected_or_outside: bool,
     /// A `/pipeline` gate: answered inside Hakoniwa, not written to the decisions file.
     pub pipeline: bool,
+    /// Which of the rules it can make `[A]` makes, as chosen with `[S]`.
+    pub scope: usize,
+}
+
+impl ApprovalRequest {
+    fn gated_tool(&self) -> crate::gate::GatedTool<'_> {
+        crate::gate::GatedTool {
+            name: self.tool.as_deref(),
+            command: self.command.as_deref(),
+            protected_or_outside: Some(self.protected_or_outside),
+        }
+    }
+
+    fn decision(self, accepted: bool, rule: Option<AllowPattern>) -> WireDecision {
+        WireDecision {
+            v: WIRE_VERSION,
+            accepted,
+            summary: self.summary,
+            branch: self.branch,
+            request_id: self.request_id,
+            always: rule.as_ref().map(|_| true),
+            rule,
+        }
+    }
 }
 
 /// A short transient speech bubble shown for an active agent.
@@ -192,8 +213,10 @@ pub struct App {
     pub budget_usd: Option<f64>,
     /// Whether to emit terminal notifications (OSC 9 / BEL) on gates & pipeline events.
     pub notify: bool,
-    /// Session-scoped `(agent_id_lower, tool_lower)` rules granted via `[A]` Always Allow.
-    pub session_allow: HashSet<AllowRule>,
+    /// Rules made with `[A]` Always Allow, now or in an earlier session.
+    pub allow_rules: Vec<AllowRule>,
+    /// Where new ones are saved.
+    allow_file: Option<AllowFile>,
     /// Terminal notification messages queued since the last `take_notifications`.
     pending_notifications: Vec<String>,
     /// Active modal overlay (`[o]` Output drawer or `[d]` Diff inspector).
@@ -311,7 +334,8 @@ impl App {
             hide_sidebar: false,
             budget_usd: cfg.budget_usd,
             notify: cfg.notify,
-            session_allow: HashSet::new(),
+            allow_rules: Vec::new(),
+            allow_file: None,
             pending_notifications: Vec::new(),
             overlay: Overlay::None,
             diff_requests: Vec::new(),
@@ -777,75 +801,23 @@ impl App {
                 .any(|r| r.request_id.as_deref() == Some(id))
         });
         if let (Some((summary, branch)), false) = (ev.approval, already_queued) {
-            // Only a tool the event names: a summary says nothing reliable about the tool.
-            let tool = ev.tool.clone();
-            let command = ev.command.clone();
             if let (Some(idx), true) = (agent_idx, branch != "-") {
                 self.info[idx].branch = Some(branch.clone());
             }
-            if let Some(key) = self.allow_rule_key(
+            let req = ApprovalRequest {
+                summary,
+                branch,
                 agent_idx,
-                tool.as_deref(),
-                command.as_deref(),
-                ev.protected_or_outside,
-            ) {
-                if self.session_allow.contains(&key) {
-                    self.push_log_for(agent_idx, format!("[AUTO-APPROVED] {summary}"));
-                    if let Some(idx) = agent_idx {
-                        self.set_bubble(idx, &format!("Auto-allowed: {summary}"));
-                    }
-                    auto_decision = Some(WireDecision {
-                        v: WIRE_VERSION,
-                        accepted: true,
-                        summary,
-                        branch,
-                        request_id: ev.request_id.clone(),
-                        always: Some(true),
-                    });
-                } else {
-                    if let Some(idx) = agent_idx {
-                        if ev.station.is_none() {
-                            self.agents[idx].is_alert = true;
-                            self.walk_agent(idx, Station::ApprovalGate);
-                        }
-                        self.set_bubble(idx, &summary);
-                    }
-                    self.push_log_for(agent_idx, format!("[GATE] {summary} ({branch})"));
-                    self.push_notification(format!("Approval needed: {summary}"));
-                    self.approvals.push_back(ApprovalRequest {
-                        summary,
-                        branch,
-                        agent_idx,
-                        request_id: ev.request_id.clone(),
-                        run_id: ev.run_id.clone(),
-                        tool,
-                        command,
-                        protected_or_outside: ev.protected_or_outside,
-                        pipeline: false,
-                    });
-                }
-            } else {
-                if let Some(idx) = agent_idx {
-                    if ev.station.is_none() {
-                        self.agents[idx].is_alert = true;
-                        self.walk_agent(idx, Station::ApprovalGate);
-                    }
-                    self.set_bubble(idx, &summary);
-                }
-                self.push_log_for(agent_idx, format!("[GATE] {summary} ({branch})"));
-                self.push_notification(format!("Approval needed: {summary}"));
-                self.approvals.push_back(ApprovalRequest {
-                    summary,
-                    branch,
-                    agent_idx,
-                    request_id: ev.request_id.clone(),
-                    run_id: ev.run_id.clone(),
-                    tool,
-                    command,
-                    protected_or_outside: ev.protected_or_outside,
-                    pipeline: false,
-                });
-            }
+                request_id: ev.request_id.clone(),
+                run_id: ev.run_id.clone(),
+                // Only a tool the event names: a summary says nothing reliable about it.
+                tool: ev.tool.clone(),
+                command: ev.command.clone(),
+                protected_or_outside: ev.protected_or_outside,
+                pipeline: false,
+                scope: 0,
+            };
+            auto_decision = self.allow_or_queue(req, ev.station.is_none());
         }
 
         if let (Some(idx), Some(station)) = (agent_idx, ev.station) {
@@ -3318,6 +3290,7 @@ impl App {
             command: None,
             protected_or_outside: false,
             pipeline: true,
+            scope: 0,
         });
     }
 
@@ -3539,49 +3512,113 @@ impl App {
         self.chain_changed = true;
     }
 
-    /// The Always Allow rule a request would make, or `None` when it can't make one: no tool,
-    /// a shell tool without its command, or an edit of a protected file or one outside the
-    /// workspace, which is asked about every time. A rule for `Bash: cargo test` must not allow
-    /// `Bash: rm -rf ~`, so a shell tool's rule is its exact command.
-    fn allow_rule_key(
-        &self,
-        agent_idx: Option<usize>,
-        tool: Option<&str>,
-        command: Option<&str>,
-        protected_or_outside: bool,
-    ) -> Option<AllowRule> {
-        let tool = tool?.trim();
-        if tool.is_empty() || protected_or_outside {
-            return None;
+    /// Answers a request that an Always Allow rule covers. Any other waits for you, its agent
+    /// at the gate if it `walks` there.
+    fn allow_or_queue(&mut self, req: ApprovalRequest, walks: bool) -> Option<WireDecision> {
+        let agent = req.agent_idx;
+        if let Some(rule) = self.covering_rule(&req) {
+            self.push_log_for(agent, format!("[AUTO-APPROVED] {}", req.summary));
+            if let Some(idx) = agent {
+                self.set_bubble(idx, &format!("Auto-allowed: {}", req.summary));
+            }
+            return Some(req.decision(true, Some(rule)));
         }
-        let command = if crate::hook::is_shell_tool(tool) {
-            Some(
-                command
-                    .map(str::trim)
-                    .filter(|c| !c.is_empty())?
-                    .to_string(),
-            )
-        } else {
-            None
-        };
-        let agent = agent_idx
+        if let Some(idx) = agent {
+            if walks {
+                self.agents[idx].is_alert = true;
+                self.walk_agent(idx, Station::ApprovalGate);
+            }
+            self.set_bubble(idx, &req.summary);
+        }
+        self.push_log_for(agent, format!("[GATE] {} ({})", req.summary, req.branch));
+        self.push_notification(format!("Approval needed: {}", req.summary));
+        self.approvals.push_back(req);
+        None
+    }
+
+    /// Uses the rules saved in `file`, and saves new ones there.
+    pub fn load_allow_rules(&mut self, file: Option<AllowFile>) {
+        match file.as_ref().map(AllowFile::load) {
+            Some(Ok(rules)) => self.allow_rules = rules,
+            Some(Err(e)) => self.push_log(format!("[warn] No saved Always Allow rules: {e}")),
+            None => {}
+        }
+        if let (false, Some(file)) = (self.allow_rules.is_empty(), &file) {
+            self.push_log(format!(
+                "{} Always Allow rules from {}",
+                self.allow_rules.len(),
+                file.path().display()
+            ));
+        }
+        self.allow_file = file;
+    }
+
+    /// The rule that already allows this request.
+    fn covering_rule(&self, req: &ApprovalRequest) -> Option<AllowPattern> {
+        let agent = self.rule_agent(req);
+        self.allow_rules
+            .iter()
+            .find(|r| !req.pipeline && r.agent == agent && r.pattern.covers(&req.gated_tool()))
+            .map(|r| r.pattern.clone())
+    }
+
+    /// The agent a rule made from this request is for.
+    fn rule_agent(&self, req: &ApprovalRequest) -> String {
+        req.agent_idx
             .and_then(|i| self.agents.get(i))
-            .map(|a| a.id.to_ascii_lowercase())
-            .unwrap_or_else(|| "*".to_string());
-        Some((agent, tool.to_ascii_lowercase(), command))
+            .map_or("*".to_string(), |a| a.id.to_ascii_lowercase())
+    }
+
+    /// The rules `[A]` can make from this request; none if it can only approve it once.
+    fn rule_choices(req: &ApprovalRequest) -> Result<Vec<AllowPattern>, &'static str> {
+        if req.pipeline {
+            return Err("it is a pipeline gate");
+        }
+        crate::allow::choices(&req.gated_tool())
     }
 
     /// Whether `[A]` on this request would make a rule, rather than approve it once.
     pub fn can_always_allow(&self, req: &ApprovalRequest) -> bool {
-        !req.pipeline
-            && self
-                .allow_rule_key(
-                    req.agent_idx,
-                    req.tool.as_deref(),
-                    req.command.as_deref(),
-                    req.protected_or_outside,
-                )
-                .is_some()
+        Self::rule_choices(req).is_ok()
+    }
+
+    /// Whether `[S]` has another rule to offer for this request.
+    pub fn can_change_scope(&self, req: &ApprovalRequest) -> bool {
+        Self::rule_choices(req).is_ok_and(|c| c.len() > 1)
+    }
+
+    /// The rule `[A]` would make from this request, or why it can't make one.
+    pub fn chosen_rule(&self, req: &ApprovalRequest) -> Result<AllowPattern, &'static str> {
+        let mut choices = Self::rule_choices(req)?;
+        Ok(choices.swap_remove(req.scope % choices.len()))
+    }
+
+    /// `[S]`: `[A]` makes the next of [`crate::allow::choices`], and after the last the exact
+    /// command again.
+    pub fn cycle_scope(&mut self) {
+        if let Some(req) = self.approvals.front_mut() {
+            let count = Self::rule_choices(req).map_or(1, |c| c.len());
+            req.scope = (req.scope + 1) % count;
+        }
+    }
+
+    /// Whether `key` answers the request in the approval bar, rather than being typed.
+    pub fn is_answer_key(&self, key: char) -> bool {
+        "yYnNaAsS".contains(key) && !self.approvals.is_empty()
+    }
+
+    /// Answers the request in the approval bar with one of the keys of
+    /// [`Self::is_answer_key`]: `Y`, `N`, `A`, or `S` for the scope of `A`.
+    pub fn answer_key(&mut self, key: char) -> Vec<WireDecision> {
+        match key.to_ascii_lowercase() {
+            'y' => self.approve(true).into_iter().collect(),
+            'n' => self.approve(false).into_iter().collect(),
+            'a' => self.approve_always(),
+            _ => {
+                self.cycle_scope();
+                Vec::new()
+            }
+        }
     }
 
     pub fn approve(&mut self, accepted: bool) -> Option<WireDecision> {
@@ -3609,110 +3646,83 @@ impl App {
             self.send_agent_to(idx, next_station);
         }
 
-        Some(WireDecision {
-            v: WIRE_VERSION,
-            accepted,
-            summary: req.summary,
-            branch: req.branch,
-            request_id: req.request_id,
-            always: None,
-        })
+        Some(req.decision(accepted, None))
     }
 
-    /// Approves the current permission request and remembers `(agent, tool)` for this session,
-    /// auto-approving any matching requests already waiting in the queue as well.
+    /// Approves the current request and makes a rule of it, which also approves the matching
+    /// requests already waiting.
     pub fn approve_always(&mut self) -> Vec<WireDecision> {
         let Some(front) = self.approvals.front() else {
             return Vec::new();
         };
-        if front.pipeline {
-            return self.approve(true).into_iter().collect();
-        }
-        // A request that doesn't name its tool (`hakoniwa gate`, older hooks) can't be the
-        // rule: "Deploy to staging" must not allow "Deploy to production". Nor can a shell
-        // tool without its command. Approve it once.
-        let Some(rule_key) = self.allow_rule_key(
-            front.agent_idx,
-            front.tool.as_deref(),
-            front.command.as_deref(),
-            front.protected_or_outside,
-        ) else {
-            let agent = front.agent_idx;
-            let why = if front.protected_or_outside {
-                "the file is protected or outside the workspace"
-            } else if front.tool.is_some() {
-                "it names no command to always allow"
-            } else {
-                "it names no tool to always allow"
-            };
-            self.push_log_for(agent, format!("[A] approves this request only: {why}"));
-            return self.approve(true).into_iter().collect();
-        };
-        let req = self.approvals.pop_front().expect("checked front");
-        self.session_allow.insert(rule_key.clone());
-        let tool_name = req.tool.clone().unwrap_or_default();
-        let what = match &rule_key.2 {
-            Some(command) => format!("{tool_name}: {}", crate::sanitize::visible(command)),
-            None => tool_name,
-        };
-        self.push_log_for(
-            req.agent_idx,
-            format!(
-                "[APPROVED] {} (always allow {what} this session)",
-                req.summary
-            ),
-        );
-
-        let mut decisions = vec![WireDecision {
-            v: WIRE_VERSION,
-            accepted: true,
-            summary: req.summary,
-            branch: req.branch,
-            request_id: req.request_id,
-            always: Some(true),
-        }];
-        let mut release_agents: Vec<usize> = req.agent_idx.into_iter().collect();
-
-        {
-            let mut keep = VecDeque::with_capacity(self.approvals.len());
-            while let Some(other) = self.approvals.pop_front() {
-                let matches = !other.pipeline
-                    && self.allow_rule_key(
-                        other.agent_idx,
-                        other.tool.as_deref(),
-                        other.command.as_deref(),
-                        other.protected_or_outside,
-                    ) == Some(rule_key.clone());
-                if matches {
-                    self.push_log_for(
-                        other.agent_idx,
-                        format!("[AUTO-APPROVED] {}", other.summary),
-                    );
-                    if let Some(i) = other.agent_idx {
-                        release_agents.push(i);
-                    }
-                    decisions.push(WireDecision {
-                        v: WIRE_VERSION,
-                        accepted: true,
-                        summary: other.summary,
-                        branch: other.branch,
-                        request_id: other.request_id,
-                        always: Some(true),
-                    });
-                } else {
-                    keep.push_back(other);
+        let (agent, pipeline) = (front.agent_idx, front.pipeline);
+        match self.chosen_rule(front) {
+            Ok(pattern) => {
+                let rule = AllowRule {
+                    agent: self.rule_agent(front),
+                    pattern,
+                };
+                self.log_rule(&rule);
+                self.save_rule(rule);
+                self.approve_covered()
+            }
+            Err(why) => {
+                if !pipeline {
+                    self.push_log_for(agent, format!("[A] approves this request only: {why}"));
                 }
+                self.approve(true).into_iter().collect()
             }
-            self.approvals = keep;
         }
+    }
 
-        for idx in release_agents {
-            if idx < self.agents.len() && !self.waiting_at_gate(idx) {
-                self.agents[idx].is_alert = false;
-                self.send_agent_to(idx, Station::ServerRack);
+    fn log_rule(&mut self, rule: &AllowRule) {
+        let Some(front) = self.approvals.front() else {
+            return;
+        };
+        let what = rule
+            .pattern
+            .describe(front.tool.as_deref().unwrap_or_default());
+        let line = format!("[APPROVED] {} (always allow {what})", front.summary);
+        self.push_log_for(front.agent_idx, line);
+    }
+
+    fn save_rule(&mut self, rule: AllowRule) {
+        if let Some(Err(e)) = self.allow_file.as_ref().map(|f| f.add(&rule)) {
+            self.push_log(format!(
+                "[warn] The rule lasts until you close Hakoniwa: {e}"
+            ));
+        }
+        self.allow_rules.push(rule);
+    }
+
+    /// Approves every waiting request that a rule covers.
+    fn approve_covered(&mut self) -> Vec<WireDecision> {
+        let mut decisions = Vec::new();
+        let mut released = Vec::new();
+        for req in std::mem::take(&mut self.approvals) {
+            let Some(rule) = self.covering_rule(&req) else {
+                self.approvals.push_back(req);
+                continue;
+            };
+            // The first is the one you answered, logged with its rule.
+            if !decisions.is_empty() {
+                self.push_log_for(req.agent_idx, format!("[AUTO-APPROVED] {}", req.summary));
             }
+            released.extend(req.agent_idx);
+            decisions.push(req.decision(true, Some(rule)));
+        }
+        for idx in released {
+            self.leave_gate(idx);
         }
         decisions
+    }
+
+    /// Sends an agent on to its work, unless another request of its still waits.
+    fn leave_gate(&mut self, idx: usize) {
+        if idx < self.agents.len() && !self.waiting_at_gate(idx) {
+            self.agents[idx].is_alert = false;
+            self.send_agent_to(idx, Station::ServerRack);
+        }
     }
 }
 
@@ -7347,9 +7357,10 @@ harness = "claude"
             .iter()
             .all(|d| d.accepted && d.always == Some(true)));
         assert_eq!(app.approval_count(), 2, "cargo fmt and ren's request wait");
-        assert!(app.logs.iter().any(|l| l
-            .text
-            .contains("always allow Bash: cargo test this session")));
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.text.contains("(always allow Bash: cargo test)")));
 
         // The same command again is allowed at once.
         let auto = app
@@ -7370,6 +7381,99 @@ harness = "claude"
     }
 
     #[test]
+    fn s_widens_the_rule_that_a_makes() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let bash = |id: &str, command: &str| {
+            event(&format!(
+                r#"{{"request_id":"{id}","agent":"mina","approval":"Wants to run {command}","tool":"Bash","command":"{command}","branch":"main"}}"#
+            ))
+        };
+        assert!(!app.is_answer_key('s'), "typed when nothing waits");
+        app.apply_event(bash("r1", "cargo test -p core"));
+        app.apply_event(bash("r2", "cargo test --doc"));
+        app.apply_event(bash("r3", "cargo test && rm -rf ~"));
+        let scope = |app: &App| {
+            let front = app.current_approval().unwrap();
+            app.chosen_rule(front).unwrap().scope()
+        };
+        let mut seen = vec![scope(&app)];
+        for _ in 0..3 {
+            assert!(app.is_answer_key('S') && app.answer_key('S').is_empty());
+            seen.push(scope(&app));
+        }
+        assert_eq!(
+            seen,
+            [
+                "cargo test -p core",
+                "cargo test …",
+                "cargo test -p …",
+                "cargo test -p core"
+            ]
+        );
+
+        app.answer_key('s');
+        let decisions = app.answer_key('a');
+        let ids: Vec<_> = decisions.iter().map(|d| d.request_id.as_deref()).collect();
+        assert_eq!(ids, [Some("r1"), Some("r2")]);
+        let rule = AllowPattern::ShellPrefix(vec!["cargo".into(), "test".into()]);
+        assert!(decisions.iter().all(|d| d.rule.as_ref() == Some(&rule)));
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.text.contains("(always allow Bash: cargo test …)")));
+
+        // The one that hides a second command still waits, and `A` approves it only once.
+        let front = app.current_approval().unwrap();
+        assert!(!app.can_always_allow(front) && !app.can_change_scope(front));
+        app.answer_key('s');
+        let once = app.answer_key('a');
+        assert_eq!((once[0].always, &once[0].rule), (None, &None));
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.text.contains("could hide another")));
+        assert_eq!(app.allow_rules.len(), 1);
+    }
+
+    #[test]
+    fn rules_last_until_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("hakoniwa_app_allow_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("repo")).unwrap();
+        let file = || AllowFile::find(&dir.join("state"), None, &dir.join("repo"));
+        let ask = || {
+            event(
+                r#"{"request_id":"r1","agent":"mina","approval":"Wants to run make","tool":"Bash","command":"make","branch":"main"}"#,
+            )
+        };
+        let mut app = App::from_config(&StudioConfig::default());
+        app.load_allow_rules(file());
+        app.apply_event(ask());
+        assert_eq!(app.answer_key('A').len(), 1);
+
+        let mut app = App::from_config(&StudioConfig::default());
+        app.load_allow_rules(file());
+        assert!(app.last_log().contains("1 Always Allow rules from"));
+        assert!(app.apply_event(ask()).is_some(), "allowed at once");
+
+        // A file that can't be read: it asks, and a new rule lasts for this session.
+        std::fs::write(file().unwrap().path(), "oops").unwrap();
+        let mut app = App::from_config(&StudioConfig::default());
+        app.load_allow_rules(file());
+        assert!(app
+            .last_log()
+            .contains("[warn] No saved Always Allow rules"));
+        assert!(app.apply_event(ask()).is_none());
+        app.answer_key('A');
+        assert!(app
+            .logs
+            .iter()
+            .any(|l| l.text.contains("lasts until you close")));
+        assert!(app.apply_event(ask()).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn always_allow_keys_other_tools_on_agent_and_tool() {
         let mut app = App::from_config(&StudioConfig::default());
         app.apply_event(event(
@@ -7377,9 +7481,12 @@ harness = "claude"
         ));
         assert_eq!(app.approve_always().len(), 1);
         let auto = app.apply_event(event(
-            r#"{"request_id":"e2","agent":"mina","approval":"Wants to edit b.rs","tool":"Edit","branch":"main"}"#,
+            r#"{"request_id":"e2","agent":"mina","approval":"Wants to edit b.rs","tool":"Write","branch":"main"}"#,
         ));
-        assert!(auto.is_some(), "an Edit rule covers every edit by mina");
+        assert!(
+            auto.is_some(),
+            "a rule from an Edit covers every edit tool of mina's"
+        );
     }
 
     #[test]
@@ -7394,7 +7501,7 @@ harness = "claude"
         app.apply_event(edit("e1", ".env", true));
         assert!(!app.can_always_allow(app.current_approval().unwrap()));
         assert_eq!(app.approve_always()[0].always, None);
-        assert!(app.session_allow.is_empty());
+        assert!(app.allow_rules.is_empty());
         assert!(app.logs.iter().any(|l| l.text.contains("is protected")));
 
         // A rule from a plain file doesn't reach one, waiting or new.
@@ -7417,7 +7524,7 @@ harness = "claude"
         let decisions = app.approve_always();
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].always, None, "approved once, not always");
-        assert!(app.session_allow.is_empty());
+        assert!(app.allow_rules.is_empty());
         assert!(app.logs.iter().any(|l| l.text.contains("names no command")));
 
         let next = app.apply_event(event(
@@ -7437,7 +7544,7 @@ harness = "claude"
         assert_eq!(decisions.len(), 1);
         assert!(decisions[0].accepted);
         assert_eq!(decisions[0].always, None, "approved once, not always");
-        assert!(app.session_allow.is_empty());
+        assert!(app.allow_rules.is_empty());
         assert!(app.logs.iter().any(|l| l.text.contains("names no tool")));
 
         // So the next one, with the same first word, is asked about.

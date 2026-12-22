@@ -2506,7 +2506,7 @@ esac"#,
     fn with_worktrees_each_ticket_is_set_up_worked_and_reviewed_in_its_own() {
         const TICKETS: &str = r#"
 [worktrees]
-port_base = 41000 # its own ports, so a test running alongside doesn't see them busy
+port_base = 23000 # its own ports, below those the system gives to outgoing connections
 setup = "pwd > setup-ran; echo \"$HAKONIWA_PORT_BASE $APP_URL\" > setup-env"
 
 [worktrees.env]
@@ -2565,7 +2565,7 @@ reviewers = ["qa"]
                 "every run for the ticket gets its env: {:?}",
                 calls(&dir)
             );
-            let port = 41_000 + 10 * (n - 20);
+            let port = 23_000 + 10 * (n - 20);
             assert_eq!(
                 fs::read_to_string(wt(n).join("setup-env")).unwrap().trim(),
                 format!("{port} http://localhost:{port}"),

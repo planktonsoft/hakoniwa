@@ -27,7 +27,7 @@ impl PolicyDecision {
 
 /// Files and folders that decide what agents may do, or hold secrets. Compared without case,
 /// as macOS and Windows open `.GIT/config` as `.git/config`.
-const PROTECTED: [&str; 15] = [
+const PROTECTED: [&str; 16] = [
     "hakoniwa.toml",
     ".git",
     ".env",
@@ -45,6 +45,8 @@ const PROTECTED: [&str; 15] = [
     "rust-toolchain.toml",
     // Its `config.toml` names programs cargo runs, such as `rustc-wrapper`.
     ".cargo",
+    // Your Always Allow rules, for a session in the home folder.
+    "allow.toml",
 ];
 
 /// Whether any part of `path` is protected, the folders above the workspace included: a
@@ -170,6 +172,12 @@ pub fn runs_in_checkout(dir: &Path, cwd: Option<&Path>, workspace_roots: &[PathB
     })
 }
 
+/// Whether `dir` is one of the `workspace_roots` or inside one.
+pub fn in_workspace(dir: &Path, cwd: Option<&Path>, workspace_roots: &[PathBuf]) -> bool {
+    let real = absolute(dir, cwd).and_then(|d| fs::canonicalize(d).ok());
+    real.is_some_and(|real| workspace_roots.iter().any(|root| holds_folder(root, &real)))
+}
+
 /// Whether the folder at `real` is the workspace `root` or inside it.
 fn holds_folder(root: &Path, real: &Path) -> bool {
     root.is_absolute() && fs::canonicalize(root).is_ok_and(|r| r == real || inside(real, &r))
@@ -199,6 +207,81 @@ struct Word {
     /// A quote came before any `=`: the shell takes `"CI=1"` as a program's name, not as a
     /// variable.
     quoted_name: bool,
+}
+
+/// Programs that run what their arguments say.
+const WRAPPERS: [&str; 47] = [
+    "sudo",
+    "doas",
+    "su",
+    "env",
+    "eval",
+    "exec",
+    "command",
+    "builtin",
+    "source",
+    ".",
+    "noglob",
+    "nocorrect",
+    "coproc",
+    "xargs",
+    "parallel",
+    "watch",
+    "timeout",
+    "gtimeout",
+    "nohup",
+    "nice",
+    "ionice",
+    "time",
+    "stdbuf",
+    "setsid",
+    "script",
+    "strace",
+    "chroot",
+    "unshare",
+    "flock",
+    "busybox",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "python",
+    "node",
+    "perl",
+    "ruby",
+    "php",
+    "osascript",
+];
+
+/// The words of a command that runs one program and nothing else, without harmless variables
+/// in front. `None` for one that joins commands, redirects, expands something, sets another
+/// variable, or runs a program that runs others.
+pub fn plain_command(command: &str) -> Option<Vec<String>> {
+    let mut parts = split_commands(command)?;
+    let words: Vec<String> = parts
+        .pop()?
+        .into_iter()
+        .skip_while(is_harmless_assignment)
+        .map(|w| w.text)
+        .collect();
+    let alone = parts.is_empty() && !is_wrapper(words.first()?);
+    alone.then_some(words)
+}
+
+/// Whether `program`, by its name without a folder or version, is one of [`WRAPPERS`], or
+/// isn't a program but a variable.
+fn is_wrapper(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let name = name.to_lowercase();
+    let unversioned = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    program.contains('=') || WRAPPERS.contains(&name.as_str()) || WRAPPERS.contains(&unversioned)
 }
 
 /// `command` as the words of each of its parts, with quotes taken off. `None` for an empty
