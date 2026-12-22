@@ -329,6 +329,7 @@ fn ensure_gated(tools: &Tools, req: &WorktreeRequest, gate: &Gate) -> Result<Rea
     crate::dispatch::exclude_from_git(project, &patterns).map_err(|e| e.to_string())?;
     if is_worktree && req.setup_completed {
         write_env(&req.path, &req.env)?;
+        mark_set_up(tools, &req.path)?;
         return Ok(Ready {
             path: req.path.clone(),
             default_branch: default,
@@ -336,8 +337,14 @@ fn ensure_gated(tools: &Tools, req: &WorktreeRequest, gate: &Gate) -> Result<Rea
         });
     }
     if is_worktree {
-        // Setup was cut short: start again rather than trust a half-made folder, after
-        // stopping whatever it started.
+        // Either its setup was cut short, or an earlier chain left it (a failed ticket, one
+        // that conflicted): start again rather than trust it, after stopping whatever it
+        // started. Once it was set up it may hold work, which goes on its branch first. The
+        // integration worktree is made from the tickets' branches each time, so has none.
+        let left = req.branch.is_none() && set_up_marker(tools, &req.path)?.exists();
+        if left {
+            keep_work(tools, &req.path, req.ticket)?;
+        }
         if let Some(teardown) = &req.teardown {
             if let Err(e) = shell("teardown", teardown, &req.path, &req.env, gate) {
                 notes.push(e);
@@ -346,7 +353,11 @@ fn ensure_gated(tools: &Tools, req: &WorktreeRequest, gate: &Gate) -> Result<Rea
         let _ = git(&["worktree", "unlock", &path]);
         git(&["worktree", "remove", "--force", &path])?;
         git(&["worktree", "prune"])?;
-        notes.push("its setup hadn't finished, so it was made again".to_string());
+        notes.push(if left {
+            format!("left by an earlier run, so it was made again; its work is on {branch}")
+        } else {
+            "its setup hadn't finished, so it was made again".to_string()
+        });
     } else if req.path.exists() {
         let empty = fs::read_dir(&req.path).is_ok_and(|mut d| d.next().is_none());
         if !empty {
@@ -434,11 +445,46 @@ fn ensure_gated(tools: &Tools, req: &WorktreeRequest, gate: &Gate) -> Result<Rea
         shell("setup", setup, &req.path, &req.env, gate)?;
         notes.push(format!("set up with '{setup}'"));
     }
+    mark_set_up(tools, &req.path)?;
     Ok(Ready {
         path: req.path.clone(),
         default_branch: default,
         notes,
     })
+}
+
+/// The file that says a worktree's setup finished, so agents (or you) may have worked in it.
+/// It is in the worktree's own git folder: out of its files, and gone when it is removed.
+fn set_up_marker(tools: &Tools, path: &Path) -> Result<PathBuf, String> {
+    let git_dir = run(&tools.git, path, &["rev-parse", "--absolute-git-dir"])?;
+    Ok(PathBuf::from(git_dir).join("hakoniwa-set-up"))
+}
+
+fn mark_set_up(tools: &Tools, path: &Path) -> Result<(), String> {
+    let marker = set_up_marker(tools, path)?;
+    fs::write(&marker, "").map_err(|e| format!("{}: {e}", marker.display()))
+}
+
+/// Puts what a worktree about to be made again holds on ticket `n`'s branch. An error means
+/// it couldn't without losing or garbling something: the worktree must then stay.
+fn keep_work(tools: &Tools, path: &Path, n: u64) -> Result<(), String> {
+    let git = |args: &[&str]| run(&tools.git, path, args);
+    let branch = branch_name(n);
+    // The log shows the first line, up to 72 characters.
+    let kept = |why: &str| format!("it holds unsaved work {why}; commit or discard it");
+    if !git(&["diff", "--name-only", "--diff-filter=U"])?.is_empty() {
+        return Err(kept("and an unfinished merge"));
+    }
+    // Moving the branch to where the worktree is must not drop commits the branch has.
+    let local = format!("refs/heads/{branch}");
+    if git(&["rev-parse", "--verify", "--quiet", &local]).is_ok()
+        && git(&["merge-base", "--is-ancestor", &local, "HEAD"]).is_err()
+    {
+        return Err(kept("off its branch"));
+    }
+    commit_leftovers(tools, path, n)
+        .map(|_| ())
+        .map_err(|e| format!("{}\n{e}", kept("git couldn't commit")))
 }
 
 /// Writes the ticket's env to [`TICKET_ENV_FILE`] in its worktree.
@@ -1072,6 +1118,7 @@ mod tests {
         ran(1);
 
         // Setup cut short: made again from scratch, so nothing half-made is kept.
+        fs::remove_file(set_up_marker(&tools(), &wt).unwrap()).unwrap();
         ensure(&tools(), &req).unwrap();
         assert!(!wt.join("partial-edit").exists());
         ran(1);
@@ -1427,6 +1474,92 @@ mod tests {
         // An email without a name still can't commit.
         git(&project, &["config", "user.name", ""]);
         assert!(identity(&tools(), &project).contains(&"user.name=Hakoniwa"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn work_left_in_a_worktree_by_an_earlier_chain_is_kept_on_its_branch() {
+        let (dir, project) = project("leftwork");
+        // A new chain knows nothing of the last one's setup.
+        let req = WorktreeRequest {
+            setup: None,
+            ..request(&project, 7)
+        };
+        let wt = ensure(&tools(), &req).unwrap().path;
+        fs::write(wt.join("fix.txt"), "uncommitted").unwrap();
+        let again = ensure(&tools(), &req).unwrap();
+        assert_eq!(
+            fs::read_to_string(wt.join("fix.txt")).unwrap(),
+            "uncommitted"
+        );
+        assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+        assert!(
+            again.notes.contains(
+                &"left by an earlier run, so it was made again; its work is on hakoniwa/issue-7"
+                    .to_string()
+            ),
+            "{:?}",
+            again.notes
+        );
+
+        // Commits made on a detached HEAD come along too.
+        git(&wt, &["switch", "--quiet", "--detach"]);
+        commit(&wt, "detached.txt", "detached");
+        ensure(&tools(), &req).unwrap();
+        assert!(wt.join("detached.txt").exists() && wt.join("fix.txt").exists());
+
+        // An unfinished merge isn't committed with its conflict markers: it stays as it is.
+        git(&wt, &["branch", "other", "HEAD"]);
+        commit(&wt, "fix.txt", "ours");
+        git(&wt, &["switch", "--quiet", "other"]);
+        commit(&wt, "fix.txt", "theirs");
+        git(&wt, &["switch", "--quiet", "hakoniwa/issue-7"]);
+        assert!(run(Path::new("git"), &wt, &["merge", "other"]).is_err());
+        let before = fs::read_to_string(wt.join("fix.txt")).unwrap();
+        let Err(Failure::Error(e)) = ensure(&tools(), &req) else {
+            panic!("made again over an unfinished merge");
+        };
+        assert_eq!(
+            e,
+            "it holds unsaved work and an unfinished merge; commit or discard it"
+        );
+        assert!(e.len() <= 72, "the log cuts it there");
+        assert_eq!(fs::read_to_string(wt.join("fix.txt")).unwrap(), before);
+
+        // Nor is the branch moved back over commits only it has.
+        git(&wt, &["merge", "--abort"]);
+        let tip = git(&wt, &["rev-parse", "HEAD"]);
+        git(&wt, &["switch", "--quiet", "--detach", "HEAD~1"]);
+        fs::write(wt.join("draft.txt"), "wip").unwrap();
+        let Err(Failure::Error(e)) = ensure(&tools(), &req) else {
+            panic!("made again from behind its branch");
+        };
+        assert_eq!(
+            e,
+            "it holds unsaved work off its branch; commit or discard it"
+        );
+        assert!(wt.join("draft.txt").exists());
+        assert_eq!(git(&project, &["rev-parse", "hakoniwa/issue-7"]), tip);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_a_setup_that_never_finished_left_is_not_committed() {
+        let (dir, project) = project("halfsetup");
+        let failing = WorktreeRequest {
+            setup: Some("touch half-installed; exit 1".into()),
+            ..request(&project, 8)
+        };
+        assert!(ensure(&tools(), &failing).is_err());
+        let wt = project.join(".worktrees/issue-8");
+        assert!(wt.join("half-installed").exists());
+        let again = WorktreeRequest {
+            setup: None,
+            ..failing
+        };
+        ensure(&tools(), &again).unwrap();
+        assert!(!wt.join("half-installed").exists());
+        assert_eq!(git(&wt, &["log", "--format=%s"]), "first");
         let _ = fs::remove_dir_all(dir);
     }
 

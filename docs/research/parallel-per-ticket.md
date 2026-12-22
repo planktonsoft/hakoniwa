@@ -333,7 +333,7 @@ From #70, plus the owner's reply:
 - [x] One ticket's failed run fails only that ticket. The stage holds at the end with the failures listed.
 - [x] A single-agent `per_ticket` stage without `max_parallel` behaves exactly as today, including serial `ship` with stacked PRs.
 
-**Known gap:** a failed or left-out ticket's worktree is kept, but the next `/pipeline` that works the ticket removes it and makes it again on its branch, because the new chain hasn't recorded its setup. Commits survive; uncommitted changes don't. The README says to commit first.
+**Added after step 8:** a new chain doesn't know that an earlier one set a kept worktree up, and used to remove it with its uncommitted work. A marker in the worktree's git folder now says that its setup finished. What such a worktree holds is committed to the ticket's branch before it is made again, or it is kept and the ticket fails when that isn't safe.
 
 ## 7. Implementation order (PR-sized)
 
