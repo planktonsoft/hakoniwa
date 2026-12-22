@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::allow::AllowPattern;
 use crate::config::ConfigError;
 use crate::events::{append_wire_event, WireEvent};
 
@@ -87,20 +88,45 @@ pub fn new_request_id() -> String {
     )
 }
 
+/// The answer to one request, with the rule you made of it if you pressed `[A]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub outcome: Outcome,
+    pub rule: Option<AllowPattern>,
+}
+
+impl From<Outcome> for Answer {
+    fn from(outcome: Outcome) -> Self {
+        Self {
+            outcome,
+            rule: None,
+        }
+    }
+}
+
 /// The decision for `request_id` in `decisions`, if it has been written yet.
-fn find_decision(decisions: &Path, request_id: &str) -> Option<bool> {
-    /// The two fields the gate needs. Reading only these lets any program answer a request
+fn find_decision(decisions: &Path, request_id: &str) -> Option<Answer> {
+    /// The fields the gate needs. Reading only these lets any program answer a request
     /// (the TUI also writes `summary` and `branch`; see [`crate::events::WireDecision`]).
     #[derive(serde::Deserialize)]
-    struct Answer {
+    struct Line {
         accepted: bool,
         request_id: Option<String>,
+        rule: Option<serde_json::Value>,
     }
     let text = fs::read_to_string(decisions).ok()?;
-    text.lines()
-        .filter_map(|line| serde_json::from_str::<Answer>(line).ok())
-        .find(|d| d.request_id.as_deref() == Some(request_id))
-        .map(|d| d.accepted)
+    let line = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Line>(line).ok())
+        .find(|d| d.request_id.as_deref() == Some(request_id))?;
+    if !line.accepted {
+        return Some(Outcome::Rejected.into());
+    }
+    Some(Answer {
+        outcome: Outcome::Approved,
+        // One it can't read still approves this request.
+        rule: line.rule.and_then(|r| serde_json::from_value(r).ok()),
+    })
 }
 
 /// Waits for the decision on `request_id`, checking every `poll`. Gives up with
@@ -111,16 +137,14 @@ pub fn wait_for_decision(
     timeout: Duration,
     poll: Duration,
     still_alive: impl Fn() -> bool,
-) -> Outcome {
+) -> Answer {
     let deadline = Instant::now() + timeout;
     loop {
-        match find_decision(decisions, request_id) {
-            Some(true) => return Outcome::Approved,
-            Some(false) => return Outcome::Rejected,
-            None => {}
+        if let Some(answer) = find_decision(decisions, request_id) {
+            return answer;
         }
         if Instant::now() >= deadline || !still_alive() {
-            return Outcome::NoAnswer;
+            return Outcome::NoAnswer.into();
         }
         std::thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
     }
@@ -142,7 +166,7 @@ pub fn request(
     timeout: Duration,
 ) -> Result<Outcome, ConfigError> {
     let tool = GatedTool::default();
-    request_with_tool(events, decisions, agent, summary, branch, tool, timeout)
+    request_with_tool(events, decisions, agent, summary, branch, tool, timeout).map(|a| a.outcome)
 }
 
 /// The tool call a request is about, so `[A]` Always Allow can remember it.
@@ -164,10 +188,10 @@ pub fn request_with_tool(
     branch: &str,
     tool: GatedTool,
     timeout: Duration,
-) -> Result<Outcome, ConfigError> {
+) -> Result<Answer, ConfigError> {
     let alive = alive_file(events);
     if !is_alive(&alive) {
-        return Ok(Outcome::NoAnswer);
+        return Ok(Outcome::NoAnswer.into());
     }
     let id = new_request_id();
     append_wire_event(
@@ -186,8 +210,8 @@ pub fn request_with_tool(
             ..WireEvent::default()
         },
     )?;
-    let outcome = wait_for_decision(decisions, &id, timeout, POLL, || is_alive(&alive));
-    if outcome == Outcome::NoAnswer {
+    let answer = wait_for_decision(decisions, &id, timeout, POLL, || is_alive(&alive));
+    if answer.outcome == Outcome::NoAnswer {
         let _ = append_wire_event(
             events,
             &WireEvent {
@@ -197,7 +221,7 @@ pub fn request_with_tool(
             },
         );
     }
-    Ok(outcome)
+    Ok(answer)
 }
 
 /// Options for `hakoniwa gate`, the approval gate for scripts.
@@ -296,25 +320,50 @@ fn current_branch() -> String {
     git_branch(Path::new(".")).unwrap_or_else(|| "-".to_string())
 }
 
-/// The branch checked out in `dir`, read from git's files (no `git` process). Works in a
-/// linked worktree too, where `.git` is a file that points at the worktree's git folder.
+/// The branch checked out in `dir`, read from git's files (no `git` process).
 pub(crate) fn git_branch(dir: &Path) -> Option<String> {
-    let dot_git = dir.join(".git");
-    let git_dir = if dot_git.is_file() {
-        let pointer = fs::read_to_string(&dot_git).ok()?;
-        let target = PathBuf::from(pointer.trim().strip_prefix("gitdir:")?.trim());
-        if target.is_absolute() {
-            target
-        } else {
-            dir.join(target)
-        }
-    } else {
-        dot_git
-    };
-    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = fs::read_to_string(git_dir(dir)?.join("HEAD")).ok()?;
     head.trim()
         .strip_prefix("ref: refs/heads/")
         .map(str::to_string)
+}
+
+/// The git folder of the checkout at `dir`. In a linked worktree `.git` is a file that points
+/// at it.
+fn git_dir(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    if !dot_git.is_file() {
+        return Some(dot_git);
+    }
+    let pointer = fs::read_to_string(&dot_git).ok()?;
+    Some(dir.join(pointer.trim().strip_prefix("gitdir:")?.trim()))
+}
+
+/// The main checkout that the linked worktree at `dir` belongs to. `None` if it isn't one, or
+/// if the repository doesn't know it: anyone can write a `.git` file that names a repository.
+pub(crate) fn main_checkout(dir: &Path) -> Option<PathBuf> {
+    let git = fs::canonicalize(git_dir(dir)?).ok()?;
+    let common = named_in(&git, "commondir").filter(|c| is_known_worktree(dir, &git, c))?;
+    // A bare repository has no checkout of its own: its folder stands for the project.
+    let bare = !common.ends_with(".git");
+    common
+        .ancestors()
+        .nth(usize::from(!bare))
+        .map(Path::to_path_buf)
+}
+
+/// Whether the repository at `common` lists the worktree at `dir`, with the git folder `git`.
+fn is_known_worktree(dir: &Path, git: &Path, common: &Path) -> bool {
+    let dot_git = fs::canonicalize(dir.join(".git")).ok();
+    git.parent() == Some(&common.join("worktrees"))
+        && dot_git.is_some()
+        && named_in(git, "gitdir") == dot_git
+}
+
+/// The path that a file in git's folder holds.
+fn named_in(git: &Path, file: &str) -> Option<PathBuf> {
+    let text = fs::read_to_string(git.join(file)).ok()?;
+    fs::canonicalize(git.join(text.trim())).ok()
 }
 
 #[cfg(test)]
@@ -333,7 +382,10 @@ pub(crate) mod tests {
             "{\"v\":1,\"accepted\":false,\"request_id\":\"req_a\"}\nnot json\n",
         )
         .unwrap();
-        assert_eq!(find_decision(&decisions, "req_a"), Some(false));
+        assert_eq!(
+            find_decision(&decisions, "req_a"),
+            Some(Outcome::Rejected.into())
+        );
         assert_eq!(find_decision(&decisions, "req_b"), None);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -418,8 +470,8 @@ pub(crate) mod tests {
                 || true,
             )
         };
-        assert_eq!(wait("req_me"), Outcome::Rejected);
-        assert_eq!(wait("req_other"), Outcome::Approved);
+        assert_eq!(wait("req_me"), Outcome::Rejected.into());
+        assert_eq!(wait("req_other"), Outcome::Approved.into());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -447,7 +499,7 @@ pub(crate) mod tests {
             || true,
         );
         writer.join().unwrap();
-        assert_eq!(outcome, Outcome::Approved);
+        assert_eq!(outcome, Outcome::Approved.into());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -463,7 +515,7 @@ pub(crate) mod tests {
             Duration::from_millis(10),
             || true,
         );
-        assert_eq!(outcome, Outcome::NoAnswer);
+        assert_eq!(outcome, Outcome::NoAnswer.into());
         assert!(start.elapsed() >= Duration::from_millis(80));
 
         let start = Instant::now();
@@ -474,7 +526,7 @@ pub(crate) mod tests {
             Duration::from_millis(10),
             || false,
         );
-        assert_eq!(outcome, Outcome::NoAnswer);
+        assert_eq!(outcome, Outcome::NoAnswer.into());
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "stops as soon as the TUI is gone"
@@ -507,6 +559,7 @@ pub(crate) mod tests {
                         branch: "b".into(),
                         request_id: Some(id),
                         always: None,
+                        rule: None,
                     };
                     crate::events::append_decision(&decisions, &d).unwrap();
                     return;
@@ -515,6 +568,30 @@ pub(crate) mod tests {
             }
             panic!("no request appeared");
         })
+    }
+
+    #[test]
+    fn an_answer_brings_the_rule_made_with_it() {
+        let dir = temp_dir("rule");
+        let decisions = dir.join("decisions.jsonl");
+        fs::write(
+            &decisions,
+            concat!(
+                r#"{"accepted":true,"request_id":"a","rule":{"shell_prefix":["cargo","test"]}}"#,
+                "\n",
+                r#"{"accepted":true,"request_id":"b","rule":{"from_the_future":1}}"#,
+                "\n",
+                r#"{"accepted":false,"request_id":"c","rule":"workspace_edits"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let rule = AllowPattern::ShellPrefix(vec!["cargo".into(), "test".into()]);
+        let answer = |id| find_decision(&decisions, id).unwrap();
+        assert_eq!(answer("a").rule, Some(rule));
+        assert_eq!(answer("b"), Outcome::Approved.into());
+        assert_eq!(answer("c"), Outcome::Rejected.into());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

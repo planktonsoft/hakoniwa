@@ -972,6 +972,45 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// The keys that answer `req`, as wide as fits. `[A]` is there only if it can make a rule, and
+/// `[S]` if there is more than one to choose from.
+fn approval_keys(app: &App, req: &crate::app::ApprovalRequest, w: usize) -> String {
+    let widest = |all: [(usize, &str); 3]| {
+        let fits = all.iter().find(|(min, _)| w >= *min);
+        fits.map_or(String::new(), |(_, keys)| keys.to_string())
+    };
+    if app.can_change_scope(req) {
+        return scope_keys(app, req, w);
+    }
+    if app.can_always_allow(req) {
+        return widest([
+            (86, "  [Y] approve  [N] reject  [A] always  [d] diff "),
+            (68, "  [Y] ok  [N] no  [A] always  [d] diff "),
+            (0, " [Y]/[N]/[A]/[d] "),
+        ]);
+    }
+    widest([
+        (70, "  [Y] approve  [N] reject  [d] diff "),
+        (0, " [Y]/[N]/[d] "),
+        (0, ""),
+    ])
+}
+
+/// The keys for a request whose `[A]` has several scopes, always naming the chosen one.
+fn scope_keys(app: &App, req: &crate::app::ApprovalRequest, w: usize) -> String {
+    let scope = match app.chosen_rule(req) {
+        Ok(rule @ crate::allow::AllowPattern::ShellPrefix(_)) => truncate(&rule.scope(), 32),
+        _ => "exact".to_string(),
+    };
+    if w >= 110 {
+        format!("  [Y] approve  [N] reject  [A] always ({scope})  [S] scope  [d] diff ")
+    } else if w >= 68 {
+        format!("  [Y]/[N]  [A] always ({scope})  [S] scope ")
+    } else {
+        format!(" [Y]/[N] [A] {scope} [S] ")
+    }
+}
+
 fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let w = area.width as usize;
     let line = if let Some(req) = app.current_approval() {
@@ -979,20 +1018,7 @@ fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
             1 => " ⚠ APPROVAL ".to_string(),
             n => format!(" ⚠ APPROVAL 1/{n} "),
         };
-        // [A] only for a request that can be a rule: a tool, and a shell tool's command.
-        let keys = if !app.can_always_allow(req) {
-            if w >= 70 {
-                "  [Y] approve  [N] reject  [d] diff "
-            } else {
-                " [Y]/[N]/[d] "
-            }
-        } else if w >= 86 {
-            "  [Y] approve  [N] reject  [A] always  [d] diff "
-        } else if w >= 68 {
-            "  [Y] ok  [N] no  [A] always  [d] diff "
-        } else {
-            " [Y]/[N]/[A]/[d] "
-        };
+        let keys = approval_keys(app, req, w);
         let budget = w.saturating_sub(badge.chars().count() + keys.chars().count() + 1);
         let detail = if budget > req.summary.chars().count() + req.branch.chars().count() + 4 {
             format!(" {} ({})", req.summary, req.branch)
@@ -1731,7 +1757,28 @@ mod tests {
             .unwrap()
             .unwrap(),
         );
-        assert!(screen_of(&app, &mut r, 160, 48).contains("[A] always"));
+        assert!(screen_of(&app, &mut r, 160, 48).contains("[A] always (exact)  [S] scope"));
+        // The bar always names a rule wider than the exact command.
+        app.cycle_scope();
+        for w in [160, 90, 60] {
+            let screen = screen_of(&app, &mut r, w, 48);
+            assert!(screen.contains("cargo test …"), "{w}: {screen}");
+        }
+
+        // One word is no prefix, so there is nothing to choose.
+        let mut app = App::from_config(&StudioConfig::default());
+        app.apply_event(
+            crate::events::parse_jsonl_line(
+                r#"{"request_id":"r1","agent":"mina","approval":"Wants to run make","tool":"Bash","command":"make"}"#,
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        let screen = screen_of(&app, &mut r, 160, 48);
+        assert!(
+            screen.contains("[A] always") && !screen.contains("[S]"),
+            "{screen}"
+        );
     }
 
     #[test]
@@ -1756,7 +1803,8 @@ mod tests {
         for hidden in ['\u{202e}', '\u{202c}', '\u{1b}', '\u{7}'] {
             assert!(!screen.contains(hidden), "{hidden:?} reached the screen");
         }
-        // The command is kept as sent, so Always Allow matches it exactly next time.
+        // The command is kept as sent, and one with a second line can't be a rule.
+        assert!(!screen.contains("[A]"), "{screen}");
         assert_eq!(
             app.current_approval().unwrap().command.as_deref(),
             Some("cargo test\nrm -rf ~")

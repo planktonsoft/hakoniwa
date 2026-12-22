@@ -1,3 +1,4 @@
+mod allow;
 mod app;
 mod assets;
 mod config;
@@ -121,6 +122,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             // Never fail the agent: read what we can, always answer with valid JSON.
             opts.env_agent = std::env::var("HAKONIWA_AGENT_ID").ok();
             opts.env_run = std::env::var_os(dispatch::RUN_ENV).is_some_and(|v| !v.is_empty());
+            opts.state_dir = allow::state_dir(|name| std::env::var_os(name));
             let mut payload = String::new();
             let _ = io::Read::read_to_string(&mut io::stdin(), &mut payload);
             println!("{}", hook::run_hook(&payload, &opts));
@@ -138,14 +140,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     title: "HAKONIWA · DEMO".to_string(),
                     ..StudioConfig::default()
                 };
-                return run_tui(cfg, false, Some(demo::Demo::new(std::time::Instant::now())));
+                return run_tui(
+                    cfg,
+                    None,
+                    false,
+                    Some(demo::Demo::new(std::time::Instant::now())),
+                );
             }
             // Validate TOML config before entering raw mode so startup errors print cleanly.
             let mut cfg = StudioConfig::load_or_default(config_path.as_deref())?;
             if let Some(ev_override) = events_path {
                 cfg.events_file = ev_override;
             }
-            run_tui(cfg, replay, None)
+            run_tui(
+                cfg,
+                allow::AllowFile::from_env(config_path.as_deref()),
+                replay,
+                None,
+            )
         }
     }
 }
@@ -154,6 +166,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 /// decisions, no heartbeat, no pipeline state, and no agent runs.
 fn run_tui(
     cfg: StudioConfig,
+    rules: Option<allow::AllowFile>,
     replay: bool,
     mut demo: Option<demo::Demo>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -192,6 +205,7 @@ fn run_tui(
 
     let mut app = App::from_config(&cfg);
     app.set_project_dir(project.clone());
+    app.load_allow_rules(rules);
     // Tells `hakoniwa gate` / `hook --gate` that someone can answer approval requests.
     let alive = gate::alive_file(&cfg.events_file);
     let mut last_beat: Option<std::time::Instant> = None;
@@ -404,16 +418,8 @@ fn run_tui(
                                 KeyCode::PageUp | KeyCode::Char('[') => app.scroll_overlay(10),
                                 KeyCode::PageDown | KeyCode::Char(']') => app.scroll_overlay(-10),
                                 KeyCode::End | KeyCode::Char('G') => app.scroll_overlay(isize::MIN),
-                                KeyCode::Char('y' | 'Y') if app.current_approval().is_some() => {
-                                    let decision = app.approve(true);
-                                    record(&mut app, decision);
-                                }
-                                KeyCode::Char('n' | 'N') if app.current_approval().is_some() => {
-                                    let decision = app.approve(false);
-                                    record(&mut app, decision);
-                                }
-                                KeyCode::Char('a' | 'A') if app.current_approval().is_some() => {
-                                    for decision in app.approve_always() {
+                                KeyCode::Char(c) if app.is_answer_key(c) => {
+                                    for decision in app.answer_key(c) {
                                         record(&mut app, Some(decision));
                                     }
                                 }
@@ -460,22 +466,8 @@ fn run_tui(
                                         app.send_agent_to(idx, Station::Lounge);
                                     }
                                 }
-                                KeyCode::Char('y') | KeyCode::Char('Y')
-                                    if app.current_approval().is_some() =>
-                                {
-                                    let decision = app.approve(true);
-                                    record(&mut app, decision);
-                                }
-                                KeyCode::Char('n') | KeyCode::Char('N')
-                                    if app.current_approval().is_some() =>
-                                {
-                                    let decision = app.approve(false);
-                                    record(&mut app, decision);
-                                }
-                                KeyCode::Char('a') | KeyCode::Char('A')
-                                    if app.current_approval().is_some() =>
-                                {
-                                    for decision in app.approve_always() {
+                                KeyCode::Char(c) if app.is_answer_key(c) => {
+                                    for decision in app.answer_key(c) {
                                         record(&mut app, Some(decision));
                                     }
                                 }

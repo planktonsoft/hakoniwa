@@ -232,7 +232,23 @@ hakoniwa connect claude --gate
 
 Now when Claude Code would ask for permission, the agent walks to the gate and the request shows up in Hakoniwa's approval bar. Press `Y` to allow it or `N` to reject it, and Claude carries on (or stops) without you switching windows.
 
-`A` allows it and keeps allowing the same thing from that agent until you close Hakoniwa. For a shell command that is the exact command: allowing `cargo test` doesn't allow `cargo test && rm -rf ~`, `cargo fmt` or any other command, so each new one is asked about. For other tools, such as an edit, it is every call of that tool by that agent, except edits of [protected files](#fewer-prompts-permissions) and of files outside the project: those are asked about every time. A request that doesn't say what it would run (a `hakoniwa gate` summary, or a shell request from an older hook) has no `[A]`, and `A` approves it once.
+#### Always Allow (`A` and `S`)
+
+`A` allows a request and makes a rule of it, so Hakoniwa doesn't ask that agent about the same thing again. The log says which rule you made.
+
+| Request | `A` allows |
+| --- | --- |
+| A shell command | That exact command. |
+| A shell command, after pressing `S` | Every command that starts with the words shown in the bar, such as `cargo test …`. Each `S` picks the next prefix, then the exact command again. |
+| An edit | Every edit inside the project, with any edit tool. [Protected files](#fewer-prompts-permissions) and files outside the project still ask every time. |
+| Another tool | Every call of that tool. |
+
+- A prefix has at least two words and matches whole words: `cargo test …` covers `cargo test --doc`, not `cargo testx`. It covers any options that follow, so pick the narrowest one that helps. There is no prefix for a program alone, nor for one followed by an option, such as `rm -rf`.
+- **A command that could hide another one can't be a rule, and no rule covers it.** That is one with `&&`, `||`, `;`, `|`, `&`, `$`, `` ` ``, `\`, `<`, `>`, brackets, an unquoted `*` or `?`, or a line break; one that starts with a program that runs others, such as `sudo`, `env`, `bash`, `python` or `timeout`; and one with a variable such as `PATH=` in front. `A` approves it once, and the log says why. So does `A` on a request that doesn't say what it would run, such as a `hakoniwa gate` summary, and on a command to run in a folder outside the project.
+- **Rules are kept** in `~/.local/state/hakoniwa/<project>/allow.toml` (or under `$XDG_STATE_HOME/hakoniwa`, or `$HAKONIWA_STATE_DIR`), outside the project so an agent's edits can't reach them. All git worktrees of a project share one file. The agents' hooks read it themselves, so a rule also answers when Hakoniwa is closed.
+- **To take a rule back**, delete its entry, or the file, and restart Hakoniwa. The log shows the file's path at startup when there are rules in it.
+
+Claude Code can also learn the rule for its own session. Hakoniwa passes on what Claude suggested only if it lasts for that session and allows no more than your rule. It never turns on Claude's "accept edits" mode, in which Claude would edit protected files without asking.
 
 Text from agents is never drawn as it was sent. In the approval bar and the diff view nothing is hidden: a terminal escape shows as `␛`, a line break inside a command as `␊`, and an invisible character, such as a bidi override that could make `rm -rf ~` read as something else, as `⟨U+202E⟩`. In logs, run output and notifications, colour codes and other escape sequences are dropped.
 
@@ -275,7 +291,7 @@ edits = "allow"                    # edits inside the project skip the gate (def
 trust_antigravity_sandbox = true   # Antigravity's sandboxed commands skip it too (default false)
 ```
 
-**Protected files always ask**, whatever `edits` says: `hakoniwa.toml`, `.env` and `.env.*`, `hooks.json`, `mcp_config.json`, `rust-toolchain(.toml)`, and anything in `.git`, `.cargo`, `.hakoniwa`, `.agents`, `.claude`, `.gemini`, `.codex`, `.opencode` or `.vscode`. So do files outside the project, also when a symlink leads there.
+**Protected files always ask**, whatever `edits` says: `hakoniwa.toml`, `.env` and `.env.*`, `hooks.json`, `mcp_config.json`, `rust-toolchain(.toml)`, `allow.toml`, and anything in `.git`, `.cargo`, `.hakoniwa`, `.agents`, `.claude`, `.gemini`, `.codex`, `.opencode` or `.vscode`. So do files outside the project, also when a symlink leads there.
 
 Only turn on `trust_antigravity_sandbox` if Antigravity's terminal sandbox is on. Its hook doesn't say whether it is; with the sandbox off, every command would skip the gate.
 

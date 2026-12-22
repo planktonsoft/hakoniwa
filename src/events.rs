@@ -122,9 +122,12 @@ pub struct WireDecision {
     /// The `request_id` of the approval this answers; absent for requests without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
-    /// True when approved with `[A]` Always Allow for the session.
+    /// True when approved with `[A]` Always Allow, or by a rule made with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub always: Option<bool>,
+    /// That rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<crate::allow::AllowPattern>,
 }
 
 impl StudioEvent {
@@ -646,6 +649,7 @@ fn parse_hook_args(args: &[String]) -> Result<CliCommand, ConfigError> {
         decisions_path: None,
         from_run: false,
         env_run: false,
+        state_dir: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -782,6 +786,7 @@ mod tests {
             branch: "feat/login".into(),
             request_id: Some("req-42".into()),
             always: None,
+            rule: None,
         };
         let line = serde_json::to_string(&decision).unwrap();
         assert_eq!(
@@ -1001,6 +1006,7 @@ mod tests {
                 decisions_path: None,
                 from_run: false,
                 env_run: false,
+                state_dir: None,
             })
         );
         match parse_cli_args(args(&["hakoniwa", "hook", "--run"])).unwrap() {

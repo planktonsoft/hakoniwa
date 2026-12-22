@@ -17,12 +17,16 @@ Each release's section here becomes its notes on the GitHub release.
 - `ship = true` on such a stage opens a pull request per ticket into the default branch, each saying what order to merge them in (#113).
 - `/pipeline clean [--force]` removes the worktrees left over once a chain has ended (#113).
 - `[permissions]`: with `edits = "allow"`, the gate no longer asks before Gemini CLI, Antigravity or OpenCode edits a file inside the project. Protected files, such as `.env`, `.git` and `hakoniwa.toml`, always ask. `trust_antigravity_sandbox = true` leaves sandboxed commands to Antigravity. Without either setting, edits and commands ask as before (#103, #105).
+- `S` on a shell request widens what `A` allows, from the exact command to a prefix such as `cargo test …` (#106).
+- Always Allow rules are kept between sessions, in `~/.local/state/hakoniwa`, outside the project. All worktrees of a project share them, and `hakoniwa hook --gate` answers from them by itself (#106).
 - `[studio] max_parallel_runs` caps the agent runs, setups, teardowns and suites going at once. It defaults to half the machine's cores (#109).
 
 ### Changed
 
 - The gate no longer asks before Gemini CLI, Antigravity or OpenCode runs a command that only reads, such as `git status` or `git diff --stat` (#105).
 - `A` on an edit no longer covers protected files or files outside the project; those are asked about every time, for Claude Code and Codex too (#105).
+- `A` on an edit covers every edit tool of that agent, not only the one it used (#106).
+- A command that could run another, such as one with `&&`, `|`, `$` or `sudo`, can no longer be an Always Allow rule: `A` approves it once (#106).
 - Agent runs over `max_parallel_runs` now wait, `/run` ones included (#109).
 - Once `[studio] budget_usd` is spent, no new fix round starts, and a parallel stage starts no new ticket. It used to be a warning only (#109).
 - A ticket's reviews and fixes run where its work was done, even when the reviewer has a `worktree` of its own (#100).
