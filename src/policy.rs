@@ -59,19 +59,16 @@ fn is_protected(path: &Path) -> bool {
 /// `path` made absolute against `cwd`, with `.` and `..` worked out on the text alone.
 /// `None` for a relative path without an absolute `cwd`, or a `..` above the top.
 fn lexical(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for part in absolute(path, cwd)?.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    return None;
-                }
+    absolute(path, cwd)?
+        .components()
+        .try_fold(PathBuf::new(), |mut out, part| match part {
+            Component::CurDir => Some(out),
+            Component::ParentDir => out.pop().then_some(out),
+            other => {
+                out.push(other);
+                Some(out)
             }
-            other => out.push(other),
-        }
-    }
-    Some(out)
+        })
 }
 
 fn absolute(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
@@ -86,23 +83,17 @@ fn absolute(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
 /// writing through it creates its target.
 fn resolve_with_ancestors(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
     let full = absolute(path, cwd)?;
-    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
-    let mut at = full.as_path();
-    loop {
-        match fs::symlink_metadata(at) {
-            Ok(_) => {
-                let mut real = fs::canonicalize(at).ok()?;
-                real.extend(missing.iter().rev());
-                return Some(real);
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                // No name: the path ends in `..`, below a folder that doesn't exist.
-                missing.push(at.file_name()?);
-                at = at.parent()?;
-            }
-            Err(_) => return None,
-        }
-    }
+    let there = full.ancestors().find(|p| !is_missing(p))?;
+    let rest = full.strip_prefix(there).ok()?;
+    // A `..` below a folder that doesn't exist leads nowhere yet.
+    let plain = rest.components().all(|c| matches!(c, Component::Normal(_)));
+    let real = fs::canonicalize(there).ok().filter(|_| plain)?;
+    Some(real.join(rest))
+}
+
+/// Whether nothing is at `path`. A symlink to nowhere is something.
+fn is_missing(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
 /// Whether `path` is below `root`, by whole parts: `/repo2` isn't in `/repo`. Nothing counts
@@ -132,18 +123,21 @@ fn plain_workspace_file(path: &Path, cwd: Option<&Path>, workspace_roots: &[Path
     if path.to_string_lossy().starts_with('~') {
         return false;
     }
-    let (Some(written), Some(real)) = (lexical(path, cwd), resolve_with_ancestors(path, cwd))
-    else {
-        return false;
-    };
-    if is_protected(&written) || is_protected(&real) {
-        return false;
-    }
-    workspace_roots.iter().any(|root| {
-        let (Some(root), Ok(real_root)) = (lexical(root, None), fs::canonicalize(root)) else {
-            return false;
-        };
-        (inside(&written, &root) || inside(&written, &real_root)) && inside(&real, &real_root)
+    let places = lexical(path, cwd).zip(resolve_with_ancestors(path, cwd));
+    places.is_some_and(|(written, real)| {
+        !is_protected(&written)
+            && !is_protected(&real)
+            && workspace_roots
+                .iter()
+                .any(|root| holds_edit(root, &written, &real))
+    })
+}
+
+/// Whether a file is inside the workspace `root`, both as `written` and where it `real`ly is.
+fn holds_edit(root: &Path, written: &Path, real: &Path) -> bool {
+    let roots = lexical(root, None).zip(fs::canonicalize(root).ok());
+    roots.is_some_and(|(root, real_root)| {
+        (inside(written, &root) || inside(written, &real_root)) && inside(real, &real_root)
     })
 }
 
@@ -167,26 +161,28 @@ pub fn project_root(cwd: &Path, home: Option<&Path>) -> PathBuf {
 /// `HEAD` of its own can be a repository without a `.git`: its `config` is an ordinary file
 /// that can name programs for git to run, so nothing run there counts as only reading.
 pub fn runs_in_checkout(dir: &Path, cwd: Option<&Path>, workspace_roots: &[PathBuf]) -> bool {
-    let Some(real) = absolute(dir, cwd).and_then(|d| fs::canonicalize(d).ok()) else {
-        return false;
-    };
-    let roots: Vec<PathBuf> = workspace_roots
-        .iter()
-        .filter(|root| root.is_absolute())
-        .filter_map(|root| fs::canonicalize(root).ok())
-        .collect();
+    let real = absolute(dir, cwd).and_then(|d| fs::canonicalize(d).ok());
     // A checkout further up isn't the workspace's: a home folder kept in git, say.
-    let in_workspace = |at: &&Path| roots.iter().any(|root| root == at || inside(at, root));
-    for at in real.ancestors().take_while(in_workspace) {
-        let git = at.join(".git");
-        if git.is_file() || git.join("HEAD").exists() {
-            return true;
-        }
-        if fs::symlink_metadata(at.join("HEAD")).is_ok() {
-            return false;
-        }
+    let in_workspace = |at: &&Path| workspace_roots.iter().any(|root| holds_folder(root, at));
+    real.is_some_and(|real| {
+        let mut folders = real.ancestors().take_while(in_workspace);
+        folders.find_map(checkout_at) == Some(true)
+    })
+}
+
+/// Whether the folder at `real` is the workspace `root` or inside it.
+fn holds_folder(root: &Path, real: &Path) -> bool {
+    root.is_absolute() && fs::canonicalize(root).is_ok_and(|r| r == real || inside(real, &r))
+}
+
+/// Whether git, looking for a repository, stops at a checkout in this folder (`true`), at
+/// something that may be a bare one (`false`), or goes on to the folder above (`None`).
+fn checkout_at(dir: &Path) -> Option<bool> {
+    let git = dir.join(".git");
+    if git.is_file() || git.join("HEAD").exists() {
+        return Some(true);
     }
-    false
+    fs::symlink_metadata(dir.join("HEAD")).ok().map(|_| false)
 }
 
 /// Whether every part of `command` only reads. Parts are joined with `&&`, `||`, `;` or `|`.
@@ -208,57 +204,86 @@ struct Word {
 /// `command` as the words of each of its parts, with quotes taken off. `None` for an empty
 /// part, an open quote, and anything whose effect the text alone doesn't show.
 fn split_commands(command: &str) -> Option<Vec<Vec<Word>>> {
-    // Refused in quotes too: these never appear in the commands let through. `$` and `\` are
-    // among them because `git log $X` can hold any option.
-    let traced = |c: char| {
-        !matches!(c, '$' | '`' | '\\' | '<' | '>' | '(' | ')' | '{' | '}')
-            && (c == '\t' || !c.is_control())
-    };
-    if !command.chars().all(traced) {
+    if command.chars().any(is_untraceable) {
         return None;
     }
-    let mut parts = Vec::new();
-    let mut words: Vec<Word> = Vec::new();
-    let mut word: Option<Word> = None;
+    let mut split = Splitter::default();
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
+        split.take(c, &mut chars)?;
+    }
+    split.end_part()?;
+    Some(split.parts)
+}
+
+/// Characters refused in quotes too: they never appear in the commands let through. `$` and
+/// `\` are among them because `git log $X` can hold any option.
+fn is_untraceable(c: char) -> bool {
+    "$`\\<>(){}".contains(c) || (c != '\t' && c.is_control())
+}
+
+type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+/// Takes a command apart, one character at a time. Each step gives `None` to refuse it.
+#[derive(Default)]
+struct Splitter {
+    parts: Vec<Vec<Word>>,
+    words: Vec<Word>,
+    word: Option<Word>,
+}
+
+impl Splitter {
+    fn take(&mut self, c: char, rest: &mut Chars) -> Option<()> {
         match c {
-            '\'' | '"' => {
-                let w = word.get_or_insert_default();
-                w.quoted_name |= !w.text.contains('=');
-                loop {
-                    match chars.next()? {
-                        q if q == c => break,
-                        other => w.text.push(other),
-                    }
-                }
-            }
-            ' ' | '\t' => words.extend(word.take()),
+            '\'' | '"' => self.quoted(c, rest),
             '&' | '|' | ';' => {
-                let doubled = chars.next_if_eq(&c).is_some();
-                // `&` alone runs in the background, and `;;` isn't a separator.
-                if doubled == (c == ';') && c != '|' {
-                    return None;
-                }
-                words.extend(word.take());
-                if words.is_empty() {
-                    return None;
-                }
-                parts.push(std::mem::take(&mut words));
+                is_separator(c, rest).then_some(())?;
+                self.end_part()
             }
-            // The shell would put file names here, and a file can be named `--output=x`.
-            '*' | '?' | '[' => return None,
-            // The shell would drop the rest as a comment.
-            '#' if word.is_none() => return None,
-            _ => word.get_or_insert_default().text.push(c),
+            _ => self.unquoted(c),
         }
     }
-    words.extend(word);
-    if words.is_empty() {
-        return None;
+
+    /// The text up to the closing `quote`.
+    fn quoted(&mut self, quote: char, rest: &mut Chars) -> Option<()> {
+        let word = self.word.get_or_insert_default();
+        word.quoted_name |= !word.text.contains('=');
+        loop {
+            match rest.next()? {
+                c if c == quote => return Some(()),
+                c => word.text.push(c),
+            }
+        }
     }
-    parts.push(words);
-    Some(parts)
+
+    fn unquoted(&mut self, c: char) -> Option<()> {
+        // The shell would put file names here, and a file can be named `--output=x`.
+        let expands = "*?[".contains(c);
+        // The shell would drop the rest as a comment.
+        let comments = c == '#' && self.word.is_none();
+        if expands || comments {
+            return None;
+        }
+        if " \t".contains(c) {
+            self.words.extend(self.word.take());
+        } else {
+            self.word.get_or_insert_default().text.push(c);
+        }
+        Some(())
+    }
+
+    fn end_part(&mut self) -> Option<()> {
+        self.words.extend(self.word.take());
+        let words = std::mem::take(&mut self.words);
+        (!words.is_empty()).then(|| self.parts.push(words))
+    }
+}
+
+/// Whether `c`, with a second one if that follows, joins two commands: `&&`, `||`, `|` or `;`.
+/// `&` alone runs in the background, and `;;` isn't a separator.
+fn is_separator(c: char, rest: &mut Chars) -> bool {
+    let doubled = rest.next_if_eq(&c).is_some();
+    c == '|' || doubled == (c == '&')
 }
 
 /// Variables that can't change what a command runs or writes. Others make the command ask:
@@ -281,170 +306,196 @@ fn is_harmless_assignment(word: &Word) -> bool {
             .is_some_and(|(name, value)| HARMLESS_VARS.contains(&name) && !value.contains('/'))
 }
 
-/// What a git subcommand's other arguments may be.
-#[derive(Clone, Copy, PartialEq)]
-enum Args {
-    None,
-    /// Revisions, and paths inside the folder it runs in.
-    RefsAndPaths,
-}
-
 fn reads_only(words: &[Word]) -> bool {
-    let start = words
+    let command: Vec<&str> = words
         .iter()
-        .position(|w| !is_harmless_assignment(w))
-        .unwrap_or(words.len());
-    let words: Vec<&str> = words[start..].iter().map(|w| w.text.as_str()).collect();
-    match words.as_slice() {
-        ["pwd"] | ["cargo" | "rustc", "--version"] => true,
-        ["uname", flags @ ..] => flags
-            .iter()
-            .all(|f| matches!(*f, "-a" | "-s" | "-m" | "-r")),
+        .skip_while(|w| is_harmless_assignment(w))
+        .map(|w| w.text.as_str())
+        .collect();
+    match command.as_slice() {
         ["git", "--no-pager", sub, args @ ..] | ["git", sub, args @ ..] => {
             git_reads_only(sub, args)
         }
-        _ => false,
+        ["uname", flags @ ..] => flags.iter().all(|f| ["-a", "-s", "-m", "-r"].contains(f)),
+        other => [
+            &["pwd"][..],
+            &["cargo", "--version"],
+            &["rustc", "--version"],
+        ]
+        .contains(&other),
     }
 }
 
-/// A git subcommand and options that only read. An option not listed asks: `--output` writes
-/// a file, `--ext-diff` runs a program, and `git branch -D` deletes a branch.
-fn git_reads_only(sub: &str, args: &[&str]) -> bool {
-    let (flags, others): (&[&str], Args) = match sub {
-        "status" => (
-            &[
-                "--short",
-                "-s",
-                "--branch",
-                "-b",
-                "--porcelain",
-                "--porcelain=v1",
-                "--porcelain=v2",
-                "--long",
-                "-u",
-                "-uno",
-                "-unormal",
-                "-uall",
-                "--untracked-files",
-                "--untracked-files=no",
-                "--untracked-files=normal",
-                "--untracked-files=all",
-                "--ignored",
-            ],
-            Args::RefsAndPaths,
-        ),
-        "branch" => (&["--list", "--show-current"], Args::None),
-        "diff" => (
-            &[
-                "--stat",
-                "--numstat",
-                "--shortstat",
-                "--name-only",
-                "--name-status",
-                "--summary",
-                "--cached",
-                "--staged",
-                "--no-ext-diff",
-                "--no-color",
-                "--color=never",
-                "-w",
-                "-b",
-                "--ignore-all-space",
-                "--ignore-space-change",
-                "--check",
-            ],
-            Args::RefsAndPaths,
-        ),
-        "log" => (
-            &[
-                "--oneline",
-                "--graph",
-                "--decorate",
-                "--stat",
-                "--numstat",
-                "--name-only",
-                "--name-status",
-                "-p",
-                "--patch",
-                "--no-merges",
-                "--merges",
-                "--first-parent",
-                "--no-color",
-                "--no-ext-diff",
-                "-n",
-                "--pretty=oneline",
-                "--pretty=short",
-                "--pretty=medium",
-                "--pretty=full",
-                "--pretty=fuller",
-            ],
-            Args::RefsAndPaths,
-        ),
-        "show" => (
-            &[
-                "--stat",
-                "--numstat",
-                "--name-only",
-                "--name-status",
-                "--no-patch",
-                "-s",
-                "--oneline",
-                "--no-ext-diff",
-                "--no-color",
-            ],
-            Args::RefsAndPaths,
-        ),
-        "rev-parse" => (
-            &[
-                "--short",
-                "--verify",
-                "--abbrev-ref",
-                "--show-toplevel",
-                "--git-dir",
-                "--is-inside-work-tree",
-            ],
-            Args::RefsAndPaths,
-        ),
-        "ls-files" => (
-            &[
-                "--cached",
-                "--others",
-                "--modified",
-                "--deleted",
-                "--exclude-standard",
-                "-c",
-                "-o",
-                "-m",
-                "-d",
-            ],
-            Args::RefsAndPaths,
-        ),
-        _ => return false,
-    };
-    // Options that carry a number.
-    let numbered = |arg: &str| {
-        let prefixes: &[&str] = match sub {
-            "diff" => &["--unified=", "-U"],
-            "log" => &["--max-count=", "-n", "-"],
-            _ => &[],
-        };
-        prefixes
+/// A git subcommand with the options that only read. An option not listed asks: `--output`
+/// writes a file, `--ext-diff` runs a program, and `git branch -D` deletes a branch.
+struct GitRead {
+    name: &'static str,
+    flags: &'static [&'static str],
+    /// Options that carry a number.
+    numbered: &'static [&'static str],
+    /// Whether it may name revisions, and paths inside the folder it runs in.
+    takes_args: bool,
+}
+
+const GIT_READS: [GitRead; 7] = [
+    GitRead {
+        name: "status",
+        flags: &[
+            "--short",
+            "-s",
+            "--branch",
+            "-b",
+            "--porcelain",
+            "--porcelain=v1",
+            "--porcelain=v2",
+            "--long",
+            "-u",
+            "-uno",
+            "-unormal",
+            "-uall",
+            "--untracked-files",
+            "--untracked-files=no",
+            "--untracked-files=normal",
+            "--untracked-files=all",
+            "--ignored",
+        ],
+        numbered: &[],
+        takes_args: true,
+    },
+    GitRead {
+        name: "branch",
+        flags: &["--list", "--show-current"],
+        numbered: &[],
+        takes_args: false,
+    },
+    GitRead {
+        name: "diff",
+        flags: &[
+            "--stat",
+            "--numstat",
+            "--shortstat",
+            "--name-only",
+            "--name-status",
+            "--summary",
+            "--cached",
+            "--staged",
+            "--no-ext-diff",
+            "--no-color",
+            "--color=never",
+            "-w",
+            "-b",
+            "--ignore-all-space",
+            "--ignore-space-change",
+            "--check",
+        ],
+        numbered: &["--unified=", "-U"],
+        takes_args: true,
+    },
+    GitRead {
+        name: "log",
+        flags: &[
+            "--oneline",
+            "--graph",
+            "--decorate",
+            "--stat",
+            "--numstat",
+            "--name-only",
+            "--name-status",
+            "-p",
+            "--patch",
+            "--no-merges",
+            "--merges",
+            "--first-parent",
+            "--no-color",
+            "--no-ext-diff",
+            "-n",
+            "--pretty=oneline",
+            "--pretty=short",
+            "--pretty=medium",
+            "--pretty=full",
+            "--pretty=fuller",
+        ],
+        numbered: &["--max-count=", "-n", "-"],
+        takes_args: true,
+    },
+    GitRead {
+        name: "show",
+        flags: &[
+            "--stat",
+            "--numstat",
+            "--name-only",
+            "--name-status",
+            "--no-patch",
+            "-s",
+            "--oneline",
+            "--no-ext-diff",
+            "--no-color",
+        ],
+        numbered: &[],
+        takes_args: true,
+    },
+    GitRead {
+        name: "rev-parse",
+        flags: &[
+            "--short",
+            "--verify",
+            "--abbrev-ref",
+            "--show-toplevel",
+            "--git-dir",
+            "--is-inside-work-tree",
+        ],
+        numbered: &[],
+        takes_args: true,
+    },
+    GitRead {
+        name: "ls-files",
+        flags: &[
+            "--cached",
+            "--others",
+            "--modified",
+            "--deleted",
+            "--exclude-standard",
+            "-c",
+            "-o",
+            "-m",
+            "-d",
+        ],
+        numbered: &[],
+        takes_args: true,
+    },
+];
+
+impl GitRead {
+    fn allows(&self, args: &[&str]) -> bool {
+        let mut halves = args.splitn(2, |a| *a == "--");
+        let options = halves.next().unwrap_or_default();
+        let paths = halves.next();
+        options.iter().all(|a| self.allows_arg(a)) && paths.is_none_or(|p| self.allows_paths(p))
+    }
+
+    fn allows_arg(&self, arg: &str) -> bool {
+        if arg.starts_with('-') {
+            self.flags.contains(&arg) || self.allows_number(arg)
+        } else {
+            self.takes_args && stays_here(arg)
+        }
+    }
+
+    fn allows_number(&self, arg: &str) -> bool {
+        self.numbered
             .iter()
             .filter_map(|p| arg.strip_prefix(p))
             .any(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
-    let (options, paths) = match args.iter().position(|a| *a == "--") {
-        Some(_) if others == Args::None => return false,
-        Some(end) => (&args[..end], &args[end + 1..]),
-        None => (args, &[][..]),
-    };
-    options.iter().all(|arg| {
-        if arg.starts_with('-') {
-            flags.contains(arg) || numbered(arg)
-        } else {
-            others == Args::RefsAndPaths && stays_here(arg)
-        }
-    }) && paths.iter().all(|p| !p.starts_with('-') && stays_here(p))
+    }
+
+    /// What follows `--`.
+    fn allows_paths(&self, paths: &[&str]) -> bool {
+        self.takes_args && paths.iter().all(|p| !p.starts_with('-') && stays_here(p))
+    }
+}
+
+fn git_reads_only(sub: &str, args: &[&str]) -> bool {
+    GIT_READS.iter().any(|g| g.name == sub && g.allows(args))
 }
 
 /// A revision, or a path that doesn't leave the folder. `git diff` compares any two files
@@ -625,6 +676,14 @@ mod tests {
             repo.join("src"),
             "a home folder in git"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_way_back_out_of_a_missing_folder_asks() {
+        let (dir, repo) = workspace("missing_parent");
+        assert_eq!(edit("missing/new.rs", &repo), Allow);
+        assert_eq!(edit("missing/../new.rs", &repo), Ask);
         let _ = fs::remove_dir_all(dir);
     }
 
