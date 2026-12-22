@@ -55,6 +55,10 @@ pub struct Pending {
     /// The ticket it is for, on a `per_ticket` stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<u64>,
+    /// The folder it runs in, when not its agent's own: a review or fix runs where the work
+    /// it is about was done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<std::path::PathBuf>,
 }
 
 /// A reviewer's call, from the `Verdict:` line that ends its reply.
@@ -691,6 +695,7 @@ mod tests {
             prompt: "Review …".into(),
             kind: Some(RunKind::Review),
             ticket: None,
+            folder: Some("/work/.worktrees/team".into()),
         });
         save(&path, Some(&s)).unwrap();
         assert_eq!(load(&path).unwrap(), Some(s));

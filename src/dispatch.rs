@@ -1985,6 +1985,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
         use crate::app::{App, RunAction};
         let cfg = StudioConfig::parse_toml(toml).unwrap();
         let mut app = App::from_config(&cfg);
+        app.set_project_dir(dir.to_path_buf());
         let mut d = Dispatcher::new(paths(dir), true);
         app.input = format!("/pipeline {input}");
         app.submit_command();
@@ -2139,6 +2140,71 @@ skill = "tdd"
             why.text
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reviewer_with_its_own_worktree_reviews_in_the_workers_folder() {
+        const TWO_FOLDERS: &str = r#"
+[[agents]]
+id = "dev"
+name = "Mina"
+role = "dev"
+harness = "claude"
+worktree = "wt-mina"
+
+[[agents]]
+id = "sec"
+name = "Kai"
+role = "security"
+harness = "claude"
+worktree = "wt-kai"
+
+[[pipeline]]
+name = "build"
+role = "dev"
+reviewers = ["security"]
+"#;
+        let dir = temp_dir("review-folder");
+        git(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        git(
+            &dir,
+            &[
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+        // The fake reviewer gives no verdict, so the work waits for a yes, which it gets.
+        let (app, prompts) = drive_pipeline(&dir, TWO_FOLDERS, "add login", true);
+        use crate::config::StageStatus::Done;
+        let statuses: Vec<_> = app.pipeline.iter().map(|s| s.status).collect();
+        assert_eq!(statuses, [Done], "{:?}", app.logs);
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        let minas = format!(
+            "cwd={}",
+            dir.join("wt-mina").canonicalize().unwrap().display()
+        );
+        let cwds: Vec<String> = calls(&dir).iter().map(|c| c[0].clone()).collect();
+        assert!(
+            cwds[0].starts_with("agent=dev ") && cwds[0].ends_with(&minas),
+            "{cwds:?}"
+        );
+        assert!(
+            cwds[1].starts_with("agent=sec ") && cwds[1].ends_with(&minas),
+            "{cwds:?}"
+        );
+        assert!(
+            !dir.join("wt-kai").exists(),
+            "Kai's own worktree isn't needed"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1175,7 +1175,7 @@ impl App {
     }
 
     fn request_run(&mut self, idx: usize, prompt: String, resume: bool) {
-        self.request_tagged_run(idx, prompt, resume, None);
+        self.request_tagged_run(idx, prompt, resume, None, None);
     }
 
     fn request_tagged_run(
@@ -1184,6 +1184,7 @@ impl App {
         prompt: String,
         resume: bool,
         tag: Option<String>,
+        folder: Option<PathBuf>,
     ) {
         self.touch(idx);
         let agent = self.agents[idx].id.clone();
@@ -1192,9 +1193,17 @@ impl App {
             prompt,
             resume,
             tag,
-            folder: None,
+            folder,
             env: Vec::new(),
         });
+    }
+
+    /// The folder agent `idx`'s runs work in: its worktree, or the project.
+    fn agent_dir(&self, idx: usize) -> PathBuf {
+        match self.info[idx].worktree.as_deref() {
+            Some(w) => self.project_dir.join(w),
+            None => self.project_dir.clone(),
+        }
     }
 
     /// Hands the runs asked for so far to the dispatcher.
@@ -1528,7 +1537,9 @@ impl App {
                 for run in rerun {
                     let (kind, ticket) = self.run_role(&run);
                     let tag = match self.resolve_agent(&run.agent) {
-                        Ok(idx) => self.dispatch_stage_run(idx, run.prompt, kind, ticket),
+                        Ok(idx) => {
+                            self.dispatch_stage_run(idx, run.prompt, kind, ticket, run.folder)
+                        }
                         Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
                     };
                     // A ticket's own run gets a new tag; the ticket follows it.
@@ -1579,7 +1590,7 @@ impl App {
             );
         }
         let prompt = self.stage_prompt_for(idx, &input);
-        self.dispatch_stage_run(idx, prompt, RunKind::Work, None);
+        self.dispatch_stage_run(idx, prompt, RunKind::Work, None, None);
     }
 
     /// The current stage's prompt for agent `idx`, on `input`.
@@ -1653,7 +1664,8 @@ impl App {
         for ticket in tickets {
             let heading = ticket.heading();
             let prompt = self.stage_prompt_for(idx, &heading);
-            let tag = self.dispatch_stage_run(idx, prompt, RunKind::Work, Some(ticket.number));
+            let tag =
+                self.dispatch_stage_run(idx, prompt, RunKind::Work, Some(ticket.number), None);
             self.pipeline_log(Some(idx), format!("{heading} → {name}"));
             runs.push(TicketRun {
                 tag,
@@ -1665,13 +1677,15 @@ impl App {
         }
     }
 
-    /// Starts a run for the chain and returns its tag.
+    /// Starts a run for the chain and returns its tag. `folder` is where it runs, when not
+    /// in agent `idx`'s own folder; it is saved with the run, so a restart runs it there too.
     fn dispatch_stage_run(
         &mut self,
         idx: usize,
         prompt: String,
         kind: RunKind,
         ticket: Option<u64>,
+        folder: Option<PathBuf>,
     ) -> Option<String> {
         let chain = self.chain.as_mut()?;
         let tag = chain.next_tag();
@@ -1681,10 +1695,20 @@ impl App {
             prompt: prompt.clone(),
             kind: Some(kind),
             ticket,
+            folder: folder.clone(),
         });
         self.chain_changed = true;
-        self.request_tagged_run(idx, prompt, false, Some(tag.clone()));
+        self.request_tagged_run(idx, prompt, false, Some(tag.clone()), folder);
         Some(tag)
+    }
+
+    /// Where the current stage's work was done, so its reviews and fixes run there: the
+    /// stage agent's folder. `None` when the stage has no agent to say.
+    fn work_folder(&self) -> Option<PathBuf> {
+        let chain = self.chain.as_ref()?;
+        self.stage_agent(chain.stage)
+            .ok()
+            .map(|idx| self.agent_dir(idx))
     }
 
     /// What a run of the chain does, and for which ticket. A state saved before fix rounds
@@ -1819,6 +1843,7 @@ impl App {
     fn start_review(&mut self, ticket: Option<u64>) {
         let what = self.unit_what(ticket);
         let label = self.unit_label(ticket);
+        let folder = self.work_folder();
         let Some(chain) = &mut self.chain else { return };
         let stage = self.stages[chain.stage].clone();
         if ticket.is_none() {
@@ -1850,7 +1875,7 @@ impl App {
                         prompt
                             .push_str(&format!("\n\n{}", crate::pipeline::ship_review_note(base)));
                     }
-                    self.dispatch_stage_run(idx, prompt, RunKind::Review, ticket);
+                    self.dispatch_stage_run(idx, prompt, RunKind::Review, ticket, folder.clone());
                 }
                 Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
             }
@@ -1907,7 +1932,8 @@ impl App {
                     ),
                 );
                 let prompt = crate::pipeline::fix_prompt(&stage.name, &what, &blocking, round, max);
-                self.dispatch_stage_run(idx, prompt, RunKind::Fix, ticket);
+                let folder = Some(self.agent_dir(idx));
+                self.dispatch_stage_run(idx, prompt, RunKind::Fix, ticket, folder);
                 return;
             }
             Judgement::Block(blocking) => {
@@ -1989,6 +2015,7 @@ impl App {
                     prompt,
                     RunKind::Work,
                     Some(current.ticket.number),
+                    None,
                 );
                 if let Some(t) = self.ticket_mut(Some(current.ticket.number)) {
                     t.tag = tag;
@@ -4135,6 +4162,89 @@ role = "qa"
         app.logs.iter().any(|l| l.text == text)
     }
 
+    /// The runs the app asked for, with the folder each was given.
+    fn runs_with_folders(app: &mut App) -> Vec<(String, String, Option<PathBuf>)> {
+        app.take_run_actions()
+            .into_iter()
+            .filter_map(|a| match a {
+                RunAction::Run {
+                    agent, tag, folder, ..
+                } => Some((agent, tag?, folder)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reviews_and_fixes_run_in_the_folder_the_work_was_done_in() {
+        let cfg = StudioConfig::parse_toml(
+            r#"
+[[agents]]
+id = "dev"
+name = "Mina"
+role = "dev"
+harness = "claude"
+worktree = ".worktrees/mina"
+
+[[agents]]
+id = "sec"
+name = "Kai"
+role = "security"
+harness = "gemini"
+worktree = ".worktrees/kai"
+
+[[agents]]
+id = "qa"
+name = "Ren"
+role = "qa"
+harness = "antigravity"
+
+[[pipeline]]
+name = "build"
+role = "dev"
+reviewers = ["security", "qa"]
+"#,
+        )
+        .unwrap();
+        let new_app = || {
+            let mut app = App::from_config(&cfg);
+            app.set_project_dir(PathBuf::from("/work"));
+            app
+        };
+        let minas = Some(PathBuf::from("/work/.worktrees/mina"));
+        let mut app = new_app();
+        command(&mut app, "/pipeline add login");
+        let work = runs_with_folders(&mut app);
+        assert_eq!(work[0].2, None, "the work runs in Mina's own folder");
+        finish(&mut app, "dev", &work[0].1, true, "Login added.");
+
+        // Kai has a worktree of his own and Ren has none: both review Mina's.
+        let reviews = runs_with_folders(&mut app);
+        let folders: Vec<_> = reviews.iter().map(|r| (r.0.as_str(), &r.2)).collect();
+        assert_eq!(folders, [("sec", &minas), ("qa", &minas)]);
+
+        // A restart runs a review that was out in the same folder.
+        let saved = app.take_chain_change().unwrap().unwrap();
+        assert!(saved.waiting.iter().all(|p| p.folder == minas), "{saved:?}");
+        let mut again = new_app();
+        again.resume_pipeline(saved);
+        let rerun = runs_with_folders(&mut again);
+        assert_eq!(rerun.len(), 2);
+        assert!(rerun.iter().all(|r| r.2 == minas), "{rerun:?}");
+
+        finish(
+            &mut app,
+            "sec",
+            &reviews[0].1,
+            true,
+            "1. No rate limit.\nVerdict: block",
+        );
+        finish(&mut app, "qa", &reviews[1].1, true, PASS);
+        let fix = runs_with_folders(&mut app);
+        assert_eq!(fix.len(), 1);
+        assert_eq!((fix[0].0.as_str(), &fix[0].2), ("dev", &minas));
+    }
+
     #[test]
     fn a_blocking_review_sends_the_work_back_until_it_passes() {
         let mut app = loop_app(r#"["security", "qa"]"#, "");
@@ -4359,6 +4469,7 @@ role = "qa"
             prompt: "Review …".into(),
             kind: None,
             ticket: None,
+            folder: None,
         });
         let mut app = loop_app(r#"["security"]"#, "");
         app.resume_pipeline(old);
