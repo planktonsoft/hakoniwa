@@ -127,84 +127,73 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// How a line of `git status --short` is coloured: the first prefix that fits.
+const STATUS_KINDS: &[(&str, DiffLineKind)] = &[
+    ("??", DiffLineKind::Added),
+    ("A", DiffLineKind::Added),
+    ("D", DiffLineKind::Removed),
+    (" D", DiffLineKind::Removed),
+];
+
+/// The same for a line of `git diff`.
+const DIFF_KINDS: &[(&str, DiffLineKind)] = &[
+    ("diff --git", DiffLineKind::FileHeader),
+    ("index ", DiffLineKind::FileHeader),
+    ("--- ", DiffLineKind::FileHeader),
+    ("+++ ", DiffLineKind::FileHeader),
+    ("@@", DiffLineKind::Hunk),
+    ("+", DiffLineKind::Added),
+    ("-", DiffLineKind::Removed),
+];
+
+fn kind_of(line: &str, kinds: &[(&str, DiffLineKind)], other: DiffLineKind) -> DiffLineKind {
+    kinds
+        .iter()
+        .find(|(prefix, _)| line.starts_with(prefix))
+        .map_or(other, |(_, kind)| *kind)
+}
+
+/// `body` indented under `title`, with an empty line after it; nothing when it is empty.
+fn section(title: &str, body: &str, kinds: &[(&str, DiffLineKind)]) -> Vec<DiffLine> {
+    let body = body.trim_end();
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let line = |kind, text| DiffLine { kind, text };
+    let mut out = vec![line(DiffLineKind::FileHeader, title.to_string())];
+    out.extend(
+        body.lines()
+            .map(|l| line(kind_of(l, kinds, DiffLineKind::Meta), format!("  {l}"))),
+    );
+    out.push(line(DiffLineKind::Context, String::new()));
+    out
+}
+
+/// The unified diff's lines, cut after `MAX_DIFF_LINES`.
+fn diff_lines(diff: &str) -> Vec<DiffLine> {
+    let mut lines = diff.trim_end().lines();
+    let mut out: Vec<DiffLine> = lines
+        .by_ref()
+        .take(MAX_DIFF_LINES)
+        .map(|l| DiffLine {
+            kind: kind_of(l, DIFF_KINDS, DiffLineKind::Context),
+            text: l.to_string(),
+        })
+        .collect();
+    if lines.next().is_some() {
+        out.push(DiffLine {
+            kind: DiffLineKind::Meta,
+            text: format!("… diff truncated after {MAX_DIFF_LINES} lines …"),
+        });
+    }
+    out
+}
+
 /// Formats `git status --short`, `git diff --stat`, and unified `git diff` output into styled lines.
 pub fn parse_diff_lines(status: &str, stat: &str, diff: &str) -> Vec<DiffLine> {
-    let mut out = Vec::new();
-    let status_trimmed = status.trim_end();
-    if !status_trimmed.is_empty() {
-        out.push(DiffLine {
-            kind: DiffLineKind::FileHeader,
-            text: "Working tree status".into(),
-        });
-        for line in status_trimmed.lines() {
-            let kind = if line.starts_with("??") || line.starts_with('A') {
-                DiffLineKind::Added
-            } else if line.starts_with('D') || line.starts_with(" D") {
-                DiffLineKind::Removed
-            } else {
-                DiffLineKind::Meta
-            };
-            out.push(DiffLine {
-                kind,
-                text: format!("  {line}"),
-            });
-        }
-        out.push(DiffLine {
-            kind: DiffLineKind::Context,
-            text: String::new(),
-        });
-    }
-
-    let stat_trimmed = stat.trim_end();
-    if !stat_trimmed.is_empty() {
-        out.push(DiffLine {
-            kind: DiffLineKind::FileHeader,
-            text: "Diff summary".into(),
-        });
-        for line in stat_trimmed.lines() {
-            out.push(DiffLine {
-                kind: DiffLineKind::Meta,
-                text: format!("  {line}"),
-            });
-        }
-        out.push(DiffLine {
-            kind: DiffLineKind::Context,
-            text: String::new(),
-        });
-    }
-
-    let diff_trimmed = diff.trim_end();
-    if !diff_trimmed.is_empty() {
-        for (count, line) in diff_trimmed.lines().enumerate() {
-            if count >= MAX_DIFF_LINES {
-                out.push(DiffLine {
-                    kind: DiffLineKind::Meta,
-                    text: format!("… diff truncated after {MAX_DIFF_LINES} lines …"),
-                });
-                break;
-            }
-            let kind = if line.starts_with("diff --git")
-                || line.starts_with("index ")
-                || line.starts_with("--- ")
-                || line.starts_with("+++ ")
-            {
-                DiffLineKind::FileHeader
-            } else if line.starts_with("@@") {
-                DiffLineKind::Hunk
-            } else if line.starts_with('+') {
-                DiffLineKind::Added
-            } else if line.starts_with('-') {
-                DiffLineKind::Removed
-            } else {
-                DiffLineKind::Context
-            };
-            out.push(DiffLine {
-                kind,
-                text: line.to_string(),
-            });
-        }
-    }
-
+    let mut out = section("Working tree status", status, STATUS_KINDS);
+    out.extend(section("Diff summary", stat, &[]));
+    out.extend(diff_lines(diff));
     if out.is_empty() {
         out.push(DiffLine {
             kind: DiffLineKind::Meta,

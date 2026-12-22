@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::allow::AllowPattern;
 use crate::config::ConfigError;
 use crate::events::{append_wire_event, WireEvent};
+use crate::flags::{Flag, Table};
 
 /// How the human answered one request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,9 +238,50 @@ pub struct GateOptions {
     pub config_path: Option<PathBuf>,
 }
 
+const FLAGS: Table<GateOptions> = Table {
+    kind: "gate flag",
+    word: None,
+    flags: &[
+        Flag::value(&["--agent", "-a"], |o, v| {
+            o.agent = v;
+            Ok(())
+        }),
+        Flag::value(&["--summary", "-s"], |o, v| {
+            o.summary = v;
+            Ok(())
+        }),
+        Flag::value(&["--branch", "-b"], |o, v| {
+            o.branch = Some(v);
+            Ok(())
+        }),
+        Flag::value(&["--timeout", "-t"], |o, v| {
+            o.timeout = parse_seconds("--timeout", &v)?;
+            Ok(())
+        }),
+        Flag::value(&["--events", "-e"], |o, v| {
+            o.events_path = Some(v.into());
+            Ok(())
+        }),
+        Flag::value(&["--decisions"], |o, v| {
+            o.decisions_path = Some(v.into());
+            Ok(())
+        }),
+        Flag::value(&["--config", "-c"], |o, v| {
+            o.config_path = Some(v.into());
+            Ok(())
+        }),
+    ],
+};
+
+/// The value of a flag that takes a time in seconds.
+pub(crate) fn parse_seconds(flag: &str, raw: &str) -> Result<Duration, ConfigError> {
+    raw.parse()
+        .map(Duration::from_secs)
+        .map_err(|_| ConfigError::new(format!("{flag} '{raw}' must be a number of seconds")))
+}
+
 /// Parses the arguments after `gate`.
 pub fn parse_args(args: &[String]) -> Result<GateOptions, ConfigError> {
-    let (mut agent, mut summary) = (None, None);
     let mut opts = GateOptions {
         agent: String::new(),
         summary: String::new(),
@@ -249,43 +291,13 @@ pub fn parse_args(args: &[String]) -> Result<GateOptions, ConfigError> {
         decisions_path: None,
         config_path: None,
     };
-    let mut i = 0;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        let mut value = || {
-            i += 1;
-            args.get(i)
-                .cloned()
-                .ok_or_else(|| ConfigError::new(format!("missing value after {flag}")))
-        };
-        match flag {
-            "--agent" | "-a" => agent = Some(value()?),
-            "--summary" | "-s" => summary = Some(value()?),
-            "--branch" | "-b" => opts.branch = Some(value()?),
-            "--timeout" | "-t" => {
-                let raw = value()?;
-                let secs: u64 = raw.parse().map_err(|_| {
-                    ConfigError::new(format!("--timeout '{raw}' must be a number of seconds"))
-                })?;
-                opts.timeout = Duration::from_secs(secs);
-            }
-            "--events" | "-e" => opts.events_path = Some(value()?.into()),
-            "--decisions" => opts.decisions_path = Some(value()?.into()),
-            "--config" | "-c" => opts.config_path = Some(value()?.into()),
-            other => {
-                return Err(ConfigError::new(format!(
-                    "unknown gate flag '{other}' (run 'hakoniwa --help' for usage)"
-                )));
-            }
-        }
-        i += 1;
+    FLAGS.parse(args, &mut opts)?;
+    if opts.agent.trim().is_empty() {
+        return Err(ConfigError::new("gate needs --agent <id>"));
     }
-    opts.agent = agent
-        .filter(|a| !a.trim().is_empty())
-        .ok_or_else(|| ConfigError::new("gate needs --agent <id>"))?;
-    opts.summary = summary
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ConfigError::new("gate needs --summary <what to approve>"))?;
+    if opts.summary.trim().is_empty() {
+        return Err(ConfigError::new("gate needs --summary <what to approve>"));
+    }
     Ok(opts)
 }
 

@@ -153,21 +153,33 @@ pub fn prepare(tools: &Tools, dir: &Path) -> Result<Prepared, String> {
 /// Stashes the folder's uncommitted changes and untracked files, if there are any. Ignored
 /// files (including the skills Hakoniwa installs for a run) stay where they are.
 fn stash_leftovers(tools: &Tools, dir: &Path) -> Result<Option<Stashed>, String> {
-    let git = |args: &[&str]| run(&tools.git, dir, args);
-    let status = git(&["status", "--porcelain"])?;
-    if status.is_empty() {
+    if run(&tools.git, dir, &["status", "--porcelain"])?.is_empty() {
         return Ok(None);
     }
-    // Named by git itself rather than cut out of `status` (whose first line loses its
-    // leading space to `run`'s trim): changed tracked files, then untracked ones.
+    Ok(Some(Stashed {
+        files: uncommitted_files(tools, dir)?,
+        commit: stash_all(tools, dir)?,
+        dir: dir.to_path_buf(),
+    }))
+}
+
+/// The changed tracked files, then the untracked ones. Named by git itself rather than cut
+/// out of `git status` (whose first line loses its leading space to `run`'s trim).
+fn uncommitted_files(tools: &Tools, dir: &Path) -> Result<Vec<String>, String> {
+    let git = |args: &[&str]| run(&tools.git, dir, args);
     let changed = git(&["diff", "--name-only", "HEAD"])?;
     let untracked = git(&["ls-files", "--others", "--exclude-standard"])?;
-    let files = changed
+    Ok(changed
         .lines()
         .chain(untracked.lines())
         .filter(|f| !f.is_empty())
         .map(str::to_string)
-        .collect();
+        .collect())
+}
+
+/// Stashes everything uncommitted and returns the stash's commit.
+fn stash_all(tools: &Tools, dir: &Path) -> Result<String, String> {
+    let git = |args: &[&str]| run(&tools.git, dir, args);
     git(&[
         "stash",
         "push",
@@ -183,12 +195,7 @@ fn stash_leftovers(tools: &Tools, dir: &Path) -> Result<Option<Stashed>, String>
             dir.display()
         )
     })?;
-    let commit = git(&["rev-parse", "stash@{0}"])?;
-    Ok(Some(Stashed {
-        commit,
-        files,
-        dir: dir.to_path_buf(),
-    }))
+    git(&["rev-parse", "stash@{0}"])
 }
 
 /// Moves the folder to an up-to-date `origin/<default branch>`, detached, and returns the
@@ -213,41 +220,67 @@ fn move_to_default(tools: &Tools, dir: &Path) -> Result<String, String> {
 
 /// Commits, pushes and opens the pull request for a ticket's work.
 pub fn ship(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<Shipped, String> {
-    let git = |args: &[&str]| run(&tools.git, dir, args);
-    let gh = |args: &[&str]| run(&tools.gh, dir, args);
     let n = req.ticket.to_string();
     let branch = branch_name(req.ticket);
+    commit_ticket(tools, dir, req, &branch)?;
+    push_branch(tools, dir, req, &branch)?;
+    let url = pull_request(tools, dir, req, &branch)?;
+    let warning = run(
+        &tools.gh,
+        dir,
+        &["issue", "edit", &n, "--remove-label", READY_LABEL],
+    )
+    .err()
+    .map(|e| format!("#{n} kept its {READY_LABEL} label: {e}"));
+    Ok(Shipped {
+        branch,
+        url,
+        warning,
+    })
+}
+
+/// Moves to the ticket's branch and commits what is in the folder, if anything.
+fn commit_ticket(tools: &Tools, dir: &Path, req: &ShipRequest, branch: &str) -> Result<(), String> {
+    let git = |args: &[&str]| run(&tools.git, dir, args);
     // `-C`: the hakoniwa/ branches are Hakoniwa's own, so a rerun takes the name back.
-    git(&["switch", "--quiet", "-C", &branch])?;
+    git(&["switch", "--quiet", "-C", branch])?;
     git(&["add", "--all"])?;
     if git(&["diff", "--cached", "--quiet"]).is_err() {
-        git(&[
-            "commit",
-            "--quiet",
-            "-m",
-            req.title.trim(),
-            "-m",
-            &format!("Refs #{n}"),
-        ])?;
+        let refs = format!("Refs #{}", req.ticket);
+        git(&["commit", "--quiet", "-m", req.title.trim(), "-m", &refs])?;
     }
-    let ahead = git(&[
-        "rev-list",
-        "--count",
-        &format!("origin/{}..HEAD", req.base_branch),
-    ])?;
-    if ahead == "0" {
+    Ok(())
+}
+
+/// Pushes the ticket's branch, unless it has nothing the base branch lacks.
+fn push_branch(tools: &Tools, dir: &Path, req: &ShipRequest, branch: &str) -> Result<(), String> {
+    let git = |args: &[&str]| run(&tools.git, dir, args);
+    let range = format!("origin/{}..HEAD", req.base_branch);
+    if git(&["rev-list", "--count", &range])? == "0" {
         return Err(format!(
-            "#{n} left no changes, so there is no pull request to open"
+            "#{} left no changes, so there is no pull request to open",
+            req.ticket
         ));
     }
-    git(&["push", "--quiet", "--set-upstream", "origin", &branch])?;
+    git(&["push", "--quiet", "--set-upstream", "origin", branch])?;
     // The next ticket's commits must not move a branch that is already shipped.
     git(&["switch", "--quiet", "--detach"])?;
+    Ok(())
+}
+
+/// The URL of the branch's open pull request, or of a new one.
+fn pull_request(
+    tools: &Tools,
+    dir: &Path,
+    req: &ShipRequest,
+    branch: &str,
+) -> Result<String, String> {
+    let gh = |args: &[&str]| run(&tools.gh, dir, args);
     let open = gh(&[
         "pr",
         "list",
         "--head",
-        &branch,
+        branch,
         "--state",
         "open",
         "--json",
@@ -255,33 +288,24 @@ pub fn ship(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<Shipped, Str
         "--jq",
         ".[0].url // empty",
     ])?;
-    let url = if open.is_empty() {
-        let body: String = req.body.chars().take(MAX_BODY_CHARS).collect();
-        let out = gh(&[
-            "pr",
-            "create",
-            "--base",
-            &req.base_branch,
-            "--head",
-            &branch,
-            "--title",
-            req.title.trim(),
-            "--body",
-            &body,
-        ])?;
-        // `gh pr create` prints the new pull request's URL last.
-        out.lines().last().unwrap_or("").trim().to_string()
-    } else {
-        open
-    };
-    let warning = gh(&["issue", "edit", &n, "--remove-label", READY_LABEL])
-        .err()
-        .map(|e| format!("#{n} kept its {READY_LABEL} label: {e}"));
-    Ok(Shipped {
+    if !open.is_empty() {
+        return Ok(open);
+    }
+    let body: String = req.body.chars().take(MAX_BODY_CHARS).collect();
+    let out = gh(&[
+        "pr",
+        "create",
+        "--base",
+        &req.base_branch,
+        "--head",
         branch,
-        url,
-        warning,
-    })
+        "--title",
+        req.title.trim(),
+        "--body",
+        &body,
+    ])?;
+    // `gh pr create` prints the new pull request's URL last.
+    Ok(out.lines().last().unwrap_or("").trim().to_string())
 }
 
 /// Does the git and `gh` work off the UI thread.
@@ -542,5 +566,35 @@ mod tests {
         );
         assert!(warning.contains("no permission"), "{warning}");
         let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn a_folder_in_the_middle_of_a_merge_is_left_alone() {
+        let dir = temp_dir("mid-merge");
+        let commit = |text: &str| {
+            fs::write(dir.join("a.txt"), text).unwrap();
+            git(&dir, &["add", "--all"]);
+            git(&dir, &["commit", "--quiet", "-m", text]);
+        };
+        git(&dir, &["init", "--quiet", "-b", "main"]);
+        git(&dir, &["config", "user.name", "t"]);
+        git(&dir, &["config", "user.email", "t@example.com"]);
+        commit("base");
+        git(&dir, &["switch", "--quiet", "-c", "other"]);
+        commit("theirs");
+        git(&dir, &["switch", "--quiet", "main"]);
+        commit("ours");
+        assert!(run(Path::new("git"), &dir, &["merge", "other"]).is_err());
+
+        let tools = Tools {
+            git: PathBuf::from("git"),
+            gh: PathBuf::from("gh"),
+        };
+        let err = prepare(&tools, &dir).unwrap_err();
+        assert!(err.contains("stashing them failed"), "{err}");
+        assert!(fs::read_to_string(dir.join("a.txt"))
+            .unwrap()
+            .contains("<<<<<<<"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

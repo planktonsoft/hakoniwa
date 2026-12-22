@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::{ConfigError, Harness};
+use crate::flags::{Flag, Table};
 
 /// Where a skill was found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,46 +314,55 @@ pub struct SkillsOptions {
     pub force: bool,
 }
 
+#[derive(Default)]
+struct SkillsArgs {
+    global: bool,
+    force: bool,
+    only: Vec<String>,
+    words: Vec<String>,
+}
+
+const FLAGS: Table<SkillsArgs> = Table {
+    kind: "skills flag",
+    word: Some(|o, word| {
+        o.words.push(word);
+        Ok(())
+    }),
+    flags: &[
+        Flag::on(&["--global", "-g"], |o| o.global = true),
+        Flag::on(&["--force", "-f"], |o| o.force = true),
+        Flag::value(&["--skill", "-s"], |o, name| {
+            o.only.push(name);
+            Ok(())
+        }),
+    ],
+};
+
 pub fn parse_args(args: &[String]) -> Result<SkillsOptions, ConfigError> {
-    let (mut global, mut force) = (false, false);
-    let mut only = Vec::new();
-    let mut words = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--global" | "-g" => global = true,
-            "--force" | "-f" => force = true,
-            "--skill" | "-s" => {
-                i += 1;
-                let name = args
-                    .get(i)
-                    .ok_or_else(|| ConfigError::new("missing name after --skill"))?;
-                only.push(name.clone());
-            }
-            flag if flag.starts_with('-') && flag.len() > 1 => {
-                return Err(ConfigError::new(format!(
-                    "unknown skills flag '{flag}' (run 'hakoniwa --help' for usage)"
-                )))
-            }
-            word => words.push(word.to_string()),
-        }
-        i += 1;
-    }
-    let usage = "usage: hakoniwa skills add <git-url|path> | list | remove <name>";
-    let command = match words.as_slice() {
-        [verb, source] if verb == "add" => SkillsCommand::Add {
-            source: source.clone(),
-            only,
-        },
-        [verb] if verb == "list" => SkillsCommand::List,
-        [verb, name] if verb == "remove" => SkillsCommand::Remove { name: name.clone() },
-        _ => return Err(ConfigError::new(usage)),
-    };
+    let mut opts = SkillsArgs::default();
+    FLAGS.parse(args, &mut opts)?;
     Ok(SkillsOptions {
-        command,
-        global,
-        force,
+        command: parse_command(&opts.words, opts.only)?,
+        global: opts.global,
+        force: opts.force,
     })
+}
+
+fn parse_command(words: &[String], only: Vec<String>) -> Result<SkillsCommand, ConfigError> {
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    match words[..] {
+        ["add", source] => Ok(SkillsCommand::Add {
+            source: source.to_string(),
+            only,
+        }),
+        ["list"] => Ok(SkillsCommand::List),
+        ["remove", name] => Ok(SkillsCommand::Remove {
+            name: name.to_string(),
+        }),
+        _ => Err(ConfigError::new(
+            "usage: hakoniwa skills add <git-url|path> | list | remove <name>",
+        )),
+    }
 }
 
 /// Runs a `hakoniwa skills` command against `project` (or `home` with `--global`) and

@@ -21,16 +21,30 @@ pub fn load_rgba(base: &Path, path: &Path) -> Option<RgbaImage> {
         .map(|img| img.to_rgba8())
 }
 
+const BUNDLED: &[(&str, &[u8])] = &[
+    (
+        "assets/office_bg.png",
+        include_bytes!("../assets/office_bg.png"),
+    ),
+    (
+        "assets/chars/sora.png",
+        include_bytes!("../assets/chars/sora.png"),
+    ),
+    (
+        "assets/chars/mina.png",
+        include_bytes!("../assets/chars/mina.png"),
+    ),
+    (
+        "assets/chars/ren.png",
+        include_bytes!("../assets/chars/ren.png"),
+    ),
+];
+
 /// The built-in copy of a default asset path, if there is one.
 fn bundled(path: &Path) -> Option<&'static [u8]> {
     let name = path.to_str()?.replace('\\', "/");
-    match name.trim_start_matches("./") {
-        "assets/office_bg.png" => Some(include_bytes!("../assets/office_bg.png")),
-        "assets/chars/sora.png" => Some(include_bytes!("../assets/chars/sora.png")),
-        "assets/chars/mina.png" => Some(include_bytes!("../assets/chars/mina.png")),
-        "assets/chars/ren.png" => Some(include_bytes!("../assets/chars/ren.png")),
-        _ => None,
-    }
+    let name = name.trim_start_matches("./");
+    BUNDLED.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
 }
 
 #[cfg(test)]

@@ -396,12 +396,6 @@ impl PipelineState {
     /// The integration's section of a parallel stage's result, once it is done.
     pub fn integration_note(&self) -> Option<String> {
         let ig = self.integration.as_ref()?;
-        let list = |ns: &[u64]| {
-            ns.iter()
-                .map(|n| format!("#{n}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
         let mut out = match ig.sha.as_deref() {
             Some(sha) => format!(
                 "## Integration\nOn {} at {}: ",
@@ -412,27 +406,9 @@ impl PipelineState {
             None if !ig.skipped.is_empty() => "## Integration\n".to_string(),
             None => return None,
         };
-        if ig.merged.is_empty() {
-            out.push_str("nothing merged.");
-        } else {
-            out.push_str(&format!("merged {} in that order.", list(&ig.merged)));
-        }
-        if !ig.skipped.is_empty() {
-            out.push_str(&format!(
-                "\nLeft out, as they conflicted: {}. Their issues stay open; each branch \
-                 starts from the old default branch, so bring it up to date before working \
-                 on it again.",
-                list(&ig.skipped)
-            ));
-        }
-        match ig.test.as_deref() {
-            Some("passed") => out.push_str("\nThe suite passed on all of them together."),
-            Some(t) if t.starts_with("failed") => {
-                out.push_str(&format!("\nThe suite {t}. You chose to go on anyway."))
-            }
-            Some(t) => out.push_str(&format!("\nThe suite didn't run: {t}.")),
-            None => {}
-        }
+        out.push_str(&merged_note(&ig.merged));
+        out.push_str(&skipped_note(&ig.skipped));
+        out.push_str(&suite_note(ig.test.as_deref()));
         Some(out)
     }
 
@@ -562,6 +538,41 @@ fn body_with(t: &TicketRun, goal: &str, note: Option<String>) -> String {
     out
 }
 
+/// `#3, #5`.
+fn ticket_list(tickets: &[u64]) -> String {
+    let numbers: Vec<String> = tickets.iter().map(|n| format!("#{n}")).collect();
+    numbers.join(", ")
+}
+
+fn merged_note(merged: &[u64]) -> String {
+    if merged.is_empty() {
+        return "nothing merged.".to_string();
+    }
+    format!("merged {} in that order.", ticket_list(merged))
+}
+
+fn skipped_note(skipped: &[u64]) -> String {
+    if skipped.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nLeft out, as they conflicted: {}. Their issues stay open; each branch starts from \
+         the old default branch, so bring it up to date before working on it again.",
+        ticket_list(skipped)
+    )
+}
+
+fn suite_note(test: Option<&str>) -> String {
+    match test {
+        Some("passed") => "\nThe suite passed on all of them together.".to_string(),
+        Some(t) if t.starts_with("failed") => {
+            format!("\nThe suite {t}. You chose to go on anyway.")
+        }
+        Some(t) => format!("\nThe suite didn't run: {t}."),
+        None => String::new(),
+    }
+}
+
 fn push_reviews(out: &mut String, findings: &[(String, String)]) {
     for (who, text) in findings {
         out.push_str(&format!("\n\nReview by {who}:\n{}", text.trim()));
@@ -586,29 +597,9 @@ pub fn stage_prompt(
 ) -> String {
     let input = input.trim();
     let mut prompt = match (stage.skill.as_deref(), stage.prompt.as_deref()) {
-        (Some(name), own) => {
-            // A skill Hakoniwa didn't find is still asked for by name.
-            let found = skills.find(name).cloned().unwrap_or_else(|| Skill {
-                name: name.to_string(),
-                description: String::new(),
-                source: Source::Project,
-                claude: true,
-                gemini: true,
-                folder: std::path::PathBuf::new(),
-            });
-            let mut p = found.prompt_for(harness, input);
-            if let Some(own) = own {
-                p.push_str(&format!("\n\n{own}"));
-            }
-            p
-        }
+        (Some(name), own) => skill_prompt(skills, name, harness, input, own),
         (None, Some(own)) => format!("{own}\n\nThe pipeline's goal: {input}"),
-        (None, None) if previous.is_some() => format!(
-            "You do the {name} stage of a pipeline. Its goal: {input}\n\
-             The earlier stages have done their part; do only the {name} stage's.",
-            name = stage.name
-        ),
-        (None, None) => input.to_string(),
+        (None, None) => bare_prompt(&stage.name, input, previous.is_none()),
     };
     if let Some((name, output)) = previous.filter(|(_, o)| !o.trim().is_empty()) {
         prompt.push_str(&format!(
@@ -617,6 +608,41 @@ pub fn stage_prompt(
         ));
     }
     prompt
+}
+
+/// A skill run on `input`, with the stage's own prompt after it.
+fn skill_prompt(
+    skills: &SkillIndex,
+    name: &str,
+    harness: Harness,
+    input: &str,
+    own: Option<&str>,
+) -> String {
+    // A skill Hakoniwa didn't find is still asked for by name.
+    let found = skills.find(name).cloned().unwrap_or_else(|| Skill {
+        name: name.to_string(),
+        description: String::new(),
+        source: Source::Project,
+        claude: true,
+        gemini: true,
+        folder: std::path::PathBuf::new(),
+    });
+    let mut prompt = found.prompt_for(harness, input);
+    if let Some(own) = own {
+        prompt.push_str(&format!("\n\n{own}"));
+    }
+    prompt
+}
+
+/// The prompt of a stage with neither a skill nor a prompt.
+fn bare_prompt(stage: &str, input: &str, first: bool) -> String {
+    if first {
+        return input.to_string();
+    }
+    format!(
+        "You do the {stage} stage of a pipeline. Its goal: {input}\n\
+         The earlier stages have done their part; do only the {stage} stage's."
+    )
 }
 
 /// The prompt for a reviewer of `stage`'s work on `what` (the goal, or a ticket), after
@@ -672,42 +698,57 @@ pub fn state_file(events_file: &Path) -> PathBuf {
 /// Saves the state (written whole, then renamed into place), or removes the file when the
 /// chain isn't running.
 pub fn save(path: &Path, state: Option<&PipelineState>) -> Result<(), ConfigError> {
-    let err = |e: std::io::Error| ConfigError::new(format!("{}: {e}", path.display()));
     let Some(state) = state else {
-        return match fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(err(e)),
-            _ => Ok(()),
-        };
+        return remove_state(path);
     };
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(err)?;
-    }
     let json = serde_json::to_string_pretty(state)
         .map_err(|e| ConfigError::new(format!("pipeline state: {e}")))?;
+    write_whole(path, &(json + "\n")).map_err(|e| file_error(path, e))
+}
+
+fn file_error(path: &Path, e: impl std::fmt::Display) -> ConfigError {
+    ConfigError::new(format!("{}: {e}", path.display()))
+}
+
+fn remove_state(path: &Path) -> Result<(), ConfigError> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(file_error(path, e)),
+        _ => Ok(()),
+    }
+}
+
+/// Writes next to `path`, then renames into place, so a reader never sees half a file.
+fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json + "\n").map_err(err)?;
-    fs::rename(&tmp, path).map_err(err)
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, path)
 }
 
 /// The saved state, if a chain was running.
 pub fn load(path: &Path) -> Result<Option<PipelineState>, ConfigError> {
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(ConfigError::new(format!("{}: {e}", path.display()))),
-    };
-    let mut state: PipelineState = serde_json::from_str(&text)
-        .map_err(|e| ConfigError::new(format!("{}: {e}", path.display())))?;
+    match fs::read_to_string(path) {
+        Ok(text) => parse_state(&text)
+            .map(Some)
+            .map_err(|e| file_error(path, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(file_error(path, e)),
+    }
+}
+
+fn parse_state(text: &str) -> Result<PipelineState, String> {
+    let mut state: PipelineState = serde_json::from_str(text).map_err(|e| e.to_string())?;
     // Version 1 had no worktrees; everything since is optional, so it reads as it is.
     if !(1..=STATE_VERSION).contains(&state.v) {
-        return Err(ConfigError::new(format!(
-            "{}: version {} (this Hakoniwa reads up to {STATE_VERSION})",
-            path.display(),
+        return Err(format!(
+            "version {} (this Hakoniwa reads up to {STATE_VERSION})",
             state.v
-        )));
+        ));
     }
     state.v = STATE_VERSION;
-    Ok(Some(state))
+    Ok(state)
 }
 
 #[cfg(test)]

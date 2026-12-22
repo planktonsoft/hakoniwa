@@ -30,44 +30,56 @@ pub fn display(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    skip_csi(&mut chars);
-                }
-                Some(']' | 'P' | 'X' | '^' | '_') => {
-                    chars.next();
-                    skip_string(&mut chars);
-                }
-                // nF escapes such as `ESC ( B`: intermediates, then one final byte.
-                Some(' '..='/') => {
-                    while chars.next_if(|c| matches!(c, ' '..='/')).is_some() {}
-                    chars.next_if(|c| matches!(c, '0'..='~'));
-                }
-                // Two-character escapes such as `ESC 7` and `ESC c`.
-                Some('0'..='~') => {
-                    chars.next();
-                }
-                _ => push_visible(&mut out, c, true),
-            },
-            '\u{9b}' => skip_csi(&mut chars),
-            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars),
-            c => push_visible(&mut out, c, true),
+        if !skip_sequence(&mut chars, c) {
+            push_visible(&mut out, c, true);
         }
     }
     out
 }
 
+type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+/// Skips the rest of the escape sequence that `c` starts. False when it starts none.
+fn skip_sequence(chars: &mut Chars<'_>, c: char) -> bool {
+    match c {
+        '\u{1b}' => return skip_escape(chars),
+        '\u{9b}' => skip_csi(chars),
+        '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_string(chars),
+        _ => return false,
+    }
+    true
+}
+
+/// The rest of a sequence after its `ESC`. False when what follows makes it none.
+fn skip_escape(chars: &mut Chars<'_>) -> bool {
+    let Some(next) = chars.next_if(|c| matches!(c, ' '..='~')) else {
+        return false;
+    };
+    match next {
+        '[' => skip_csi(chars),
+        ']' | 'P' | 'X' | '^' | '_' => skip_string(chars),
+        ' '..='/' => skip_intermediates(chars),
+        // Two-character escapes such as `ESC 7` and `ESC c`.
+        _ => {}
+    }
+    true
+}
+
+/// The rest of an nF escape such as `ESC ( B`: intermediates, then one final byte.
+fn skip_intermediates(chars: &mut Chars<'_>) {
+    while chars.next_if(|c| matches!(c, ' '..='/')).is_some() {}
+    chars.next_if(|c| matches!(c, '0'..='~'));
+}
+
 /// The rest of a CSI sequence: parameter and intermediate bytes, then one final byte.
-fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+fn skip_csi(chars: &mut Chars<'_>) {
     while chars.next_if(|c| matches!(c, ' '..='?')).is_some() {}
     chars.next_if(|c| matches!(c, '@'..='~'));
 }
 
 /// The rest of an OSC, DCS, SOS, PM or APC string, up to BEL or the string terminator
 /// (`ESC \` or U+009C). An unterminated string runs to the end, as a terminal would read it.
-fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+fn skip_string(chars: &mut Chars<'_>) {
     while let Some(c) = chars.next() {
         match c {
             '\u{07}' | '\u{9c}' => return,
@@ -81,38 +93,47 @@ fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 }
 
 fn push_visible(out: &mut String, c: char, spaces: bool) {
-    match c {
-        '\t' => out.push(' '),
-        '\n' | '\r' if spaces => out.push(' '),
-        // C0 controls as their control pictures: ␀ … ␟.
-        '\u{0}'..='\u{1f}' => out.push(char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}')),
-        '\u{7f}' => out.push('␡'),
-        c if c.is_control() || is_invisible(c) => {
-            out.push_str(&format!("⟨U+{:04X}⟩", c as u32));
-        }
-        c => out.push(c),
+    if c == '\t' || (spaces && matches!(c, '\n' | '\r')) {
+        out.push(' ');
+    } else if is_invisible(c) {
+        out.push_str(&picture(c));
+    } else {
+        out.push(c);
     }
 }
 
-/// Format and separator characters that print nothing yet can reorder or hide text.
+/// What stands for a character that would print nothing.
+fn picture(c: char) -> String {
+    match c {
+        // C0 controls as their control pictures: ␀ … ␟.
+        '\u{0}'..='\u{1f}' => char::from_u32(0x2400 + c as u32)
+            .unwrap_or('\u{fffd}')
+            .to_string(),
+        '\u{7f}' => "␡".to_string(),
+        _ => format!("⟨U+{:04X}⟩", c as u32),
+    }
+}
+
+/// Control, format and separator characters that print nothing yet can reorder or hide text.
 /// Zero-width (non-)joiners and variation selectors stay: emoji and many scripts need them.
 fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'                    // soft hyphen
-        | '\u{61c}'                 // Arabic letter mark
-        | '\u{180e}'                // Mongolian vowel separator
-        | '\u{200b}'                // zero-width space
-        | '\u{200e}'..='\u{200f}'   // LRM, RLM
-        | '\u{2028}'..='\u{2029}'   // line and paragraph separators
-        | '\u{202a}'..='\u{202e}'   // bidi embeddings and overrides
-        | '\u{2060}'..='\u{2064}'   // word joiner, invisible operators
-        | '\u{2066}'..='\u{2069}'   // bidi isolates
-        | '\u{206a}'..='\u{206f}'   // deprecated format controls
-        | '\u{feff}'                // zero-width no-break space
-        | '\u{fff9}'..='\u{fffb}'   // interlinear annotations
-        | '\u{e0000}'..='\u{e007f}' // tag characters
-    )
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'                    // soft hyphen
+            | '\u{61c}'                 // Arabic letter mark
+            | '\u{180e}'                // Mongolian vowel separator
+            | '\u{200b}'                // zero-width space
+            | '\u{200e}'..='\u{200f}'   // LRM, RLM
+            | '\u{2028}'..='\u{2029}'   // line and paragraph separators
+            | '\u{202a}'..='\u{202e}'   // bidi embeddings and overrides
+            | '\u{2060}'..='\u{2064}'   // word joiner, invisible operators
+            | '\u{2066}'..='\u{2069}'   // bidi isolates
+            | '\u{206a}'..='\u{206f}'   // deprecated format controls
+            | '\u{feff}'                // zero-width no-break space
+            | '\u{fff9}'..='\u{fffb}'   // interlinear annotations
+            | '\u{e0000}'..='\u{e007f}' // tag characters
+        )
 }
 
 #[cfg(test)]
