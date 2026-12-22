@@ -3593,7 +3593,8 @@ impl App {
         Ok(choices.swap_remove(req.scope % choices.len()))
     }
 
-    /// `[S]`: `[A]` makes the next wider rule, and after the widest the exact one again.
+    /// `[S]`: `[A]` makes the next of [`crate::allow::choices`], and after the last the exact
+    /// command again.
     pub fn cycle_scope(&mut self) {
         if let Some(req) = self.approvals.front_mut() {
             let count = Self::rule_choices(req).map_or(1, |c| c.len());

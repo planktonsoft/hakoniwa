@@ -63,8 +63,8 @@ impl AllowPattern {
     }
 }
 
-/// The rules `[A]` can make from this call, narrowest first: `[S]` goes through them. Or why
-/// it can't make one.
+/// The rules `[A]` can make from this call, in the order `[S]` goes through them: the exact
+/// command, then prefixes from the widest to the narrowest. Or why it can't make one.
 pub fn choices(tool: &GatedTool) -> Result<Vec<AllowPattern>, &'static str> {
     let mut all = patterns(tool)?;
     let words = tool.command.and_then(policy::plain_command);
@@ -219,6 +219,12 @@ impl AllowFile {
         Self::find(&state, config, &std::env::current_dir().ok()?)
     }
 
+    /// Whether `folder` is in this project or one of its worktrees.
+    pub fn is_for(&self, folder: &Path) -> bool {
+        fs::canonicalize(folder)
+            .is_ok_and(|f| f.starts_with(&self.project) || main_project(&f) == self.project)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -333,10 +339,10 @@ fn parse_rule(t: &Table) -> Option<AllowRule> {
     let pattern = text("command")
         .map(AllowPattern::ShellExact)
         .or_else(|| parse_prefix(t).map(AllowPattern::ShellPrefix))
-        .or_else(|| text("tool").map(AllowPattern::Tool))
+        .or_else(|| text("tool").map(|t| AllowPattern::Tool(t.to_lowercase())))
         .or_else(|| edits.then_some(AllowPattern::WorkspaceEdits))?;
     Some(AllowRule {
-        agent: text("agent")?,
+        agent: text("agent")?.to_ascii_lowercase(),
         pattern,
     })
 }
@@ -699,6 +705,26 @@ mod tests {
         let real = repo.join(".git/worktrees/team");
         fs::write(fake.join(".git"), format!("gitdir: {}\n", real.display())).unwrap();
         assert_ne!(find(None, &fake).path(), main.path());
+        #[cfg(unix)]
+        for theirs in [wt.join(".git"), real, repo.join(".git")] {
+            fs::remove_file(fake.join(".git")).unwrap();
+            std::os::unix::fs::symlink(&theirs, fake.join(".git")).unwrap();
+            assert_ne!(find(None, &fake).path(), main.path(), "{theirs:?}");
+        }
+
+        for (folder, ours) in [(&repo, true), (&wt, true), (&fake, false), (&dir, false)] {
+            assert_eq!(main.is_for(folder), ours, "{folder:?}");
+        }
+        assert!(!main.is_for(&dir.join("gone")));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rule_written_by_hand_may_use_capitals() {
+        let rule =
+            |text: &str| parse_rule(text.parse::<DocumentMut>().unwrap().as_table()).unwrap();
+        let fetch = rule("agent = \"Mina\"\ntool = \"WebFetch\"");
+        assert_eq!(fetch.agent, "mina");
+        assert_eq!(fetch.pattern, AllowPattern::Tool("webfetch".into()));
     }
 }

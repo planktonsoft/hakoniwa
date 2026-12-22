@@ -354,7 +354,8 @@ pub(crate) fn main_checkout(dir: &Path) -> Option<PathBuf> {
 
 /// Whether the repository at `common` lists the worktree at `dir`, with the git folder `git`.
 fn is_known_worktree(dir: &Path, git: &Path, common: &Path) -> bool {
-    let dot_git = fs::canonicalize(dir.join(".git")).ok();
+    // Not resolved itself: a `.git` that is a symlink to a worktree's isn't that worktree.
+    let dot_git = fs::canonicalize(dir).ok().map(|d| d.join(".git"));
     git.parent() == Some(&common.join("worktrees"))
         && dot_git.is_some()
         && named_in(git, "gitdir") == dot_git

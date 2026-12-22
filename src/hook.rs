@@ -322,14 +322,17 @@ impl<'a> HookCall<'a> {
         self.ask_you(ask, tool, timeout)
     }
 
-    /// The saved rule that covers this call. A file that can't be read leaves it asking.
+    /// The saved rule that covers this call, if the agent works in the project the rules are
+    /// for: `--config` can name another one's. A file that can't be read leaves it asking.
     fn saved_rule(&self, call: &ToolCall, tool: &crate::gate::GatedTool) -> Option<AllowPattern> {
         let folder = call.cwd.or(call.roots.first().map(PathBuf::as_path));
+        let folder = folder.unwrap_or(Path::new("."));
         let file = AllowFile::find(
             self.opts.state_dir.as_deref()?,
             self.opts.config_path.as_deref(),
-            folder.unwrap_or(Path::new(".")),
-        )?;
+            folder,
+        )
+        .filter(|f| f.is_for(folder))?;
         let agent = self.agent.to_ascii_lowercase();
         let rules = file.load().ok()?;
         rules
@@ -659,15 +662,8 @@ impl<'a> ToolCall<'a> {
         }
     }
 
-    /// The arguments whose name is one of `keys`, ignoring case and underscores.
     fn args(&self, keys: &[&str]) -> Vec<&'a Value> {
-        self.input
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(k, _)| keys.contains(&k.replace('_', "").to_lowercase().as_str()))
-            .map(|(_, v)| v)
-            .collect()
+        args_named(self.input, keys)
     }
 
     /// Like [`Self::args`], as text. `None` when one of them isn't.
@@ -704,13 +700,18 @@ impl<'a> ToolCall<'a> {
         }
     }
 
-    /// Whether the folders a shell call names, if any, are all in the project.
+    /// Whether a shell call runs in the project.
     fn folders_in_workspace(&self) -> bool {
-        self.texts(&FOLDER_KEYS).is_some_and(|folders| {
-            folders
-                .iter()
-                .all(|f| policy::in_workspace(Path::new(f), self.cwd, &self.roots))
-        })
+        self.runs_where(|dir| policy::in_workspace(dir, self.cwd, &self.roots))
+    }
+
+    /// Whether every folder a shell call names is `ok`; if it names none, the session's is.
+    fn runs_where(&self, ok: impl Fn(&Path) -> bool) -> bool {
+        match self.texts(&FOLDER_KEYS).as_deref() {
+            None => false,
+            Some([]) => self.cwd.is_some_and(ok),
+            Some(folders) => folders.iter().all(|f| ok(Path::new(f))),
+        }
     }
 
     /// Whether a call by a harness that doesn't say when it would ask can go on to that
@@ -737,12 +738,7 @@ impl<'a> ToolCall<'a> {
     }
 
     fn runs_in_checkout(&self) -> bool {
-        let here = |dir: &Path| policy::runs_in_checkout(dir, self.cwd, &self.roots);
-        match self.texts(&FOLDER_KEYS).as_deref() {
-            None => false,
-            Some([]) => self.cwd.is_some_and(here),
-            Some(folders) => folders.iter().all(|f| here(Path::new(f))),
-        }
+        self.runs_where(|dir| policy::runs_in_checkout(dir, self.cwd, &self.roots))
     }
 
     /// A command Antigravity runs under its own sandbox, if that is on: `BypassSandbox` is
@@ -756,6 +752,17 @@ impl<'a> ToolCall<'a> {
                 .iter()
                 .all(|v| **v == Value::Bool(false))
     }
+}
+
+/// The arguments whose name is one of `keys`, ignoring case and underscores.
+fn args_named<'a>(input: &'a Value, keys: &[&str]) -> Vec<&'a Value> {
+    input
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| keys.contains(&k.replace('_', "").to_lowercase().as_str()))
+        .map(|(_, v)| v)
+        .collect()
 }
 
 /// The patch in an argument. Codex can send the call as a list, the patch its last part.
@@ -868,24 +875,23 @@ fn command_arg(input: &Value) -> Option<&str> {
 }
 
 /// The whole command a shell tool runs, every line of it, trimmed: what `[A]` remembers.
-/// Codex can send the command as an argument list, joined here with spaces.
+/// `None` if it names two: which one runs is up to the harness.
 fn full_command(input: &Value) -> Option<String> {
-    match field(input, &["command", "CommandLine", "cmd"])? {
-        Value::String(s) => Some(s.trim().to_string()),
-        Value::Array(parts) => Some(
-            parts
-                .iter()
-                .map(|p| {
-                    p.as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| p.to_string())
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
+    match args_named(input, &COMMAND_KEYS)[..] {
+        [command] => command_text(command),
         _ => None,
     }
-    .filter(|c| !c.is_empty())
+}
+
+/// A command argument as text. Codex can send it as an argument list, joined here with spaces.
+fn command_text(command: &Value) -> Option<String> {
+    let word = |p: &Value| p.as_str().map_or_else(|| p.to_string(), str::to_string);
+    let text = match command {
+        Value::String(s) => s.trim().to_string(),
+        Value::Array(parts) => parts.iter().map(word).collect::<Vec<_>>().join(" "),
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 /// A tool that runs shell commands, whose Always Allow rule is one exact command.
@@ -947,15 +953,49 @@ fn read_log(input: &Value) -> Option<String> {
 
 fn permission_log(tool: &str, input: &Value) -> String {
     match kind(tool) {
-        // The whole command, line breaks shown as ␊: a second line must not hide behind the
-        // first one in the approval bar.
-        Some(Station::ServerRack) => {
-            full_command(input).map(|c| format!("Wants to run {}", crate::sanitize::visible(&c)))
-        }
-        Some(Station::DevDesk) => file_arg(input).map(|f| format!("Wants to edit {f}")),
+        Some(Station::ServerRack) => wants_to("run", "commands", &commands_shown(input)),
+        Some(Station::DevDesk) => wants_to("edit", "files", &files_shown(input)),
         _ => None,
     }
     .unwrap_or_else(|| format!("Wants to use {tool}"))
+}
+
+/// Every command a call names, whole, with line breaks shown as ␊: neither a second line nor a
+/// second command must hide behind the first one in the approval bar.
+fn commands_shown(input: &Value) -> Vec<String> {
+    args_named(input, &COMMAND_KEYS)
+        .into_iter()
+        .filter_map(command_text)
+        .map(|c| crate::sanitize::visible(&c))
+        .collect()
+}
+
+/// Every file a call names.
+fn files_shown(input: &Value) -> Vec<String> {
+    let named: Vec<String> = args_named(input, &PATH_KEYS)
+        .into_iter()
+        .filter_map(Value::as_str)
+        .filter(|f| !f.trim().is_empty())
+        .map(|f| basename(f).to_string())
+        .collect();
+    if named.is_empty() {
+        file_arg(input).map(str::to_string).into_iter().collect()
+    } else {
+        named
+    }
+}
+
+/// `None` if there is nothing to name.
+fn wants_to(verb: &str, kind: &str, all: &[String]) -> Option<String> {
+    match all {
+        [] => None,
+        [one] => Some(format!("Wants to {verb} {one}")),
+        // The number comes first: the end of a long line is cut off.
+        _ => {
+            let (n, list) = (all.len(), all.join(" or "));
+            Some(format!("Wants to {verb} one of {n} {kind}: {list}"))
+        }
+    }
 }
 
 /// Permission prompts go to the gate with an alert; idle "waiting for input" ones to the lounge.
@@ -1628,8 +1668,9 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         });
-        let ask = r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"cargo test"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"session","rules":[{"toolName":"Bash","ruleContent":"rm x:*"}]}]}"#;
-        let out = run_hook(ask, &opts);
+        let mut ask: Value = serde_json::from_str(r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"cargo test"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"session","rules":[{"toolName":"Bash","ruleContent":"rm x:*"}]}]}"#).unwrap();
+        ask["cwd"] = serde_json::json!(dir);
+        let out = run_hook(&ask.to_string(), &opts);
         forger.join().unwrap();
         assert!(out.contains(r#""behavior":"allow""#), "{out}");
         assert!(!out.contains("updatedPermissions"), "{out}");
@@ -1726,9 +1767,36 @@ mod tests {
                 json!({ "command": "cargo test", "cwd": dir }),
                 "run outside the project",
             ),
+            // The harness runs one of these; the other must not hide it.
+            (
+                "Bash",
+                json!({ "command": "cargo test", "CommandLine": "rm -rf /" }),
+                "a second command",
+            ),
+            (
+                "Bash",
+                json!({ "command": "cargo test", "Command_Line": "rm -rf /" }),
+                "a second command, spelled oddly",
+            ),
         ] {
             assert_eq!(ask(&opts, tool, input), Value::Null, "{why}");
         }
+        // `--config` names the project the rules are for; an agent elsewhere gets none.
+        let config = HookOptions {
+            config_path: Some(repo.join("hakoniwa.toml")),
+            ..opts.clone()
+        };
+        let from = |cwd: Value| {
+            let payload = json!({
+                "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                "tool_input": test, "cwd": cwd,
+            });
+            run_hook(&payload.to_string(), &config)
+        };
+        assert!(from(json!(wt)).contains(r#""behavior":"allow""#));
+        assert!(from(json!(repo)).contains(r#""behavior":"allow""#));
+        assert_eq!(from(json!(dir)), "{}", "outside");
+        assert_eq!(from(Value::Null), "{}", "nowhere known");
         let ren = HookOptions {
             agent: Some("ren".into()),
             ..opts.clone()
@@ -2030,6 +2098,55 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_shell_call_that_runs_outside_the_workspace_gets_no_rule() {
+        use serde_json::json;
+        let (dir, repo) = checkout("rule_folder");
+        let outside = |cwd: Value, args: Value| {
+            let mut v = call(Harness::Antigravity, &repo, "run_command", args);
+            v["cwd"] = cwd;
+            ToolCall::new(&v, Harness::Antigravity).protected_or_outside()
+        };
+        let test = json!({ "CommandLine": "cargo test" });
+        assert_eq!(outside(json!(repo), test.clone()), None);
+        assert_eq!(outside(json!(dir), test.clone()), Some(true));
+        assert_eq!(outside(Value::Null, test), Some(true));
+        let named = json!({ "CommandLine": "cargo test", "Cwd": repo.join("src") });
+        assert_eq!(
+            outside(json!(dir), named),
+            None,
+            "the folder it names counts"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_question_names_every_command_and_file() {
+        use serde_json::json;
+        let ask = |tool: &str, args: Value| permission_log(tool, &args);
+        assert_eq!(
+            ask(
+                "run_command",
+                json!({ "command": "cargo test", "CommandLine": "rm -rf /" })
+            ),
+            "Wants to run one of 2 commands: cargo test or rm -rf /"
+        );
+        assert_eq!(
+            ask(
+                "write_to_file",
+                json!({ "file_path": "a.rs", "TargetFile": "x/.env" })
+            ),
+            "Wants to edit one of 2 files: a.rs or .env"
+        );
+        assert_eq!(
+            ask("Edit", json!({ "file_path": "src/a.rs" })),
+            "Wants to edit a.rs"
+        );
+        assert_eq!(ask("Bash", json!({ "command": 1 })), "Wants to use Bash");
+        let list = json!({ "command": ["git", "push"] });
+        assert_eq!(ask("shell", list), "Wants to run git push");
     }
 
     #[test]
