@@ -527,15 +527,16 @@ fn clean(tools: &Tools, req: &CleanRequest, gate: &Gate) -> Result<Cleaned, Stri
     let project = &req.project;
     run(&tools.git, project, &["worktree", "prune"])?;
     let list = run(&tools.git, project, &["worktree", "list", "--porcelain"])?;
+    // Git lists resolved paths; the project may have been opened through a symlink.
     let dir = project.join(&req.dir);
-    let dir = dir.canonicalize().unwrap_or(dir);
+    let resolved = dir.canonicalize().unwrap_or_else(|_| dir.clone());
     let mut out = Cleaned::default();
     for line in list.lines() {
         let Some(path) = line.strip_prefix("worktree ") else {
             continue;
         };
         let path = PathBuf::from(path);
-        let ours = path.parent().is_some_and(|p| p == dir)
+        let ours = path.parent().is_some_and(|p| p == resolved)
             && path.file_name().is_some_and(|n| {
                 let n = n.to_string_lossy();
                 n == "integration"
@@ -545,6 +546,8 @@ fn clean(tools: &Tools, req: &CleanRequest, gate: &Gate) -> Result<Cleaned, Stri
         if !ours {
             continue;
         }
+        // Named as the project was opened, like every other path Hakoniwa shows.
+        let path = path.file_name().map_or(path.clone(), |n| dir.join(n));
         // The worktree's own env, as its runs had it.
         let teardown = req.teardown.as_ref().map(|t| {
             if path.join(TICKET_ENV_FILE).is_file() {
@@ -1397,15 +1400,17 @@ mod tests {
         };
         let done = clean_now(&tools(), &failing).unwrap();
         assert!(done.removed.is_empty() && done.kept.len() == 1, "{done:?}");
-        let done = clean_now(
-            &tools(),
-            &CleanRequest {
-                force: true,
-                ..failing
-            },
-        )
-        .unwrap();
-        assert_eq!(done.removed, [project.join(".worktrees/issue-2")]);
+        // Opened through a symlink (as temp folders are on macOS), git lists the resolved
+        // path; the answer still names it as the project was opened.
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+        let forced = CleanRequest {
+            project: link.clone(),
+            force: true,
+            ..failing
+        };
+        let done = clean_now(&tools(), &forced).unwrap();
+        assert_eq!(done.removed, [link.join(".worktrees/issue-2")]);
         assert!(done.kept.is_empty());
         assert!(mine.exists());
         let branches = git(&project, &["branch", "--list", "hakoniwa/*"]);
