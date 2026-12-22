@@ -249,6 +249,7 @@ Now when Claude Code would ask for permission, the agent walks to the gate and t
 - **A command that could hide another one can't be a rule, and no rule covers it.** That is one with `&&`, `||`, `;`, `|`, `&`, `$`, `` ` ``, `\`, `<`, `>`, brackets, an unquoted `*` or `?`, or a line break; one that starts with a program that runs others, such as `sudo`, `env`, `bash`, `python` or `timeout`; and one with a variable such as `PATH=` in front. `A` approves it once, and the log says why. So does `A` on a request that doesn't say what it would run, such as a `hakoniwa gate` summary, and on a command to run in a folder outside the project.
 - **Rules are kept** in `~/.local/state/hakoniwa/<project>/allow.toml` (or under `$XDG_STATE_HOME/hakoniwa`, or `$HAKONIWA_STATE_DIR`), outside the project so an agent's edits can't reach them. All git worktrees of a project share one file. The agents' hooks read it themselves, so a rule also answers when Hakoniwa is closed.
 - **To take a rule back**, delete its entry, or the file, and restart Hakoniwa. The log shows the file's path at startup when there are rules in it.
+- **With `--config`**, the rules belong to the project that file is in. For an agent working anywhere else, the hook doesn't use them by itself.
 
 Claude Code can also learn the rule for its own session. Hakoniwa passes on what Claude suggested only if it lasts for that session and allows no more than your rule. It never turns on Claude's "accept edits" mode, in which Claude would edit protected files without asking.
 
