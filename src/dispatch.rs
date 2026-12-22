@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::config::{ConfigError, Harness, StudioConfig};
+use crate::config::{ConfigError, Harness, PermissionMode, StudioConfig};
 use crate::skills::SkillIndex;
 
 /// Set on every agent Hakoniwa starts. Hooks without `--run` (from `hakoniwa connect`) see it
@@ -70,6 +70,8 @@ pub struct RunSpec {
     pub model: Option<String>,
     /// Claude Code's `--effort`, or Codex's `model_reasoning_effort`.
     pub effort: Option<String>,
+    /// What the run may do without asking; for Claude, Gemini and Antigravity.
+    pub permission_mode: PermissionMode,
     /// Folder to run in; created as a git worktree when missing. `None` runs in the project.
     pub worktree: Option<PathBuf>,
     /// Folder to run in instead of `worktree`, used as it is: whoever asked has made it.
@@ -96,6 +98,9 @@ pub fn spec_for(cfg: &StudioConfig, agent_id: &str, prompt: String, resume: Resu
         harness: agent.and_then(|a| a.harness),
         model: agent.and_then(|a| a.model.clone()),
         effort: agent.and_then(|a| a.effort.clone()),
+        permission_mode: agent
+            .and_then(|a| a.permission_mode)
+            .unwrap_or(cfg.permission_mode),
         worktree: agent.and_then(|a| a.worktree.clone()),
         folder: None,
         env: Vec::new(),
@@ -196,6 +201,16 @@ pub fn hook_settings(paths: &RunPaths, agent: &str) -> String {
     .to_string()
 }
 
+/// `flag` with the harness's name for the run's permission mode; nothing for the default.
+fn permission_args(spec: &RunSpec, flag: &str, accept_edits: &str, auto: &str) -> Vec<String> {
+    let mode = match spec.permission_mode {
+        PermissionMode::Default => return Vec::new(),
+        PermissionMode::AcceptEdits => accept_edits,
+        PermissionMode::Auto => auto,
+    };
+    vec![flag.to_string(), mode.to_string()]
+}
+
 /// Arguments for a headless Claude Code run.
 pub fn claude_args(spec: &RunSpec, session: Option<&str>, settings: &str) -> Vec<String> {
     let mut args: Vec<String> = [
@@ -214,6 +229,12 @@ pub fn claude_args(spec: &RunSpec, session: Option<&str>, settings: &str) -> Vec
     if let Some(effort) = &spec.effort {
         args.extend(["--effort".to_string(), effort.clone()]);
     }
+    args.extend(permission_args(
+        spec,
+        "--permission-mode",
+        "acceptEdits",
+        "auto",
+    ));
     if let Some(session) = session {
         args.extend(["--resume".to_string(), session.to_string()]);
     }
@@ -231,6 +252,13 @@ pub fn gemini_args(spec: &RunSpec, session: Option<&str>) -> Vec<String> {
     if let Some(model) = &spec.model {
         args.extend(["--model".to_string(), model.clone()]);
     }
+    // Never `--yolo` for `auto`: that would run every shell command unasked.
+    args.extend(permission_args(
+        spec,
+        "--approval-mode",
+        "auto_edit",
+        "auto_edit",
+    ));
     if let Some(session) = session {
         args.extend(["--resume".to_string(), session.to_string()]);
     }
@@ -245,6 +273,8 @@ pub fn agy_args(spec: &RunSpec, session: Option<&str>) -> Vec<String> {
     if let Some(model) = &spec.model {
         args.extend(["--model".to_string(), model.clone()]);
     }
+    // Without `--sandbox`: that is the user's setting, and it can keep cargo from downloading.
+    args.extend(permission_args(spec, "--mode", "accept-edits", "auto"));
     if let Some(session) = session {
         args.extend(["--conversation".to_string(), session.to_string()]);
     }
@@ -2086,6 +2116,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
             harness: Some(Harness::Claude),
             model: None,
             effort: None,
+            permission_mode: PermissionMode::Default,
             worktree: None,
             folder: None,
             env: Vec::new(),
@@ -3065,6 +3096,62 @@ prompt = "Run the tests."
                 "-x looks like a flag"
             ]
         );
+    }
+
+    #[test]
+    fn a_permission_mode_becomes_each_harnesss_own_flag() {
+        let mut s = spec("mina", "hi");
+        s.model = Some("m".into());
+        let args = |s: &RunSpec| {
+            [
+                claude_args(s, Some("sess"), "{}"),
+                gemini_args(s, Some("sess")),
+                agy_args(s, Some("sess")),
+            ]
+        };
+        let without = args(&s);
+        let flags = without.iter().flatten().filter(|a| a.ends_with("mode"));
+        assert_eq!(flags.count(), 0, "{without:?}");
+        for (mode, flags) in [
+            (
+                PermissionMode::AcceptEdits,
+                [
+                    ["--permission-mode", "acceptEdits"],
+                    ["--approval-mode", "auto_edit"],
+                    ["--mode", "accept-edits"],
+                ],
+            ),
+            (
+                PermissionMode::Auto,
+                [
+                    ["--permission-mode", "auto"],
+                    ["--approval-mode", "auto_edit"],
+                    ["--mode", "auto"],
+                ],
+            ),
+        ] {
+            s.permission_mode = mode;
+            for ((with, without), flag) in args(&s).iter().zip(&without).zip(flags) {
+                let at = with.iter().position(|a| a == flag[0]).expect(flag[0]);
+                assert_eq!(with[at..at + 2], flag);
+                let mut rest = with.clone();
+                rest.drain(at..at + 2);
+                assert_eq!(rest, *without, "nothing else changes, `--sandbox` included");
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_takes_the_agents_permission_mode_over_the_studios() {
+        let cfg = StudioConfig::parse_toml(
+            "[studio]\npermission_mode = \"accept-edits\"\n\
+             [[agents]]\nid = \"a\"\nharness = \"claude\"\n\
+             [[agents]]\nid = \"b\"\nharness = \"claude\"\npermission_mode = \"default\"\n",
+        )
+        .unwrap();
+        let mode = |id: &str| spec_for(&cfg, id, "p".into(), Resume::New).permission_mode;
+        assert_eq!(mode("a"), PermissionMode::AcceptEdits);
+        assert_eq!(mode("b"), PermissionMode::Default);
     }
 
     #[test]

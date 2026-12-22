@@ -19,6 +19,7 @@ Each release's section here becomes its notes on the GitHub release.
 - `[permissions]`: with `edits = "allow"`, the gate no longer asks before Gemini CLI, Antigravity or OpenCode edits a file inside the project. Protected files, such as `.env`, `.git` and `hakoniwa.toml`, always ask. `trust_antigravity_sandbox = true` leaves sandboxed commands to Antigravity. Without either setting, edits and commands ask as before (#103, #105).
 - `S` on a shell request widens what `A` allows, from the exact command to a prefix such as `cargo test …` (#106).
 - Always Allow rules are kept between sessions, in `~/.local/state/hakoniwa`, outside the project. All worktrees of a project share them, and `hakoniwa hook --gate` answers from them by itself (#106).
+- `permission_mode` (`"accept-edits"` or `"auto"`), on `[studio]` or an agent: Claude, Gemini and Antigravity runs that Hakoniwa starts can edit files without asking. The default changes nothing (#104).
 - `[studio] max_parallel_runs` caps the agent runs, setups, teardowns and suites going at once. It defaults to half the machine's cores (#109).
 
 ### Changed

@@ -87,6 +87,7 @@ log_history = 200            # activity log entries kept for scrolling back
 notify = true                # desktop notification and bell on approvals and pipeline stops
 budget_usd = 20.0            # optional: the header warns near it; once spent, no new ticket or fix round
 max_parallel_runs = 4        # most agent runs, setups and teardowns at once (default: half the cores)
+permission_mode = "default"  # what runs may do without asking: default | accept-edits | auto
 
 [[agents]]
 id = "sora"
@@ -106,6 +107,7 @@ harness = "claude"           # optional: claude | gemini | antigravity (shown in
 model = "opus"               # optional: model to use when Hakoniwa starts the agent
 effort = "high"              # optional, Claude: low | medium | high | xhigh | max
                              #   Codex: none | minimal | low | medium | high | xhigh | max | ultra | persistent
+permission_mode = "accept-edits" # optional, for its runs: default | accept-edits | auto
 worktree = ".worktrees/sora" # optional: folder the agent works in (created by /run if missing)
 skills = ["tdd"]             # optional: skills its runs get (see "Runs" below)
 ```
@@ -360,8 +362,25 @@ hakoniwa run --agent dev --resume last "now add a regression test"
 
 Agents with `harness = "claude"`, `"gemini"` or `"antigravity"` can be started. Set `HAKONIWA_CLAUDE_BIN`, `HAKONIWA_GEMINI_BIN` or `HAKONIWA_AGY_BIN` to use a `claude`, `gemini` or `agy` that isn't on your `PATH`.
 
+**What a run may do without asking** is `permission_mode`, on `[studio]` for every agent or on one agent:
+
+| `permission_mode` | Claude Code | Gemini CLI | Antigravity |
+| --- | --- | --- | --- |
+| `"default"` | no flag: edits come to the gate | no flag: edits are denied | no flag |
+| `"accept-edits"` | `--permission-mode acceptEdits` | `--approval-mode auto_edit` | `--mode accept-edits` |
+| `"auto"` | `--permission-mode auto` | `--approval-mode auto_edit` (never `--yolo`) | `--mode auto` |
+
+With `"default"`, `/pipeline` edits on Claude keep asking you. In the other modes the harness decides, and Hakoniwa's list of protected files doesn't apply. Codex and OpenCode have no such mode, so setting one for them is an error.
+
+It is not the same as `[permissions] edits`:
+
+| Setting | Applies to |
+| --- | --- |
+| `[permissions] edits` | Sessions you start yourself and connected with `--gate` (Gemini CLI, Antigravity, OpenCode) |
+| `permission_mode` | Runs Hakoniwa starts: `/run`, `/pipeline`, `hakoniwa run` (Claude Code, Gemini CLI, Antigravity) |
+
 - **Claude Code** permission requests come to the approval gate. With `hakoniwa run` and Hakoniwa closed, nobody can answer them, so they are denied.
-- **Gemini CLI** keeps its own approval rules. Run headless, it denies every tool call that would need your approval (writing files and running shell commands, by default), and the gate can't change that. Allow tools in Gemini's own settings or policies if the agent needs them. Hakoniwa animates a Gemini run from its output, so it needs no `connect`. Gemini refuses to run headless in a folder it doesn't trust: trust the folder in `gemini` first, or set `GEMINI_CLI_TRUST_WORKSPACE=true`.
+- **Gemini CLI** keeps its own approval rules. Run headless, it denies every tool call that would need your approval (writing files and running shell commands, by default), and the gate can't change that. `permission_mode = "accept-edits"` lets it edit files; allow other tools in Gemini's own settings or policies if the agent needs them. Hakoniwa animates a Gemini run from its output, so it needs no `connect`. Gemini refuses to run headless in a folder it doesn't trust: trust the folder in `gemini` first, or set `GEMINI_CLI_TRUST_WORKSPACE=true`.
 - **Antigravity** (`agy`) doesn't stop to ask when run headless: tools run as its own permission settings allow (in testing with agy 1.5.31, shell commands ran without asking), and the gate never sees them. Give an Antigravity agent only work you'd let it do unattended. Like Gemini, a run is animated from its output and needs no `connect`. `model` takes a name from `agy models`, and `--resume` continues the agy conversation.
 
 ## Pipeline (`/pipeline`)

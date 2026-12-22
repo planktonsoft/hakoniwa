@@ -113,7 +113,7 @@ Start `hakoniwa` and type into the prompt bar at the bottom:
 
 **You should see:** `▶` next to Dev in TEAM while it works, and a line in ACTIVITY when it starts and when it finishes, with its answer. Claude's permission requests come to the approval bar. Answer with `Y`/`N`; a request nobody answers in 120 seconds is denied. You don't need `connect` for this.
 
-Gemini doesn't ask: run headless, it denies every tool call that would need your approval (writing files and running shell commands, by default). Allow the tools it needs in Gemini's own settings or policies. It also won't run in a folder it doesn't trust, so open `gemini` there once and trust it.
+Gemini doesn't ask: run headless, it denies every tool call that would need your approval (writing files and running shell commands, by default). Set `permission_mode = "accept-edits"` on the agent to let it edit files, and allow other tools in Gemini's own settings or policies. It also won't run in a folder it doesn't trust, so open `gemini` there once and trust it.
 
 Antigravity doesn't ask either, the other way round: run headless, it uses its tools as its own permission settings allow, shell commands included, and nothing comes to the approval bar. Only give it work you'd let it do unattended.
 
