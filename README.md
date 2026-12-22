@@ -373,6 +373,13 @@ With a `[worktrees]` section, a `per_ticket` stage works each ticket in a git wo
 dir = ".worktrees"     # tickets go to .worktrees/issue-<n> (the default)
 copy = [".env"]        # gitignored files copied from the project into each new worktree
 setup = "npm ci"       # run in each new worktree before any agent works in it
+teardown = "docker compose down -v"   # run in a worktree before Hakoniwa removes it
+port_base = 20000      # ticket slot s gets ports port_base + s*port_block .. (the default)
+port_block = 10        # ports per slot (the default)
+
+[worktrees.env]        # extra variables for each ticket; {…} filled in by Hakoniwa
+DATABASE_URL = "postgres://localhost:5432/{db_name}"
+PORT = "{port_base}"
 ```
 
 - Each ticket gets `<dir>/issue-<n>` on branch `hakoniwa/issue-<n>`. A new branch starts from an up-to-date `origin/<default branch>`, or the project's `HEAD` when the repository has no `origin` (not with `ship`). A branch that already exists, from an earlier run perhaps, is used as it is and never reset. `<dir>` is added to `.git/info/exclude`, so the worktrees don't show in the project's `git status`.
@@ -380,6 +387,23 @@ setup = "npm ci"       # run in each new worktree before any agent works in it
 - Only `copy` files that git ignores are copied. Any other file would be committed with the ticket's work (with `ship`, pushed in its pull request), so it is left out and the log says to add it to `.gitignore`.
 - `/pipeline stop`, or a stage that fails, cancels the worktrees still waiting to be made. One already being set up finishes first.
 - The ticket's work run, its reviews and its fix rounds all run in its worktree. The agent's own folder isn't touched.
+- Each ticket takes a **slot**, the lowest one no other ticket holds, and keeps it until its worktree is removed. Its setup, teardown, work run, reviews and fix rounds all get the same variables:
+
+  | Variable | Value |
+  |---|---|
+  | `HAKONIWA_TICKET` | the issue number, `12` |
+  | `HAKONIWA_BRANCH` | `hakoniwa/issue-12` |
+  | `HAKONIWA_WORKTREE` | the worktree's full path |
+  | `HAKONIWA_SLOT` | the slot, `s` |
+  | `HAKONIWA_PORT_BASE` | `port_base + s * port_block`: the first of the ticket's ports |
+  | `HAKONIWA_PORT_COUNT` | `port_block` |
+  | `COMPOSE_PROJECT_NAME` | `<project>-issue-12`, so each ticket's Docker Compose containers are its own |
+  | `HAKONIWA_DB_NAME` | `<project>_issue_12`, a name for the ticket's dev database |
+
+  `<project>` is the project folder's name, lower-cased, with anything but letters, digits, `-` and `_` made `-` (`_` in the DB name). `[worktrees.env]` adds your own variables, and can override these. In its values Hakoniwa fills in `{ticket}`, `{slot}`, `{port_base}`, `{db_name}` and `{compose_project}` (a shell doesn't). Write `{{` and `}}` for a literal brace, as in `'${{HOME}}/cache'` or JSON. A set-up ticket keeps the values it started with, even if `hakoniwa.toml` changes before a restart. Hakoniwa sets no `PORT` of its own, so a `PORT` your project sets isn't overridden. Map it, as above, if your app reads one.
+- The same values are written to `.hakoniwa/ticket.env` in the worktree (excluded from git), as `export` lines. Run `. .hakoniwa/ticket.env` in a shell there to get them, for a server you start yourself or a tool that doesn't pass on its harness's variables.
+- Before it makes a ticket's worktree, Hakoniwa checks that nothing else listens on the slot's ports, on `127.0.0.1` and `::1`. If one is taken, by a program outside Hakoniwa, the ticket moves to the next slot, and the log says which port. A slot stays taken until its ticket's worktree is removed, after its teardown. Ports Hakoniwa hands out never overlap: a slot whose block would pass port 65535 fails the stage.
+- `teardown` runs with `sh -c` in a worktree before Hakoniwa removes it, and before it makes again one whose setup was cut short. Use it to stop the ticket's containers and drop its database. If it fails before a removal, the worktree is kept and the log says why.
 - The chain saves each ticket's worktree and whether its setup finished. After a restart, a worktree whose setup finished is used again. One whose setup was cut short is removed and made again. One that was deleted is made again on its branch: its commits are still there, but uncommitted work is lost, and the log says so.
 - A setup that fails fails the stage, with the last lines of its output. The worktree is kept for you to look at.
 - With `ship = true`, the agent's folder isn't stashed or moved. Each ticket's worktree starts from the ticket before's branch, so the pull requests still stack. A shipped ticket's worktree is removed (its branch stays). If it has files that aren't committed, it is kept and the log says why.

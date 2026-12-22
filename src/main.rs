@@ -282,8 +282,8 @@ fn run_tui(
                     app::RunAction::PrepareWorktree { tag, request } => {
                         worktree_worker.ensure(tag, request)
                     }
-                    app::RunAction::RemoveWorktree { tag, project, path } => {
-                        worktree_worker.remove(tag, project, path)
+                    app::RunAction::RemoveWorktree { tag, removal } => {
+                        worktree_worker.remove(tag, removal)
                     }
                 }
             }

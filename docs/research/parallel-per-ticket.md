@@ -349,6 +349,7 @@ From #70, plus the owner's reply:
 5. Default `max_parallel_runs`: `cores / 2`, or a fixed small number (2)? Should a Linux-only free-memory check exist, given that std can't see memory?
 6. Should spending the budget stop new work (proposed), or stay a warning as today?
 7. Should the per-ticket env also set a conventional `PORT`? It helps simple apps, but it could override a `PORT` the project sets on purpose.
+   **Answered (step 4):** no. Hakoniwa sets only `HAKONIWA_PORT_BASE` and `HAKONIWA_PORT_COUNT`. A project that wants `PORT` maps it with `[worktrees.env] PORT = "{port_base}"`. Built in step 4: the env table in 2.4, `ticket.env`, `[worktrees.env]`, the port-block probe (a busy slot is skipped and remembered), `port_base`/`port_block`, and `teardown` (before a worktree is removed or made again; a failed one keeps the worktree). Slots are not yet capped by `max_parallel_runs`, which comes with the parallel scheduler.
 8. Keep ticket worktrees under the repo (`.worktrees/`, excluded via `info/exclude`) or outside it (`../<repo>.worktrees/`)? Outside avoids tools that scan the repo tree picking up N copies of it.
    **Answered (step 3):** under the repo, `<dir>/issue-<n>` with `dir = ".worktrees"` by default, excluded via `info/exclude`. Ticket worktrees are opt-in: only a `[worktrees]` section turns them on, so a config without one behaves as before. With `ship`, each ticket's worktree starts from the ticket before's branch, so the pull requests still stack.
 

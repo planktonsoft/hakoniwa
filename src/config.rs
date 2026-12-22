@@ -467,7 +467,19 @@ pub struct WorktreesConfig {
     pub copy: Vec<String>,
     /// Run as `sh -c` in a new worktree before any agent works in it.
     pub setup: Option<String>,
+    /// Run as `sh -c` in a worktree before it is removed (to stop what setup started).
+    pub teardown: Option<String>,
+    /// Slot `s` gets ports `port_base + s * port_block` onwards, `port_block` of them.
+    pub port_base: u16,
+    pub port_block: u16,
+    /// `[worktrees.env]`: more variables for each ticket, with [`ENV_PLACEHOLDERS`]
+    /// filled in.
+    pub env: Vec<(String, String)>,
 }
+
+/// What a `[worktrees.env]` value may name in braces, filled in per ticket.
+pub const ENV_PLACEHOLDERS: [&str; 5] =
+    ["ticket", "slot", "port_base", "db_name", "compose_project"];
 
 impl Default for WorktreesConfig {
     fn default() -> Self {
@@ -475,6 +487,10 @@ impl Default for WorktreesConfig {
             dir: PathBuf::from(".worktrees"),
             copy: Vec::new(),
             setup: None,
+            teardown: None,
+            port_base: 20_000,
+            port_block: 10,
+            env: Vec::new(),
         }
     }
 }
@@ -979,7 +995,98 @@ fn parse_worktrees(tbl: &Table) -> Result<WorktreesConfig, ConfigError> {
         }
         wt.setup = Some(setup);
     }
+    if let Some(teardown) = opt_str(tbl, "teardown")? {
+        if teardown.trim().is_empty() {
+            return Err(ConfigError::new(
+                "worktrees.teardown cannot be empty; leave it out for no teardown",
+            ));
+        }
+        wt.teardown = Some(teardown);
+    }
+    let port = |key: &str, min: i64| -> Result<Option<u16>, ConfigError> {
+        let Some(item) = tbl.get(key) else {
+            return Ok(None);
+        };
+        item.as_integer()
+            .filter(|n| (min..=65_535).contains(n))
+            .map(|n| Some(n as u16))
+            .ok_or_else(|| {
+                ConfigError::new(format!(
+                    "worktrees.{key} must be a whole number from {min} to 65535"
+                ))
+            })
+    };
+    if let Some(base) = port("port_base", 1024)? {
+        wt.port_base = base;
+    }
+    if let Some(block) = port("port_block", 1)? {
+        wt.port_block = block;
+    }
+    if u32::from(wt.port_base) + u32::from(wt.port_block) > 65_536 {
+        return Err(ConfigError::new(
+            "worktrees.port_base + port_block must stay within port 65535",
+        ));
+    }
+    if let Some(item) = tbl.get("env") {
+        let env = item
+            .as_table_like()
+            .ok_or_else(|| ConfigError::new("expected a [worktrees.env] table"))?;
+        for (key, value) in env.iter() {
+            let name_ok = key
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !name_ok {
+                return Err(ConfigError::new(format!(
+                    "worktrees.env: '{key}' isn't a variable name (letters, digits and _)"
+                )));
+            }
+            let value = value
+                .as_str()
+                .ok_or_else(|| ConfigError::new(format!("worktrees.env.{key} must be a string")))?;
+            fill_placeholders(value, |name| {
+                ENV_PLACEHOLDERS.contains(&name).then(String::new)
+            })
+            .map_err(|e| {
+                ConfigError::new(format!(
+                    "worktrees.env.{key}: {e}; it can use {} ({{{{ and }}}} for a brace)",
+                    ENV_PLACEHOLDERS.map(|p| format!("{{{p}}}")).join(", ")
+                ))
+            })?;
+            wt.env.push((key.to_string(), value.to_string()));
+        }
+    }
     Ok(wt)
+}
+
+/// `value` with each `{name}` replaced by `fill(name)`, and `{{` and `}}` by one brace,
+/// so JSON or `${HOME}` can be written as `{{"a":1}}` or `${{HOME}}`. Fails on a name
+/// `fill` doesn't know, an unclosed `{`, or a lone `}`.
+pub fn fill_placeholders(
+    value: &str,
+    fill: impl Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(i) = rest.find(['{', '}']) {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        if let Some(after) = tail.strip_prefix("{{").or_else(|| tail.strip_prefix("}}")) {
+            out.push_str(&tail[..1]);
+            rest = after;
+        } else if tail.starts_with('}') {
+            return Err("a lone } (write }} for one)".into());
+        } else {
+            let Some((name, after)) = tail[1..].split_once('}') else {
+                return Err(format!("{tail} has no closing }} (write {{{{ for a brace)"));
+            };
+            out.push_str(&fill(name).ok_or_else(|| format!("unknown {{{name}}}"))?);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 fn req_str(tbl: &Table, key: &str, scope: &str) -> Result<String, ConfigError> {
@@ -1220,6 +1327,63 @@ effort = " Minimal"
             );
         }
         assert!(StudioConfig::parse_toml("worktrees = 3\n").is_err());
+    }
+
+    #[test]
+    fn worktrees_ports_teardown_and_env() {
+        let wt = StudioConfig::parse_toml(
+            r#"
+[worktrees]
+teardown = "docker compose down -v"
+port_base = 30000
+port_block = 5
+
+[worktrees.env]
+DATABASE_URL = "postgres://localhost/{db_name}"
+APP_PORT = "{port_base}"
+"#,
+        )
+        .unwrap()
+        .worktrees
+        .unwrap();
+        assert_eq!(wt.teardown.as_deref(), Some("docker compose down -v"));
+        assert_eq!((wt.port_base, wt.port_block), (30000, 5));
+        assert_eq!(
+            wt.env,
+            [
+                (
+                    "DATABASE_URL".into(),
+                    "postgres://localhost/{db_name}".into()
+                ),
+                ("APP_PORT".into(), "{port_base}".into())
+            ]
+        );
+        let defaults = WorktreesConfig::default();
+        assert_eq!((defaults.port_base, defaults.port_block), (20000, 10));
+
+        let err = |toml: &str| {
+            StudioConfig::parse_toml(&format!("[worktrees]\n{toml}\n"))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(err("teardown = \"\"").contains("worktrees.teardown"));
+        assert!(err("port_base = 80").contains("1024 to 65535"));
+        assert!(err("port_block = 0").contains("port_block"));
+        assert!(err("port_base = 65530\nport_block = 10").contains("65535"));
+        assert!(err("[worktrees.env]\nURL = \"{tiket}\"").contains("unknown {tiket}"));
+        assert!(err("[worktrees.env]\nURL = \"{port_base\"").contains("has no closing }"));
+        assert!(err("[worktrees.env]\nURL = \"a}b\"").contains("a lone }"));
+        assert!(StudioConfig::parse_toml(
+            "[worktrees.env]\nJ = '{{\"a\":1}}'\nH = '${{HOME}}/{ticket}'\n"
+        )
+        .is_ok());
+        let known = |n: &str| (n == "ticket").then(|| "7".to_string());
+        assert_eq!(
+            fill_placeholders(r#"{{"t":{ticket}}} ${{HOME}}"#, known).unwrap(),
+            r#"{"t":7} ${HOME}"#
+        );
+        assert!(err("[worktrees.env]\n\"2X\" = \"a\"").contains("isn't a variable name"));
+        assert!(err("[worktrees.env]\nN = 3").contains("must be a string"));
     }
 
     #[test]

@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
 
+use crate::config::WorktreesConfig;
+
 use crate::ship::{branch_name, run, Tools};
 
 /// Lines of a failed setup's output kept for the log.
@@ -53,6 +55,136 @@ pub struct WorktreeRequest {
     pub setup: Option<String>,
     /// Whether its setup finished before (see the module's table).
     pub setup_completed: bool,
+    /// Run as `sh -c` before a half-made worktree is removed to be made again.
+    pub teardown: Option<String>,
+    /// The ticket's env ([`ticket_env`]): given to setup and teardown, and written to
+    /// `.hakoniwa/ticket.env` in the worktree.
+    pub env: Vec<(String, String)>,
+    /// A new slot's ports, `(first, count)`, to check nobody else listens on them.
+    pub probe: Option<(u16, u16)>,
+}
+
+/// Where each ticket's env is written in its worktree, for a shell that doesn't get it.
+pub const TICKET_ENV_FILE: &str = ".hakoniwa/ticket.env";
+
+/// The first port of slot `slot`'s block, if the whole block is within port 65535.
+pub fn slot_ports(cfg: &WorktreesConfig, slot: u32) -> Option<u16> {
+    let first = u32::from(cfg.port_base) + slot.checked_mul(u32::from(cfg.port_block))?;
+    (first + u32::from(cfg.port_block) <= 65_536).then_some(first as u16)
+}
+
+/// `name`, lower-cased, with anything but letters, digits and `keep` turned into `sep`.
+fn sanitize(name: &str, keep: &[char], sep: char) -> String {
+    let out: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || keep.contains(&c) {
+                c
+            } else {
+                sep
+            }
+        })
+        .collect();
+    // Compose wants a letter or digit first.
+    out.trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_string()
+}
+
+/// The env every run for ticket `ticket` gets, in slot `slot`: Hakoniwa's own variables,
+/// then `[worktrees.env]` with its placeholders filled in (it may override them). `None`
+/// when the slot's ports would go past 65535.
+pub fn ticket_env(
+    cfg: &WorktreesConfig,
+    project: &Path,
+    ticket: u64,
+    slot: u32,
+    path: &Path,
+) -> Option<Vec<(String, String)>> {
+    let port_base = slot_ports(cfg, slot)?;
+    let name = project.file_name().map_or_else(
+        || "project".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let compose = sanitize(&format!("{name}-issue-{ticket}"), &['-', '_'], '-');
+    let db = sanitize(&format!("{name}_issue_{ticket}"), &['_'], '_');
+    let mut env = vec![
+        ("HAKONIWA_TICKET".to_string(), ticket.to_string()),
+        ("HAKONIWA_BRANCH".into(), branch_name(ticket)),
+        (
+            "HAKONIWA_WORKTREE".into(),
+            path.to_string_lossy().into_owned(),
+        ),
+        ("HAKONIWA_SLOT".into(), slot.to_string()),
+        ("HAKONIWA_PORT_BASE".into(), port_base.to_string()),
+        ("HAKONIWA_PORT_COUNT".into(), cfg.port_block.to_string()),
+        ("COMPOSE_PROJECT_NAME".into(), compose.clone()),
+        ("HAKONIWA_DB_NAME".into(), db.clone()),
+    ];
+    let lookup = |name: &str| match name {
+        "ticket" => Some(ticket.to_string()),
+        "slot" => Some(slot.to_string()),
+        "port_base" => Some(port_base.to_string()),
+        "db_name" => Some(db.clone()),
+        "compose_project" => Some(compose.clone()),
+        _ => None,
+    };
+    for (key, value) in &cfg.env {
+        env.retain(|(k, _)| k != key);
+        // The config was checked when it was loaded; a value that still won't fill in
+        // goes as written.
+        let filled = crate::config::fill_placeholders(value, lookup).unwrap_or(value.clone());
+        env.push((key.clone(), filled));
+    }
+    Some(env)
+}
+
+/// The first port from `first` on (`count` of them) that something already listens on,
+/// on IPv4 or IPv6 loopback (a dev server on macOS often takes `::1` only).
+pub fn busy_port(first: u16, count: u16) -> Option<u16> {
+    use std::net::{Ipv6Addr, TcpListener};
+    let last = first.saturating_add(count.checked_sub(1)?);
+    (first..=last).find(|&p| {
+        TcpListener::bind(("127.0.0.1", p)).is_err()
+            // A machine without IPv6 can't bind ::1 at all; only a taken port counts.
+            || TcpListener::bind((Ipv6Addr::LOCALHOST, p))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+    })
+}
+
+/// `env` as a file a shell can `source`: `KEY='value'` lines.
+fn env_file(env: &[(String, String)]) -> String {
+    let mut out = String::from(
+        "# Written by Hakoniwa: this ticket's env. Source it with: . ./.hakoniwa/ticket.env\n",
+    );
+    for (k, v) in env {
+        out.push_str(&format!("export {k}='{}'\n", v.replace('\'', "'\\''")));
+    }
+    out
+}
+
+/// Runs `cmd` with `sh -c` in `dir` with `env` and no stdin (the terminal is Hakoniwa's,
+/// and a command that asks can't be answered). On failure, says so with the last lines
+/// of its output.
+fn shell(what: &str, cmd: &str, dir: &Path, env: &[(String, String)]) -> Result<(), String> {
+    let out = Command::new("sh")
+        .args(["-c", cmd])
+        .current_dir(dir)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("couldn't start {what} '{cmd}': {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tail = lines[lines.len().saturating_sub(SETUP_TAIL)..].join(" / ");
+    Err(format!("{what} '{cmd}' failed ({}): {tail}", out.status))
 }
 
 /// The worktree is ready for the ticket's runs.
@@ -65,17 +197,32 @@ pub struct Ready {
     pub notes: Vec<String>,
 }
 
+/// Why a worktree isn't ready.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// Something outside Hakoniwa listens on this port of the new slot's block: try the
+    /// next slot. The worktree is made but not set up, so it is made again then.
+    PortBusy(u16),
+    Error(String),
+}
+
+impl From<String> for Failure {
+    fn from(e: String) -> Self {
+        Failure::Error(e)
+    }
+}
+
 /// What the shell hands back for a request, with the request's tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorktreeAnswer {
-    Ready(Result<Ready, String>),
+    Ready(Result<Ready, Failure>),
     /// The worktree that was removed, or why it was kept.
     Removed(Result<PathBuf, String>),
 }
 
 /// Gets a ticket's worktree ready: made (or repaired) by the module's table, files
 /// copied, setup run, and locked.
-pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, String> {
+pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, Failure> {
     let project = &req.project;
     let git = |args: &[&str]| run(&tools.git, project, args);
     let path = req.path.to_string_lossy().into_owned();
@@ -89,14 +236,23 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, String> {
             Ok(head) => Some(head.strip_prefix("origin/").unwrap_or(&head).to_string()),
             Err(_) if *or_head => None,
             Err(e) => {
-                return Err(format!(
+                return Err(Failure::Error(format!(
                     "couldn't tell origin's default branch ({e}); run git remote set-head origin --auto"
-                ))
+                )))
             }
         },
         Base::Branch(_) => None,
     };
+    // Keep the worktrees out of the main checkout's `git status`, and each worktree's
+    // ticket.env (which can hold secrets from [worktrees.env]) out of its own, before
+    // anything is written.
+    let mut patterns = vec![format!("/{TICKET_ENV_FILE}")];
+    if let Some(parent) = req.path.parent() {
+        patterns.extend(exclude_pattern(project, parent));
+    }
+    crate::dispatch::exclude_from_git(project, &patterns).map_err(|e| e.to_string())?;
     if is_worktree && req.setup_completed {
+        write_env(&req.path, &req.env)?;
         return Ok(Ready {
             path: req.path.clone(),
             default_branch: default,
@@ -104,7 +260,13 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, String> {
         });
     }
     if is_worktree {
-        // Setup was cut short: start again rather than trust a half-made folder.
+        // Setup was cut short: start again rather than trust a half-made folder, after
+        // stopping whatever it started.
+        if let Some(teardown) = &req.teardown {
+            if let Err(e) = shell("teardown", teardown, &req.path, &req.env) {
+                notes.push(e);
+            }
+        }
         let _ = git(&["worktree", "unlock", &path]);
         git(&["worktree", "remove", "--force", &path])?;
         git(&["worktree", "prune"])?;
@@ -112,9 +274,9 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, String> {
     } else if req.path.exists() {
         let empty = fs::read_dir(&req.path).is_ok_and(|mut d| d.next().is_none());
         if !empty {
-            return Err(format!(
+            return Err(Failure::Error(format!(
                 "{path} is in the way: it is there but isn't a git worktree"
-            ));
+            )));
         }
         fs::remove_dir(&req.path).map_err(|e| format!("{path}: {e}"))?;
     }
@@ -131,12 +293,14 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, String> {
         }
     }
 
+    // A new slot's ports are checked before git is touched, so a busy one costs nothing.
+    if let Some((first, count)) = req.probe {
+        if let Some(port) = busy_port(first, count) {
+            return Err(Failure::PortBusy(port));
+        }
+    }
     if let Some(parent) = req.path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        // Keep the worktrees out of the main checkout's `git status`.
-        if let Some(pattern) = exclude_pattern(project, parent) {
-            crate::dispatch::exclude_from_git(project, &[pattern]).map_err(|e| e.to_string())?;
-        }
     }
     let reason = format!("hakoniwa #{}", req.ticket);
     let lock = ["worktree", "add", "--quiet", "--lock", "--reason", &reason];
@@ -163,6 +327,7 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, String> {
         notes.push(format!("made on a new branch {branch} from {start}"));
     }
 
+    write_env(&req.path, &req.env)?;
     for f in &req.copy {
         let from = project.join(f);
         if !from.is_file() {
@@ -187,23 +352,7 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, String> {
     }
 
     if let Some(setup) = &req.setup {
-        // No stdin: the terminal is Hakoniwa's, and a setup that asks can't be answered.
-        let out = Command::new("sh")
-            .args(["-c", setup])
-            .current_dir(&req.path)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("couldn't start setup '{setup}': {e}"))?;
-        if !out.status.success() {
-            let text = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-            let tail = lines[lines.len().saturating_sub(SETUP_TAIL)..].join(" / ");
-            return Err(format!("setup '{setup}' failed ({}): {tail}", out.status));
-        }
+        shell("setup", setup, &req.path, &req.env)?;
         notes.push(format!("set up with '{setup}'"));
     }
     Ok(Ready {
@@ -213,11 +362,37 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, String> {
     })
 }
 
-/// Unlocks and removes a worktree that is done with. Git refuses one with changes or
-/// untracked files; it is then kept, locked again, for you to look at.
-pub fn remove(tools: &Tools, project: &Path, path: &Path) -> Result<PathBuf, String> {
+/// Writes the ticket's env to [`TICKET_ENV_FILE`] in its worktree.
+fn write_env(path: &Path, env: &[(String, String)]) -> Result<(), String> {
+    if env.is_empty() {
+        return Ok(());
+    }
+    let file = path.join(TICKET_ENV_FILE);
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    fs::write(&file, env_file(env)).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// What to remove: a worktree that is done with, and how to stop what its setup started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Removal {
+    pub project: PathBuf,
+    pub path: PathBuf,
+    pub teardown: Option<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// Runs the teardown, then unlocks and removes a worktree that is done with. A failed
+/// teardown keeps it, so what it left running can be stopped by hand. Git refuses one
+/// with changes or untracked files; it is then kept too, locked again, for you to look at.
+pub fn remove(tools: &Tools, r: &Removal) -> Result<PathBuf, String> {
+    let (project, path) = (&r.project, &r.path);
     let git = |args: &[&str]| run(&tools.git, project, args);
     let p = path.to_string_lossy();
+    if let Some(teardown) = &r.teardown {
+        shell("teardown", teardown, path, &r.env).map_err(|e| format!("kept {p}: {e}"))?;
+    }
     let _ = git(&["worktree", "unlock", &p]);
     if let Err(e) = git(&["worktree", "remove", &p]) {
         let _ = git(&["worktree", "lock", "--reason", "hakoniwa: kept", &p]);
@@ -228,7 +403,7 @@ pub fn remove(tools: &Tools, project: &Path, path: &Path) -> Result<PathBuf, Str
 
 enum Job {
     Ensure(String, WorktreeRequest),
-    Remove(String, PathBuf, PathBuf),
+    Remove(String, Removal),
 }
 
 /// The `.git/info/exclude` line that hides `dir` (inside `project`) from the main
@@ -278,10 +453,7 @@ impl Worktrees {
                 }
                 let (tag, answer) = match job {
                     Job::Ensure(tag, req) => (tag, WorktreeAnswer::Ready(ensure(&tools, &req))),
-                    Job::Remove(tag, project, path) => (
-                        tag,
-                        WorktreeAnswer::Removed(remove(&tools, &project, &path)),
-                    ),
+                    Job::Remove(tag, r) => (tag, WorktreeAnswer::Removed(remove(&tools, &r))),
                 };
                 if tx.send((tag, answer)).is_err() {
                     break;
@@ -309,8 +481,8 @@ impl Worktrees {
     }
 
     /// Removes the worktree at `path`; the answer comes back with `tag`.
-    pub fn remove(&self, tag: String, project: PathBuf, path: PathBuf) {
-        let _ = self.jobs.send(Job::Remove(tag, project, path));
+    pub fn remove(&self, tag: String, removal: Removal) {
+        let _ = self.jobs.send(Job::Remove(tag, removal));
     }
 
     /// The answers that came back since the last call.
@@ -384,6 +556,26 @@ mod tests {
             copy: Vec::new(),
             setup: Some("echo ran >> setup-ran".into()),
             setup_completed: false,
+            teardown: None,
+            env: Vec::new(),
+            probe: None,
+        }
+    }
+
+    /// Why `ensure` failed, when it failed with an error (not a busy port).
+    fn failed(r: Result<Ready, Failure>) -> String {
+        match r {
+            Err(Failure::Error(e)) => e,
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    fn removal(project: &Path, path: &Path) -> Removal {
+        Removal {
+            project: project.to_path_buf(),
+            path: path.to_path_buf(),
+            teardown: None,
+            env: Vec::new(),
         }
     }
 
@@ -569,7 +761,7 @@ mod tests {
             setup: Some("echo installing; echo 'no such package' >&2; exit 4".into()),
             ..request(&project, 5)
         };
-        let err = ensure(&tools(), &req).unwrap_err();
+        let err = failed(ensure(&tools(), &req));
         assert!(err.starts_with("setup '"), "{err}");
         assert!(err.contains("installing / no such package"), "{err}");
         // A setup that asks a question gets no answer instead of the terminal.
@@ -577,18 +769,18 @@ mod tests {
             setup: Some("read answer || { echo 'no input'; exit 1; }".into()),
             ..request(&project, 9)
         };
-        assert!(ensure(&tools(), &req).unwrap_err().contains("no input"));
+        assert!(failed(ensure(&tools(), &req)).contains("no input"));
 
         fs::create_dir_all(project.join(".worktrees/issue-6")).unwrap();
         fs::write(project.join(".worktrees/issue-6/mine.txt"), "").unwrap();
-        let err = ensure(&tools(), &request(&project, 6)).unwrap_err();
+        let err = failed(ensure(&tools(), &request(&project, 6)));
         assert!(err.contains("is in the way"), "{err}");
 
         // No origin: only a stage that doesn't ship may start from HEAD.
         let local = temp_dir("local");
         git(&local, &["init", "-q", "-b", "main"]);
         commit(&local, "README", "first");
-        let err = ensure(&tools(), &request(&local, 1)).unwrap_err();
+        let err = failed(ensure(&tools(), &request(&local, 1)));
         assert!(err.contains("default branch"), "{err}");
         let req = WorktreeRequest {
             base: Base::Default { or_head: true },
@@ -602,11 +794,230 @@ mod tests {
     }
 
     #[test]
+    fn ticket_env_fills_in_the_table_and_the_projects_own_variables() {
+        let cfg = WorktreesConfig {
+            env: vec![
+                (
+                    "DATABASE_URL".into(),
+                    "postgres://localhost/{db_name}".into(),
+                ),
+                ("APP_PORT".into(), "{port_base}".into()),
+                ("COMPOSE_PROJECT_NAME".into(), "web-{ticket}-{slot}".into()),
+            ],
+            ..WorktreesConfig::default()
+        };
+        let path = Path::new("/home/me/My App/.worktrees/issue-12");
+        let env = ticket_env(&cfg, Path::new("/home/me/My App"), 12, 2, path).unwrap();
+        let get = |k: &str| {
+            env.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or_else(|| panic!("no {k} in {env:?}"))
+        };
+        assert_eq!(get("HAKONIWA_TICKET"), "12");
+        assert_eq!(get("HAKONIWA_BRANCH"), "hakoniwa/issue-12");
+        assert_eq!(
+            get("HAKONIWA_WORKTREE"),
+            "/home/me/My App/.worktrees/issue-12"
+        );
+        assert_eq!(get("HAKONIWA_SLOT"), "2");
+        assert_eq!(get("HAKONIWA_PORT_BASE"), "20020");
+        assert_eq!(get("HAKONIWA_PORT_COUNT"), "10");
+        assert_eq!(get("HAKONIWA_DB_NAME"), "my_app_issue_12");
+        assert_eq!(get("DATABASE_URL"), "postgres://localhost/my_app_issue_12");
+        assert_eq!(get("APP_PORT"), "20020");
+        assert_eq!(
+            get("COMPOSE_PROJECT_NAME"),
+            "web-12-2",
+            "the project's own wins"
+        );
+        assert_eq!(
+            env.iter()
+                .filter(|(k, _)| k == "COMPOSE_PROJECT_NAME")
+                .count(),
+            1
+        );
+        assert!(
+            !env.iter().any(|(k, _)| k == "PORT"),
+            "PORT is the project's to set"
+        );
+
+        let plain = ticket_env(
+            &WorktreesConfig::default(),
+            Path::new("/x/.Web_App"),
+            3,
+            0,
+            path,
+        );
+        let plain = plain.unwrap();
+        assert!(plain.contains(&("COMPOSE_PROJECT_NAME".into(), "web_app-issue-3".into())));
+        assert!(plain.contains(&("HAKONIWA_DB_NAME".into(), "web_app_issue_3".into())));
+
+        // A slot past port 65535 has no block.
+        let high = WorktreesConfig {
+            port_base: 65_000,
+            ..WorktreesConfig::default()
+        };
+        assert_eq!(slot_ports(&high, 52), Some(65_520), "ports 65520-65529");
+        assert_eq!(slot_ports(&high, 53), None, "would need 65530-65539");
+        assert!(ticket_env(&high, Path::new("/p"), 1, 53, path).is_none());
+    }
+
+    #[test]
+    fn busy_port_checks_both_loopbacks_and_an_empty_block() {
+        assert_eq!(busy_port(20_000, 0), None, "no ports, nothing busy");
+        let v4 = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let p = v4.local_addr().unwrap().port();
+        assert_eq!(busy_port(p, 1), Some(p));
+        drop(v4);
+        // Only where the machine has IPv6.
+        if let Ok(v6) = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) {
+            let p = v6.local_addr().unwrap().port();
+            assert_eq!(busy_port(p, 1), Some(p), "a server on ::1 alone is found");
+        }
+    }
+
+    #[test]
+    fn a_reused_worktree_keeps_its_ticket_env_out_of_git() {
+        let (dir, project) = project("reuse-env");
+        // A worktree made before ticket.env was excluded.
+        let wt = project.join(".worktrees/issue-6");
+        git(
+            &project,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "hakoniwa/issue-6",
+                wt.to_str().unwrap(),
+            ],
+        );
+        let req = WorktreeRequest {
+            setup_completed: true,
+            env: vec![("DATABASE_URL".into(), "postgres://secret".into())],
+            ..request(&project, 6)
+        };
+        ensure(&tools(), &req).unwrap();
+        assert!(wt.join(TICKET_ENV_FILE).exists());
+        assert_eq!(
+            git(&wt, &["status", "--porcelain", "--untracked-files=all"]),
+            "",
+            "its ticket.env can't be committed"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_busy_port_is_found_before_setup_and_the_env_reaches_setup_and_its_file() {
+        let (dir, project) = project("ports");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let env = vec![
+            ("HAKONIWA_TICKET".to_string(), "4".to_string()),
+            ("NOTE".to_string(), "it's $HOME".to_string()),
+        ];
+        let req = WorktreeRequest {
+            setup: Some("echo \"$HAKONIWA_TICKET\" > setup-saw".into()),
+            env: env.clone(),
+            probe: Some((port, 1)),
+            ..request(&project, 4)
+        };
+        let teardown = WorktreeRequest {
+            teardown: Some("echo torn >> ../../torn-down".into()),
+            ..req.clone()
+        };
+        assert_eq!(ensure(&tools(), &teardown), Err(Failure::PortBusy(port)));
+        assert!(
+            !req.path.exists(),
+            "a busy slot touches no git: no worktree made"
+        );
+        assert!(!git(&project, &["worktree", "list"]).contains("issue-4"));
+
+        drop(listener);
+        let ready = ensure(&tools(), &teardown).unwrap();
+        assert!(
+            !project.join("torn-down").exists(),
+            "nothing to tear down after a busy slot"
+        );
+        assert!(
+            !ready.notes.iter().any(|n| n.contains("made again")),
+            "{:?}",
+            ready.notes
+        );
+        assert_eq!(
+            fs::read_to_string(ready.path.join("setup-saw")).unwrap(),
+            "4\n"
+        );
+        // The file gives a shell exactly the same values, quotes and all.
+        let out = Command::new("sh")
+            .args([
+                "-c",
+                ". ./.hakoniwa/ticket.env && printf '%s|%s' \"$HAKONIWA_TICKET\" \"$NOTE\"",
+            ])
+            .current_dir(&ready.path)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "4|it's $HOME");
+        assert_eq!(
+            git(
+                &ready.path,
+                &["status", "--porcelain", "--untracked-files=all"]
+            ),
+            "?? setup-saw",
+            "ticket.env stays out of git"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn teardown_runs_before_a_worktree_goes_and_a_failed_one_keeps_it() {
+        let (dir, project) = project("teardown");
+        let env = vec![("HAKONIWA_TICKET".to_string(), "5".to_string())];
+        let marker = dir.join("torn-down");
+        let teardown = format!("echo \"$HAKONIWA_TICKET\" >> '{}'", marker.display());
+        let req = WorktreeRequest {
+            setup: None,
+            teardown: Some(teardown.clone()),
+            env: env.clone(),
+            ..request(&project, 5)
+        };
+        let wt = ensure(&tools(), &req).unwrap().path;
+
+        // A setup cut short: torn down before it is made again.
+        ensure(&tools(), &req).unwrap();
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "5\n");
+
+        let failing = Removal {
+            teardown: Some("echo 'compose: no such service' >&2; exit 3".into()),
+            env: env.clone(),
+            ..removal(&project, &wt)
+        };
+        let err = remove(&tools(), &failing).unwrap_err();
+        assert!(err.contains("teardown"), "{err}");
+        assert!(err.contains("no such service"), "{err}");
+        assert!(
+            wt.exists(),
+            "kept, so what it left running can be stopped by hand"
+        );
+
+        let ok = Removal {
+            teardown: Some(teardown),
+            env,
+            ..removal(&project, &wt)
+        };
+        assert_eq!(remove(&tools(), &ok).unwrap(), wt);
+        assert!(!wt.exists(), "removed, ticket.env and all");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "5\n5\n");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_clean_worktree_is_removed_and_one_with_changes_is_kept() {
         let (dir, project) = project("remove");
         let clean = ensure(&tools(), &request(&project, 1)).unwrap().path;
         fs::remove_file(clean.join("setup-ran")).unwrap();
-        assert_eq!(remove(&tools(), &project, &clean).unwrap(), clean);
+        assert_eq!(remove(&tools(), &removal(&project, &clean)).unwrap(), clean);
         assert!(!clean.exists());
         assert!(
             git(&project, &["branch", "--list", "hakoniwa/issue-1"]).contains("issue-1"),
@@ -614,7 +1025,7 @@ mod tests {
         );
 
         let dirty = ensure(&tools(), &request(&project, 2)).unwrap().path;
-        let err = remove(&tools(), &project, &dirty).unwrap_err();
+        let err = remove(&tools(), &removal(&project, &dirty)).unwrap_err();
         assert!(err.starts_with("kept "), "{err}");
         assert!(dirty.join("setup-ran").exists());
         let _ = fs::remove_dir_all(dir);

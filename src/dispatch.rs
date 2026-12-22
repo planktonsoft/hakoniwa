@@ -2041,8 +2041,8 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
                             crate::worktrees::WorktreeAnswer::Ready(answer),
                         );
                     }
-                    RunAction::RemoveWorktree { tag, project, path } => {
-                        let answer = crate::worktrees::remove(&ship_tools(dir), &project, &path);
+                    RunAction::RemoveWorktree { tag, removal } => {
+                        let answer = crate::worktrees::remove(&ship_tools(dir), &removal);
                         app.apply_worktree_answer(
                             &tag,
                             crate::worktrees::WorktreeAnswer::Removed(answer),
@@ -2338,7 +2338,11 @@ esac"#,
     fn with_worktrees_each_ticket_is_set_up_worked_and_reviewed_in_its_own() {
         const TICKETS: &str = r#"
 [worktrees]
-setup = "pwd > setup-ran"
+port_base = 41000 # its own ports, so a test running alongside doesn't see them busy
+setup = "pwd > setup-ran; echo \"$HAKONIWA_PORT_BASE $APP_URL\" > setup-env"
+
+[worktrees.env]
+APP_URL = "http://localhost:{port_base}"
 
 [[agents]]
 id = "dev"
@@ -2382,9 +2386,26 @@ reviewers = ["qa"]
             let here: Vec<String> = calls(&dir)
                 .iter()
                 .filter(|c| c[0].ends_with(&cwd))
-                .map(|c| c[0].split(' ').next().unwrap().to_string())
+                .map(|c| format!("{} {}", c[0].split(' ').next().unwrap(), c[1]))
                 .collect();
-            assert_eq!(here, ["agent=dev", "agent=ren"], "#{n}: {:?}", calls(&dir));
+            assert_eq!(
+                here,
+                [
+                    format!("agent=dev ticket={n}"),
+                    format!("agent=ren ticket={n}")
+                ],
+                "every run for the ticket gets its env: {:?}",
+                calls(&dir)
+            );
+            let port = 41_000 + 10 * (n - 20);
+            assert_eq!(
+                fs::read_to_string(wt(n).join("setup-env")).unwrap().trim(),
+                format!("{port} http://localhost:{port}"),
+                "setup gets the ticket's env, its own variables filled in"
+            );
+            assert!(fs::read_to_string(wt(n).join(".hakoniwa/ticket.env"))
+                .unwrap()
+                .contains(&format!("export HAKONIWA_TICKET='{n}'")));
             assert_eq!(
                 fs::read_to_string(wt(n).join("setup-ran")).unwrap().trim(),
                 wt(n).display().to_string(),
@@ -2415,6 +2436,8 @@ reviewers = ["qa"]
         const SHIP: &str = r#"
 [worktrees]
 dir = ".tickets"
+port_base = 42000
+teardown = "echo \"$HAKONIWA_TICKET\" >> ../../torn-down"
 
 [[agents]]
 id = "dev"
@@ -2474,6 +2497,11 @@ esac"#,
             .logs
             .iter()
             .any(|l| l.text.contains("removed its worktree .tickets/issue-21")));
+        assert_eq!(
+            fs::read_to_string(dir.join("torn-down")).unwrap(),
+            "20\n21\n",
+            "each torn down, with its env, before it went"
+        );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&origin);
     }
