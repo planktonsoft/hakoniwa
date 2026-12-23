@@ -38,33 +38,31 @@ impl UiHitTargets {
         self.empty.extend(area.rows().skip(agents));
     }
 
-    /// Records the keys in `text`, which starts at `x` in the one row `area`.
-    fn add_keys(&mut self, area: Rect, x: u16, text: &str) {
-        let keys = keys_in(text).map(|(at, width, key)| {
-            let left = x.saturating_add(at as u16);
-            (
-                Rect::new(left, area.y, width as u16, 1).intersection(area),
-                key,
-            )
-        });
-        self.keys.extend(keys);
+    /// Records the keys in `bar`, which starts at `x` in the one row `area`.
+    fn add_keys(&mut self, area: Rect, mut x: u16, bar: &[BarText]) {
+        for (key, text) in bar {
+            let width = text.width() as u16;
+            let written = Rect::new(x, area.y, width, 1).intersection(area);
+            self.keys.extend(key.map(|key| (written, key)));
+            x = x.saturating_add(width);
+        }
     }
 }
 
-/// The one-character keys in `text`, each with the column it starts in and its width. What it
-/// does belongs to it, too: all of `[Y] approve` can be clicked.
-fn keys_in(text: &str) -> impl Iterator<Item = (usize, usize, char)> {
-    text.match_indices('[').filter_map(|(at, _)| {
-        let (key, label) = text[at + 1..].split_once(']')?;
-        let mut chars = key.chars();
-        let (Some(key), None) = (chars.next(), chars.next()) else {
-            return None;
-        };
-        let end = ["  ", "/", "["].iter().filter_map(|end| label.find(end));
-        let label = &label[..end.min().unwrap_or(label.len())];
-        let width = 2 + key.width().unwrap_or(0) + label.trim_end().width();
-        Some((text[..at].width(), width, key))
-    })
+/// A piece of the approval bar, and the key that a click on it presses. The key is kept apart
+/// from the text because the text can hold an agent's command, which may look like a key.
+type BarText = (Option<char>, String);
+
+/// Writes out keys, each given as what comes before it, the key, and what it does.
+fn key_bar(keys: &[(&str, char, &str)]) -> Vec<BarText> {
+    let written = |&(before, key, label): &(&str, char, &str)| {
+        [
+            (None, before.to_string()),
+            (Some(key), format!("[{key}]{label}")),
+        ]
+    };
+    let end = (None, " ".to_string());
+    keys.iter().flat_map(written).chain([end]).collect()
 }
 
 /// Responsive layout tiers, chosen from the terminal size and how big the office can be drawn.
@@ -1194,46 +1192,79 @@ fn truncate(s: &str, max: usize) -> String {
 
 /// The keys that answer `req`, as wide as fits. `[A]` is there only if it can make a rule, and
 /// `[S]` if there is more than one to choose from.
-fn approval_keys(app: &App, req: &ApprovalRequest, w: usize) -> String {
-    let widest = |all: &[(usize, &str)]| {
-        let fits = all.iter().find(|(min, _)| w >= *min);
-        fits.map_or(String::new(), |(_, keys)| keys.to_string())
-    };
+fn approval_keys(app: &App, req: &ApprovalRequest, w: usize) -> Vec<BarText> {
     if app.typing {
-        return "  [Esc] to answer ".to_string();
+        return vec![(None, "  [Esc] to answer ".to_string())];
     }
     if app.can_change_scope(req) {
         return scope_keys(app, req, w);
     }
-    if app.can_always_allow(req) {
-        return widest(&[
-            (
-                125,
-                "  [Y] approve  [N] reject  [A] always  [d] diff  [v] view ",
-            ),
-            (100, "  [Y] ok  [N] no  [A] always  [v] view "),
-            (0, " [Y]/[N]/[A]/[v] "),
-        ]);
-    }
-    widest(&[
-        (110, "  [Y] approve  [N] reject  [d] diff  [v] view "),
-        (90, "  [Y] ok  [N] no  [v] view "),
-        (0, " [Y]/[N]/[v] "),
-    ])
+    one_scope_keys(app.can_always_allow(req), w)
 }
 
-/// The keys for a request whose `[A]` has several scopes, always naming the chosen one.
-fn scope_keys(app: &App, req: &ApprovalRequest, w: usize) -> String {
+/// The keys for a request without a scope to change; `[A]` only if it can `always` be allowed.
+fn one_scope_keys(always: bool, w: usize) -> Vec<BarText> {
+    let (long, short) = if always { (125, 100) } else { (110, 90) };
+    let mut keys = if w >= long {
+        vec![
+            ("  ", 'Y', " approve"),
+            ("  ", 'N', " reject"),
+            ("  ", 'A', " always"),
+            ("  ", 'd', " diff"),
+            ("  ", 'v', " view"),
+        ]
+    } else if w >= short {
+        vec![
+            ("  ", 'Y', " ok"),
+            ("  ", 'N', " no"),
+            ("  ", 'A', " always"),
+            ("  ", 'v', " view"),
+        ]
+    } else {
+        vec![
+            (" ", 'Y', ""),
+            ("/", 'N', ""),
+            ("/", 'A', ""),
+            ("/", 'v', ""),
+        ]
+    };
+    keys.retain(|(_, key, _)| always || *key != 'A');
+    key_bar(&keys)
+}
+
+/// The keys for a request that `[S]` can change the scope of, with the commands that `[A]`
+/// would allow: `cargo test …`, or `exact` for the exact command.
+fn scope_keys(app: &App, req: &ApprovalRequest, w: usize) -> Vec<BarText> {
     let scope = match app.chosen_rule(req) {
         Ok(rule @ crate::allow::AllowPattern::ShellPrefix(_)) => truncate(&rule.scope(), 32),
         _ => "exact".to_string(),
     };
+    let always = format!(" always ({scope})");
     if w >= 140 {
-        format!("  [Y] approve  [N] reject  [A] always ({scope})  [S] scope  [d] diff  [v] view ")
+        key_bar(&[
+            ("  ", 'Y', " approve"),
+            ("  ", 'N', " reject"),
+            ("  ", 'A', &always),
+            ("  ", 'S', " scope"),
+            ("  ", 'd', " diff"),
+            ("  ", 'v', " view"),
+        ])
     } else if w >= 100 {
-        format!("  [Y]/[N]  [A] always ({scope})  [S] scope  [v] view ")
+        key_bar(&[
+            ("  ", 'Y', ""),
+            ("/", 'N', ""),
+            ("  ", 'A', &always),
+            ("  ", 'S', " scope"),
+            ("  ", 'v', " view"),
+        ])
     } else {
-        format!(" [Y]/[N] [A] {scope} [S] [v] ")
+        key_bar(&[
+            (" ", 'Y', ""),
+            ("/", 'N', ""),
+            (" ", 'A', &format!(" {scope}")),
+            (" ", 'S', ""),
+            (" ", 'v', ""),
+        ])
     }
 }
 
@@ -1242,8 +1273,9 @@ fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette, hits: &mut U
     let line = match app.current_approval() {
         Some(req) => {
             let keys = approval_keys(app, req, w);
-            let line = approval_line(app, req, w, &keys, p);
-            let before = line.width() - keys.width();
+            let text: String = keys.iter().map(|(_, text)| text.as_str()).collect();
+            let line = approval_line(app, req, w, &text, p);
+            let before = line.width() - text.width();
             hits.add_keys(area, area.x + before as u16, &keys);
             line
         }
@@ -1908,15 +1940,41 @@ mod tests {
         }
         app.typing = true;
         assert!(hits(&app, 160, 48).0.keys.is_empty(), "the keys type");
+
+        // All of `[A]` can be clicked, whatever the command it would allow looks like.
+        app = asked(
+            r#"{"request_id":"r1","agent":"mina","approval":"Search","tool":"Bash","command":"git push origin feat/login --tags"}"#,
+        );
+        while !app
+            .chosen_rule(app.current_approval().unwrap())
+            .unwrap()
+            .scope()
+            .ends_with("feat/login …")
+        {
+            app.cycle_scope();
+        }
+        for (w, all) in [(160, "YNASdv"), (120, "YNASv"), (90, "YNASv")] {
+            let (found, buf) = hits(&app, w, 48);
+            let keys: String = found.keys.iter().map(|(_, c)| *c).collect();
+            assert_eq!(keys, all, "{w}");
+            let text =
+                |rect: Rect| -> String { rect.positions().map(|at| buf[at].symbol()).collect() };
+            let always = text(found.keys[2].0);
+            assert!(always.contains("feat/login …"), "{w}: {always}");
+        }
     }
 
     #[test]
-    fn a_key_is_found_with_its_label() {
-        let found: Vec<_> = keys_in("  [Y] approve  [N]/[é] x [A] 漢 (a/b) [Esc] no [").collect();
-        assert_eq!(
-            found,
-            [(2, 11, 'Y'), (15, 3, 'N'), (19, 5, 'é'), (25, 9, 'A')]
-        );
+    fn a_command_in_the_approval_bar_is_not_taken_for_keys() {
+        let bar = key_bar(&[(" ", 'Y', ""), ("/", 'A', " always (cat /漢/[q]  [N] …)")]);
+        let mut hits = UiHitTargets::default();
+        hits.add_keys(Rect::new(2, 5, 60, 1), 4, &bar);
+        let expected = [(Rect::new(5, 5, 3, 1), 'Y'), (Rect::new(9, 5, 31, 1), 'A')];
+        assert_eq!(hits.keys, expected);
+        // Cut off where the bar ends.
+        let mut hits = UiHitTargets::default();
+        hits.add_keys(Rect::new(2, 5, 10, 1), 4, &bar);
+        assert_eq!(hits.keys[1], (Rect::new(9, 5, 3, 1), 'A'));
     }
 
     #[test]
