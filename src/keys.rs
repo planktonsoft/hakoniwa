@@ -70,14 +70,9 @@ const SHORTCUTS: &[(KeyCode, Act)] = &[
         }
     }),
     (KeyCode::Char('g'), |app| {
-        let idx = usize::from(app.agents.len() > 1);
-        app.send_agent_to(idx, Station::ApprovalGate);
+        app.send_agent_to(app.default_gate_agent(), Station::ApprovalGate);
     }),
-    (KeyCode::Char('c'), |app| {
-        for idx in 0..app.agents.len() {
-            app.send_agent_to(idx, Station::Lounge);
-        }
-    }),
+    (KeyCode::Char('c'), |app| app.send_all_to_lounge()),
     (KeyCode::Char('b'), |app| {
         app.hide_sidebar = !app.hide_sidebar
     }),

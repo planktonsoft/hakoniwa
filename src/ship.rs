@@ -75,8 +75,16 @@ impl Stashed {
         format!(
             "git -C {} stash apply {}",
             self.dir.display(),
-            &self.commit[..self.commit.len().min(12)]
+            self.short_commit()
         )
+    }
+
+    /// The start of the commit's hash, up to a letter at least: `git stash` takes a name of
+    /// only digits for a stash's number.
+    fn short_commit(&self) -> &str {
+        let letter = self.commit.find(|c: char| !c.is_ascii_digit());
+        let len = letter.map_or(self.commit.len(), |at| (at + 1).max(12));
+        self.commit.get(..len).unwrap_or(&self.commit)
     }
 }
 
@@ -489,6 +497,26 @@ mod tests {
         assert_eq!(shipped.url, "https://github.com/o/r/pull/3");
         assert!(!gh_calls(&work).iter().any(|c| c.starts_with("pr create")));
         let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn the_restore_command_never_names_the_stash_by_digits_alone() {
+        let command = |commit: &str| {
+            let stashed = Stashed {
+                commit: commit.to_string(),
+                files: vec![],
+                dir: PathBuf::from("/w"),
+            };
+            stashed.restore_command()
+        };
+        let cases = [
+            ("0123456789ab0123", "0123456789ab"),
+            ("a123456789012345", "a12345678901"),
+            ("01234567890123c4", "01234567890123c"),
+        ];
+        for (commit, shown) in cases {
+            assert_eq!(command(commit), format!("git -C /w stash apply {shown}"));
+        }
     }
 
     #[test]

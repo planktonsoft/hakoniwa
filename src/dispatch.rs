@@ -1065,6 +1065,20 @@ pub enum RunUpdate {
     },
 }
 
+impl RunUpdate {
+    pub fn agent(&self) -> &str {
+        match self {
+            Self::Finished(rec) => &rec.agent,
+            Self::Queued { agent, .. }
+            | Self::Capped { agent, .. }
+            | Self::Started { agent, .. }
+            | Self::Output { agent, .. }
+            | Self::Usage { agent, .. }
+            | Self::Failed { agent, .. } => agent,
+        }
+    }
+}
+
 /// `[studio] max_parallel_runs`: how many runs may go at once, shared by the dispatcher
 /// (agent runs) and the worktree worker (setup and teardown commands).
 #[derive(Debug)]

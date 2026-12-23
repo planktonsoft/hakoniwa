@@ -326,6 +326,16 @@ impl PipelineStageConfig {
         !self.pool.is_empty() || self.max_parallel.is_some()
     }
 
+    /// Whether the stage ships its tickets one at a time, each on top of the one before.
+    pub fn ships_in_turn(&self) -> bool {
+        self.ship && !self.parallel()
+    }
+
+    /// Whether its work goes to reviewers.
+    pub fn reviewed(&self) -> bool {
+        !self.reviewers.is_empty()
+    }
+
     /// Who may work the stage's tickets: the pool, or the one agent.
     pub fn workers(&self) -> Vec<String> {
         if self.pool.is_empty() {

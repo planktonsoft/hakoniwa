@@ -1,18 +1,23 @@
 //! Pure studio state machine driven by keyboard commands and external `StudioEvent`s.
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::cmp::Ordering;
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
     allow::{AllowFile, AllowPattern, AllowRule},
-    config::{AgentConfig, PipelineStageConfig, StageStatus, Station, StudioConfig},
+    config::{
+        AgentConfig, PipelineStageConfig, StageStatus, Station, StudioConfig, WorktreesConfig,
+    },
     diff::{DiffLine, DiffResult},
-    dispatch::UsageStats,
+    dispatch::{RunRecord, RunUpdate, UsageStats},
     events::{StudioEvent, WIRE_VERSION, WireDecision},
-    pipeline::{Judgement, Pending, Phase, PipelineState, Review, RunKind, Ticket, TicketRun},
+    pipeline::{NextStep, Pending, Phase, PipelineState, RunKind, Ticket, TicketRun},
+    ship::{Prepared, ShipAnswer, Shipped},
     skills::{Skill, SkillIndex},
     studio_renderer::{IsometricAgent, WALK_SPEED},
+    worktrees::{Base, Cleaned, Failure, Integrated, Ready, WorktreeAnswer},
 };
 
 /// Maximum number of live stream output lines kept per agent.
@@ -207,6 +212,38 @@ pub struct AgentInfo {
     pub bubble: Option<SpeechBubble>,
 }
 
+impl AgentInfo {
+    fn on_tick(&mut self, station: Station, now: Instant) {
+        if self.station_since.is_none_or(|(st, _)| st != station) {
+            self.station_since = Some((station, now));
+        }
+        if self.bubble.as_ref().is_some_and(|b| now >= b.expires_at) {
+            self.bubble = None;
+        }
+    }
+
+    /// Adds a line to the live output, dropping the oldest past the limit.
+    fn push_output(&mut self, line: String) {
+        self.output.push_back(line);
+        while self.output.len() > OUTPUT_HISTORY_LIMIT {
+            self.output.pop_front();
+        }
+    }
+
+    fn run_finished(&mut self, rec: &RunRecord) {
+        self.last_run = Some(rec.clone());
+        // Only for a harness that didn't report its cost as it went.
+        if let Some(cost_usd) = rec.cost_usd.filter(|&c| c > 0.0)
+            && self.usage.cost_usd <= 0.0
+        {
+            self.usage.add(UsageStats {
+                cost_usd,
+                ..UsageStats::default()
+            });
+        }
+    }
+}
+
 pub struct App {
     pub title: String,
     pub tick: usize,
@@ -244,7 +281,7 @@ pub struct App {
     /// Project root used to resolve relative worktree paths.
     project_dir: PathBuf,
     /// `[worktrees]`: `per_ticket` tickets get worktrees of their own.
-    worktrees: Option<crate::config::WorktreesConfig>,
+    worktrees: Option<WorktreesConfig>,
     auto_spawn_agents: bool,
     /// `None` when `idle_lounge_secs = 0`.
     idle_timeout: Option<Duration>,
@@ -268,27 +305,96 @@ pub struct App {
     chain_changed: bool,
 }
 
-/// Hakoniwa's own commands as `(name, arguments, what it does)`. Each also works as
-/// `/hk:name`, which is the only way to reach it when a skill has the same name.
-pub const BUILTINS: [(&str, &str, &str); 10] = [
-    ("run", "@agent <prompt>", "start an agent's work"),
-    ("resume", "@agent <prompt>", "continue its last session"),
-    ("cancel", "@agent", "stop its run"),
-    (
-        "pipeline",
-        "<input> | stop",
-        "run the pipeline's stages in turn",
-    ),
-    (
-        "diff",
-        "[@agent]",
-        "inspect git diff in the agent's worktree",
-    ),
-    ("output", "[@agent]", "open the agent's live output stream"),
-    ("move", "<agent> <station>", "walk an agent to a station"),
-    ("gate", "[agent]", "send an agent to the approval gate"),
-    ("coffee", "", "send everyone to the lounge"),
-    ("quit", "", "leave Hakoniwa"),
+/// Does a typed command, given as its words. `false`: it isn't one this can do.
+type Command = fn(&mut App, &[&str]) -> bool;
+
+/// What a typed line can be, the first that knows it.
+const COMMANDS: [Command; 5] = [
+    App::agent_command,
+    App::hk_command,
+    App::skill_command,
+    App::run_builtin,
+    App::harness_command,
+];
+
+/// One of Hakoniwa's own commands. Each also works as `/hk:name`, which is the only way to
+/// reach it when a skill has the same name.
+struct Builtin {
+    name: &'static str,
+    args: &'static str,
+    what: &'static str,
+    /// Gets the words after the name.
+    run: Command,
+}
+
+const BUILTINS: [Builtin; 10] = [
+    Builtin {
+        name: "run",
+        args: "@agent <prompt>",
+        what: "start an agent's work",
+        run: |app, words| app.run_command("/run", words),
+    },
+    Builtin {
+        name: "resume",
+        args: "@agent <prompt>",
+        what: "continue its last session",
+        run: |app, words| app.run_command("/resume", words),
+    },
+    Builtin {
+        name: "cancel",
+        args: "@agent",
+        what: "stop its run",
+        run: App::cancel_command,
+    },
+    Builtin {
+        name: "pipeline",
+        args: "<input> | stop",
+        what: "run the pipeline's stages in turn",
+        run: App::pipeline_command,
+    },
+    Builtin {
+        name: "diff",
+        args: "[@agent]",
+        what: "inspect git diff in the agent's worktree",
+        run: App::diff_command,
+    },
+    Builtin {
+        name: "output",
+        args: "[@agent]",
+        what: "open the agent's live output stream",
+        run: App::output_command,
+    },
+    Builtin {
+        name: "move",
+        args: "<agent> <station>",
+        what: "walk an agent to a station",
+        run: App::move_command,
+    },
+    Builtin {
+        name: "gate",
+        args: "[agent]",
+        what: "send an agent to the approval gate",
+        run: App::gate_command,
+    },
+    Builtin {
+        name: "coffee",
+        args: "",
+        what: "send everyone to the lounge",
+        run: App::coffee_command,
+    },
+    Builtin {
+        name: "quit",
+        args: "",
+        what: "leave Hakoniwa",
+        run: App::quit_command,
+    },
+];
+
+/// `/pipeline clean` as it can be typed, and whether that is by force.
+const CLEAN: [(&[&str], bool); 3] = [
+    (&["clean"], false),
+    (&["clean", "--force"], true),
+    (&["clean", "-f"], true),
 ];
 
 /// One entry in the prompt bar's completion list.
@@ -395,28 +501,29 @@ impl App {
             agent.tick_walk(WALK_SPEED);
         }
         for (agent, info) in self.agents.iter().zip(&mut self.info) {
-            if info.station_since.is_none_or(|(st, _)| st != agent.station) {
-                info.station_since = Some((agent.station, now));
-            }
-            if info.bubble.as_ref().is_some_and(|b| now >= b.expires_at) {
-                info.bubble = None;
-            }
+            info.on_tick(agent.station, now);
         }
-        let Some(timeout) = self.idle_timeout else {
-            return;
-        };
+        if let Some(timeout) = self.idle_timeout {
+            self.rest_idle_agents(timeout);
+        }
+    }
+
+    fn rest_idle_agents(&mut self, timeout: Duration) {
         for idx in 0..self.agents.len() {
-            let agent = &self.agents[idx];
-            let quiet = now.saturating_duration_since(self.last_active[idx]) >= timeout;
-            if quiet && !agent.is_alert && agent.station != Station::Lounge {
-                let name = agent.name.clone();
+            if self.is_idle(idx, timeout) {
+                let name = self.agents[idx].name.clone();
                 self.walk_agent(idx, Station::Lounge);
-                if let Some(info) = self.info.get_mut(idx) {
-                    info.bubble = None;
-                }
+                self.info[idx].bubble = None;
                 self.push_log(format!("[{name}] Idle, resting in the Lounge"));
             }
         }
+    }
+
+    /// Whether the agent has been quiet for `timeout`, and has nothing to wait for where it is.
+    fn is_idle(&self, idx: usize, timeout: Duration) -> bool {
+        let agent = &self.agents[idx];
+        let quiet = self.clock.saturating_duration_since(self.last_active[idx]) >= timeout;
+        quiet && !agent.is_alert && agent.station != Station::Lounge
     }
 
     /// Sums token and cost usage across all agents in the current session.
@@ -482,15 +589,7 @@ impl App {
 
     pub fn open_diff_for(&mut self, agent_idx: Option<usize>) {
         let (title, path) = match agent_idx.filter(|&i| i < self.agents.len()) {
-            Some(i) => {
-                let name = self.agents[i].name.clone();
-                let dir = match self.info[i].worktree.as_deref() {
-                    Some(w) if w.is_absolute() => w.to_path_buf(),
-                    Some(w) => self.project_dir.join(w),
-                    None => self.project_dir.clone(),
-                };
-                (format!("DIFF · {name}"), dir)
-            }
+            Some(i) => (format!("DIFF · {}", self.agents[i].name), self.agent_dir(i)),
             None => ("DIFF · project".to_string(), self.project_dir.clone()),
         };
         self.overlay = Overlay::Diff {
@@ -539,38 +638,24 @@ impl App {
         }
     }
 
-    /// Scrolls the active overlay up (negative for Diff, positive for Output) or down.
-    /// `delta > 0` means "up / earlier lines"; `delta < 0` means "down / later lines".
+    /// Scrolls the active overlay. `delta > 0` means "up / earlier lines"; `delta < 0` means
+    /// "down / later lines", and `isize::MIN` goes to the newest line.
     pub fn scroll_overlay(&mut self, delta: isize) {
         match &mut self.overlay {
             Overlay::None => {}
+            // Counted from the bottom, where new lines come in.
             Overlay::Output {
                 agent_idx,
                 scroll,
                 follow,
             } => {
-                let total = self
-                    .info
-                    .get(*agent_idx)
-                    .map_or(0, |info| info.output.len());
-                let max = total.saturating_sub(1);
-                if delta == isize::MIN {
-                    *scroll = 0;
-                    *follow = true;
-                } else {
-                    *scroll = scroll.saturating_add_signed(delta).min(max);
-                    *follow = *scroll == 0;
-                }
+                let lines = self.info.get(*agent_idx).map_or(0, |i| i.output.len());
+                *scroll = scrolled(*scroll, delta, lines);
+                *follow = *scroll == 0;
             }
+            // Counted from the top.
             Overlay::Diff { lines, scroll, .. } => {
-                let max = lines.len().saturating_sub(1);
-                if delta == isize::MIN {
-                    *scroll = max;
-                } else {
-                    // For Diff (top-anchored), scrolling up decreases `scroll`, down increases it.
-                    let step = delta.saturating_neg();
-                    *scroll = scroll.saturating_add_signed(step).min(max);
-                }
+                *scroll = scrolled(*scroll, delta.saturating_neg(), lines.len());
             }
         }
     }
@@ -694,15 +779,11 @@ impl App {
 
     /// Inspects the next agent: none → first → … → last → none. `back` goes the other way.
     pub fn cycle_focus(&mut self, back: bool) {
-        let n = self.agents.len();
-        let next = match (self.focus, back) {
-            _ if n == 0 => None,
-            (None, false) => Some(0),
-            (None, true) => Some(n - 1),
-            (Some(i), false) => (i + 1 < n).then_some(i + 1),
-            (Some(i), true) => i.checked_sub(1),
-        };
-        self.set_focus(next);
+        // A ring of the agents and, after the last, "none", which `set_focus` makes of it.
+        let none = self.agents.len();
+        let step = if back { none } else { 1 };
+        let next = (self.focus.unwrap_or(none) + step) % (none + 1);
+        self.set_focus(Some(next));
     }
 
     pub fn set_focus(&mut self, focus: Option<usize>) {
@@ -758,316 +839,387 @@ impl App {
 
     /// Pure transition applying a validated external `StudioEvent`.
     /// Returns a `WireDecision` when the event resolves a pending approval request.
-    pub fn apply_event(&mut self, ev: StudioEvent) -> Option<WireDecision> {
-        let mut agent_idx = ev.agent.as_deref().and_then(|q| self.find_agent_index(q));
-
-        if let Some(ref query) = ev.agent
-            && agent_idx.is_none()
-        {
-            if self.auto_spawn_agents && !query.trim().is_empty() {
-                agent_idx = Some(self.spawn_agent(query.trim()));
-            } else {
-                self.push_log(format!("[warn] Unknown agent '{query}' in event"));
-            }
+    pub fn apply_event(&mut self, mut ev: StudioEvent) -> Option<WireDecision> {
+        let agent = self.event_agent(ev.agent.as_deref());
+        self.apply_event_state(agent, &mut ev);
+        let allowed = self.take_request(agent, &mut ev);
+        if let Some(idx) = agent {
+            self.apply_event_station(idx, &ev, allowed.is_some());
         }
-
-        if let Some(idx) = agent_idx {
-            self.touch(idx);
-            // Back to work: an agent resting in the Lounge returns to its own station
-            // when an event arrives that doesn't say where to go.
-            let agent = &self.agents[idx];
-            if agent.station == Station::Lounge
-                && agent.home_station != Station::Lounge
-                && ev.station.is_none()
-                && ev.approval.is_none()
-            {
-                let home = agent.home_station;
-                self.walk_agent(idx, home);
-            }
-        }
-
-        if let (Some(idx), Some(role)) = (agent_idx, ev.role) {
-            self.agents[idx].role = role;
-        }
-
-        if let Some((stage_name, status)) = ev.stage_update {
-            if let Some(stage) = self
-                .pipeline
-                .iter_mut()
-                .find(|s| s.name.eq_ignore_ascii_case(&stage_name))
-            {
-                stage.status = status;
-            } else {
-                self.pipeline.push(PipelineStage {
-                    name: stage_name,
-                    status,
-                });
-            }
-        }
-
-        if ev.withdraw
-            && let Some(id) = ev.request_id.as_deref()
-        {
-            self.withdraw_approval(id);
-        }
-
-        let mut auto_decision: Option<WireDecision> = None;
-        let already_queued = ev.request_id.as_deref().is_some_and(|id| {
-            self.approvals
-                .iter()
-                .any(|r| r.request_id.as_deref() == Some(id))
-        });
-        if let (Some((summary, branch)), false) = (ev.approval, already_queued) {
-            if let (Some(idx), true) = (agent_idx, branch != "-") {
-                self.info[idx].branch = Some(branch.clone());
-            }
-            let req = ApprovalRequest {
-                summary,
-                branch,
-                agent_idx,
-                request_id: ev.request_id.clone(),
-                run_id: ev.run_id.clone(),
-                // Only a tool the event names: a summary says nothing reliable about it.
-                tool: ev.tool.clone(),
-                command: ev.command.clone(),
-                protected_or_outside: ev.protected_or_outside,
-                pipeline: false,
-                scope: 0,
-            };
-            auto_decision = self.allow_or_queue(req, ev.station.is_none());
-        }
-
-        if let (Some(idx), Some(station)) = (agent_idx, ev.station) {
-            if auto_decision.is_none() || station != Station::ApprovalGate {
-                self.agents[idx].is_alert = ev.alert.unwrap_or(station == Station::ApprovalGate);
-                self.walk_agent(idx, station);
-                if station == Station::Lounge {
-                    self.info[idx].bubble = None;
-                }
-            }
-            if ev.log.is_none() {
-                let name = self.agents[idx].name.clone();
-                self.push_log(format!("[{name}] -> {}", station.as_str()));
-            }
-        } else if let (Some(idx), Some(alert)) = (agent_idx, ev.alert)
-            && auto_decision.is_none()
-        {
-            self.agents[idx].is_alert = alert;
-        }
-
         if let Some(msg) = ev.log {
-            if let Some(idx) = agent_idx
-                && self.agents[idx].station != Station::Lounge
-            {
-                self.set_bubble(idx, &msg);
-            }
-            let formatted = match agent_idx {
-                Some(idx) => format!("[{}] {msg}", self.agents[idx].name),
-                None => msg,
-            };
-            self.push_log(formatted);
+            self.log_event(agent, msg);
         }
+        if allowed.is_some() {
+            return allowed;
+        }
+        self.approve(ev.resolve?)
+    }
 
-        if let Some(decision) = auto_decision {
-            return Some(decision);
+    /// The agent an event is about. An id not in the roster joins the office, when it may.
+    fn event_agent(&mut self, query: Option<&str>) -> Option<usize> {
+        let query = query?;
+        let found = self.find_agent_index(query);
+        if found.is_some() {
+            return found;
         }
-
-        if let Some(accepted) = ev.resolve {
-            return self.approve(accepted);
+        if self.auto_spawn_agents && !query.trim().is_empty() {
+            return Some(self.spawn_agent(query.trim()));
         }
+        self.push_log(format!("[warn] Unknown agent '{query}' in event"));
         None
     }
 
+    /// What an event says besides where its agent is: its role, a stage, a withdrawn request.
+    fn apply_event_state(&mut self, agent: Option<usize>, ev: &mut StudioEvent) {
+        if let Some(idx) = agent {
+            self.wake(idx, ev);
+        }
+        if let (Some(idx), Some(role)) = (agent, ev.role.take()) {
+            self.agents[idx].role = role;
+        }
+        if let Some((name, status)) = ev.stage_update.take() {
+            self.update_stage(name, status);
+        }
+        if let Some(id) = ev.request_id.as_deref().filter(|_| ev.withdraw) {
+            self.withdraw_approval(id);
+        }
+    }
+
+    /// Back to work: an agent resting in the Lounge returns to its own station when an event
+    /// arrives that doesn't say where to go.
+    fn wake(&mut self, idx: usize, ev: &StudioEvent) {
+        self.touch(idx);
+        let agent = &self.agents[idx];
+        let home = agent.home_station;
+        let resting = agent.station == Station::Lounge && home != Station::Lounge;
+        if resting && ev.station.is_none() && ev.approval.is_none() {
+            self.walk_agent(idx, home);
+        }
+    }
+
+    fn update_stage(&mut self, name: String, status: StageStatus) {
+        let known = self
+            .pipeline
+            .iter_mut()
+            .find(|s| s.name.eq_ignore_ascii_case(&name));
+        match known {
+            Some(stage) => stage.status = status,
+            None => self.pipeline.push(PipelineStage { name, status }),
+        }
+    }
+
+    /// Takes an event's approval request in, unless it is waiting already. Returns the
+    /// decision when a rule allows it.
+    fn take_request(&mut self, agent: Option<usize>, ev: &mut StudioEvent) -> Option<WireDecision> {
+        let (summary, branch) = ev.approval.take()?;
+        if self.is_queued(ev.request_id.as_deref()) {
+            return None;
+        }
+        if let Some(idx) = agent.filter(|_| branch != "-") {
+            self.info[idx].branch = Some(branch.clone());
+        }
+        let req = ApprovalRequest {
+            summary,
+            branch,
+            agent_idx: agent,
+            request_id: ev.request_id.clone(),
+            run_id: ev.run_id.clone(),
+            // Only a tool the event names: a summary says nothing reliable about it.
+            tool: ev.tool.clone(),
+            command: ev.command.clone(),
+            protected_or_outside: ev.protected_or_outside,
+            pipeline: false,
+            scope: 0,
+        };
+        self.allow_or_queue(req, ev.station.is_none())
+    }
+
+    fn is_queued(&self, request_id: Option<&str>) -> bool {
+        let same = |r: &ApprovalRequest| r.request_id.as_deref() == request_id;
+        request_id.is_some() && self.approvals.iter().any(same)
+    }
+
+    /// Sends an event's agent where the event says. An agent whose request a rule just
+    /// `allowed` has nothing to wait for at the gate.
+    fn apply_event_station(&mut self, idx: usize, ev: &StudioEvent, allowed: bool) {
+        let Some(station) = ev.station else {
+            if !allowed {
+                let agent = &mut self.agents[idx];
+                agent.is_alert = ev.alert.unwrap_or(agent.is_alert);
+            }
+            return;
+        };
+        if !(allowed && station == Station::ApprovalGate) {
+            self.arrive(idx, station, ev.alert);
+        }
+        self.log_arrival(idx, station, ev.log.is_none());
+    }
+
+    fn arrive(&mut self, idx: usize, station: Station, alert: Option<bool>) {
+        self.agents[idx].is_alert = alert.unwrap_or(station == Station::ApprovalGate);
+        self.walk_agent(idx, station);
+        if station == Station::Lounge {
+            self.info[idx].bubble = None;
+        }
+    }
+
+    /// `alone`: the event has no log line of its own to say it with.
+    fn log_arrival(&mut self, idx: usize, station: Station, alone: bool) {
+        if alone {
+            let name = &self.agents[idx].name;
+            self.push_log(format!("[{name}] -> {}", station.as_str()));
+        }
+    }
+
+    fn log_event(&mut self, agent: Option<usize>, msg: String) {
+        let Some(idx) = agent else {
+            return self.push_log(msg);
+        };
+        if self.agents[idx].station != Station::Lounge {
+            self.set_bubble(idx, &msg);
+        }
+        self.push_log(format!("[{}] {msg}", self.agents[idx].name));
+    }
+
     pub fn submit_command(&mut self) {
-        let cmd = self.input.trim().to_string();
-        self.input.clear();
+        let cmd = std::mem::take(&mut self.input).trim().to_string();
         if cmd.is_empty() {
             return;
         }
-
         let parts: Vec<&str> = cmd.split_whitespace().collect();
+        if !COMMANDS.iter().any(|run| run(self, &parts)) {
+            self.push_log(format!("> {cmd}"));
+        }
+    }
 
-        // An agent's own command (`/tdd #2`, `/tdd #2 @qa`): an agent with a harness gets it
-        // as a prompt; one without walks to its station.
-        if let Some(owner) = self
-            .agents
-            .iter()
-            .position(|a| a.command.as_deref() == Some(parts[0]))
-        {
-            let mention = parts[1..].iter().find(|w| w.starts_with('@'));
-            let target = match mention {
-                Some(q) => match self.resolve_agent(q) {
-                    Ok(idx) => idx,
-                    Err(msg) => return self.push_log(msg),
-                },
-                None => owner,
-            };
-            if self.agents[target].harness.is_some() {
-                let prompt: Vec<&str> = parts
-                    .iter()
-                    .copied()
-                    .filter(|w| Some(w) != mention)
-                    .collect();
-                self.request_run(target, prompt.join(" "), false);
-            } else {
-                let home = self.agents[target].home_station;
-                self.send_agent_to(target, home);
+    /// An agent's own command (`/tdd #2`, `/tdd #2 @qa`): an agent with a harness gets it as
+    /// a prompt; one without walks to its station.
+    fn agent_command(&mut self, parts: &[&str]) -> bool {
+        let owns = |a: &IsometricAgent| a.command.as_deref() == Some(parts[0]);
+        let Some(owner) = self.agents.iter().position(owns) else {
+            return false;
+        };
+        let mention = parts[1..].iter().find(|w| w.starts_with('@'));
+        let target = mention.map_or(Ok(owner), |q| self.resolve_agent(q));
+        match target {
+            Err(msg) => self.push_log(msg),
+            Ok(idx) if self.agents[idx].harness.is_some() => {
+                let words = parts.iter().filter(|w| Some(*w) != mention);
+                let prompt: Vec<&str> = words.copied().collect();
+                self.request_run(idx, prompt.join(" "), false);
             }
-            return;
+            Ok(idx) => self.send_agent_to(idx, self.agents[idx].home_station),
         }
+        true
+    }
 
-        // `/hk:name` is always Hakoniwa's own command, even when a skill has the same name.
-        if let Some(name) = parts[0].strip_prefix("/hk:") {
-            let verb = format!("/{name}");
-            let mut words = parts.clone();
-            words[0] = &verb;
-            if !self.run_builtin(&words) {
-                self.push_log(format!("[warn] {} isn't a Hakoniwa command", parts[0]));
+    /// `/hk:name` is always Hakoniwa's own command, even when a skill has the same name.
+    fn hk_command(&mut self, parts: &[&str]) -> bool {
+        let Some(name) = parts[0].strip_prefix("/hk:") else {
+            return false;
+        };
+        let verb = format!("/{name}");
+        let mut words = parts.to_vec();
+        words[0] = &verb;
+        if !self.run_builtin(&words) {
+            self.push_log(format!("[warn] {} isn't a Hakoniwa command", parts[0]));
+        }
+        true
+    }
+
+    /// A skill (`/tdd add a parser @dev`) goes to the agent named with `@`, or the one being
+    /// inspected. It wins over a built-in of the same name.
+    fn skill_command(&mut self, parts: &[&str]) -> bool {
+        let name = parts[0].strip_prefix('/');
+        let Some(skill) = name.and_then(|n| self.skills.find(n)).cloned() else {
+            return false;
+        };
+        if let Some((target, args)) = self.command_target(parts) {
+            self.send_skill(&skill, &args.join(" "), target);
+        }
+        true
+    }
+
+    /// Any other `/x` is the agent's business (a skill Hakoniwa didn't find, or one of the
+    /// harness's own commands): send it as typed.
+    fn harness_command(&mut self, parts: &[&str]) -> bool {
+        if !parts[0].starts_with('/') {
+            return false;
+        }
+        let Some((target, args)) = self.command_target(parts) else {
+            return true;
+        };
+        if self.agents[target].harness.is_some() {
+            let prompt = [&parts[..1], &args[..]].concat().join(" ");
+            self.request_run(target, prompt, false);
+        } else {
+            let name = &self.agents[target].name;
+            self.push_log(format!(
+                "[warn] {name} has no harness to send {} to",
+                parts[0]
+            ));
+        }
+        true
+    }
+
+    /// The value, or logs why there is none.
+    fn or_log<T>(&mut self, found: Result<T, String>) -> Option<T> {
+        match found {
+            Ok(value) => Some(value),
+            Err(msg) => {
+                self.push_log(msg);
+                None
             }
-            return;
         }
+    }
 
-        // A skill (`/tdd add a parser @dev`) goes to the agent named with `@`, or the one
-        // being inspected. It wins over a built-in of the same name.
-        if let Some(skill) = parts[0]
-            .strip_prefix('/')
-            .and_then(|name| self.skills.find(name))
-            .cloned()
-        {
-            if let Some((target, args)) = self.command_target(&parts) {
-                self.send_skill(&skill, &args.join(" "), target);
-            }
-            return;
-        }
-
-        if self.run_builtin(&parts) {
-            return;
-        }
-
-        // Any other `/x` is the agent's business (a skill Hakoniwa didn't find, or one of
-        // the harness's own commands): send it as typed.
-        if parts[0].starts_with('/') {
-            if let Some((target, args)) = self.command_target(&parts) {
-                if self.agents[target].harness.is_some() {
-                    let prompt = std::iter::once(parts[0]).chain(args).collect::<Vec<_>>();
-                    self.request_run(target, prompt.join(" "), false);
-                } else {
-                    let name = self.agents[target].name.clone();
-                    self.push_log(format!(
-                        "[warn] {name} has no harness to send {} to",
-                        parts[0]
-                    ));
-                }
-            }
-            return;
-        }
-        self.push_log(format!("> {cmd}"));
+    /// The agent `query` names (see [`App::resolve_agent`]), or logs why there is none.
+    fn named_agent(&mut self, query: &str) -> Option<usize> {
+        let found = self.resolve_agent(query);
+        self.or_log(found)
     }
 
     /// Runs a built-in command (`/run`, `/gate`, …); `false` if `parts` isn't one.
     fn run_builtin(&mut self, parts: &[&str]) -> bool {
-        match parts {
-            [verb @ ("/run" | "/resume"), rest @ ..] => {
-                let resume = *verb == "/resume";
-                match rest {
-                    [agent_q, prompt @ ..] if !prompt.is_empty() => {
-                        match self.resolve_agent(agent_q) {
-                            Ok(idx) => self.request_run(idx, prompt.join(" "), resume),
-                            Err(msg) => self.push_log(msg),
-                        }
-                    }
-                    _ => self.push_log(format!("[warn] usage: {verb} @agent <prompt>")),
+        let name = parts[0].strip_prefix('/');
+        let builtin = BUILTINS.iter().find(|b| Some(b.name) == name);
+        builtin.is_some_and(|b| (b.run)(self, &parts[1..]))
+    }
+
+    /// `/run` and `/resume`, which continues the agent's last session.
+    fn run_command(&mut self, verb: &str, words: &[&str]) -> bool {
+        match words {
+            [agent_q, prompt @ ..] if !prompt.is_empty() => {
+                if let Some(idx) = self.named_agent(agent_q) {
+                    self.request_run(idx, prompt.join(" "), verb == "/resume");
                 }
             }
-            ["/cancel", agent_q] => match self.resolve_agent(agent_q) {
-                Ok(idx) => {
-                    let agent = self.agents[idx].id.clone();
-                    self.run_actions
-                        .push(RunAction::Agent(AgentAction::Cancel { agent }));
+            _ => self.push_log(format!("[warn] usage: {verb} @agent <prompt>")),
+        }
+        true
+    }
+
+    fn cancel_command(&mut self, words: &[&str]) -> bool {
+        let [agent_q] = words else { return false };
+        if let Some(idx) = self.named_agent(agent_q) {
+            let agent = self.agents[idx].id.clone();
+            self.run_actions
+                .push(RunAction::Agent(AgentAction::Cancel { agent }));
+        }
+        true
+    }
+
+    fn move_command(&mut self, words: &[&str]) -> bool {
+        let [agent_q, station_q] = words else {
+            return false;
+        };
+        match (self.resolve_agent(agent_q), Station::parse(station_q)) {
+            (Ok(idx), Ok(st)) => self.send_agent_to(idx, st),
+            (Err(msg), _) => self.push_log(msg),
+            (_, Err(e)) => self.push_log(format!("[warn] {e}")),
+        }
+        true
+    }
+
+    fn gate_command(&mut self, words: &[&str]) -> bool {
+        let idx = match words {
+            [] => Some(self.default_gate_agent()),
+            [agent_q] => self.named_agent(agent_q),
+            _ => return false,
+        };
+        if let Some(idx) = idx {
+            self.send_agent_to(idx, Station::ApprovalGate);
+        }
+        true
+    }
+
+    /// Who goes to the gate when nobody is named: the second agent, if there is one.
+    pub fn default_gate_agent(&self) -> usize {
+        usize::from(self.agents.len() > 1)
+    }
+
+    fn coffee_command(&mut self, words: &[&str]) -> bool {
+        if words.is_empty() {
+            self.send_all_to_lounge();
+        }
+        words.is_empty()
+    }
+
+    pub fn send_all_to_lounge(&mut self) {
+        for idx in 0..self.agents.len() {
+            self.send_agent_to(idx, Station::Lounge);
+        }
+    }
+
+    fn diff_command(&mut self, words: &[&str]) -> bool {
+        match words {
+            [] => self.open_diff_for(self.default_inspect_agent()),
+            [agent_q] => {
+                if let Some(idx) = self.named_agent(agent_q) {
+                    self.open_diff_for(Some(idx));
                 }
-                Err(msg) => self.push_log(msg),
-            },
-            ["/move", agent_q, station_q] => {
-                match (self.resolve_agent(agent_q), Station::parse(station_q)) {
-                    (Ok(idx), Ok(st)) => self.send_agent_to(idx, st),
-                    (Err(msg), _) => self.push_log(msg),
-                    (_, Err(e)) => self.push_log(format!("[warn] {e}")),
-                }
             }
-            ["/gate"] => {
-                let idx = if self.agents.len() > 1 { 1 } else { 0 };
-                self.send_agent_to(idx, Station::ApprovalGate);
-            }
-            ["/gate", agent_q] => match self.resolve_agent(agent_q) {
-                Ok(idx) => self.send_agent_to(idx, Station::ApprovalGate),
-                Err(msg) => self.push_log(msg),
-            },
-            ["/coffee"] => {
-                for idx in 0..self.agents.len() {
-                    self.send_agent_to(idx, Station::Lounge);
-                }
-            }
-            ["/diff"] => {
-                let idx = self.default_inspect_agent();
-                self.open_diff_for(idx);
-            }
-            ["/diff", agent_q] => match self.resolve_agent(agent_q) {
-                Ok(idx) => self.open_diff_for(Some(idx)),
-                Err(msg) => self.push_log(msg),
-            },
-            ["/output"] => match self.default_inspect_agent() {
-                Some(idx) => self.open_output_for(idx),
-                None => self.push_log("[warn] No agent to inspect".into()),
-            },
-            ["/output", agent_q] => match self.resolve_agent(agent_q) {
-                Ok(idx) => self.open_output_for(idx),
-                Err(msg) => self.push_log(msg),
-            },
-            ["/quit"] => self.should_quit = true,
-            ["/pipeline"] => self.pipeline_status(),
-            ["/pipeline", "stop"] => self.stop_pipeline(),
-            ["/pipeline", "clean"] => self.clean_worktrees(false),
-            ["/pipeline", "clean", "--force" | "-f"] => self.clean_worktrees(true),
-            // A mistyped flag must not start a chain; `/pipeline clean up the parser` may.
-            ["/pipeline", "clean", flag, ..] if flag.starts_with('-') => {
-                self.pipeline_log(None, "usage: /pipeline clean [--force]".into())
-            }
-            ["/pipeline", input @ ..] => self.start_pipeline(&input.join(" ")),
             _ => return false,
         }
         true
     }
 
+    fn output_command(&mut self, words: &[&str]) -> bool {
+        let found = match words {
+            [] => self
+                .default_inspect_agent()
+                .ok_or("[warn] No agent to inspect".to_string()),
+            [agent_q] => self.resolve_agent(agent_q),
+            _ => return false,
+        };
+        if let Some(idx) = self.or_log(found) {
+            self.open_output_for(idx);
+        }
+        true
+    }
+
+    fn quit_command(&mut self, words: &[&str]) -> bool {
+        self.should_quit |= words.is_empty();
+        words.is_empty()
+    }
+
+    fn pipeline_command(&mut self, words: &[&str]) -> bool {
+        match words {
+            [] => self.pipeline_status(),
+            ["stop"] => self.stop_pipeline(),
+            ["clean", ..] => self.clean_command(words),
+            input => self.start_pipeline(&input.join(" ")),
+        }
+        true
+    }
+
+    fn clean_command(&mut self, words: &[&str]) {
+        let known = CLEAN.iter().find(|(command, _)| *command == words);
+        if let Some(&(_, force)) = known {
+            return self.clean_worktrees(force);
+        }
+        // A mistyped flag must not start a chain; `/pipeline clean up the parser` may.
+        if words[1].starts_with('-') {
+            self.pipeline_log(None, "usage: /pipeline clean [--force]".into())
+        } else {
+            self.start_pipeline(&words.join(" "));
+        }
+    }
+
     /// Who a `/command` goes to: the agent named by its first `@word`, else the inspected
     /// agent. Returns the target and the other words. Logs a warning when there is none.
     fn command_target<'a>(&mut self, parts: &[&'a str]) -> Option<(usize, Vec<&'a str>)> {
-        let mention = parts[1..].iter().position(|w| w.starts_with('@'));
-        let target = match mention {
-            Some(i) => match self.resolve_agent(parts[1 + i]) {
-                Ok(idx) => idx,
-                Err(msg) => {
-                    self.push_log(msg);
-                    return None;
-                }
-            },
-            None => match self.focus {
-                Some(idx) => idx,
-                None => {
-                    self.push_log(format!(
-                        "[warn] Who should do {0}? Add @agent ({0} … @dev) or inspect one with Tab",
-                        parts[0]
-                    ));
-                    return None;
-                }
-            },
+        let mut args = parts[1..].to_vec();
+        let target = match args.iter().position(|w| w.starts_with('@')) {
+            Some(i) => self.resolve_agent(args.remove(i)),
+            None => self.focus.ok_or_else(|| {
+                format!(
+                    "[warn] Who should do {0}? Add @agent ({0} … @dev) or inspect one with Tab",
+                    parts[0]
+                )
+            }),
         };
-        let args = parts[1..]
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| Some(i) != mention)
-            .map(|(_, w)| *w)
-            .collect();
-        Some((target, args))
+        Some((self.or_log(target)?, args))
     }
 
     /// Asks agent `target` to run `skill`, worded the way its harness runs skills.
@@ -1096,79 +1248,91 @@ impl App {
         if self.input.ends_with(char::is_whitespace) {
             return Vec::new();
         }
-        let first = !self.input.trim_start().contains(char::is_whitespace);
         let word = self.input.split_whitespace().last().unwrap_or("");
-        let lower = word.to_lowercase();
-        let fits = |text: &str| text.to_lowercase().starts_with(&lower);
-        let mut out: Vec<Completion> = Vec::new();
-        let mut add = |text: String, detail: String| {
-            if !out.iter().any(|c| c.text == text) {
-                out.push(Completion { text, detail });
-            }
-        };
-
-        if first && word.starts_with('/') {
-            for (name, args, what) in BUILTINS {
-                let short = format!("/{name}");
-                let full = format!("/hk:{name}");
-                let shadowed = self.skills.find(name).is_some();
-                let text = if shadowed || lower.starts_with("/hk:") {
-                    full
-                } else {
-                    short
-                };
-                if fits(&text) {
-                    let detail = if args.is_empty() {
-                        what.to_string()
-                    } else {
-                        format!("{args} · {what}")
-                    };
-                    add(text, detail);
-                }
-            }
-            for a in &self.agents {
-                if let Some(cmd) = a.command.as_deref().filter(|c| fits(c)) {
-                    add(cmd.to_string(), format!("{}'s command", a.name));
-                }
-            }
-            for skill in &self.skills.skills {
-                let text = format!("/{}", skill.name);
-                if fits(&text)
-                    || (skill.name.contains(':') && fits(&format!("/{}", skill.short_name())))
-                {
-                    add(text, skill.description.clone());
-                }
-            }
-        } else if word.starts_with('@') {
-            for a in &self.agents {
-                let text = format!("@{}", a.id);
-                if fits(&text) || fits(&format!("@{}", a.name)) {
-                    add(text, format!("{} · {}", a.name, a.role));
-                }
-            }
-            for a in &self.agents {
-                let role = a.role.as_str();
-                let unique = self
-                    .agents
-                    .iter()
-                    .filter(|b| b.role.eq_ignore_ascii_case(role))
-                    .count()
-                    == 1;
-                let plain = !role.is_empty()
-                    && role
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || "-_".contains(c));
-                let text = format!("@{role}");
-                if unique && plain && fits(&text) {
-                    add(text, format!("role · {}", a.name));
-                }
-            }
-        }
+        let mut out = self.completions_of(word);
+        let mut seen = HashSet::new();
+        out.retain(|c| seen.insert(c.text.clone()));
         // `/` or `@` alone lists everything; a finished word lists nothing more.
-        if out.len() == 1 && out[0].text == word {
+        if matches!(&out[..], [only] if only.text == word) {
             out.clear();
         }
         out
+    }
+
+    fn completions_of(&self, word: &str) -> Vec<Completion> {
+        let first = !self.input.trim_start().contains(char::is_whitespace);
+        match word.chars().next() {
+            Some('/') if first => self.command_completions(word),
+            Some('@') => self.agent_completions(word),
+            _ => Vec::new(),
+        }
+    }
+
+    fn command_completions(&self, word: &str) -> Vec<Completion> {
+        let builtins = BUILTINS.iter().map(|b| self.builtin_completion(b, word));
+        let commands = self.agents.iter().filter_map(|a| {
+            Some(Completion {
+                text: a.command.clone()?,
+                detail: format!("{}'s command", a.name),
+            })
+        });
+        let skills = self.skills.skills.iter().filter(|s| skill_fits(s, word));
+        builtins
+            .chain(commands)
+            .filter(|c| starts_with_word(&c.text, word))
+            .chain(skills.map(|skill| Completion {
+                text: format!("/{}", skill.name),
+                detail: skill.description.clone(),
+            }))
+            .collect()
+    }
+
+    /// A built-in as `/name`, or as `/hk:name` where that is typed or a skill has its name.
+    fn builtin_completion(&self, builtin: &Builtin, word: &str) -> Completion {
+        let Builtin {
+            name, args, what, ..
+        } = builtin;
+        let shadowed = self.skills.find(name).is_some();
+        let prefix = if shadowed || starts_with_word(word, "/hk:") {
+            "/hk:"
+        } else {
+            "/"
+        };
+        let detail = if args.is_empty() {
+            what.to_string()
+        } else {
+            format!("{args} · {what}")
+        };
+        Completion {
+            text: format!("{prefix}{name}"),
+            detail,
+        }
+    }
+
+    fn agent_completions(&self, word: &str) -> Vec<Completion> {
+        let fits = |name: &str| starts_with_word(&format!("@{name}"), word);
+        let ids = self.agents.iter().filter(|a| fits(&a.id) || fits(&a.name));
+        let roles = self.agents.iter().filter(|a| fits(&a.role));
+        ids.map(|a| Completion {
+            text: format!("@{}", a.id),
+            detail: format!("{} · {}", a.name, a.role),
+        })
+        .chain(
+            roles
+                .filter(|a| self.role_names_one(&a.role))
+                .map(|a| Completion {
+                    text: format!("@{}", a.role),
+                    detail: format!("role · {}", a.name),
+                }),
+        )
+        .collect()
+    }
+
+    /// Whether `@role` can be typed and names just one agent.
+    fn role_names_one(&self, role: &str) -> bool {
+        let same = |a: &&IsometricAgent| a.role.eq_ignore_ascii_case(role);
+        let plain = |c: char| c.is_alphanumeric() || "-_".contains(c);
+        !role.is_empty() && role.chars().all(plain) && self.agents.iter().filter(same).count() == 1
     }
 
     /// The highlighted completion, as an index into [`App::completions`].
@@ -1256,166 +1420,92 @@ impl App {
     }
 
     /// Logs what happened to a run, records live output, and updates token/cost telemetry.
-    pub fn apply_run_update(&mut self, update: &crate::dispatch::RunUpdate) {
-        use crate::dispatch::{RunRecord, RunUpdate};
+    pub fn apply_run_update(&mut self, update: &RunUpdate) {
         match update {
-            RunUpdate::Output { agent, line } => {
-                if let Some(i) = self.find_agent_index(agent) {
-                    self.touch(i);
-                    let out = &mut self.info[i].output;
-                    out.push_back(crate::sanitize::display(line));
-                    while out.len() > OUTPUT_HISTORY_LIMIT {
-                        out.pop_front();
-                    }
-                    if let Overlay::Output {
-                        agent_idx,
-                        scroll,
-                        follow,
-                    } = &mut self.overlay
-                        && *agent_idx == i
-                    {
-                        if *follow {
-                            *scroll = 0;
-                        } else {
-                            *scroll = (*scroll + 1).min(out.len().saturating_sub(1));
-                        }
-                    }
-                    if self.agents[i].station != Station::Lounge {
-                        self.set_bubble(i, line);
-                    }
-                }
-                return;
-            }
+            RunUpdate::Output { agent, line } => self.run_said(agent, line),
             RunUpdate::Usage { agent, usage } => {
                 if let Some(i) = self.find_agent_index(agent) {
                     self.info[i].usage.add(*usage);
                 }
-                return;
             }
-            _ => {}
+            _ => self.run_moved_on(update),
         }
-        let agent = match update {
-            RunUpdate::Queued { agent, .. }
-            | RunUpdate::Capped { agent, .. }
-            | RunUpdate::Started { agent, .. }
-            | RunUpdate::Failed { agent, .. } => agent,
-            RunUpdate::Finished(rec) => &rec.agent,
-            RunUpdate::Output { .. } | RunUpdate::Usage { .. } => unreachable!(),
+    }
+
+    /// A line of a run's live output.
+    fn run_said(&mut self, agent: &str, line: &str) {
+        let Some(i) = self.find_agent_index(agent) else {
+            return;
         };
+        self.touch(i);
+        self.info[i].push_output(crate::sanitize::display(line));
+        self.keep_output_in_view(i);
+        if self.agents[i].station != Station::Lounge {
+            self.set_bubble(i, line);
+        }
+    }
+
+    /// Scrolled up in agent `i`'s output: keeps the same lines in view as one arrives below.
+    fn keep_output_in_view(&mut self, i: usize) {
+        let last = self.info[i].output.len().saturating_sub(1);
+        if let Overlay::Output {
+            agent_idx,
+            scroll,
+            follow,
+        } = &mut self.overlay
+            && *agent_idx == i
+        {
+            *scroll = if *follow { 0 } else { (*scroll + 1).min(last) };
+        }
+    }
+
+    /// A run was queued, started or ended.
+    fn run_moved_on(&mut self, update: &RunUpdate) {
+        let agent = update.agent();
         let idx = self.find_agent_index(agent);
-        let name = idx.map_or(agent.as_str(), |i| self.agents[i].name.as_str());
-        // Lines about what happened before the run started, logged ahead of it.
-        let mut before = Vec::new();
-        let line = match update {
-            RunUpdate::Queued { waiting, .. } => format!("[{name}] queued ({waiting} waiting)"),
-            RunUpdate::Capped { ahead, limit, .. } => {
-                let s = if *limit == 1 { "" } else { "s" };
-                format!(
-                    "[{name}] waiting: {limit} run{s} already going (max_parallel_runs); {ahead} ahead"
-                )
-            }
-            RunUpdate::Started {
-                prompt,
-                resumed,
-                notes,
-                ..
-            } => {
-                before.extend(notes.iter().map(|n| format!("[{name}] {n}")));
-                let again = if resumed.is_some() { " (resumed)" } else { "" };
-                format!("[{name}] ▶ {}{again}", first_line(prompt))
-            }
-            RunUpdate::Failed { error, .. } => format!("[{name}] ✗ {}", first_line(error)),
-            RunUpdate::Finished(rec) if rec.cancelled => format!("[{name}] ■ cancelled"),
-            RunUpdate::Finished(rec) if rec.ok => format!(
-                "[{name}] ✓ {}",
-                rec.result.as_deref().map_or("done", first_line)
-            ),
-            RunUpdate::Finished(rec) => {
-                let code = rec
-                    .exit_code
-                    .map_or(String::new(), |c| format!(" (exit {c})"));
-                let why = rec.error.as_deref().or(rec.result.as_deref());
-                match why {
-                    Some(w) => format!("[{name}] ✗ failed{code}: {}", first_line(w)),
-                    None => format!("[{name}] ✗ failed{code}"),
-                }
-            }
-            RunUpdate::Output { .. } | RunUpdate::Usage { .. } => unreachable!(),
-        };
+        let name = idx.map_or(agent, |i| &self.agents[i].name).to_string();
         if let Some(i) = idx {
             self.touch(i);
-            match update {
+            self.record_run(i, update);
+        }
+        for note in run_notes(update) {
+            self.push_log_for(idx, format!("[{name}] {note}"));
+        }
+        if let Some((tag, ok, text)) = tagged_end(update) {
+            self.stage_run_ended(tag, ok, text);
+        }
+        if let RunUpdate::Finished(rec) = update {
+            self.drop_requests_of(rec.run_id.as_deref());
+        }
+    }
+
+    /// Shows a run of agent `i` in the inspector.
+    fn record_run(&mut self, i: usize, update: &RunUpdate) {
+        match update {
+            RunUpdate::Started { prompt, .. } => {
+                let info = &mut self.info[i];
                 // The worktree exists now (a run creates it); show the branch it is on.
-                RunUpdate::Started { prompt, .. } => {
-                    if let Some(b) = self.info[i]
-                        .worktree
-                        .as_deref()
-                        .and_then(crate::gate::git_branch)
-                    {
-                        self.info[i].branch = Some(b);
-                    }
-                    self.info[i]
-                        .output
-                        .push_back(format!("─── ▶ {} ───", first_line(prompt)));
-                    while self.info[i].output.len() > OUTPUT_HISTORY_LIMIT {
-                        self.info[i].output.pop_front();
-                    }
-                }
-                RunUpdate::Finished(rec) => {
-                    self.info[i].last_run = Some(rec.clone());
-                    if let Some(cost) = rec.cost_usd.filter(|&c| c > 0.0)
-                        && self.info[i].usage.cost_usd <= 0.0
-                    {
-                        self.info[i].usage.add(UsageStats {
-                            cost_usd: cost,
-                            ..UsageStats::default()
-                        });
-                    }
-                }
-                _ => {}
+                let branch = info.worktree.as_deref().and_then(crate::gate::git_branch);
+                info.branch = branch.or(info.branch.take());
+                info.push_output(format!("─── ▶ {} ───", first_line(prompt)));
             }
+            RunUpdate::Finished(rec) => self.info[i].run_finished(rec),
+            _ => {}
         }
-        for note in before {
-            self.push_log_for(idx, note);
-        }
-        self.push_log_for(idx, line);
+    }
 
-        let tagged = match update {
-            RunUpdate::Finished(rec) => rec.tag.as_deref().map(|t| {
-                let text = if rec.ok {
-                    rec.result.clone()
-                } else if rec.cancelled {
-                    Some("cancelled".to_string())
-                } else {
-                    rec.error.clone().or(rec.result.clone())
-                };
-                (t, rec.ok, text)
-            }),
-            RunUpdate::Failed { tag, error, .. } => {
-                tag.as_deref().map(|t| (t, false, Some(error.clone())))
-            }
-            _ => None,
-        };
-        if let Some((tag, ok, text)) = tagged {
-            let tag = tag.to_string();
-            self.stage_run_ended(&tag, ok, text);
-        }
-
-        // A run that ended can't be waiting for Y/N any more. Its hook was stopped along
-        // with it (on /cancel or quit) before it could withdraw, so drop what it left.
-        if let RunUpdate::Finished(RunRecord {
-            run_id: Some(run), ..
-        }) = update
-        {
-            let left: Vec<String> = self
-                .approvals
-                .iter()
-                .filter(|r| r.run_id.as_deref() == Some(run.as_str()))
-                .filter_map(|r| r.request_id.clone())
-                .collect();
-            for id in left {
-                self.withdraw_approval(&id);
-            }
+    /// A run that ended can't be waiting for Y/N any more. Its hook was stopped along with it
+    /// (on /cancel or quit) before it could withdraw, so drop what it left.
+    fn drop_requests_of(&mut self, run: Option<&str>) {
+        let of_run = |r: &&ApprovalRequest| run.is_some() && r.run_id.as_deref() == run;
+        let left: Vec<String> = self
+            .approvals
+            .iter()
+            .filter(of_run)
+            .filter_map(|r| r.request_id.clone())
+            .collect();
+        for id in left {
+            self.withdraw_approval(&id);
         }
     }
 
@@ -1475,6 +1565,49 @@ impl App {
         }
     }
 
+    /// The stage the chain is on.
+    fn stage(&self) -> Option<&PipelineStageConfig> {
+        self.chain.as_ref().map(|c| &self.stages[c.stage])
+    }
+
+    /// Whether the current stage's work goes to reviewers.
+    fn reviewed(&self) -> bool {
+        self.stage().is_some_and(PipelineStageConfig::reviewed)
+    }
+
+    /// The current stage's agent, when it has one.
+    fn chain_agent(&self) -> Option<usize> {
+        self.stage_agent(self.chain.as_ref()?.stage).ok()
+    }
+
+    /// Ticket `n` of the current stage.
+    fn ticket(&self, n: u64) -> Option<&TicketRun> {
+        self.chain.as_ref()?.ticket(n)
+    }
+
+    /// Whether a ticket of the current stage failed.
+    fn some_failed(&self) -> bool {
+        let tickets = self.chain.iter().flat_map(|c| c.tickets.iter().flatten());
+        tickets.into_iter().any(|t| t.failed.is_some())
+    }
+
+    /// How the current stage goes through its work; `None` without a chain.
+    fn flow(&self) -> Option<Flow> {
+        self.chain.as_ref()?.tickets.as_ref()?;
+        let stage = self.stage()?;
+        if stage.parallel() {
+            Some(Flow::Pool)
+        } else {
+            stage.ship.then_some(Flow::InTurn)
+        }
+    }
+
+    /// Like [`App::resolve_agent`], with the reason in a form to go on a sentence with.
+    fn agent_called(&self, query: &str) -> Result<usize, String> {
+        self.resolve_agent(query)
+            .map_err(|e| e.trim_start_matches("[warn] ").to_string())
+    }
+
     /// Who does stage `i`: its agent's index, or why there is none.
     fn stage_agent(&self, i: usize) -> Result<usize, String> {
         let stage = &self.stages[i];
@@ -1483,8 +1616,8 @@ impl App {
             .as_deref()
             .ok_or_else(|| format!("stage {} has no role", stage.name))?;
         let idx = self
-            .resolve_agent(role)
-            .map_err(|e| format!("stage {}: {}", stage.name, e.trim_start_matches("[warn] ")))?;
+            .agent_called(role)
+            .map_err(|e| format!("stage {}: {e}", stage.name))?;
         if self.agents[idx].harness.is_none() {
             return Err(format!(
                 "stage {}: {} has no harness to run it",
@@ -1499,9 +1632,9 @@ impl App {
         let stage = &self.stages[i];
         let mut out = Vec::new();
         for who in stage.workers() {
-            let idx = self.resolve_agent(&who).map_err(|e| {
-                format!("stage {}: {}", stage.name, e.trim_start_matches("[warn] "))
-            })?;
+            let idx = self
+                .agent_called(&who)
+                .map_err(|e| format!("stage {}: {e}", stage.name))?;
             if self.agents[idx].harness.is_none() {
                 return Err(format!(
                     "stage {}: {} has no harness to run it",
@@ -1540,24 +1673,27 @@ impl App {
                     .into(),
             );
         }
-        for (i, stage) in self.stages.iter().enumerate() {
-            self.stage_agent(i)?;
-            self.stage_workers(i)?;
-            for r in &stage.reviewers {
-                let idx = self.resolve_agent(r).map_err(|e| {
-                    format!(
-                        "stage {} reviewer: {}",
-                        stage.name,
-                        e.trim_start_matches("[warn] ")
-                    )
-                })?;
-                if self.agents[idx].harness.is_none() {
-                    return Err(format!(
-                        "stage {}: reviewer {} has no harness",
-                        stage.name, self.agents[idx].name
-                    ));
-                }
-            }
+        (0..self.stages.len()).try_for_each(|i| self.check_stage(i))
+    }
+
+    fn check_stage(&self, i: usize) -> Result<(), String> {
+        self.stage_agent(i)?;
+        self.stage_workers(i)?;
+        let stage = &self.stages[i];
+        let mut reviewers = stage.reviewers.iter();
+        reviewers.try_for_each(|r| self.check_reviewer(&stage.name, r))
+    }
+
+    fn check_reviewer(&self, stage: &str, reviewer: &str) -> Result<(), String> {
+        let idx = self
+            .agent_called(reviewer)
+            .map_err(|e| format!("stage {stage} reviewer: {e}"))?;
+        let agent = &self.agents[idx];
+        if agent.harness.is_none() {
+            return Err(format!(
+                "stage {stage}: reviewer {} has no harness",
+                agent.name
+            ));
         }
         Ok(())
     }
@@ -1590,101 +1726,115 @@ impl App {
                 "the saved chain doesn't fit the configured stages; dropped it".into(),
             );
         }
-        for i in 0..self.stages.len() {
-            let status = match i.cmp(&state.stage) {
-                std::cmp::Ordering::Less => StageStatus::Done,
-                std::cmp::Ordering::Equal => StageStatus::Active,
-                std::cmp::Ordering::Greater => StageStatus::Pending,
-            };
-            self.set_stage_status(i, status);
-        }
+        self.mark_stages(state.stage);
         let name = self.stages[state.stage].name.clone();
         self.pipeline_log(None, format!("resuming at {name}"));
-        // Runs waiting for a worktree go round again too: their worktree is checked first.
-        let mut rerun = std::mem::take(&mut state.waiting);
-        rerun.append(&mut state.parked);
-        for t in state.tickets.iter_mut().flatten() {
-            t.preparing = None;
-        }
+        let stopped = state.take_runs();
         let phase = state.phase;
         self.chain = Some(state);
         self.chain_changed = true;
-        let shipping = self.stages[self.chain.as_ref().map_or(0, |c| c.stage)].ship
-            && !self.parallel()
-            && self.chain.as_ref().is_some_and(|c| c.tickets.is_some());
-        match phase {
-            // The git work that was out is asked for again; a ship step is safe to repeat.
-            Phase::Main if rerun.is_empty() && shipping => {
-                let Some(chain) = &mut self.chain else { return };
-                if chain.default_branch.is_none() {
-                    chain.tickets = None;
-                    chain.shipping = None;
-                    return self.begin_stage();
-                }
-                chain.shipping = None;
-                self.continue_tickets()
-            }
-            Phase::Main
-                if rerun.is_empty()
-                    && self.parallel()
-                    && self.chain.as_ref().is_some_and(|c| c.tickets.is_some()) =>
-            {
-                self.fill_pool();
-                self.check_settled();
-            }
-            Phase::Main if rerun.is_empty() => self.begin_stage(),
-            Phase::Gate => self.open_gate(),
-            Phase::Hold => self.open_hold(),
-            // Integrating starts again from the base, so it is safe to repeat.
-            // Integrated already, and its pull requests were opening: go on with those. To
-            // integrate again could conflict with what moved since, or ask you twice.
-            Phase::Integrate
-                if self
-                    .chain
-                    .as_ref()
-                    .and_then(|c| c.integration.as_ref())
-                    .is_some_and(|ig| ig.sha.is_some()) =>
-            {
-                if let Some(chain) = &mut self.chain {
-                    chain.shipping = None;
-                }
-                self.after_integration()
-            }
-            Phase::Integrate => self.start_integration(),
-            // Runs that were out when Hakoniwa stopped were stopped with it: start them again.
-            _ => {
-                let worktrees = self.ticket_worktrees();
-                for run in rerun {
-                    let (kind, ticket) = self.run_role(&run);
-                    if worktrees && ticket.is_some() {
-                        self.park(Pending {
-                            kind: Some(kind),
-                            ticket,
-                            ..run
-                        });
-                        continue;
-                    }
-                    let tag = match self.resolve_agent(&run.agent) {
-                        Ok(idx) => {
-                            let env = self.ticket_env(ticket);
-                            self.dispatch_stage_run(idx, run.prompt, kind, ticket, run.folder, env)
-                        }
-                        Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
-                    };
-                    // A ticket's own run gets a new tag; the ticket follows it.
-                    if kind == RunKind::Work
-                        && let Some(t) = self.ticket_mut(ticket)
-                    {
-                        t.tag = tag;
-                    }
-                }
-                // Then the tickets not started yet, up to the caps.
-                self.fill_pool();
-            }
+        self.resume_phase(phase, stopped);
+    }
+
+    /// Shows the stages before `current` as done, and the ones after it as still to do.
+    fn mark_stages(&mut self, current: usize) {
+        for i in 0..self.stages.len() {
+            let status = match i.cmp(&current) {
+                Ordering::Less => StageStatus::Done,
+                Ordering::Equal => StageStatus::Active,
+                Ordering::Greater => StageStatus::Pending,
+            };
+            self.set_stage_status(i, status);
         }
     }
 
-    /// Starts the current stage's own run.
+    /// `stopped` are the runs that were out when Hakoniwa stopped: they stopped with it.
+    fn resume_phase(&mut self, phase: Phase, stopped: Vec<Pending>) {
+        match phase {
+            Phase::Main | Phase::Review => self.resume_work(phase, stopped),
+            Phase::Gate => self.open_gate(),
+            Phase::Hold => self.open_hold(),
+            Phase::Integrate => self.resume_integration(),
+        }
+    }
+
+    fn resume_work(&mut self, phase: Phase, stopped: Vec<Pending>) {
+        if phase == Phase::Main && stopped.is_empty() {
+            return self.resume_stage();
+        }
+        let started = stopped.into_iter().try_for_each(|r| self.run_again(r));
+        match started {
+            // Then the tickets not started yet, up to the caps.
+            Ok(()) => self.fill_pool(),
+            Err(why) => self.fail_stage(why),
+        }
+    }
+
+    /// Goes on with a stage that had no run out.
+    fn resume_stage(&mut self) {
+        match self.flow() {
+            Some(Flow::InTurn) => self.resume_shipping(),
+            Some(Flow::Pool) => {
+                self.fill_pool();
+                self.check_settled();
+            }
+            None => self.begin_stage(),
+        }
+    }
+
+    /// The git work that was out is asked for again; a ship step is safe to repeat.
+    fn resume_shipping(&mut self) {
+        let Some(chain) = &mut self.chain else { return };
+        chain.shipping = None;
+        if chain.default_branch.is_none() {
+            chain.tickets = None;
+            return self.begin_stage();
+        }
+        self.continue_tickets()
+    }
+
+    fn resume_integration(&mut self) {
+        let Some(chain) = &mut self.chain else { return };
+        if chain.integration.as_ref().is_some_and(|i| i.sha.is_some()) {
+            // Integrated already, and its pull requests were opening: go on with those. To
+            // integrate again could conflict with what moved since, or ask you twice.
+            chain.shipping = None;
+            self.after_integration()
+        } else {
+            // Integrating starts again from the base, so it is safe to repeat.
+            self.start_integration()
+        }
+    }
+
+    /// Starts a run again that stopped when Hakoniwa did.
+    fn run_again(&mut self, run: Pending) -> Result<(), String> {
+        let (kind, ticket) = self.run_role(&run);
+        if self.ticket_worktrees() && ticket.is_some() {
+            // Its worktree is checked first.
+            self.park(Pending {
+                kind: Some(kind),
+                ticket,
+                ..run
+            });
+            return Ok(());
+        }
+        let idx = self.agent_called(&run.agent)?;
+        let env = self.ticket_env(ticket);
+        let tag = self.dispatch_stage_run(idx, run.prompt, kind, ticket, run.folder, env);
+        // A ticket's own run gets a new tag; the ticket follows it.
+        if kind == RunKind::Work {
+            self.set_ticket_tag(ticket, tag);
+        }
+        Ok(())
+    }
+
+    fn set_ticket_tag(&mut self, ticket: Option<u64>, tag: Option<String>) {
+        if let Some(t) = self.ticket_mut(ticket) {
+            t.tag = tag;
+        }
+    }
+
+    /// Starts the current stage's own run, or lists the tickets it works.
     fn begin_stage(&mut self) {
         let Some(chain) = &self.chain else { return };
         let i = chain.stage;
@@ -1693,53 +1843,50 @@ impl App {
             Err(why) => return self.fail_stage(why),
         };
         let stage = self.stages[i].clone();
-        let input = chain.input.clone();
         self.set_stage_status(i, StageStatus::Active);
         let name = self.agents[idx].name.clone();
         self.pipeline_log(Some(idx), format!("{} → {name}", stage.name));
         let station = stage.station.unwrap_or(self.agents[idx].home_station);
         self.send_agent_to(idx, station);
-        let Some(chain) = &mut self.chain else { return };
-        chain.phase = Phase::Main;
-        chain.result = None;
-        chain.review = Review::default();
-        chain.tickets = None;
-        chain.listing = None;
+        self.clear_work(stage.per_ticket);
         if stage.per_ticket {
-            chain.integration = None;
+            self.list_tickets(idx, &stage.name);
+        } else {
+            self.run_stage(idx, &stage.name);
         }
-        self.chain_changed = true;
-        if stage.per_ticket {
-            // The tickets are listed now, so ones an earlier stage just filed are in.
-            let tag = chain.next_tag();
-            chain.listing = Some(tag.clone());
-            self.run_actions
-                .push(RunAction::Ticket(TicketAction::List { tag }));
-            return self.pipeline_log(
+    }
+
+    fn clear_work(&mut self, per_ticket: bool) {
+        if let Some(chain) = &mut self.chain {
+            chain.begin_stage(per_ticket);
+            self.chain_changed = true;
+        }
+    }
+
+    /// The tickets are listed as the stage starts, so ones an earlier stage just filed are in.
+    fn list_tickets(&mut self, idx: usize, stage: &str) {
+        let Some(chain) = &mut self.chain else { return };
+        let tag = chain.next_tag();
+        chain.listing = Some(tag.clone());
+        self.run_actions
+            .push(RunAction::Ticket(TicketAction::List { tag }));
+        let label = crate::tickets::READY_LABEL;
+        self.pipeline_log(Some(idx), format!("{stage}: listing {label} tickets"));
+    }
+
+    fn run_stage(&mut self, idx: usize, stage: &str) {
+        let Some(chain) = &self.chain else { return };
+        let prompt = self.stage_prompt_for(idx, &chain.input);
+        // After a parallel stage, in the worktree where its tickets were merged together.
+        let (folder, env) = self.integration_place().unzip();
+        if let Some(path) = &folder {
+            let shown = self.shown_path(path);
+            self.pipeline_log(
                 Some(idx),
-                format!(
-                    "{}: listing {} tickets",
-                    stage.name,
-                    crate::tickets::READY_LABEL
-                ),
+                format!("{stage}: working in the integration worktree {shown}"),
             );
         }
-        let prompt = self.stage_prompt_for(idx, &input);
-        // After a parallel stage, in the worktree where its tickets were merged together.
-        let (folder, env) = match self.integration_place() {
-            Some((path, env)) => {
-                let shown = self.shown_path(&path);
-                self.pipeline_log(
-                    Some(idx),
-                    format!(
-                        "{}: working in the integration worktree {shown}",
-                        stage.name
-                    ),
-                );
-                (Some(path), env)
-            }
-            None => (None, Vec::new()),
-        };
+        let env = env.unwrap_or_default();
         self.dispatch_stage_run(idx, prompt, RunKind::Work, None, folder, env);
     }
 
@@ -1767,78 +1914,86 @@ impl App {
         }
         chain.listing = None;
         self.chain_changed = true;
-        let mut tickets = match list {
-            Ok(t) => t,
-            Err(e) => return self.fail_stage(format!("couldn't list tickets: {}", first_line(&e))),
-        };
+        if let Err(why) = self.take_tickets(list) {
+            self.fail_stage(why);
+        }
+    }
+
+    fn take_tickets(&mut self, list: Result<Vec<Ticket>, String>) -> Result<(), String> {
+        let mut tickets = list.map_err(|e| format!("couldn't list tickets: {}", first_line(&e)))?;
         tickets.sort_by_key(|t| t.number);
         tickets.dedup_by_key(|t| t.number);
-        let i = chain.stage;
-        let stage = self.stages[i].name.clone();
-        let idx = match self.stage_agent(i) {
-            Ok(idx) => idx,
-            Err(why) => return self.fail_stage(why),
-        };
+        let idx = self.worker(None)?;
+        let stage = self.unit_label(None);
         let label = crate::tickets::READY_LABEL;
         if tickets.is_empty() {
             let none = format!("no {label} tickets");
             self.pipeline_log(Some(idx), format!("{stage}: {none}"));
-            if let Some(chain) = &mut self.chain {
-                chain.tickets = Some(Vec::new());
-                chain.result = Some(none);
-            }
-            return self.check_settled();
+            self.nothing_to_do(none);
+        } else {
+            let (n, s) = (tickets.len(), plural(tickets.len()));
+            self.pipeline_log(Some(idx), format!("{stage}: {n} {label} ticket{s}"));
+            self.start_tickets(idx, tickets);
         }
-        let n = tickets.len();
-        let s = if n == 1 { "" } else { "s" };
-        self.pipeline_log(Some(idx), format!("{stage}: {n} {label} ticket{s}"));
-        if self.stages[i].parallel() {
-            if let Some(chain) = &mut self.chain {
-                chain.tickets = Some(tickets.into_iter().map(TicketRun::new).collect());
-            }
-            self.fill_pool();
-            // With the budget already spent, none started: ask you at once.
-            return self.check_settled();
+        Ok(())
+    }
+
+    fn nothing_to_do(&mut self, why: String) {
+        if let Some(chain) = &mut self.chain {
+            chain.tickets = Some(Vec::new());
+            chain.result = Some(why);
         }
-        if self.stages[i].ship && self.worktrees.is_some() {
-            // One at a time, each in its own worktree: the agent's folder isn't touched.
-            if let Some(chain) = &mut self.chain {
-                chain.tickets = Some(tickets.into_iter().map(TicketRun::new).collect());
+        self.check_settled();
+    }
+
+    fn start_tickets(&mut self, idx: usize, tickets: Vec<Ticket>) {
+        let Some(chain) = &mut self.chain else { return };
+        chain.tickets = Some(tickets.iter().cloned().map(TicketRun::new).collect());
+        match self.flow() {
+            Some(Flow::Pool) => {
+                self.fill_pool();
+                // With the budget already spent, none started: ask you at once.
+                self.check_settled();
             }
+            Some(Flow::InTurn) => self.start_shipping(idx),
+            None => {
+                for ticket in &tickets {
+                    let prompt = self.stage_prompt_for(idx, &ticket.heading());
+                    self.start_ticket(idx, ticket, prompt);
+                }
+            }
+        }
+    }
+
+    /// One ticket at a time, each to its pull request.
+    fn start_shipping(&mut self, idx: usize) {
+        if self.worktrees.is_some() {
+            // Each in its own worktree: the agent's folder isn't touched.
             return self.continue_tickets();
         }
-        if self.stages[i].ship {
-            // One at a time, each to its pull request: the folder is got ready first.
-            let runs = tickets.into_iter().map(TicketRun::new).collect();
-            let agent = self.agents[idx].id.clone();
-            let name = self.agents[idx].name.clone();
-            if let Some(chain) = &mut self.chain {
-                chain.tickets = Some(runs);
-                let tag = chain.next_tag();
-                chain.shipping = Some(tag.clone());
-                self.run_actions
-                    .push(RunAction::Ticket(TicketAction::Prepare { tag, agent }));
-            }
-            return self.pipeline_log(
-                Some(idx),
-                format!("{stage}: getting {name}'s folder ready (up-to-date default branch)"),
-            );
-        }
+        let agent = self.agents[idx].id.clone();
         let name = self.agents[idx].name.clone();
-        if let Some(chain) = &mut self.chain {
-            chain.tickets = Some(tickets.iter().cloned().map(TicketRun::new).collect());
+        let stage = self.unit_label(None);
+        // The folder is got ready first.
+        let Some(chain) = &mut self.chain else { return };
+        let tag = chain.next_tag();
+        chain.shipping = Some(tag.clone());
+        self.run_actions
+            .push(RunAction::Ticket(TicketAction::Prepare { tag, agent }));
+        self.pipeline_log(
+            Some(idx),
+            format!("{stage}: getting {name}'s folder ready (up-to-date default branch)"),
+        );
+    }
+
+    /// Starts agent `idx` on a ticket.
+    fn start_ticket(&mut self, idx: usize, ticket: &Ticket, prompt: String) {
+        let tag = self.start_ticket_work(idx, prompt, ticket.number);
+        if tag.is_some() {
+            let name = self.agents[idx].name.clone();
+            self.pipeline_log(Some(idx), format!("{} → {name}", ticket.heading()));
         }
-        for ticket in tickets {
-            let heading = ticket.heading();
-            let prompt = self.stage_prompt_for(idx, &heading);
-            let tag = self.start_ticket_work(idx, prompt, ticket.number);
-            if tag.is_some() {
-                self.pipeline_log(Some(idx), format!("{heading} → {name}"));
-            }
-            if let Some(t) = self.ticket_mut(Some(ticket.number)) {
-                t.tag = tag;
-            }
-        }
+        self.set_ticket_tag(Some(ticket.number), tag);
     }
 
     /// Starts a run for the chain and returns its tag. `folder` is where it runs, when not
@@ -1915,14 +2070,11 @@ impl App {
     /// Where a stage that doesn't work tickets runs after a parallel stage integrated: the
     /// integration worktree, with its env.
     fn integration_place(&self) -> Option<(PathBuf, Vec<(String, String)>)> {
-        let chain = self.chain.as_ref()?;
-        if self.stages[chain.stage].per_ticket {
-            return None;
-        }
-        let ig = chain.integration.as_ref()?;
-        ig.sha.as_ref()?;
-        let path = ig.worktree.clone()?;
-        Some((path, ig.env.clone().into_iter().collect()))
+        self.stage().filter(|stage| !stage.per_ticket)?;
+        let integration = self.chain.as_ref()?.integration.as_ref();
+        let ig = integration.filter(|ig| ig.sha.is_some())?;
+        let env = ig.env.clone().into_iter().collect();
+        ig.worktree.clone().map(|path| (path, env))
     }
 
     /// Once a parallel stage's tickets settled: merges the ones done, in ticket order, in the
@@ -2027,69 +2179,65 @@ impl App {
 
     /// How integrating went: the stage goes on, or holds for you on a conflict or a failed
     /// suite.
-    fn integration_done(
-        &mut self,
-        tag: &str,
-        answer: Result<crate::worktrees::Integrated, crate::worktrees::Failure>,
-    ) {
-        let Some(chain) = &mut self.chain else { return };
-        let Some(ig) = chain
-            .integration
-            .as_mut()
-            .filter(|ig| ig.tag.as_deref() == Some(tag))
-        else {
+    fn integration_done(&mut self, tag: &str, answer: Result<Integrated, Failure>) {
+        let integration = self.chain.as_mut().and_then(|c| c.integration.as_mut());
+        let Some(ig) = integration.filter(|ig| ig.tag.as_deref() == Some(tag)) else {
             return; // for a chain that stopped meanwhile
         };
         ig.tag = None;
         self.chain_changed = true;
-        let stage = self.stages[chain.stage].name.clone();
-        let done = match answer {
-            Ok(done) => done,
-            Err(crate::worktrees::Failure::PortBusy(port)) => {
-                let slot = ig.slot.take();
-                chain.busy_slots.extend(slot);
-                let slot = slot.map_or("?".into(), |s| s.to_string());
-                self.pipeline_log(
-                    None,
-                    format!(
-                        "{stage}: port {port} of slot {slot} is in use by another program; \
-                         integrating on the next slot"
-                    ),
-                );
-                return self.start_integration();
+        match answer {
+            Ok(done) => self.integrated(done),
+            Err(Failure::PortBusy(port)) => self.integrate_on_next_slot(port),
+            Err(Failure::Error(e)) => {
+                self.fail_stage(format!("couldn't integrate: {}", first_line(&e)))
             }
-            Err(crate::worktrees::Failure::Error(e)) => {
-                return self.fail_stage(format!("couldn't integrate: {}", first_line(&e)));
-            }
+        }
+    }
+
+    fn integrate_on_next_slot(&mut self, port: u16) {
+        let stage = self.unit_label(None);
+        let Some(chain) = &mut self.chain else { return };
+        let slot = chain.integration.as_mut().and_then(|ig| ig.slot.take());
+        chain.busy_slots.extend(slot);
+        let busy = port_in_use(port, slot);
+        self.pipeline_log(
+            None,
+            format!("{stage}: {busy}; integrating on the next slot"),
+        );
+        self.start_integration();
+    }
+
+    fn integrated(&mut self, done: Integrated) {
+        let stage = self.unit_label(None);
+        let Some(chain) = &mut self.chain else { return };
+        let Some(ig) = &mut chain.integration else {
+            return;
         };
         ig.worktree = Some(done.ready.path.clone());
         ig.setup_completed = true;
         ig.merged = done.merged;
-        ig.sha = Some(done.sha.clone());
+        ig.test = suite_outcome(done.test, done.conflict.is_some());
         ig.conflict = done.conflict;
-        ig.test = match (&done.test, &ig.conflict) {
-            (Some(Ok(())), _) => Some("passed".into()),
-            (Some(Err(e)), _) => Some(format!("failed: {e}")),
-            (None, Some(_)) => None,
-            (None, None) => Some("worktrees.test isn't set".into()),
-        };
+        ig.sha = Some(done.sha.clone());
         let needs_you = ig.needs_you();
-        if chain.default_branch.is_none() {
-            chain.default_branch = done.ready.default_branch.clone();
-        }
-        let short = &done.sha[..done.sha.len().min(12)];
-        if !done.ready.notes.is_empty() {
-            let shown = self.shown_path(&done.ready.path);
-            self.pipeline_log(
-                None,
-                format!("integration: {shown} {}", done.ready.notes.join("; ")),
-            );
-        }
+        chain.learn_default_branch(&done.ready);
+        self.log_worktree_notes(None, "integration", &done.ready);
         if needs_you {
             return self.open_hold();
         }
+        let short = &done.sha[..done.sha.len().min(12)];
         self.pipeline_log(None, format!("{stage}: integrated at {short}"));
         self.after_integration();
+    }
+
+    /// What was done to get a worktree ready for `what`, if anything.
+    fn log_worktree_notes(&mut self, agent: Option<usize>, what: &str, ready: &Ready) {
+        if !ready.notes.is_empty() {
+            let shown = self.shown_path(&ready.path);
+            let notes = ready.notes.join("; ");
+            self.pipeline_log(agent, format!("{what}: {shown} {notes}"));
+        }
     }
 
     /// The integration passed (or you went on past its failed suite). With `ship`, each
@@ -2267,59 +2415,50 @@ impl App {
     /// On a parallel stage: starts the next tickets, in order, while a pool agent is free and
     /// fewer than the stage's `max_parallel` are in flight. Once the budget is spent, none.
     fn fill_pool(&mut self) {
-        if !self.parallel() {
-            return;
-        }
         loop {
-            let Some(chain) = &self.chain else { return };
-            let i = chain.stage;
-            let stage = &self.stages[i];
-            let reviewed = !stage.reviewers.is_empty();
-            let Some(tickets) = &chain.tickets else {
-                return;
-            };
-            let in_flight = tickets
-                .iter()
-                .filter(|t| t.agent.is_some() && t.failed.is_none())
-                .filter(|t| t.result.is_none() || (reviewed && !t.review.settled()))
-                .count();
-            if in_flight >= stage.ticket_limit() {
-                return;
-            }
-            let Some(next) = tickets
-                .iter()
-                .find(|t| t.agent.is_none() && t.failed.is_none())
-                .map(|t| t.ticket.clone())
-            else {
-                return;
-            };
-            if self.budget_spent() {
-                return; // what is out finishes; the rest wait for you once it has
-            }
-            let workers = match self.stage_workers(i) {
-                Ok(w) => w,
+            match self.next_in_pool() {
+                Ok(Some((idx, ticket))) => self.assign(idx, &ticket),
+                Ok(None) => return,
                 Err(why) => return self.fail_stage(why),
-            };
-            let busy = |id: &str| {
-                let doing = |p: &Pending| {
-                    p.agent == id && matches!(p.kind, Some(RunKind::Work) | Some(RunKind::Fix))
-                };
-                tickets.iter().any(|t| {
-                    t.agent.as_deref() == Some(id) && t.failed.is_none() && t.result.is_none()
-                }) || chain.waiting.iter().any(doing)
-                    || chain.parked.iter().any(doing)
-            };
-            let Some(idx) = workers.into_iter().find(|&idx| !busy(&self.agents[idx].id)) else {
-                return;
-            };
-            let id = self.agents[idx].id.clone();
-            if let Some(t) = self.ticket_mut(Some(next.number)) {
-                t.agent = Some(id);
             }
-            self.chain_changed = true;
-            let prompt = self.stage_prompt_for(idx, &next.heading());
-            self.start_ticket_work(idx, prompt, next.number);
         }
+    }
+
+    /// The next ticket to start and the agent for it, when both can.
+    fn next_in_pool(&self) -> Result<Option<(usize, Ticket)>, String> {
+        let (Some(chain), Some(ticket)) = (&self.chain, self.next_ticket()) else {
+            return Ok(None);
+        };
+        let mut workers = self.stage_workers(chain.stage)?.into_iter();
+        let free = workers.find(|&idx| !chain.is_working(&self.agents[idx].id));
+        Ok(free.map(|idx| (idx, ticket.clone())))
+    }
+
+    /// The parallel stage the chain is on, and its tickets once they are listed.
+    fn pool(&self) -> Option<(&PipelineStageConfig, &[TicketRun])> {
+        let stage = self.stage().filter(|s| s.parallel())?;
+        Some((stage, self.chain.as_ref()?.tickets.as_ref()?))
+    }
+
+    /// The next ticket a pool may start. Once the budget is spent, what is out finishes, and
+    /// the rest wait for you once it has.
+    fn next_ticket(&self) -> Option<&Ticket> {
+        let (stage, tickets) = self.pool()?;
+        if in_flight(stage, tickets) >= stage.ticket_limit() || self.budget_spent() {
+            return None;
+        }
+        let next = tickets.iter().find(|t| t.untouched());
+        next.map(|t| &t.ticket)
+    }
+
+    fn assign(&mut self, idx: usize, ticket: &Ticket) {
+        let id = self.agents[idx].id.clone();
+        if let Some(t) = self.ticket_mut(Some(ticket.number)) {
+            t.agent = Some(id);
+        }
+        self.chain_changed = true;
+        let prompt = self.stage_prompt_for(idx, &ticket.heading());
+        self.start_ticket_work(idx, prompt, ticket.number);
     }
 
     /// On a parallel stage: takes ticket `n` out of the stage, for `why`, and lets the
@@ -2395,73 +2534,77 @@ impl App {
         let Some(wt) = self.worktrees.clone() else {
             return;
         };
-        let Some(chain) = &mut self.chain else { return };
-        let i = chain.stage;
-        let ship = self.stages[i].ship;
-        // A serial ship stage's tickets stack, each on the one before's branch; parallel
-        // ones all start from the default branch.
-        let stacks = ship && !self.stages[i].parallel();
-        let base = match chain.last_shipped().and_then(|t| t.branch.clone()) {
-            Some(b) if stacks => crate::worktrees::Base::Branch(b),
-            _ => crate::worktrees::Base::Default { or_head: !ship },
-        };
-        let path = self.project_dir.join(&wt.dir).join(format!("issue-{n}"));
-        // A slot is held by every ticket of the stage with a worktree not yet removed: a
-        // removed one gives its slot back.
-        let held: Vec<u32> = chain
-            .tickets
-            .iter()
-            .flatten()
-            .filter(|t| t.ticket.number != n)
-            .filter_map(|t| t.slot)
-            .chain(chain.integration.as_ref().and_then(|ig| ig.slot))
-            .collect();
-        let busy = chain.busy_slots.clone();
-        let Some(t) = chain
-            .tickets
-            .iter_mut()
-            .flatten()
-            .find(|t| t.ticket.number == n)
-        else {
+        let Some(slot) = self.chain.as_ref().and_then(|c| c.slot_for(n)) else {
             return;
         };
-        let slot = t.slot.unwrap_or_else(|| {
-            (0..)
-                .find(|s| !held.contains(s) && !busy.contains(s))
-                .unwrap_or(0)
-        });
-        let heading = t.ticket.heading();
-        // A ticket already set up keeps the env its services started with, even if
-        // hakoniwa.toml changed since.
-        let saved = (t.setup_completed && !t.env.is_empty())
-            .then(|| t.env.clone().into_iter().collect::<Vec<_>>());
-        let Some(env) =
-            saved.or_else(|| crate::worktrees::ticket_env(&wt, &self.project_dir, n, slot, &path))
-        else {
-            if self.stages[i].parallel() {
-                return self.fail_ticket(
-                    n,
-                    format!("no free block of ports: slot {slot} would go past port 65535"),
-                );
-            }
-            return self.fail_stage(format!(
-                "{heading}: no free block of ports: slot {slot} would go past port 65535 \
-                 (see worktrees.port_base and port_block)"
-            ));
-        };
+        let path = self.project_dir.join(&wt.dir).join(format!("issue-{n}"));
+        match self.worktree_env(&wt, n, slot, &path) {
+            Some(env) => self.request_worktree(wt, n, slot, path, env),
+            None => self.no_ports(n, slot),
+        }
+    }
+
+    /// The env for ticket `n`'s worktree. One already set up keeps the env its services
+    /// started with, even if hakoniwa.toml changed since.
+    fn worktree_env(
+        &self,
+        wt: &WorktreesConfig,
+        n: u64,
+        slot: u32,
+        path: &Path,
+    ) -> Option<Vec<(String, String)>> {
+        let t = self.ticket(n)?;
+        if t.setup_completed && !t.env.is_empty() {
+            return Some(t.env.clone().into_iter().collect());
+        }
+        crate::worktrees::ticket_env(wt, &self.project_dir, n, slot, path)
+    }
+
+    fn no_ports(&mut self, n: u64, slot: u32) {
+        let why = format!("no free block of ports: slot {slot} would go past port 65535");
+        if self.parallel() {
+            return self.fail_ticket(n, why);
+        }
+        let heading = self.unit_label(Some(n));
+        self.fail_stage(format!(
+            "{heading}: {why} (see worktrees.port_base and port_block)"
+        ));
+    }
+
+    /// Where a ticket's branch starts. A serial ship stage's tickets stack, each on the one
+    /// before's branch; parallel ones all start from the default branch.
+    fn worktree_base(&self) -> Base {
+        let before = self.chain.as_ref().and_then(PipelineState::last_shipped);
+        let stage = self.stage();
+        before
+            .filter(|_| stage.is_some_and(PipelineStageConfig::ships_in_turn))
+            .and_then(|t| t.branch.clone())
+            .map_or(
+                Base::Default {
+                    or_head: !stage.is_some_and(|s| s.ship),
+                },
+                Base::Branch,
+            )
+    }
+
+    fn request_worktree(
+        &mut self,
+        wt: WorktreesConfig,
+        n: u64,
+        slot: u32,
+        path: PathBuf,
+        env: Vec<(String, String)>,
+    ) {
+        let base = self.worktree_base();
         let Some(chain) = &mut self.chain else { return };
         let tag = chain.next_tag();
-        let Some(t) = chain
-            .tickets
-            .iter_mut()
-            .flatten()
-            .find(|t| t.ticket.number == n)
-        else {
+        let Some(t) = chain.ticket_mut(n) else {
             return;
         };
         t.preparing = Some(tag.clone());
         t.slot = Some(slot);
         t.env = env.iter().cloned().collect();
+        let heading = t.ticket.heading();
         // Until setup is done, nothing of ours can be on its ports: check nothing else is.
         let probe = (!t.setup_completed)
             .then(|| crate::worktrees::slot_ports(&wt, slot).map(|p| (p, wt.port_block)))
@@ -2485,13 +2628,10 @@ impl App {
                 tag,
                 request,
             }));
-        let agent = self.stage_agent(i).ok();
+        let shown = self.shown_path(&path);
         self.pipeline_log(
-            agent,
-            format!(
-                "{heading}: getting its worktree ready ({}, slot {slot})",
-                self.shown_path(&path)
-            ),
+            self.chain_agent(),
+            format!("{heading}: getting its worktree ready ({shown}, slot {slot})"),
         );
     }
 
@@ -2503,118 +2643,111 @@ impl App {
             .to_string()
     }
 
-    /// A ticket's worktree is ready (its parked runs start in it), or couldn't be made (the
-    /// stage fails; the worktree is kept to look at), or a shipped one was removed.
-    pub fn apply_worktree_answer(&mut self, tag: &str, answer: crate::worktrees::WorktreeAnswer) {
-        use crate::worktrees::WorktreeAnswer;
-        let agent = self
-            .chain
-            .as_ref()
-            .and_then(|c| self.stage_agent(c.stage).ok());
-        let ready = match answer {
-            WorktreeAnswer::Removed(Ok(path)) => {
-                // Gone, with what ran in it: its slot is free for the next ticket.
-                if let Some(t) = self
-                    .chain
-                    .iter_mut()
-                    .flat_map(|c| c.tickets.iter_mut().flatten())
-                    .find(|t| t.worktree.as_deref() == Some(path.as_path()))
-                {
-                    t.slot = None;
-                    self.chain_changed = true;
-                }
-                let shown = self.shown_path(&path);
-                return self.pipeline_log(agent, format!("removed its worktree {shown}"));
-            }
-            WorktreeAnswer::Removed(Err(e)) => {
-                return self.push_log_for(agent, format!("[warn] {}", first_line(&e)));
-            }
-            WorktreeAnswer::Ready(r) => r,
-            WorktreeAnswer::Integrated(r) => return self.integration_done(tag, r),
-            WorktreeAnswer::Cleaned(r) => return self.cleaned(r),
-        };
-        let Some(chain) = &mut self.chain else { return };
-        let Some(t) = chain
-            .tickets
-            .iter_mut()
-            .flatten()
-            .find(|t| t.preparing.as_deref() == Some(tag))
-        else {
-            return; // for a chain that stopped meanwhile
-        };
-        t.preparing = None;
-        let n = t.ticket.number;
-        let heading = t.ticket.heading();
-        self.chain_changed = true;
-        let ready = match ready {
-            Ok(r) => r,
-            Err(crate::worktrees::Failure::PortBusy(port)) => {
-                // Something else listens there: keep off that slot and try the next.
-                let slot = t.slot.take();
-                chain.busy_slots.extend(slot);
-                let slot = slot.map_or("?".into(), |s| s.to_string());
-                self.pipeline_log(
-                    agent,
-                    format!(
-                        "{heading}: port {port} of slot {slot} is in use by another program; \
-                         trying the next slot"
-                    ),
-                );
-                return self.prepare_worktree(n);
-            }
-            Err(crate::worktrees::Failure::Error(e)) if self.stages[chain.stage].parallel() => {
-                let why = format!("couldn't get its worktree ready: {}", first_line(&e));
-                return self.fail_ticket(n, why);
-            }
-            Err(crate::worktrees::Failure::Error(e)) => {
-                return self.fail_stage(format!(
-                    "{heading}: couldn't get its worktree ready: {}",
-                    first_line(&e)
-                ));
-            }
-        };
-        t.worktree = Some(ready.path.clone());
-        t.setup_completed = true;
-        if chain.default_branch.is_none() {
-            chain.default_branch = ready.default_branch;
-        }
-        let (runs, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut chain.parked)
-            .into_iter()
-            .partition(|p| p.ticket == Some(n));
-        chain.parked = rest;
-        if !ready.notes.is_empty() {
-            let shown = self.shown_path(&ready.path);
-            self.pipeline_log(
-                agent,
-                format!("{heading}: {shown} {}", ready.notes.join("; ")),
-            );
-        }
-        for run in runs {
-            let kind = run.kind.unwrap_or(RunKind::Work);
-            let idx = match self.resolve_agent(&run.agent) {
-                Ok(idx) => idx,
-                Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
-            };
-            let tag = self.dispatch_stage_run(
-                idx,
-                run.prompt,
-                kind,
-                Some(n),
-                Some(ready.path.clone()),
-                self.ticket_env(Some(n)),
-            );
-            if kind == RunKind::Work {
-                let name = self.agents[idx].name.clone();
-                if let Some(t) = self.ticket_mut(Some(n)) {
-                    t.tag = tag;
-                }
-                self.pipeline_log(Some(idx), format!("{heading} → {name}"));
-            }
+    /// What the worktree worker did, tagged as it was asked.
+    pub fn apply_worktree_answer(&mut self, tag: &str, answer: WorktreeAnswer) {
+        match answer {
+            WorktreeAnswer::Ready(r) => self.worktree_ready(tag, r),
+            WorktreeAnswer::Integrated(r) => self.integration_done(tag, r),
+            WorktreeAnswer::Removed(r) => self.worktree_removed(r),
+            WorktreeAnswer::Cleaned(r) => self.cleaned(r),
         }
     }
 
+    /// A shipped ticket's worktree is gone, or was kept.
+    fn worktree_removed(&mut self, answer: Result<PathBuf, String>) {
+        let agent = self.chain_agent();
+        let path = match answer {
+            Ok(path) => path,
+            Err(e) => return self.push_log_for(agent, format!("[warn] {}", first_line(&e))),
+        };
+        // Gone, with what ran in it: its slot is free for the next ticket.
+        if let Some(t) = self.find_ticket_mut(|t| t.worktree.as_ref() == Some(&path)) {
+            t.slot = None;
+            self.chain_changed = true;
+        }
+        let shown = self.shown_path(&path);
+        self.pipeline_log(agent, format!("removed its worktree {shown}"));
+    }
+
+    fn find_ticket_mut(&mut self, wanted: impl Fn(&TicketRun) -> bool) -> Option<&mut TicketRun> {
+        let mut tickets = self.chain.as_mut()?.tickets.iter_mut().flatten();
+        tickets.find(|t| wanted(t))
+    }
+
+    /// A ticket's worktree is ready (its parked runs start in it), or couldn't be made (the
+    /// stage or the ticket fails; the worktree is kept to look at).
+    fn worktree_ready(&mut self, tag: &str, answer: Result<Ready, Failure>) {
+        let Some(t) = self.find_ticket_mut(|t| t.preparing.as_deref() == Some(tag)) else {
+            return; // for a chain that stopped meanwhile
+        };
+        t.preparing = None;
+        let ticket = t.ticket.clone();
+        self.chain_changed = true;
+        match answer {
+            Ok(ready) => self.start_parked(&ticket, ready),
+            Err(Failure::PortBusy(port)) => self.prepare_on_next_slot(&ticket, port),
+            Err(Failure::Error(e)) => self.no_worktree(&ticket, &e),
+        }
+    }
+
+    fn no_worktree(&mut self, ticket: &Ticket, e: &str) {
+        let why = format!("couldn't get its worktree ready: {}", first_line(e));
+        if self.parallel() {
+            self.fail_ticket(ticket.number, why);
+        } else {
+            self.fail_stage(format!("{}: {why}", ticket.heading()));
+        }
+    }
+
+    /// Something else listens on a port of the ticket's slot: keep off that slot and try the
+    /// next.
+    fn prepare_on_next_slot(&mut self, ticket: &Ticket, port: u16) {
+        let slot = self
+            .ticket_mut(Some(ticket.number))
+            .and_then(|t| t.slot.take());
+        if let Some(chain) = &mut self.chain {
+            chain.busy_slots.extend(slot);
+        }
+        let (heading, busy) = (ticket.heading(), port_in_use(port, slot));
+        self.pipeline_log(
+            self.chain_agent(),
+            format!("{heading}: {busy}; trying the next slot"),
+        );
+        self.prepare_worktree(ticket.number);
+    }
+
+    fn start_parked(&mut self, ticket: &Ticket, ready: Ready) {
+        let agent = self.chain_agent();
+        let Some(chain) = &mut self.chain else { return };
+        if let Some(t) = chain.ticket_mut(ticket.number) {
+            t.worktree = Some(ready.path.clone());
+            t.setup_completed = true;
+        }
+        chain.learn_default_branch(&ready);
+        let runs = chain.take_parked(ticket.number);
+        self.log_worktree_notes(agent, &ticket.heading(), &ready);
+        let mut runs = runs.into_iter();
+        if let Err(why) = runs.try_for_each(|r| self.run_in_worktree(r, ticket, &ready.path)) {
+            self.fail_stage(why);
+        }
+    }
+
+    fn run_in_worktree(&mut self, run: Pending, ticket: &Ticket, at: &Path) -> Result<(), String> {
+        let n = Some(ticket.number);
+        let kind = run.kind.unwrap_or(RunKind::Work);
+        let idx = self.agent_called(&run.agent)?;
+        let env = self.ticket_env(n);
+        let tag = self.dispatch_stage_run(idx, run.prompt, kind, n, Some(at.to_path_buf()), env);
+        if kind == RunKind::Work {
+            let name = self.agents[idx].name.clone();
+            self.set_ticket_tag(n, tag);
+            self.pipeline_log(Some(idx), format!("{} → {name}", ticket.heading()));
+        }
+        Ok(())
+    }
+
     /// What `/pipeline clean` did.
-    fn cleaned(&mut self, answer: Result<crate::worktrees::Cleaned, String>) {
+    fn cleaned(&mut self, answer: Result<Cleaned, String>) {
         let done = match answer {
             Ok(done) => done,
             Err(e) => {
@@ -2625,16 +2758,8 @@ impl App {
             }
         };
         let removed: Vec<String> = done.removed.iter().map(|p| self.shown_path(p)).collect();
-        let msg = match removed.len() {
-            0 => "clean: no worktrees removed".to_string(),
-            1 => format!("clean: removed {}", removed[0]),
-            n => format!("clean: removed {n} worktrees: {}", removed.join(", ")),
-        };
-        self.pipeline_log(None, msg);
-        for w in &done.warnings {
-            self.push_log_for(None, format!("[warn] [Pipeline] clean: {}", first_line(w)));
-        }
-        for why in &done.kept {
+        self.pipeline_log(None, format!("clean: {}", removed_note(&removed)));
+        for why in done.warnings.iter().chain(&done.kept) {
             self.push_log_for(
                 None,
                 format!("[warn] [Pipeline] clean: {}", first_line(why)),
@@ -2671,25 +2796,12 @@ impl App {
     }
 
     fn ticket_mut(&mut self, ticket: Option<u64>) -> Option<&mut TicketRun> {
-        let n = ticket?;
-        self.chain
-            .as_mut()?
-            .tickets
-            .as_mut()?
-            .iter_mut()
-            .find(|t| t.ticket.number == n)
+        self.chain.as_mut()?.ticket_mut(ticket?)
     }
 
     /// The ticket's heading, or `None` for the whole stage's work.
     fn ticket_heading(&self, ticket: Option<u64>) -> Option<String> {
-        let n = ticket?;
-        let chain = self.chain.as_ref()?;
-        let t = chain
-            .tickets
-            .as_ref()?
-            .iter()
-            .find(|t| t.ticket.number == n)?;
-        Some(t.ticket.heading())
+        self.ticket(ticket?).map(|t| t.ticket.heading())
     }
 
     /// A piece of the stage's work in the log: the ticket, or the stage.
@@ -2722,73 +2834,76 @@ impl App {
         let who = self
             .find_agent_index(&run.agent)
             .map_or(run.agent.clone(), |i| self.agents[i].name.clone());
-        if !ok {
-            let why = text
-                .as_deref()
-                .map_or("no reason given", first_line)
-                .to_string();
-            if let (true, Some(n)) = (self.parallel(), ticket) {
-                if kind == RunKind::Review {
-                    // A review that failed gave no verdict: you decide on the ticket.
-                    let Some(chain) = &mut self.chain else { return };
-                    if let Some((_, review)) = chain.unit_mut(ticket) {
-                        review
-                            .findings
-                            .push((who, format!("(the review run failed: {why})")));
-                    }
-                    let more = chain
-                        .waiting
-                        .iter()
-                        .any(|p| p.kind == Some(RunKind::Review) && p.ticket == ticket);
-                    if !more {
-                        self.review_done(ticket);
-                    }
-                    // The ticket may have been the last in flight: the next one starts.
-                    return self.fill_pool();
-                }
-                return self.fail_ticket(n, format!("{who}'s run failed: {why}"));
-            }
-            let about = self
-                .ticket_heading(ticket)
-                .map_or(String::new(), |h| format!("{h}: "));
-            return self.fail_stage(format!("{about}{who}'s run failed: {why}"));
+        if ok {
+            self.stage_run_done(kind, ticket, who, text.unwrap_or_default());
+        } else {
+            let why = text.as_deref().map_or("no reason given", first_line);
+            self.stage_run_failed(kind, ticket, who, why);
         }
-        let text = text.unwrap_or_default();
-        let Some(chain) = &mut self.chain else { return };
-        let Some((result, review)) = chain.unit_mut(ticket) else {
-            return;
+    }
+
+    fn stage_run_failed(&mut self, kind: RunKind, ticket: Option<u64>, who: String, why: &str) {
+        match ticket.filter(|_| self.parallel()) {
+            Some(_) if kind == RunKind::Review => {
+                // A review that failed gave no verdict: you decide on the ticket.
+                self.review_in(ticket, who, format!("(the review run failed: {why})"));
+                // The ticket may have been the last in flight: the next one starts.
+                self.fill_pool();
+            }
+            Some(n) => self.fail_ticket(n, format!("{who}'s run failed: {why}")),
+            None => {
+                let heading = self.ticket_heading(ticket);
+                let about = heading.map_or(String::new(), |h| format!("{h}: "));
+                self.fail_stage(format!("{about}{who}'s run failed: {why}"));
+            }
+        }
+    }
+
+    fn stage_run_done(&mut self, kind: RunKind, ticket: Option<u64>, who: String, text: String) {
+        let known = match kind {
+            RunKind::Work => self.work_in(ticket, text),
+            RunKind::Fix => self.fix_in(ticket, &text),
+            RunKind::Review => self.review_in(ticket, who, text),
         };
-        match kind {
-            RunKind::Work => {
-                *result = Some(text);
-                if let Some(t) = self.ticket_mut(ticket) {
-                    t.tag = None;
-                }
-                self.work_done(ticket);
-            }
-            RunKind::Fix => {
-                let round = review.rounds;
-                let done = result.take().unwrap_or_default();
-                *result = Some(format!(
-                    "{}\n\nAfter fix round {round}:\n{}",
-                    done.trim(),
-                    text.trim()
-                ));
-                self.start_review(ticket);
-            }
-            RunKind::Review => {
-                review.findings.push((who, text));
-                let more = chain
-                    .waiting
-                    .iter()
-                    .any(|p| p.kind == Some(RunKind::Review) && p.ticket == ticket);
-                if !more {
-                    self.review_done(ticket);
-                }
-            }
+        if known.is_some() {
+            // Its agent may be free for the next ticket now.
+            self.fill_pool();
         }
-        // Its agent may be free for the next ticket now.
-        self.fill_pool();
+    }
+
+    // `work_in`, `fix_in` and `review_in` take in what a run handed back. `None`: the chain
+    // has no such piece of work.
+
+    fn work_in(&mut self, ticket: Option<u64>, text: String) -> Option<()> {
+        let (result, _) = self.chain.as_mut()?.unit_mut(ticket)?;
+        *result = Some(text);
+        self.set_ticket_tag(ticket, None);
+        self.work_done(ticket);
+        Some(())
+    }
+
+    fn fix_in(&mut self, ticket: Option<u64>, text: &str) -> Option<()> {
+        let (result, review) = self.chain.as_mut()?.unit_mut(ticket)?;
+        let done = result.take().unwrap_or_default();
+        *result = Some(format!(
+            "{}\n\nAfter fix round {}:\n{}",
+            done.trim(),
+            review.rounds,
+            text.trim()
+        ));
+        self.start_review(ticket);
+        Some(())
+    }
+
+    fn review_in(&mut self, ticket: Option<u64>, who: String, text: String) -> Option<()> {
+        let chain = self.chain.as_mut()?;
+        let (_, review) = chain.unit_mut(ticket)?;
+        review.findings.push((who, text));
+        let another = |p: &Pending| p.kind == Some(RunKind::Review) && p.ticket == ticket;
+        if !chain.waiting.iter().any(another) {
+            self.review_done(ticket);
+        }
+        Some(())
     }
 
     /// A piece of the stage's own work is done: its reviewers look at it next.
@@ -2803,10 +2918,8 @@ impl App {
     /// Asks the stage's reviewers about a piece of its work.
     fn start_review(&mut self, ticket: Option<u64>) {
         let what = self.unit_what(ticket);
-        let label = self.unit_label(ticket);
-        let folder = self.work_folder(ticket);
+        let base = self.review_base(ticket);
         let Some(chain) = &mut self.chain else { return };
-        let stage = self.stages[chain.stage].clone();
         if ticket.is_none() {
             chain.phase = Phase::Review;
         }
@@ -2816,248 +2929,205 @@ impl App {
         review.findings.clear();
         let result = result.clone().unwrap_or_default();
         let rounds = review.rounds;
-        // On a ship stage the ticket's work sits on top of the ticket before's branch.
-        let base = match (stage.ship, ticket) {
-            (true, Some(_)) => chain
-                .last_shipped()
-                .and_then(|t| t.branch.clone())
-                .or_else(|| chain.default_branch.clone()),
-            _ => None,
-        };
         self.chain_changed = true;
-        for r in &stage.reviewers {
-            match self.resolve_agent(r) {
-                Ok(idx) => {
-                    let name = self.agents[idx].name.clone();
-                    self.pipeline_log(Some(idx), format!("{label} review → {name}"));
-                    let mut prompt =
-                        crate::pipeline::review_prompt(&stage.name, &what, &result, rounds);
-                    if let Some(base) = &base {
-                        prompt
-                            .push_str(&format!("\n\n{}", crate::pipeline::ship_review_note(base)));
-                    }
-                    let env = self.ticket_env(ticket);
-                    self.dispatch_stage_run(
-                        idx,
-                        prompt,
-                        RunKind::Review,
-                        ticket,
-                        folder.clone(),
-                        env,
-                    );
-                }
-                Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
-            }
+        let stage = self.stages[chain.stage].clone();
+        let note = base.map_or(String::new(), |b| {
+            format!("\n\n{}", crate::pipeline::ship_review_note(&b))
+        });
+        let prompt = crate::pipeline::review_prompt(&stage.name, &what, &result, rounds) + &note;
+        let mut reviewers = stage.reviewers.iter();
+        if let Err(why) = reviewers.try_for_each(|r| self.ask_reviewer(r, ticket, &prompt)) {
+            self.fail_stage(why);
         }
+    }
+
+    /// On a ship stage the ticket's work sits on top of the ticket before's branch.
+    fn review_base(&self, ticket: Option<u64>) -> Option<String> {
+        let chain = self.chain.as_ref()?;
+        ticket.filter(|_| self.stages[chain.stage].ship)?;
+        chain.base_branch()
+    }
+
+    fn ask_reviewer(
+        &mut self,
+        reviewer: &str,
+        ticket: Option<u64>,
+        prompt: &str,
+    ) -> Result<(), String> {
+        let idx = self.agent_called(reviewer)?;
+        let label = self.unit_label(ticket);
+        let name = self.agents[idx].name.clone();
+        self.pipeline_log(Some(idx), format!("{label} review → {name}"));
+        let (folder, env) = (self.work_folder(ticket), self.ticket_env(ticket));
+        let prompt = prompt.to_string();
+        self.dispatch_stage_run(idx, prompt, RunKind::Review, ticket, folder, env);
+        Ok(())
     }
 
     /// Every reviewer answered about a piece of the stage's work: it passes, goes back to
     /// the stage's agent to fix what they block, or waits for you.
     fn review_done(&mut self, ticket: Option<u64>) {
-        let what = self.unit_what(ticket);
         let label = self.unit_label(ticket);
-        let Some(chain) = &self.chain else { return };
-        let i = chain.stage;
-        let stage = self.stages[i].clone();
-        let max = stage.max_fix_rounds;
-        // On a parallel stage, the fix goes back to whoever did the ticket.
-        let took = ticket
-            .and_then(|n| {
-                self.chain
-                    .as_ref()?
-                    .tickets
-                    .as_ref()?
-                    .iter()
-                    .find(|t| t.ticket.number == n)?
-                    .agent
-                    .clone()
-            })
-            .and_then(|id| self.find_agent_index(&id));
-        let worker = took.map_or_else(|| self.stage_agent(i), Ok);
+        let max = self.stage().map_or(0, |s| s.max_fix_rounds);
         let budget_spent = self.budget_spent();
-        let Some(chain) = &mut self.chain else { return };
-        let Some((_, review)) = chain.unit_mut(ticket) else {
-            return;
-        };
-        let names = |reviews: &[(String, String)]| {
-            reviews
-                .iter()
-                .map(|(who, _)| who.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let note = match review.judge() {
-            Judgement::Pass => {
+        let unit = self.chain.as_mut().and_then(|c| c.unit_mut(ticket));
+        let Some((_, review)) = unit else { return };
+        let note = match review.next_step(max, budget_spent) {
+            NextStep::Pass => {
                 review.passed = true;
                 format!("{label}: review passed")
             }
-            Judgement::Unclear(who) => {
-                let why = format!("no verdict from {}", who.join(", "));
+            NextStep::Hold(why) => {
                 review.held = Some(why.clone());
                 format!("{label}: {why}; you decide")
             }
-            Judgement::Block(blocking) if review.rounds < max && budget_spent => {
-                let why = format!(
-                    "blocked by {}; no fix round, the budget is spent",
-                    names(&blocking)
-                );
-                review.held = Some(why.clone());
-                format!("{label}: {why}; you decide")
-            }
-            Judgement::Block(blocking) if review.rounds < max => {
-                review.rounds += 1;
-                let round = review.rounds;
-                if ticket.is_none() {
-                    chain.phase = Phase::Main;
-                }
-                let idx = match worker {
-                    Ok(idx) => idx,
-                    Err(why) => return self.fail_stage(why),
-                };
-                let name = self.agents[idx].name.clone();
-                self.pipeline_log(
-                    Some(idx),
-                    format!(
-                        "{label}: blocked by {}; back to {name} (fix round {round}/{max})",
-                        names(&blocking)
-                    ),
-                );
-                let prompt = crate::pipeline::fix_prompt(&stage.name, &what, &blocking, round, max);
-                let folder = self.work_folder(ticket);
-                let env = self.ticket_env(ticket);
-                self.dispatch_stage_run(idx, prompt, RunKind::Fix, ticket, folder, env);
-                return;
-            }
-            Judgement::Block(blocking) => {
-                let why = match max {
-                    0 => format!("blocked by {}", names(&blocking)),
-                    1 => format!("still blocked by {} after 1 fix round", names(&blocking)),
-                    n => format!("still blocked by {} after {n} fix rounds", names(&blocking)),
-                };
-                review.held = Some(why.clone());
-                format!("{label}: {why}; you decide")
+            NextStep::Fix(blocking) => {
+                return self.send_back(ticket, &blocking, max);
             }
         };
         self.chain_changed = true;
-        self.pipeline_log(worker.ok(), note);
+        self.pipeline_log(self.worker(ticket).ok(), note);
         self.check_settled();
+    }
+
+    /// Who does a piece of the stage's work: whoever took the ticket on a parallel stage, or
+    /// else the stage's agent.
+    fn worker(&self, ticket: Option<u64>) -> Result<usize, String> {
+        let chain = self.chain.as_ref().ok_or("no pipeline is running")?;
+        let took = ticket.and_then(|n| chain.ticket(n)?.agent.as_deref());
+        took.and_then(|id| self.find_agent_index(id))
+            .map_or_else(|| self.stage_agent(chain.stage), Ok)
+    }
+
+    /// Sends a piece of work back for its next fix round, with what the reviews block.
+    fn send_back(&mut self, ticket: Option<u64>, blocking: &[(String, String)], max: u32) {
+        let (what, label) = (self.unit_what(ticket), self.unit_label(ticket));
+        let stage = self.unit_label(None);
+        let idx = match self.worker(ticket) {
+            Ok(idx) => idx,
+            Err(why) => return self.fail_stage(why),
+        };
+        let Some(round) = self.chain.as_mut().and_then(|c| c.next_round(ticket)) else {
+            return;
+        };
+        let name = &self.agents[idx].name;
+        let by = crate::pipeline::reviewers_of(blocking);
+        self.pipeline_log(
+            Some(idx),
+            format!("{label}: blocked by {by}; back to {name} (fix round {round}/{max})"),
+        );
+        let prompt = crate::pipeline::fix_prompt(&stage, &what, blocking, round, max);
+        let (folder, env) = (self.work_folder(ticket), self.ticket_env(ticket));
+        self.dispatch_stage_run(idx, prompt, RunKind::Fix, ticket, folder, env);
     }
 
     /// Moves the stage on once all its work is in and reviewed: to the stage's gate or the
     /// next stage, or to you, when the review loop left some of it held.
     fn check_settled(&mut self) {
-        let Some(chain) = &mut self.chain else { return };
-        if !chain.waiting.is_empty()
-            || !chain.parked.is_empty()
-            || chain.listing.is_some()
-            || chain.shipping.is_some()
-        {
+        if self.chain.as_ref().is_none_or(PipelineState::is_out) {
             return;
         }
-        let parallel = self.stages[chain.stage].parallel();
-        if self.stages[chain.stage].ship && !parallel && chain.tickets.is_some() {
-            return self.continue_tickets();
+        match self.flow() {
+            Some(Flow::InTurn) => self.continue_tickets(),
+            Some(Flow::Pool) => self.settle_pool(),
+            None => self.settle_stage(),
         }
-        let reviewed = !self.stages[chain.stage].reviewers.is_empty();
-        if self.stages[chain.stage].parallel() && chain.tickets.is_some() {
-            if !chain.parked.is_empty() || chain.phase != Phase::Main {
-                return;
-            }
-            let ts = chain.tickets.as_ref().map_or(&[][..], |t| &t[..]);
-            let out = |t: &TicketRun| {
-                t.failed.is_some() || (t.result.is_some() && (!reviewed || t.review.settled()))
-            };
-            let not_started = ts.iter().filter(|t| !out(t) && t.agent.is_none()).count();
-            if ts.iter().any(|t| !out(t) && t.agent.is_some()) {
-                return; // still in flight
-            }
-            if not_started > 0 {
-                if !self.budget_spent() {
-                    return;
-                }
-                let budget = self.budget_usd.unwrap_or_default();
-                let Some(chain) = &mut self.chain else { return };
-                for t in chain.tickets.iter_mut().flatten() {
-                    if !out(t) {
-                        t.failed = Some(format!("not started: the budget (${budget:.2}) is spent"));
-                    }
-                }
-                let s = if not_started == 1 { "" } else { "s" };
-                self.pipeline_log(
-                    None,
-                    format!("budget spent: {not_started} ticket{s} not started"),
-                );
-            }
-            let Some(chain) = &mut self.chain else { return };
+    }
+
+    fn settle_pool(&mut self) {
+        if self.pool_is_done() {
+            self.leave_unstarted();
+            self.take_tickets_result();
+            self.settle(Self::start_integration);
+        }
+    }
+
+    /// Whether nothing of a parallel stage is in flight, nor will be: a ticket not started
+    /// yet still may be, until the budget is spent.
+    fn pool_is_done(&self) -> bool {
+        let Some((stage, tickets)) = self.pool() else {
+            return false;
+        };
+        let main = self.chain.as_ref().is_some_and(|c| c.phase == Phase::Main);
+        let to_start = tickets.iter().any(|t| t.unstarted(stage.reviewed()));
+        main && in_flight(stage, tickets) == 0 && (!to_start || self.budget_spent())
+    }
+
+    /// Takes the tickets the budget left no room for out of the stage.
+    fn leave_unstarted(&mut self) {
+        let reviewed = self.reviewed();
+        let budget = self.budget_usd.unwrap_or_default();
+        let mut left = 0;
+        let tickets = self.chain.iter_mut().flat_map(|c| &mut c.tickets).flatten();
+        for t in tickets.filter(|t| t.unstarted(reviewed)) {
+            t.failed = Some(format!("not started: the budget (${budget:.2}) is spent"));
+            left += 1;
+        }
+        if left > 0 {
+            let s = plural(left);
+            self.pipeline_log(None, format!("budget spent: {left} ticket{s} not started"));
+        }
+    }
+
+    /// The stage's result is what its tickets handed back.
+    fn take_tickets_result(&mut self) {
+        if let Some(chain) = &mut self.chain {
             chain.result = Some(chain.tickets_result());
             self.chain_changed = true;
-            return if chain.held().is_empty() {
-                self.start_integration()
-            } else {
-                self.open_hold()
-            };
         }
-        let done = |result: &Option<String>, review: &Review| {
-            result.is_some() && (!reviewed || review.settled())
-        };
-        match &chain.tickets {
-            Some(ts) if !ts.is_empty() => {
-                if !ts.iter().all(|t| done(&t.result, &t.review)) {
-                    return;
-                }
-                chain.result = Some(chain.tickets_result());
-            }
-            // No tickets: nothing to review.
-            Some(_) => {}
-            None if !done(&chain.result, &chain.review) => return,
-            None => {}
+    }
+
+    fn settle_stage(&mut self) {
+        let reviewed = self.reviewed();
+        let Some(chain) = &self.chain else { return };
+        if !chain.is_finished(reviewed) {
+            return;
         }
-        if chain.held().is_empty() {
-            self.finish_stage();
+        if chain.tickets.as_ref().is_some_and(|ts| !ts.is_empty()) {
+            self.take_tickets_result();
+        }
+        self.settle(Self::finish_stage);
+    }
+
+    /// All the stage's work is in: goes on with `next`, unless some of it is held for you.
+    fn settle(&mut self, next: fn(&mut Self)) {
+        if self.chain.as_ref().is_some_and(|c| c.held().is_empty()) {
+            next(self);
         } else {
             self.open_hold();
         }
     }
 
-    /// A `ship` stage's next step: start the current ticket's work, ship it once its review
-    /// settled (or ask you, when it was held), or finish the stage when every ticket has its
-    /// pull request.
+    /// A `ship` stage's next step, with nothing of it out: goes on with the ticket it is on,
+    /// or finishes the stage when every ticket has its pull request.
     fn continue_tickets(&mut self) {
-        let Some(chain) = &mut self.chain else { return };
-        if !chain.waiting.is_empty() || !chain.parked.is_empty() || chain.shipping.is_some() {
+        let Some(chain) = self.chain.as_ref().filter(|c| !c.is_out()) else {
             return;
-        }
-        let i = chain.stage;
-        let reviewed = !self.stages[i].reviewers.is_empty();
+        };
         let Some(current) = chain.current_ticket().cloned() else {
-            chain.result = Some(chain.tickets_result());
+            self.take_tickets_result();
             return self.finish_stage();
         };
-        let idx = match self.stage_agent(i) {
-            Ok(idx) => idx,
-            Err(why) => return self.fail_stage(why),
-        };
-        let heading = current.ticket.heading();
-        match &current.result {
-            None if current.tag.is_none() => {
-                let prompt = format!(
-                    "{}\n\n{}",
-                    self.stage_prompt_for(idx, &heading),
-                    crate::pipeline::SHIP_NOTE
-                );
-                let tag = self.start_ticket_work(idx, prompt, current.ticket.number);
-                if tag.is_some() {
-                    let name = self.agents[idx].name.clone();
-                    self.pipeline_log(Some(idx), format!("{heading} → {name}"));
-                }
-                if let Some(t) = self.ticket_mut(Some(current.ticket.number)) {
-                    t.tag = tag;
-                }
-            }
-            None => {}
-            Some(_) if reviewed && !current.review.settled() => {}
-            Some(_) if current.review.held.is_some() => self.open_hold(),
-            Some(_) => self.ship_current(idx, &current),
+        match self.stage_agent(chain.stage) {
+            Ok(idx) => self.continue_ticket(idx, &current),
+            Err(why) => self.fail_stage(why),
+        }
+    }
+
+    /// Starts the ticket's work, or ships it once its review settled (or asks you, when it was
+    /// held).
+    fn continue_ticket(&mut self, idx: usize, current: &TicketRun) {
+        if current.finished(self.reviewed()) {
+            return if current.review.held.is_some() {
+                self.open_hold()
+            } else {
+                self.ship_current(idx, current)
+            };
+        }
+        if current.result.is_none() && current.tag.is_none() {
+            let prompt = self.stage_prompt_for(idx, &current.ticket.heading());
+            let prompt = format!("{prompt}\n\n{}", crate::pipeline::SHIP_NOTE);
+            self.start_ticket(idx, &current.ticket, prompt);
         }
     }
 
@@ -3099,69 +3169,77 @@ impl App {
     }
 
     /// The git work a `ship` stage asked for is done (or failed), tagged as it was asked.
-    pub fn apply_ship_answer(&mut self, tag: &str, answer: crate::ship::ShipAnswer) {
-        use crate::ship::ShipAnswer;
+    pub fn apply_ship_answer(&mut self, tag: &str, answer: ShipAnswer) {
         let Some(chain) = &mut self.chain else { return };
         if chain.shipping.as_deref() != Some(tag) {
             return; // for a chain that stopped meanwhile
         }
         chain.shipping = None;
-        let stage = chain.stage;
         self.chain_changed = true;
-        let agent = self.stage_agent(stage).ok();
         match answer {
-            ShipAnswer::Prepared(Ok(prepared)) => {
-                if let Some(stashed) = &prepared.stashed {
-                    self.pipeline_log(agent, stashed_note(stashed));
-                }
-                if let Some(chain) = &mut self.chain {
-                    chain.default_branch = Some(prepared.default_branch);
-                }
-                self.continue_tickets();
+            ShipAnswer::Prepared(r) => self.folder_prepared(r),
+            ShipAnswer::Shipped(r) => self.ticket_shipped(r),
+        }
+    }
+
+    fn folder_prepared(&mut self, answer: Result<Prepared, String>) {
+        let prepared = match answer {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                return self
+                    .fail_stage(format!("couldn't get the folder ready: {}", first_line(&e)));
             }
-            ShipAnswer::Prepared(Err(e)) => {
-                self.fail_stage(format!("couldn't get the folder ready: {}", first_line(&e)))
-            }
-            ShipAnswer::Shipped(result) => {
-                let parallel = self.parallel();
-                let current = if parallel {
-                    self.next_to_ship().map(|t| t.ticket)
-                } else {
-                    self.chain
-                        .as_ref()
-                        .and_then(|c| c.current_ticket())
-                        .map(|t| t.ticket.clone())
-                };
-                let Some(current) = current else {
-                    return;
-                };
-                let shipped = match result {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return self.fail_stage(format!(
-                            "{}: couldn't open its pull request: {}",
-                            current.heading(),
-                            first_line(&e)
-                        ));
-                    }
-                };
-                if let Some(t) = self.ticket_mut(Some(current.number)) {
-                    t.branch = Some(shipped.branch);
-                    t.pr = Some(shipped.url.clone());
-                }
-                self.remove_ticket_worktree(current.number);
-                self.pipeline_log(
-                    agent,
-                    format!("{}: pull request {}", current.heading(), shipped.url),
-                );
-                if let Some(w) = shipped.warning {
-                    self.push_log_for(agent, format!("[warn] {}", first_line(&w)));
-                }
-                if parallel {
-                    return self.ship_next_integrated();
-                }
-                self.continue_tickets();
-            }
+        };
+        if let Some(stashed) = &prepared.stashed {
+            self.pipeline_log(self.chain_agent(), stashed_note(stashed));
+        }
+        if let Some(chain) = &mut self.chain {
+            chain.default_branch = Some(prepared.default_branch);
+        }
+        self.continue_tickets();
+    }
+
+    /// The ticket whose pull request opens now.
+    fn shipping_ticket(&self) -> Option<Ticket> {
+        if self.parallel() {
+            return self.next_to_ship().map(|t| t.ticket);
+        }
+        let current = self.chain.as_ref()?.current_ticket();
+        current.map(|t| t.ticket.clone())
+    }
+
+    fn ticket_shipped(&mut self, answer: Result<Shipped, String>) {
+        let Some(ticket) = self.shipping_ticket() else {
+            return;
+        };
+        match answer {
+            Ok(shipped) => self.pull_request_opened(&ticket, shipped),
+            Err(e) => self.fail_stage(format!(
+                "{}: couldn't open its pull request: {}",
+                ticket.heading(),
+                first_line(&e)
+            )),
+        }
+    }
+
+    fn pull_request_opened(&mut self, ticket: &Ticket, shipped: Shipped) {
+        let agent = self.chain_agent();
+        if let Some(t) = self.ticket_mut(Some(ticket.number)) {
+            t.branch = Some(shipped.branch);
+            t.pr = Some(shipped.url.clone());
+        }
+        self.remove_ticket_worktree(ticket.number);
+        self.pipeline_log(
+            agent,
+            format!("{}: pull request {}", ticket.heading(), shipped.url),
+        );
+        if let Some(w) = shipped.warning {
+            self.push_log_for(agent, format!("[warn] {}", first_line(&w)));
+        }
+        if self.parallel() {
+            self.ship_next_integrated();
+        } else {
+            self.continue_tickets();
         }
     }
 
@@ -3187,7 +3265,6 @@ impl App {
         }
     }
 
-    /// The review loop left work held: you decide whether the chain goes on with it.
     /// The integration that waits for your answer: only the parallel stage that made it
     /// asks about it. A later stage that runs in its worktree has holds of its own.
     fn integration_asking(&self) -> Option<&crate::pipeline::Integration> {
@@ -3198,81 +3275,78 @@ impl App {
         chain.integration.as_ref().filter(|ig| ig.needs_you())
     }
 
+    /// Work is held, or an integration needs you: you decide whether the chain goes on.
     fn open_hold(&mut self) {
-        let asking = self.integration_asking().is_some();
         let Some(chain) = &mut self.chain else { return };
         chain.phase = Phase::Hold;
         self.chain_changed = true;
-        let stage = self.stages[chain.stage].name.clone();
-        if let Some(ig) = chain.integration.as_ref().filter(|_| asking) {
-            let heading = |n: u64| {
-                chain
-                    .tickets
-                    .iter()
-                    .flatten()
-                    .find(|t| t.ticket.number == n)
-                    .map_or(format!("#{n}"), |t| t.ticket.heading())
-            };
-            let summary = if let Some(c) = &ig.conflict {
-                let before = if ig.merged.is_empty() {
-                    "the default branch".to_string()
-                } else {
-                    ig.merged
-                        .iter()
-                        .map(|n| format!("#{n}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                format!(
-                    "Pipeline: {stage} needs you. {} conflicts with {before} in {}. \
-                     Go on without #{}? Its issue stays open and its worktree and branch stay.",
-                    heading(c.ticket),
-                    c.paths.join(", "),
-                    c.ticket
-                )
-            } else {
-                format!(
-                    "Pipeline: {stage} needs you. The integration suite {}. Go on anyway?",
-                    ig.test.as_deref().unwrap_or("failed")
-                )
-            };
-            return self.ask_at_gate(summary);
-        }
-        let failed = chain.tickets.iter().flatten().any(|t| t.failed.is_some());
-        let mut lines = Vec::new();
-        let mut items = Vec::new();
-        for (ticket, why) in chain.held() {
-            let label = ticket.map_or(stage.clone(), Ticket::heading);
-            items.push(format!("{label}: {why}"));
-            lines.push(format!("held: {label}: {why}"));
-            let review = match ticket {
-                Some(t) => chain
-                    .tickets
-                    .iter()
-                    .flatten()
-                    .find(|r| r.ticket.number == t.number)
-                    .map(|r| &r.review),
-                None => Some(&chain.review),
-            };
-            for (who, reply) in review.map_or(&[][..], |r| &r.findings[..]) {
-                lines.push(format!("  {who}: {}", first_line(first_finding(reply))));
-            }
-        }
-        for line in lines {
-            self.pipeline_log(None, line);
-        }
-        let summary = if failed {
-            format!(
-                "Pipeline: {stage} needs you. {}. Go on without what failed?",
-                items.join("; ")
-            )
-        } else {
-            format!(
-                "Pipeline: the {stage} review needs you. {}. Go on anyway?",
-                items.join("; ")
-            )
+        let summary = match self.integration_question() {
+            Some(question) => question,
+            None => self.held_question(),
         };
         self.ask_at_gate(summary);
+    }
+
+    fn integration_question(&self) -> Option<String> {
+        let ig = self.integration_asking()?;
+        let stage = self.unit_label(None);
+        let Some(c) = &ig.conflict else {
+            return Some(format!(
+                "Pipeline: {stage} needs you. The integration suite {}. Go on anyway?",
+                ig.test.as_deref().unwrap_or("failed")
+            ));
+        };
+        let heading = self.ticket_heading(Some(c.ticket));
+        let before = if ig.merged.is_empty() {
+            "the default branch".to_string()
+        } else {
+            crate::pipeline::ticket_list(&ig.merged)
+        };
+        Some(format!(
+            "Pipeline: {stage} needs you. {} conflicts with {before} in {}. \
+             Go on without #{}? Its issue stays open and its worktree and branch stay.",
+            heading.unwrap_or_else(|| format!("#{}", c.ticket)),
+            c.paths.join(", "),
+            c.ticket
+        ))
+    }
+
+    /// Logs what each held piece of work waits for, and asks about all of them.
+    fn held_question(&mut self) -> String {
+        let stage = self.unit_label(None);
+        let held = self.chain.as_ref().map_or(Vec::new(), |c| c.held());
+        let held: Vec<(Option<u64>, String)> = held
+            .into_iter()
+            .map(|(t, why)| {
+                let label = t.map_or(stage.clone(), Ticket::heading);
+                (t.map(|t| t.number), format!("{label}: {why}"))
+            })
+            .collect();
+        for (ticket, item) in &held {
+            self.pipeline_log(None, format!("held: {item}"));
+            for line in self.finding_lines(*ticket) {
+                self.pipeline_log(None, line);
+            }
+        }
+        let items: Vec<String> = held.into_iter().map(|(_, item)| item).collect();
+        let items = items.join("; ");
+        if self.some_failed() {
+            format!("Pipeline: {stage} needs you. {items}. Go on without what failed?")
+        } else {
+            format!("Pipeline: the {stage} review needs you. {items}. Go on anyway?")
+        }
+    }
+
+    /// Each reviewer's first finding on a piece of the stage's work.
+    fn finding_lines(&self, ticket: Option<u64>) -> Vec<String> {
+        let review = match ticket {
+            Some(n) => self.ticket(n).map(|t| &t.review),
+            None => self.chain.as_ref().map(|c| &c.review),
+        };
+        let findings = review.into_iter().flat_map(|r| &r.findings);
+        findings
+            .map(|(who, reply)| format!("  {who}: {}", first_line(first_finding(reply))))
+            .collect()
     }
 
     fn open_gate(&mut self) {
@@ -3321,86 +3395,95 @@ impl App {
     }
 
     fn gate_answered(&mut self, accepted: bool) {
-        let Some(chain) = &self.chain else { return };
-        let name = self.stages[chain.stage].name.clone();
-        let i = chain.stage;
-        match (chain.phase, accepted) {
-            (Phase::Gate, true) => self.advance(),
-            // On a ship stage, your Y ships the held ticket and the next one starts.
-            (Phase::Hold, true) if self.stages[i].ship && !self.stages[i].parallel() => {
-                let Some(chain) = &mut self.chain else { return };
-                chain.phase = Phase::Main;
-                let current = chain.current_ticket().map(|t| t.ticket.number);
-                if let Some(t) = self.ticket_mut(current) {
-                    t.review.held = None;
-                    t.review.passed = true;
-                }
-                self.chain_changed = true;
-                self.pipeline_log(None, format!("{name}: shipping the held ticket anyway"));
-                self.continue_tickets();
-            }
-            // A conflict: integrate again without that ticket.
-            (Phase::Hold, true)
-                if self
-                    .integration_asking()
-                    .is_some_and(|ig| ig.conflict.is_some()) =>
-            {
-                let Some(chain) = &mut self.chain else { return };
-                let Some(ig) = chain.integration.as_mut() else {
-                    return;
-                };
-                let Some(c) = ig.conflict.take() else { return };
-                ig.skipped.push(c.ticket);
-                self.chain_changed = true;
-                self.pipeline_log(
-                    None,
-                    format!("{name}: integrating again without #{}", c.ticket),
-                );
-                self.start_integration();
-            }
-            // A failed suite: your Y is the stage's gate too.
-            (Phase::Hold, true) if self.integration_asking().is_some_and(|ig| ig.test_failed()) => {
-                self.pipeline_log(
-                    None,
-                    format!("{name}: going on although the integration suite failed"),
-                );
-                self.after_integration();
-            }
-            // Held or failed tickets on a parallel stage: the rest are integrated first.
-            (Phase::Hold, true) if self.stages[i].parallel() && self.worktrees.is_some() => {
-                let failed = chain.tickets.iter().flatten().any(|t| t.failed.is_some());
-                let how = if failed {
-                    "going on without what failed"
-                } else {
-                    "going on with the held review"
-                };
-                self.pipeline_log(None, format!("{name}: {how}"));
-                self.start_integration();
-            }
-            // Your Y on held work is the stage's gate too: it goes on.
-            (Phase::Hold, true) => {
-                let failed = chain.tickets.iter().flatten().any(|t| t.failed.is_some());
-                let how = if failed {
-                    "going on without what failed"
-                } else {
-                    "going on with the held review"
-                };
-                self.pipeline_log(None, format!("{name}: {how}"));
-                self.record_output();
-                self.advance();
-            }
-            (Phase::Gate | Phase::Hold, false) => {
-                let what = if chain.phase == Phase::Hold {
-                    format!("{name}'s review")
-                } else {
-                    name
-                };
-                self.set_stage_status(i, StageStatus::Done);
-                self.pipeline_log(None, format!("stopped: {what} was rejected at the gate"));
-                self.end_chain();
-            }
+        let phase = self.chain.as_ref().map(|c| c.phase);
+        match (phase, accepted) {
+            (Some(Phase::Gate), true) => self.advance(),
+            (Some(Phase::Hold), true) => self.go_on_anyway(),
+            (Some(phase @ (Phase::Gate | Phase::Hold)), false) => self.rejected(phase),
             _ => {}
         }
+    }
+
+    /// Your N at a gate or on held work ends the chain.
+    fn rejected(&mut self, phase: Phase) {
+        let Some(chain) = &self.chain else { return };
+        let i = chain.stage;
+        let of = if phase == Phase::Hold {
+            "'s review"
+        } else {
+            ""
+        };
+        let name = self.unit_label(None);
+        self.set_stage_status(i, StageStatus::Done);
+        self.pipeline_log(
+            None,
+            format!("stopped: {name}{of} was rejected at the gate"),
+        );
+        self.end_chain();
+    }
+
+    /// Your Y on held work.
+    fn go_on_anyway(&mut self) {
+        if self.stage().is_some_and(PipelineStageConfig::ships_in_turn) {
+            self.ship_held_ticket();
+        } else if self.integration_asking().is_some() {
+            self.integrate_anyway();
+        } else {
+            self.go_on_with_held();
+        }
+    }
+
+    /// On a ship stage, your Y ships the held ticket and the next one starts.
+    fn ship_held_ticket(&mut self) {
+        let name = self.unit_label(None);
+        let Some(chain) = &mut self.chain else { return };
+        chain.phase = Phase::Main;
+        let current = chain.current_ticket().map(|t| t.ticket.number);
+        if let Some(t) = self.ticket_mut(current) {
+            t.review.held = None;
+            t.review.passed = true;
+        }
+        self.chain_changed = true;
+        self.pipeline_log(None, format!("{name}: shipping the held ticket anyway"));
+        self.continue_tickets();
+    }
+
+    /// After a conflict, integrates again without that ticket. After a failed suite, goes on:
+    /// your Y is the stage's gate too.
+    fn integrate_anyway(&mut self) {
+        let name = self.unit_label(None);
+        let integration = self.chain.as_mut().and_then(|c| c.integration.as_mut());
+        let Some(ig) = integration else { return };
+        if let Some(c) = ig.conflict.take() {
+            ig.skipped.push(c.ticket);
+            self.chain_changed = true;
+            let n = c.ticket;
+            self.pipeline_log(None, format!("{name}: integrating again without #{n}"));
+            self.start_integration();
+        } else {
+            self.pipeline_log(
+                None,
+                format!("{name}: going on although the integration suite failed"),
+            );
+            self.after_integration();
+        }
+    }
+
+    fn go_on_with_held(&mut self) {
+        let name = self.unit_label(None);
+        let how = if self.some_failed() {
+            "without what failed"
+        } else {
+            "with the held review"
+        };
+        self.pipeline_log(None, format!("{name}: going on {how}"));
+        if self.parallel() && self.worktrees.is_some() {
+            // The rest are integrated first.
+            return self.start_integration();
+        }
+        // Your Y is the stage's gate too.
+        self.record_output();
+        self.advance();
     }
 
     /// The current stage is done: start the next, or finish.
@@ -3445,70 +3528,43 @@ impl App {
     }
 
     fn pipeline_status(&mut self) {
-        let msg = match &self.chain {
-            Some(chain) => {
-                let stage = &self.stages[chain.stage].name;
-                let reviewed = !self.stages[chain.stage].reviewers.is_empty();
-                let ship = self.stages[chain.stage].ship && !self.stages[chain.stage].parallel();
-                let doing = match (chain.phase, &chain.tickets) {
-                    (Phase::Main, _) if chain.listing.is_some() => "listing tickets".to_string(),
-                    (Phase::Main | Phase::Hold, Some(ts)) if ship => {
-                        let shipped = ts.iter().filter(|t| t.pr.is_some()).count();
-                        let on = chain.current_ticket().map_or(String::new(), |t| {
-                            let step = match (&t.result, chain.shipping.is_some()) {
-                                (_, true) => "opening the pull request for",
-                                (None, _) => "working on",
-                                (Some(_), _) if chain.phase == Phase::Hold => "waiting for you on",
-                                (Some(_), _) => "reviewing",
-                            };
-                            format!("{step} {}, ", t.ticket.heading())
-                        });
-                        format!("{on}{shipped}/{} tickets have pull requests", ts.len())
-                    }
-                    (Phase::Main, Some(ts)) => {
-                        let failed = ts.iter().filter(|t| t.failed.is_some()).count();
-                        format!(
-                            "working ({}/{} tickets done{})",
-                            ts.iter()
-                                .filter(|t| t.result.is_some() && (!reviewed || t.review.settled()))
-                                .count(),
-                            ts.len(),
-                            if failed > 0 {
-                                format!(", {failed} failed")
-                            } else {
-                                String::new()
-                            }
-                        )
-                    }
-                    (Phase::Main, None) if chain.review.rounds > 0 => {
-                        format!("fixing (round {})", chain.review.rounds)
-                    }
-                    (Phase::Main, None) => "working".to_string(),
-                    (Phase::Review, _) => "in review".to_string(),
-                    (Phase::Gate, _) => "waiting at the gate".to_string(),
-                    (Phase::Integrate, Some(ts)) if chain.shipping.is_some() => {
-                        let open = ts.iter().filter(|t| t.pr.is_some()).count();
-                        let all = chain.integration.as_ref().map_or(0, |ig| ig.merged.len());
-                        format!("opening pull requests ({open}/{all} open)")
-                    }
-                    (Phase::Integrate, _) => "integrating its tickets".to_string(),
-                    (Phase::Hold, _) if self.integration_asking().is_some() => {
-                        "waiting for you on the integration".to_string()
-                    }
-                    (Phase::Hold, _) => "waiting for you on its review".to_string(),
-                };
-                format!(
-                    "{stage} ({}/{}) is {doing}: {}",
-                    chain.stage + 1,
-                    self.stages.len(),
-                    chain.input
-                )
+        let status = self.chain.as_ref().map(|chain| {
+            format!(
+                "{} ({}/{}) is {}: {}",
+                self.stages[chain.stage].name,
+                chain.stage + 1,
+                self.stages.len(),
+                self.doing(chain),
+                chain.input
+            )
+        });
+        let usage = "usage: /pipeline <what to do> · /pipeline stop · /pipeline clean [--force]";
+        self.pipeline_log(None, status.unwrap_or_else(|| usage.into()));
+    }
+
+    /// What the chain does now, after "is".
+    fn doing(&self, chain: &PipelineState) -> String {
+        let in_turn = self.flow() == Some(Flow::InTurn);
+        if in_turn && matches!(chain.phase, Phase::Main | Phase::Hold) {
+            shipping_status(chain)
+        } else if chain.phase == Phase::Main {
+            working_status(chain, self.reviewed())
+        } else {
+            self.waiting_status(chain)
+        }
+    }
+
+    /// What a chain that isn't at a stage's own work does.
+    fn waiting_status(&self, chain: &PipelineState) -> String {
+        match chain.phase {
+            Phase::Integrate => integrating_status(chain),
+            Phase::Review => "in review".to_string(),
+            Phase::Hold => {
+                let asking = self.integration_asking().map(|_| "the integration");
+                format!("waiting for you on {}", asking.unwrap_or("its review"))
             }
-            None => {
-                "usage: /pipeline <what to do> · /pipeline stop · /pipeline clean [--force]".into()
-            }
-        };
-        self.pipeline_log(None, msg);
+            Phase::Main | Phase::Gate => "waiting at the gate".to_string(),
+        }
     }
 
     /// Stops the chain's runs still out (and whatever their agents had queued).
@@ -3653,27 +3709,19 @@ impl App {
         let verb = if accepted { "APPROVED" } else { "REJECTED" };
         self.push_log_for(req.agent_idx, format!("[{verb}] {}", req.summary));
         if req.pipeline {
-            if let Some(idx) = req.agent_idx.filter(|&i| !self.waiting_at_gate(i)) {
-                self.agents[idx].is_alert = false;
-            }
-            self.gate_answered(accepted);
+            self.answer_pipeline(&req, accepted);
             return None;
         }
-
-        let idx = req
-            .agent_idx
-            .unwrap_or(if self.agents.len() > 1 { 1 } else { 0 });
-        if idx < self.agents.len() && !self.waiting_at_gate(idx) {
-            let next_station = if accepted {
-                Station::ServerRack
-            } else {
-                self.agents[idx].home_station
-            };
-            self.agents[idx].is_alert = false;
-            self.send_agent_to(idx, next_station);
-        }
-
+        let idx = req.agent_idx.unwrap_or(self.default_gate_agent());
+        self.leave_gate(idx, accepted);
         Some(req.decision(accepted, None))
+    }
+
+    fn answer_pipeline(&mut self, req: &ApprovalRequest, accepted: bool) {
+        if let Some(idx) = req.agent_idx.filter(|&i| !self.waiting_at_gate(i)) {
+            self.agents[idx].is_alert = false;
+        }
+        self.gate_answered(accepted);
     }
 
     /// Approves the current request and makes a rule of it, which also approves the matching
@@ -3739,18 +3787,213 @@ impl App {
             decisions.push(req.decision(true, Some(rule)));
         }
         for idx in released {
-            self.leave_gate(idx);
+            self.leave_gate(idx, true);
         }
         decisions
     }
 
-    /// Sends an agent on to its work, unless another request of its still waits.
-    fn leave_gate(&mut self, idx: usize) {
-        if idx < self.agents.len() && !self.waiting_at_gate(idx) {
-            self.agents[idx].is_alert = false;
-            self.send_agent_to(idx, Station::ServerRack);
+    /// Sends an agent on to its work, or home when it was rejected, unless another request of
+    /// its still waits.
+    fn leave_gate(&mut self, idx: usize, accepted: bool) {
+        if idx >= self.agents.len() || self.waiting_at_gate(idx) {
+            return;
         }
+        let next = if accepted {
+            Station::ServerRack
+        } else {
+            self.agents[idx].home_station
+        };
+        self.agents[idx].is_alert = false;
+        self.send_agent_to(idx, next);
     }
+}
+
+/// How a stage goes through its tickets, once it has them. A stage without either works on
+/// everything at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    /// One at a time, each to its pull request.
+    InTurn,
+    /// Several at a time, integrated once all are done.
+    Pool,
+}
+
+/// How many of a parallel stage's tickets an agent has and didn't finish.
+fn in_flight(stage: &PipelineStageConfig, tickets: &[TicketRun]) -> usize {
+    let reviewed = stage.reviewed();
+    let taken = tickets.iter().filter(|t| t.agent.is_some());
+    taken.filter(|t| !t.is_through(reviewed)).count()
+}
+
+/// What `/pipeline` says about a stage that ships its tickets in turn.
+fn shipping_status(chain: &PipelineState) -> String {
+    let tickets = || chain.tickets.iter().flatten();
+    let shipped = tickets().filter(|t| t.pr.is_some()).count();
+    let on = chain.current_ticket().map_or(String::new(), |t| {
+        format!("{} {}, ", shipping_step(chain, t), t.ticket.heading())
+    });
+    let all = tickets().count();
+    format!("{on}{shipped}/{all} tickets have pull requests")
+}
+
+fn shipping_step(chain: &PipelineState, current: &TicketRun) -> &'static str {
+    if chain.shipping.is_some() {
+        "opening the pull request for"
+    } else if current.result.is_none() {
+        "working on"
+    } else if chain.phase == Phase::Hold {
+        "waiting for you on"
+    } else {
+        "reviewing"
+    }
+}
+
+fn working_status(chain: &PipelineState, reviewed: bool) -> String {
+    if chain.listing.is_some() {
+        "listing tickets".to_string()
+    } else if let Some(tickets) = &chain.tickets {
+        tickets_status(tickets, reviewed)
+    } else if chain.review.rounds > 0 {
+        format!("fixing (round {})", chain.review.rounds)
+    } else {
+        "working".to_string()
+    }
+}
+
+fn tickets_status(tickets: &[TicketRun], reviewed: bool) -> String {
+    let done = tickets.iter().filter(|t| t.finished(reviewed)).count();
+    let failed = match tickets.iter().filter(|t| t.failed.is_some()).count() {
+        0 => String::new(),
+        n => format!(", {n} failed"),
+    };
+    format!("working ({done}/{} tickets done{failed})", tickets.len())
+}
+
+fn integrating_status(chain: &PipelineState) -> String {
+    let Some(tickets) = chain.tickets.as_ref().filter(|_| chain.shipping.is_some()) else {
+        return "integrating its tickets".to_string();
+    };
+    let open = tickets.iter().filter(|t| t.pr.is_some()).count();
+    let all = chain.integration.as_ref().map_or(0, |ig| ig.merged.len());
+    format!("opening pull requests ({open}/{all} open)")
+}
+
+/// The integration suite's outcome as the chain keeps it; `None` when a conflict stopped the
+/// integration before it.
+fn suite_outcome(test: Option<Result<(), String>>, conflict: bool) -> Option<String> {
+    match test {
+        Some(Ok(())) => Some("passed".into()),
+        Some(Err(e)) => Some(format!("failed: {e}")),
+        None => (!conflict).then(|| "worktrees.test isn't set".into()),
+    }
+}
+
+fn port_in_use(port: u16, slot: Option<u32>) -> String {
+    let slot = slot.map_or("?".into(), |s| s.to_string());
+    format!("port {port} of slot {slot} is in use by another program")
+}
+
+fn removed_note(removed: &[String]) -> String {
+    match removed {
+        [] => "no worktrees removed".to_string(),
+        [one] => format!("removed {one}"),
+        _ => format!(
+            "removed {} worktrees: {}",
+            removed.len(),
+            removed.join(", ")
+        ),
+    }
+}
+
+/// What the log says about a run that was queued, started or ended, after its agent's name.
+fn run_notes(update: &RunUpdate) -> Vec<String> {
+    match update {
+        RunUpdate::Started {
+            prompt,
+            resumed,
+            notes,
+            ..
+        } => {
+            // First what happened before it started.
+            let again = resumed.as_ref().map_or("", |_| " (resumed)");
+            let started = format!("▶ {}{again}", first_line(prompt));
+            notes.iter().cloned().chain([started]).collect()
+        }
+        RunUpdate::Failed { error, .. } => vec![format!("✗ {}", first_line(error))],
+        RunUpdate::Finished(rec) => vec![finished_note(rec)],
+        _ => waiting_note(update).into_iter().collect(),
+    }
+}
+
+fn waiting_note(update: &RunUpdate) -> Option<String> {
+    match update {
+        RunUpdate::Queued { waiting, .. } => Some(format!("queued ({waiting} waiting)")),
+        RunUpdate::Capped { ahead, limit, .. } => Some(format!(
+            "waiting: {limit} run{} already going (max_parallel_runs); {ahead} ahead",
+            plural(*limit)
+        )),
+        _ => None,
+    }
+}
+
+fn finished_note(rec: &RunRecord) -> String {
+    if rec.cancelled {
+        return "■ cancelled".to_string();
+    }
+    let result = rec.result.as_deref();
+    if rec.ok {
+        return format!("✓ {}", result.map_or("done", first_line));
+    }
+    let code = rec
+        .exit_code
+        .map_or(String::new(), |c| format!(" (exit {c})"));
+    let why = rec.error.as_deref().or(result);
+    let why = why.map_or(String::new(), |w| format!(": {}", first_line(w)));
+    format!("✗ failed{code}{why}")
+}
+
+/// The tag of a run that ended, whether it went well, and what it said.
+fn tagged_end(update: &RunUpdate) -> Option<(&str, bool, Option<String>)> {
+    match update {
+        RunUpdate::Finished(rec) => rec.tag.as_deref().map(|t| (t, rec.ok, last_words(rec))),
+        RunUpdate::Failed { tag, error, .. } => {
+            tag.as_deref().map(|t| (t, false, Some(error.clone())))
+        }
+        _ => None,
+    }
+}
+
+fn last_words(rec: &RunRecord) -> Option<String> {
+    if rec.ok {
+        rec.result.clone()
+    } else if rec.cancelled {
+        Some("cancelled".to_string())
+    } else {
+        rec.error.clone().or(rec.result.clone())
+    }
+}
+
+/// `scroll` moved by `delta`, kept within `lines`.
+fn scrolled(scroll: usize, delta: isize, lines: usize) -> usize {
+    scroll
+        .saturating_add_signed(delta)
+        .min(lines.saturating_sub(1))
+}
+
+/// Whether `text` starts with `word`, in any case.
+fn starts_with_word(text: &str, word: &str) -> bool {
+    text.to_lowercase().starts_with(&word.to_lowercase())
+}
+
+/// Whether `/word` is the start of the skill's name, with or without its plugin's.
+fn skill_fits(skill: &Skill, word: &str) -> bool {
+    let fits = |name: &str| starts_with_word(&format!("/{name}"), word);
+    fits(&skill.name) || (skill.name.contains(':') && fits(skill.short_name()))
+}
+
+/// The ending of a word for `n` of something.
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
 }
 
 /// The log line for uncommitted work stashed before a ship stage's first ticket.
@@ -3804,7 +4047,6 @@ fn wall_clock() -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// The first line of `text`, cut to fit one activity-log line.
 /// A review's first line worth showing: not blank, and not its verdict.
 fn first_finding(reply: &str) -> &str {
     reply
@@ -3814,6 +4056,7 @@ fn first_finding(reply: &str) -> &str {
         .unwrap_or("(no findings)")
 }
 
+/// The first line of `text`, cut to fit one activity-log line.
 fn first_line(text: &str) -> &str {
     let line = text
         .lines()
@@ -3842,6 +4085,115 @@ mod tests {
     }
 
     /// The default team plus Kai: four agents.
+    fn after(commands: &[&str]) -> App {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.set_focus(Some(2));
+        for command in commands {
+            app.input = command.to_string();
+            app.submit_command();
+        }
+        app
+    }
+
+    #[test]
+    fn every_built_in_has_one_name_and_takes_only_the_words_it_knows() {
+        for (i, b) in BUILTINS.iter().enumerate() {
+            assert!(BUILTINS[..i].iter().all(|a| a.name != b.name), "{}", b.name);
+        }
+        for command in [
+            "cancel",
+            "move dev",
+            "gate a b",
+            "coffee now",
+            "diff a b",
+            "output a b",
+            "quit now",
+        ] {
+            let app = after(&[&format!("/hk:{command}")]);
+            assert!(
+                app.last_log().ends_with("isn't a Hakoniwa command"),
+                "{command}"
+            );
+            assert!(!app.should_quit && !app.has_overlay());
+        }
+        assert!(after(&["/quit"]).should_quit);
+    }
+
+    #[test]
+    fn diff_and_output_open_for_the_inspected_agent_or_the_named_one() {
+        for (command, title) in [("/diff", "DIFF · Ren"), ("/diff mina", "DIFF · Mina")] {
+            let app = after(&[command]);
+            assert!(matches!(&app.overlay, Overlay::Diff { title: t, .. } if t == title));
+        }
+        for (command, idx) in [("/output", 2), ("/output mina", 1)] {
+            let app = after(&[command]);
+            assert!(matches!(&app.overlay, Overlay::Output { agent_idx, .. } if *agent_idx == idx));
+        }
+        for command in [
+            "/diff nobody",
+            "/output nobody",
+            "/gate nobody",
+            "/cancel nobody",
+        ] {
+            let app = after(&[command]);
+            assert_eq!(app.last_log(), "[warn] Unknown agent 'nobody'");
+            assert!(!app.has_overlay());
+        }
+        let mut empty = App::from_config(&StudioConfig {
+            agents: Vec::new(),
+            ..StudioConfig::default()
+        });
+        empty.input = "/output".into();
+        empty.submit_command();
+        assert_eq!(empty.last_log(), "[warn] No agent to inspect");
+    }
+
+    #[test]
+    fn coffee_sends_everyone_to_the_lounge_and_gate_the_second_agent() {
+        let app = after(&["/coffee"]);
+        assert!(app.agents.iter().all(|a| a.station == Station::Lounge));
+        let app = after(&["/coffee", "/gate"]);
+        let at_gate = |a: &IsometricAgent| a.station == Station::ApprovalGate;
+        assert_eq!(app.agents.iter().position(at_gate), Some(1));
+    }
+
+    #[test]
+    fn a_ticket_past_the_last_port_fails_the_stage_or_only_itself() {
+        for (parallel, failed) in [
+            (
+                "",
+                "tdd failed: #1 A: no free block of ports: slot 0 would go past port 65535 (see worktrees.port_base and port_block)",
+            ),
+            (
+                "max_parallel = 1\n",
+                "#1 A failed: no free block of ports: slot 0 would go past port 65535",
+            ),
+        ] {
+            let mut app = App::from_config(
+                &StudioConfig::parse_toml(&format!(
+                    "[[agents]]\nid = \"dev\"\nharness = \"claude\"\n\n[worktrees]\n\n\
+                     [[pipeline]]\nname = \"tdd\"\nrole = \"dev\"\nper_ticket = true\n{parallel}"
+                ))
+                .unwrap(),
+            );
+            // No config can ask for this; a slot far enough up gets there.
+            let wt = app.worktrees.as_mut().unwrap();
+            (wt.port_base, wt.port_block) = (65_535, 10);
+            app.input = "/pipeline go".into();
+            app.submit_command();
+            let listing = app.chain.as_ref().unwrap().listing.clone().unwrap();
+            let ticket = Ticket {
+                number: 1,
+                title: "A".into(),
+            };
+            app.apply_ticket_list(&listing, Ok(vec![ticket]));
+            assert!(
+                app.logs.iter().any(|l| l.text.ends_with(failed)),
+                "{failed}"
+            );
+        }
+    }
+
     fn four_agents() -> App {
         let mut app = App::from_config(&StudioConfig::default());
         app.auto_spawn_agents = true;

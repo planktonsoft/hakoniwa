@@ -161,6 +161,46 @@ pub enum Judgement {
     Unclear(Vec<String>),
 }
 
+/// What to do with a piece of work once its reviewers answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NextStep {
+    Pass,
+    /// Wait for you, for this reason.
+    Hold(String),
+    /// Send it back with these reviews, as `(who, reply)`.
+    Fix(Vec<(String, String)>),
+}
+
+/// The names in `reviews`, given as `(who, reply)`.
+pub fn reviewers_of(reviews: &[(String, String)]) -> String {
+    let names: Vec<&str> = reviews.iter().map(|(who, _)| who.as_str()).collect();
+    names.join(", ")
+}
+
+fn blocked(blocking: Vec<(String, String)>, budget_spent: bool) -> NextStep {
+    if budget_spent {
+        let by = reviewers_of(&blocking);
+        return NextStep::Hold(format!(
+            "blocked by {by}; no fix round, the budget is spent"
+        ));
+    }
+    NextStep::Fix(blocking)
+}
+
+/// Why work is held after all `rounds` fix rounds it could get.
+fn still_blocked(by: &str, rounds: u32) -> String {
+    match rounds {
+        0 => format!("blocked by {by}"),
+        1 => format!("still blocked by {by} after 1 fix round"),
+        n => format!("still blocked by {by} after {n} fix rounds"),
+    }
+}
+
+/// Whether work is in and, when it is `reviewed`, its review settled.
+fn is_finished(result: &Option<String>, review: &Review, reviewed: bool) -> bool {
+    result.is_some() && (!reviewed || review.settled())
+}
+
 /// How a reviewed piece of work (the whole stage's, or one ticket's) stands.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Review {
@@ -190,6 +230,20 @@ impl Review {
     /// No reviewer still has to answer for it.
     pub fn settled(&self) -> bool {
         self.passed || self.held.is_some()
+    }
+
+    /// What follows this round. While the budget is spent, no fix round starts.
+    pub fn next_step(&self, max_rounds: u32, budget_spent: bool) -> NextStep {
+        match self.judge() {
+            Judgement::Pass => NextStep::Pass,
+            Judgement::Unclear(who) => {
+                NextStep::Hold(format!("no verdict from {}", who.join(", ")))
+            }
+            Judgement::Block(blocking) if self.rounds >= max_rounds => {
+                NextStep::Hold(still_blocked(&reviewers_of(&blocking), max_rounds))
+            }
+            Judgement::Block(blocking) => blocked(blocking, budget_spent),
+        }
     }
 
     /// The round's verdict. A review without a verdict outweighs a block: you decide.
@@ -276,6 +330,31 @@ pub struct TicketRun {
 }
 
 impl TicketRun {
+    /// Its work is in and, on a `reviewed` stage, no reviewer still has to answer for it.
+    pub fn finished(&self, reviewed: bool) -> bool {
+        is_finished(&self.result, &self.review, reviewed)
+    }
+
+    /// Nothing more happens to it before the stage goes on: it is finished, or failed.
+    pub fn is_through(&self, reviewed: bool) -> bool {
+        self.failed.is_some() || self.finished(reviewed)
+    }
+
+    /// On a parallel stage: no agent took it, and nothing went wrong with it.
+    pub fn untouched(&self) -> bool {
+        self.agent.is_none() && self.failed.is_none()
+    }
+
+    /// Untouched, and still to do.
+    pub fn unstarted(&self, reviewed: bool) -> bool {
+        self.untouched() && !self.finished(reviewed)
+    }
+
+    /// Whether agent `id` still works on it.
+    fn is_with(&self, id: &str) -> bool {
+        self.agent.as_deref() == Some(id) && self.failed.is_none() && self.result.is_none()
+    }
+
     /// A ticket not started yet.
     pub fn new(ticket: Ticket) -> Self {
         Self {
@@ -370,6 +449,108 @@ impl PipelineState {
         format!("{TAG_PREFIX}{}:{}", self.stage, self.serial)
     }
 
+    /// Forgets the stage before's work, for the next one. A stage that works tickets makes
+    /// an integration of its own; another may run in the one before's.
+    pub fn begin_stage(&mut self, per_ticket: bool) {
+        self.phase = Phase::Main;
+        self.result = None;
+        self.review = Review::default();
+        self.tickets = None;
+        self.listing = None;
+        if per_ticket {
+            self.integration = None;
+        }
+    }
+
+    /// Takes the runs that were out, and those waiting for a worktree, to start them again.
+    pub fn take_runs(&mut self) -> Vec<Pending> {
+        let mut runs = std::mem::take(&mut self.waiting);
+        runs.append(&mut self.parked);
+        for t in self.tickets.iter_mut().flatten() {
+            t.preparing = None;
+        }
+        runs
+    }
+
+    /// Takes the runs that waited for ticket `n`'s worktree.
+    pub fn take_parked(&mut self, n: u64) -> Vec<Pending> {
+        let parked = std::mem::take(&mut self.parked);
+        let (runs, rest) = parked.into_iter().partition(|p| p.ticket == Some(n));
+        self.parked = rest;
+        runs
+    }
+
+    /// Whether some of the stage's work is still out: a run, a worktree or git.
+    pub fn is_out(&self) -> bool {
+        !self.waiting.is_empty()
+            || !self.parked.is_empty()
+            || self.listing.is_some()
+            || self.shipping.is_some()
+    }
+
+    /// Whether all of the stage's work is in and, on a `reviewed` stage, reviewed.
+    pub fn is_finished(&self, reviewed: bool) -> bool {
+        match &self.tickets {
+            Some(tickets) => tickets.iter().all(|t| t.finished(reviewed)),
+            None => is_finished(&self.result, &self.review, reviewed),
+        }
+    }
+
+    /// Whether agent `id` works on a ticket. Reviewing one doesn't count.
+    pub fn is_working(&self, id: &str) -> bool {
+        let works = |p: &Pending| {
+            p.agent == id && matches!(p.kind, Some(RunKind::Work) | Some(RunKind::Fix))
+        };
+        self.tickets.iter().flatten().any(|t| t.is_with(id))
+            || self.waiting.iter().chain(&self.parked).any(works)
+    }
+
+    pub fn ticket(&self, n: u64) -> Option<&TicketRun> {
+        self.tickets.iter().flatten().find(|t| t.ticket.number == n)
+    }
+
+    pub fn ticket_mut(&mut self, n: u64) -> Option<&mut TicketRun> {
+        let mut tickets = self.tickets.iter_mut().flatten();
+        tickets.find(|t| t.ticket.number == n)
+    }
+
+    /// Counts a fix round of a piece of the stage's work, and returns which it is.
+    pub fn next_round(&mut self, ticket: Option<u64>) -> Option<u32> {
+        if ticket.is_none() {
+            self.phase = Phase::Main;
+        }
+        let (_, review) = self.unit_mut(ticket)?;
+        review.rounds += 1;
+        Some(review.rounds)
+    }
+
+    /// The slot for ticket `n`'s worktree: its own, or the first free one. A slot is held by
+    /// every ticket of the stage with a worktree not yet removed: a removed one gives its
+    /// slot back.
+    pub fn slot_for(&self, n: u64) -> Option<u32> {
+        let own = self.ticket(n)?.slot;
+        let tickets = self.tickets.iter().flatten().filter_map(|t| t.slot);
+        let held: Vec<u32> = tickets
+            .chain(self.integration.as_ref().and_then(|ig| ig.slot))
+            .chain(self.busy_slots.iter().copied())
+            .collect();
+        own.or_else(|| (0..).find(|s| !held.contains(s)))
+    }
+
+    /// The branch the next shipped ticket goes on top of: the last one's, or the default one.
+    pub fn base_branch(&self) -> Option<String> {
+        self.last_shipped()
+            .and_then(|t| t.branch.clone())
+            .or_else(|| self.default_branch.clone())
+    }
+
+    /// Keeps the default branch's name from the first worktree that found it out.
+    pub fn learn_default_branch(&mut self, ready: &crate::worktrees::Ready) {
+        if self.default_branch.is_none() {
+            self.default_branch = ready.default_branch.clone();
+        }
+    }
+
     /// A `per_ticket` stage's result: each ticket's, under its heading.
     pub fn tickets_result(&self) -> String {
         self.tickets
@@ -434,12 +615,7 @@ impl PipelineState {
     pub fn unit_mut(&mut self, ticket: Option<u64>) -> Option<(&mut Option<String>, &mut Review)> {
         match ticket {
             None => Some((&mut self.result, &mut self.review)),
-            Some(n) => self
-                .tickets
-                .as_mut()?
-                .iter_mut()
-                .find(|t| t.ticket.number == n)
-                .map(|t| (&mut t.result, &mut t.review)),
+            Some(n) => self.ticket_mut(n).map(|t| (&mut t.result, &mut t.review)),
         }
     }
 
@@ -541,8 +717,8 @@ fn body_with(t: &TicketRun, goal: &str, note: Option<String>) -> String {
     out
 }
 
-/// `#3, #5`.
-fn ticket_list(tickets: &[u64]) -> String {
+/// `#1, #2`.
+pub fn ticket_list(tickets: &[u64]) -> String {
     let numbers: Vec<String> = tickets.iter().map(|n| format!("#{n}")).collect();
     numbers.join(", ")
 }
