@@ -41,7 +41,7 @@ When reviewing a change, apply the project's `CODING_STANDARDS.md` if it has one
 
 ## Project stack
 
-- Rust (edition 2021), a single crate: a terminal UI that shows AI agents at work in a virtual office (ratatui, crossterm, tokio, toml_edit).
+- Rust (edition 2024), a single crate: a terminal UI that shows AI agents at work in a virtual office (ratatui, crossterm, tokio, toml_edit).
 - Format: `cargo fmt --all`. CI runs it with `--check`.
 - Lint: `cargo clippy --locked --all-targets -- -D warnings`; every warning fails.
 - Test: `cargo test --locked`. `opencode_plugin_fails_open` alone takes about 3 minutes.
