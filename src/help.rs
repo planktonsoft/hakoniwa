@@ -15,7 +15,7 @@ pub const SECTIONS: [Section; 4] = [
             ),
             (
                 "Y N",
-                "approve or reject the first waiting request; in a diff or output window, too",
+                "approve or reject the first waiting request; in any window but this one",
             ),
             (
                 "A S",
