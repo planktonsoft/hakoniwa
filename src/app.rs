@@ -29,6 +29,8 @@ const SPEECH_BUBBLE_TTL: Duration = Duration::from_secs(6);
 pub struct PipelineStage {
     pub name: String,
     pub status: StageStatus,
+    /// The agent whose event last set the status.
+    pub by: Option<usize>,
 }
 
 pub struct ApprovalRequest {
@@ -453,6 +455,7 @@ impl App {
             .map(|p| PipelineStage {
                 name: p.name.clone(),
                 status: p.status,
+                by: None,
             })
             .collect();
 
@@ -960,7 +963,7 @@ impl App {
             self.agents[idx].role = role;
         }
         if let Some((name, status)) = ev.stage_update.take() {
-            self.update_stage(name, status);
+            self.update_stage(name, status, agent);
         }
         if let Some(id) = ev.request_id.as_deref().filter(|_| ev.withdraw) {
             self.withdraw_approval(id);
@@ -979,14 +982,17 @@ impl App {
         }
     }
 
-    fn update_stage(&mut self, name: String, status: StageStatus) {
+    fn update_stage(&mut self, name: String, status: StageStatus, by: Option<usize>) {
         let known = self
             .pipeline
             .iter_mut()
             .find(|s| s.name.eq_ignore_ascii_case(&name));
         match known {
-            Some(stage) => stage.status = status,
-            None => self.pipeline.push(PipelineStage { name, status }),
+            Some(stage) => {
+                stage.status = status;
+                stage.by = by.or(stage.by);
+            }
+            None => self.pipeline.push(PipelineStage { name, status, by }),
         }
     }
 
@@ -1685,7 +1691,38 @@ impl App {
     fn set_stage_status(&mut self, i: usize, status: StageStatus) {
         if let Some(stage) = self.pipeline.get_mut(i) {
             stage.status = status;
+            // `/pipeline` knows who works on it, whatever an event said before.
+            stage.by = None;
         }
+    }
+
+    /// Who to show beside stage `i` of [`App::pipeline`]: the agents `/pipeline` has at work
+    /// on it, else the one whose event reported it, else those it is assigned to. A role that
+    /// names nobody is left out here; `/pipeline` says so when it starts.
+    pub fn stage_people(&self, i: usize) -> Vec<usize> {
+        let mut people = self.at_work_on(i);
+        if people.is_empty() {
+            let by = self.pipeline.get(i).and_then(|s| s.by);
+            people = by.map_or_else(|| self.assigned_to(i), |by| vec![by]);
+        }
+        let mut seen = HashSet::new();
+        people.retain(|&who| seen.insert(who));
+        people
+    }
+
+    fn at_work_on(&self, i: usize) -> Vec<usize> {
+        let chain = self.chain.iter().filter(|c| c.stage == i);
+        let runs = chain.flat_map(|c| &c.waiting);
+        runs.filter_map(|run| self.find_agent_index(&run.agent))
+            .collect()
+    }
+
+    fn assigned_to(&self, i: usize) -> Vec<usize> {
+        let workers = self.stages.get(i).map(PipelineStageConfig::workers);
+        let workers = workers.unwrap_or_default().into_iter();
+        workers
+            .filter_map(|who| self.resolve_agent(&who).ok())
+            .collect()
     }
 
     /// The stage the chain is on.
@@ -5099,6 +5136,36 @@ role = "Ren"
                 .contains("stopped: spec was rejected at the gate")
         );
         assert_eq!(app.take_chain_change(), Some(None), "the saved state goes");
+    }
+
+    #[test]
+    fn a_stage_shows_who_works_on_it_then_who_reported_it_then_who_it_is_for() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let names = |app: &App, i| -> Vec<String> {
+            let people = app.stage_people(i).into_iter();
+            people.map(|who| app.agents[who].name.clone()).collect()
+        };
+        assert_eq!(names(&app, 1), ["Mina"], "assigned");
+
+        let event = |line: &str| crate::events::parse_jsonl_line(line).unwrap().unwrap();
+        app.apply_event(event(r#"{"agent":"ren","stage":"/tdd","status":"active"}"#));
+        assert_eq!(names(&app, 1), ["Ren"], "reported");
+        app.apply_event(event(r#"{"stage":"/tdd","status":"done"}"#));
+        assert_eq!(names(&app, 1), ["Ren"], "nobody else said so");
+        app.apply_event(event(r#"{"stage":"/deploy","status":"active"}"#));
+        assert!(names(&app, 4).is_empty(), "nobody known");
+        assert!(names(&app, 99).is_empty());
+
+        let mut app = chain_app();
+        app.apply_event(event(r#"{"agent":"qa","stage":"spec","status":"active"}"#));
+        command(&mut app, "/pipeline fix login");
+        assert_eq!(names(&app, 0), ["Mina"], "at work, whatever the event said");
+        let tag = runs_asked(&mut app)[0].2.clone();
+        finish(&mut app, "dev", &tag, true, "Spec.");
+        assert_eq!(names(&app, 0), ["Kai"], "its reviewer");
+        let tag = runs_asked(&mut app)[0].2.clone();
+        finish(&mut app, "sec", &tag, true, PASS);
+        assert_eq!(names(&app, 0), ["Mina"], "whose stage it is");
     }
 
     #[test]

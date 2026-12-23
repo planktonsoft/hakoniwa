@@ -547,6 +547,10 @@ const SPOTLIGHT: Px = rgb(0xffe7a8);
 /// A small chevron pointing down at the inspected agent's head.
 const FOCUS_MARK: [&str; 4] = ["ooooooo", "oyyyyyo", ".oyyyo.", "..ooo.."];
 
+/// Where the pictures over an agent's head go, from the corner of its frame.
+const FOCUS_AT: (i64, i64) = (2, -5);
+const ALERT_AT: (i64, i64) = (7, -7);
+
 /// The inspected agent's floor ring: a warm light band around the contact shadow.
 fn draw_spotlight(cv: &mut Canvas, center: (f32, f32)) {
     let r = (5.6, 2.2);
@@ -2097,6 +2101,13 @@ pub struct AgentSprite {
 }
 
 impl AgentSprite {
+    /// The base pixel in the middle above everything that hovers over its head.
+    pub fn above(&self) -> (f32, f32) {
+        let (x, y) = self.corner();
+        let mark = if self.alert { ALERT_AT.1 } else { FOCUS_AT.1 };
+        ((x + SPRITE_W as i64 / 2) as f32, (y + mark) as f32)
+    }
+
     /// The base pixel its feet are on.
     fn feet(&self) -> (f32, f32) {
         let (x, y) = project(self.pos.0, self.pos.1, 0.0);
@@ -2167,6 +2178,10 @@ impl Scene {
         }
     }
 
+    pub fn detail(&self) -> u32 {
+        self.detail
+    }
+
     pub fn set_detail(&mut self, detail: u32) {
         let detail = detail.clamp(1, MAX_DETAIL);
         if detail != self.detail {
@@ -2215,7 +2230,7 @@ impl Scene {
         // The inspected agent's marker goes on last, so furniture in front (the desk, the
         // gate) can hide its floor ring but never this.
         for a in agents.iter().filter(|a| a.focused) {
-            self.draw_icon(&mut cv, a, &FOCUS_MARK, (2, -5));
+            self.draw_icon(&mut cv, a, &FOCUS_MARK, FOCUS_AT);
         }
         if self.theme == Theme::Night && self.custom_bg.is_none() {
             draw_night_lights(&mut cv, &now);
@@ -2254,7 +2269,7 @@ impl Scene {
         tint_image(&mut frame, [r.max(0.8), g.max(0.8), b.max(0.9)]);
         self.overlay(cv, &frame, a.corner());
         if a.alert && tick % 16 < 11 {
-            self.draw_icon(cv, a, &ALERT_BUBBLE, (7, -7));
+            self.draw_icon(cv, a, &ALERT_BUBBLE, ALERT_AT);
         }
     }
 

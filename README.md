@@ -534,7 +534,7 @@ Two limits apply across everything Hakoniwa runs:
 - **`[studio] max_parallel_runs`** caps the agent runs (pipeline and `/run`), `setup` and `teardown` commands, and the integration's suite, going at once. It defaults to half the machine's cores (at least one), since each ticket usually starts builds and tests of its own. Runs over it wait in order, and the log says `waiting: 4 runs already going (max_parallel_runs)`. Hakoniwa can't see free memory, so set it lower for memory-hungry projects.
 - **`[studio] budget_usd`**: once the runs' reported cost reaches it, no new ticket and no new fix round starts. What is out finishes. A review that would send work back is held instead, and a parallel stage then asks you, listing the tickets it didn't start (`budget spent: 2 tickets not started`). Cost only counts what the harnesses report.
 
-Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending, `▶` active, `✓` done or `✗` failed. A failed run fails its stage and stops the chain (except a pool's, see above). `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs (only the chain's: an agent's own `/run` prompts are left alone). The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
+Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending, `▶` active, `✓` done or `✗` failed, and who is on it: the agents at work on it now, else the one whose event reported it, else those it is assigned to. A failed run fails its stage and stops the chain (except a pool's, see above). `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs (only the chain's: an agent's own `/run` prompts are left alone). The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
 
 A `hakoniwa.toml` with its own `[[agents]]` and no `[[pipeline]]` has no stages: the PIPELINE panel is hidden and `/pipeline` says how to add some. Only the demo team, with no `[[agents]]` in the file, comes with the demo chain. Stages run through `/run` (see above), so every stage's agent needs a `harness` that Hakoniwa can start. Stages without a `role` are only shown, and `hakoniwa emit --stage` still updates them.
 
@@ -583,7 +583,7 @@ Keys are shortcuts until you open the prompt bar. While it is open, they type.
 - `?`: Help: every key and command
 - `/`, `i`, `:` or `Enter`: Open the prompt bar, `/` with the list of commands. If a line was left there, you go on with it
 - While typing: `Enter` sends the line · `Esc` goes back to the shortcuts and keeps the line, for example to answer a request with `Y`. `Esc` again clears it
-- `1` / `2` / `3` (or custom `hotkey`): Toggle each agent between `station` and `hotkey_station`
+- `1` / `2` / `3` (or custom `hotkey`, shown in the agent's colour in TEAM): Toggle each agent between `station` and `hotkey_station`
 - `g`: Walk agent to the Sign-Off Gate · `c`: Send all agents to the Coffee Lounge
 - `Y` / `N`: Approve or reject the oldest pending gate request · `v`: show every waiting request in full
 - `Tab` / `Shift+Tab`: Inspect the next or previous agent · `Esc`: back to everyone (see below)
@@ -604,7 +604,7 @@ Keys are shortcuts until you open the prompt bar. While it is open, they type.
 
 Every line in **ACTIVITY** has the time it happened, and Hakoniwa keeps the last `log_history` lines (200 by default) to scroll back through. While you're scrolled up, the title shows how far (`ACTIVITY ↑12`), and new lines arrive below without moving what you're reading.
 
-Press `Tab` to inspect an agent, and again for the next one. The inspected agent gets a light ring on the floor and a marker over its head (in Native Pixel mode, its name badge lights up), and its TEAM row is marked with `›`. The activity panel then shows the agent's card first:
+Press `Tab` to inspect an agent, and again for the next one. The inspected agent gets a light ring on the floor and a marker over its head (in Native Pixel mode, its name badge lights up), its TEAM row is marked with `›`, and the office's title says its name. Where Diorama is drawn with text cells rather than a real image (Kitty, Sixel, iTerm2), the name is over its head, too. The activity panel then shows the agent's card first:
 
 - name, role and harness;
 - what it's doing, where, and for how long;
