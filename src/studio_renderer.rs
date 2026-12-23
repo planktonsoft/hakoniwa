@@ -19,6 +19,29 @@ pub enum Facing {
     UpLeft,
 }
 
+impl Facing {
+    /// The way to face when walking `(di, dj)` tiles.
+    fn toward((di, dj): (f32, f32)) -> Self {
+        // Screen-space direction: x grows with (i - j), y grows with (i + j).
+        match (di - dj >= 0.0, di + dj >= 0.0) {
+            (true, true) => Self::DownRight,
+            (false, true) => Self::DownLeft,
+            (true, false) => Self::UpRight,
+            (false, false) => Self::UpLeft,
+        }
+    }
+
+    /// Towards the viewer, showing the face.
+    fn front(self) -> bool {
+        matches!(self, Self::DownRight | Self::DownLeft)
+    }
+
+    /// Sprites are drawn facing right.
+    fn flipped(self) -> bool {
+        matches!(self, Self::DownLeft | Self::UpLeft)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AnimState {
     Idle,
@@ -179,41 +202,40 @@ impl IsometricAgent {
     }
 
     pub fn tick_walk(&mut self, speed: f32) {
-        let Some(&(ti, tj)) = self.waypoints.front() else {
-            self.anim = if self.active && !self.is_alert && self.station != Station::Lounge {
-                AnimState::Work
-            } else {
-                AnimState::Idle
-            };
+        let Some(&target) = self.waypoints.front() else {
+            self.anim = self.standing_anim();
             return;
         };
-
-        let (di, dj) = (ti - self.pos.0, tj - self.pos.1);
+        let (di, dj) = (target.0 - self.pos.0, target.1 - self.pos.1);
         let dist = (di * di + dj * dj).sqrt();
-
         if dist <= speed {
-            self.set_pos((ti, tj));
-            self.waypoints.pop_front();
-            if self.waypoints.is_empty() {
-                self.facing = self.arrive_facing;
-            }
+            self.reach(target);
             return;
         }
-
         self.anim = AnimState::Walk;
         self.set_pos((
             self.pos.0 + di / dist * speed,
             self.pos.1 + dj / dist * speed,
         ));
+        self.facing = Facing::toward((di, dj));
+    }
 
-        // Screen-space direction: x grows with (i - j), y grows with (i + j).
-        let (sx, sy) = (di - dj, di + dj);
-        self.facing = match (sx >= 0.0, sy >= 0.0) {
-            (true, true) => Facing::DownRight,
-            (false, true) => Facing::DownLeft,
-            (true, false) => Facing::UpRight,
-            (false, false) => Facing::UpLeft,
-        };
+    /// What the agent does when it isn't walking.
+    fn standing_anim(&self) -> AnimState {
+        if self.active && !self.is_alert && self.station != Station::Lounge {
+            AnimState::Work
+        } else {
+            AnimState::Idle
+        }
+    }
+
+    /// Steps onto the next waypoint, `at`. The last one is the station.
+    fn reach(&mut self, at: (f32, f32)) {
+        self.set_pos(at);
+        self.waypoints.pop_front();
+        if self.waypoints.is_empty() {
+            self.facing = self.arrive_facing;
+        }
     }
 
     fn sprite(&self) -> AgentSprite {
@@ -223,8 +245,6 @@ impl IsometricAgent {
             AnimState::Idle => Pose::Idle,
             AnimState::Work => Pose::Work,
         };
-        let front = matches!(self.facing, Facing::DownRight | Facing::DownLeft);
-        let flip = matches!(self.facing, Facing::DownLeft | Facing::UpLeft);
         AgentSprite {
             look: AgentLook::from_colors(
                 &self.id,
@@ -234,13 +254,24 @@ impl IsometricAgent {
             ),
             pos: self.pos,
             pose,
-            front,
-            flip,
+            front: self.facing.front(),
+            flip: self.facing.flipped(),
             alert: self.is_alert,
             focused: self.focused,
         }
     }
 }
+
+/// What `HAKONIWA_GRAPHICS` can say, in lower case.
+const PROTOCOL_NAMES: [(&str, ProtocolType); 7] = [
+    ("kitty", ProtocolType::Kitty),
+    ("sixel", ProtocolType::Sixel),
+    ("iterm2", ProtocolType::Iterm2),
+    ("iterm", ProtocolType::Iterm2),
+    ("halfblocks", ProtocolType::Halfblocks),
+    ("halfblock", ProtocolType::Halfblocks),
+    ("blocks", ProtocolType::Halfblocks),
+];
 
 /// Picks the image protocol to draw with.
 ///
@@ -254,12 +285,9 @@ pub fn choose_protocol(
     lc_terminal: &str,
     override_: &str,
 ) -> ProtocolType {
-    match override_.trim().to_ascii_lowercase().as_str() {
-        "kitty" => return ProtocolType::Kitty,
-        "sixel" => return ProtocolType::Sixel,
-        "iterm2" | "iterm" => return ProtocolType::Iterm2,
-        "halfblocks" | "halfblock" | "blocks" => return ProtocolType::Halfblocks,
-        _ => {}
+    let wanted = override_.trim().to_ascii_lowercase();
+    if let Some((_, protocol)) = PROTOCOL_NAMES.iter().find(|(name, _)| *name == wanted) {
+        return *protocol;
     }
     let in_iterm = term_program.contains("iTerm") || lc_terminal.contains("iTerm");
     if in_iterm && detected == ProtocolType::Iterm2 {
@@ -288,29 +316,42 @@ pub enum RenderMode {
     HdIterm2,
 }
 
+/// Every mode, in the order `p` goes through them (also that of [`RenderMode`]), with its
+/// label and the protocol the HD ones need.
+const RENDER_MODES: [(RenderMode, &str, Option<ProtocolType>); 6] = [
+    (RenderMode::Diorama, "Diorama", None),
+    (RenderMode::NativePixel, "Native Pixel", None),
+    (
+        RenderMode::HdHalfblocks,
+        "HD Halfblocks",
+        Some(ProtocolType::Halfblocks),
+    ),
+    (RenderMode::HdKitty, "HD Kitty", Some(ProtocolType::Kitty)),
+    (RenderMode::HdSixel, "HD Sixel", Some(ProtocolType::Sixel)),
+    (
+        RenderMode::HdIterm2,
+        "HD iTerm2",
+        Some(ProtocolType::Iterm2),
+    ),
+];
+
 impl RenderMode {
     pub fn next(self) -> Self {
-        match self {
-            Self::Diorama => Self::NativePixel,
-            Self::NativePixel => Self::HdHalfblocks,
-            Self::HdHalfblocks => Self::HdKitty,
-            Self::HdKitty => Self::HdSixel,
-            Self::HdSixel => Self::HdIterm2,
-            Self::HdIterm2 => Self::Diorama,
-        }
+        RENDER_MODES[(self as usize + 1) % RENDER_MODES.len()].0
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Diorama => "Diorama",
-            Self::NativePixel => "Native Pixel",
-            Self::HdHalfblocks => "HD Halfblocks",
-            Self::HdKitty => "HD Kitty",
-            Self::HdSixel => "HD Sixel",
-            Self::HdIterm2 => "HD iTerm2",
-        }
+        RENDER_MODES[self as usize].1
+    }
+
+    fn protocol(self) -> Option<ProtocolType> {
+        RENDER_MODES[self as usize].2
     }
 }
+
+/// The size of one frame of a sprite sheet, in pixels.
+const FRAME_W: u32 = 64;
+const FRAME_H: u32 = 96;
 
 pub struct IsometricStudioRenderer {
     mode: RenderMode,
@@ -322,12 +363,10 @@ pub struct IsometricStudioRenderer {
     detail: Option<u32>,
     picker: Picker,
     picker_queried: bool,
-    image_state: Option<StatefulProtocol>,
-    last_hd_key: Option<u64>,
+    /// The latest HD picture, with the [`hd_key`] it was drawn for.
+    hd_image: Option<(u64, StatefulProtocol)>,
     bg_layer: RgbaImage,
     sheets: Vec<(String, RgbaImage)>,
-    frame_w: u32,
-    frame_h: u32,
 }
 
 /// A picker with a fixed cell size in pixels, without asking the terminal anything.
@@ -390,7 +429,7 @@ impl IsometricStudioRenderer {
 
         let load_rgba = |p: &Path| crate::assets::load_rgba(Path::new("."), p);
 
-        let bg_layer = load_rgba(&cfg.office_bg).unwrap_or_else(Self::procedural_office_bg);
+        let bg_layer = load_rgba(&cfg.office_bg).unwrap_or_else(procedural_office_bg);
 
         let mut sheets = Vec::with_capacity(cfg.agents.len());
         for agent in &cfg.agents {
@@ -398,7 +437,7 @@ impl IsometricStudioRenderer {
             let sprite_path = agent.sprite.as_deref().unwrap_or(&fallback_path);
             let [r, g, b] = agent.outfit.0;
             let sheet = load_rgba(sprite_path)
-                .unwrap_or_else(|| Self::procedural_sprite_sheet(Rgba([r, g, b, 255])));
+                .unwrap_or_else(|| procedural_sprite_sheet(Rgba([r, g, b, 255])));
             sheets.push((agent.id.clone(), sheet));
         }
 
@@ -410,12 +449,9 @@ impl IsometricStudioRenderer {
             detail,
             picker,
             picker_queried: false,
-            image_state: None,
-            last_hd_key: None,
+            hd_image: None,
             bg_layer,
             sheets,
-            frame_w: 64,
-            frame_h: 96,
         }
     }
 
@@ -432,43 +468,22 @@ impl IsometricStudioRenderer {
 
     pub fn cycle_protocol(&mut self) {
         self.mode = self.mode.next();
-        self.image_state = None;
-        self.last_hd_key = None;
-
-        if let Some(proto) = match self.mode {
-            RenderMode::Diorama | RenderMode::NativePixel => None,
-            RenderMode::HdHalfblocks => Some(ProtocolType::Halfblocks),
-            RenderMode::HdKitty => Some(ProtocolType::Kitty),
-            RenderMode::HdSixel => Some(ProtocolType::Sixel),
-            RenderMode::HdIterm2 => Some(ProtocolType::Iterm2),
-        } {
-            if !self.picker_queried && proto != ProtocolType::Halfblocks {
-                if let Ok(queried) = Picker::from_query_stdio() {
-                    self.picker = queried;
-                }
-                self.picker_queried = true;
-            }
-            self.picker.set_protocol_type(proto);
+        self.hd_image = None;
+        if let Some(protocol) = self.mode.protocol() {
+            self.use_protocol(protocol);
         }
     }
 
-    fn extract_frame(&self, sheet: &RgbaImage, agent: &IsometricAgent, tick: usize) -> RgbaImage {
-        let row = match (agent.anim, agent.facing) {
-            (AnimState::Idle, _) => 0,
-            (AnimState::Walk, Facing::DownRight | Facing::DownLeft) => 1,
-            (AnimState::Walk, Facing::UpRight | Facing::UpLeft) => 2,
-            (AnimState::Work, _) => 3,
-        };
-        let col = ((tick / 3) % 4) as u32;
-        let sx = (col * self.frame_w).min(sheet.width().saturating_sub(self.frame_w));
-        let sy = (row * self.frame_h).min(sheet.height().saturating_sub(self.frame_h));
-
-        let cropped = imageops::crop_imm(sheet, sx, sy, self.frame_w, self.frame_h).to_image();
-        if matches!(agent.facing, Facing::DownLeft | Facing::UpLeft) {
-            imageops::flip_horizontal(&cropped)
-        } else {
-            cropped
+    /// Draws the HD modes with `protocol`. The first that isn't half-blocks asks the
+    /// terminal for its font size.
+    fn use_protocol(&mut self, protocol: ProtocolType) {
+        if !self.picker_queried && protocol != ProtocolType::Halfblocks {
+            if let Ok(queried) = Picker::from_query_stdio() {
+                self.picker = queried;
+            }
+            self.picker_queried = true;
         }
+        self.picker.set_protocol_type(protocol);
     }
 
     pub fn render(
@@ -480,79 +495,61 @@ impl IsometricStudioRenderer {
         midnight_mode: bool,
         has_approval: bool,
     ) {
-        if self.mode == RenderMode::Diorama {
-            self.set_theme(if midnight_mode {
-                Theme::Night
-            } else {
-                Theme::Day
-            });
-            self.render_diorama(f, area, agents, tick);
-            return;
-        }
-        if self.mode == RenderMode::NativePixel {
-            crate::micro_studio::render_micro_studio(
+        match self.mode {
+            RenderMode::Diorama => {
+                self.set_theme(if midnight_mode {
+                    Theme::Night
+                } else {
+                    Theme::Day
+                });
+                self.render_diorama(f, area, agents, tick);
+            }
+            RenderMode::NativePixel => crate::micro_studio::render_micro_studio(
                 f.buffer_mut(),
                 area,
                 agents,
                 tick,
                 midnight_mode,
                 has_approval,
-            );
-            return;
+            ),
+            _ => self.render_hd(f, area, agents, tick),
         }
+    }
 
-        // Compute a lightweight state key so HD image protocols only re-composite & re-encode
-        // when an animation frame, alert blink, or agent pixel position actually changes.
-        let mut hd_key = (tick / 3) as u64 ^ (((tick % 10 < 5) as u64) << 62);
-        for agent in agents {
-            hd_key = hd_key.wrapping_mul(1099511628211);
-            hd_key ^= (agent.x.round() as i64 as u64).wrapping_shl(16)
-                ^ (agent.y.round() as i64 as u64)
-                ^ ((agent.is_alert as u64) << 48);
-        }
-
-        if self.image_state.is_none() || self.last_hd_key != Some(hd_key) {
-            let mut canvas = self.bg_layer.clone();
-
-            let mut order: Vec<usize> = (0..agents.len()).collect();
-            order.sort_by(|&a, &b| {
-                agents[a]
-                    .y
-                    .partial_cmp(&agents[b].y)
-                    .unwrap_or(Ordering::Equal)
-            });
-
-            for idx in order {
-                let agent = &agents[idx];
-                let px = agent.x.round() as i64;
-                let py = agent.y.round() as i64;
-
-                let shadow = RgbaImage::from_pixel(34, 8, Rgba([12, 12, 20, 115]));
-                imageops::overlay(
-                    &mut canvas,
-                    &shadow,
-                    px + 15,
-                    py + (self.frame_h as i64) - 8,
-                );
-
-                if let Some((_, sheet)) = self.sheets.iter().find(|(id, _)| id == &agent.id) {
-                    let frame = self.extract_frame(sheet, agent, tick);
-                    imageops::overlay(&mut canvas, &frame, px, py);
-                }
-
-                if agent.is_alert && tick % 10 < 5 {
-                    let beacon = RgbaImage::from_pixel(12, 12, Rgba([255, 92, 112, 240]));
-                    imageops::overlay(&mut canvas, &beacon, px + 26, py - 14);
-                }
+    fn render_hd(&mut self, f: &mut Frame, area: Rect, agents: &[IsometricAgent], tick: usize) {
+        let key = hd_key(agents, tick);
+        let (_, image) = match self.hd_image.take().filter(|(drawn, _)| *drawn == key) {
+            Some(current) => self.hd_image.insert(current),
+            None => {
+                let canvas = DynamicImage::ImageRgba8(self.compose_hd(agents, tick));
+                let image = self.picker.new_resize_protocol(canvas);
+                self.hd_image.insert((key, image))
             }
+        };
+        f.render_stateful_widget(StatefulImage::default(), area, image);
+    }
 
-            let dyn_img = DynamicImage::ImageRgba8(canvas);
-            self.image_state = Some(self.picker.new_resize_protocol(dyn_img));
-            self.last_hd_key = Some(hd_key);
+    /// The office background with the agents on it, those at the back first.
+    fn compose_hd(&self, agents: &[IsometricAgent], tick: usize) -> RgbaImage {
+        let mut canvas = self.bg_layer.clone();
+        let mut order: Vec<&IsometricAgent> = agents.iter().collect();
+        order.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(Ordering::Equal));
+        for agent in order {
+            self.draw_hd_agent(&mut canvas, agent, tick);
         }
+        canvas
+    }
 
-        if let Some(ref mut proto) = self.image_state {
-            f.render_stateful_widget(StatefulImage::default(), area, proto);
+    fn draw_hd_agent(&self, canvas: &mut RgbaImage, agent: &IsometricAgent, tick: usize) {
+        let (x, y) = hd_pos(agent);
+        let shadow = Rgba([12, 12, 20, 115]);
+        fill(canvas, (x + 15, y + FRAME_H as i64 - 8), (34, 8), shadow);
+        if let Some((_, sheet)) = self.sheets.iter().find(|(id, _)| id == &agent.id) {
+            imageops::overlay(canvas, &extract_frame(sheet, agent, tick), x, y);
+        }
+        if agent.is_alert && beacon_lit(tick) {
+            let beacon = Rgba([255, 92, 112, 240]);
+            fill(canvas, (x + 26, y - 14), (12, 12), beacon);
         }
     }
 
@@ -621,26 +618,27 @@ impl IsometricStudioRenderer {
         agents: &[IsometricAgent],
         tick: usize,
     ) {
-        if area.width == 0 || area.height == 0 {
+        if area.is_empty() {
             return;
         }
         let base = self.compose(area, agents, tick, self.detail);
+        let drawn = self.cache.as_ref();
+        if drawn.is_none_or(|(a, b, _)| *a != area || *b != base) {
+            self.cache = self.encode(base, area);
+        }
+        if let Some((_, _, image)) = &self.cache {
+            f.render_widget(Image::new(image), area);
+        }
+    }
 
-        let reuse = matches!(&self.cache, Some((a, b, _)) if *a == area && *b == base);
-        if !reuse {
-            let img = self.fit(&base, area);
-            match self.diorama_picker.new_protocol(
-                DynamicImage::ImageRgba8(img),
-                area.into(),
-                Resize::Fit(None),
-            ) {
-                Ok(proto) => self.cache = Some((area, base, proto)),
-                Err(_) => self.cache = None,
-            }
-        }
-        if let Some((_, _, proto)) = &mut self.cache {
-            f.render_widget(Image::new(proto), area);
-        }
+    /// The picture for `area`. `None` when the terminal's protocol can't show it: the office
+    /// stays empty, and the next frame tries again.
+    fn encode(&self, base: RgbaImage, area: Rect) -> Option<(Rect, RgbaImage, Protocol)> {
+        let image = DynamicImage::ImageRgba8(self.fit(&base, area));
+        let image = self
+            .diorama_picker
+            .new_protocol(image, area.into(), Resize::Fit(None));
+        Some((area, base, image.ok()?))
     }
 
     /// The scene frame for an area, at the detail level chosen for it.
@@ -687,95 +685,114 @@ impl IsometricStudioRenderer {
         imageops::overlay(&mut canvas, &scaled, x as i64, y as i64);
         canvas
     }
+}
 
-    /// Built-in 960x540 isometric floor & workstation fallback when assets/office_bg.png is absent.
-    fn procedural_office_bg() -> RgbaImage {
-        let mut img = RgbaImage::from_pixel(960, 540, Rgba([20, 24, 36, 255]));
-        let cx = 480i32;
-        let cy = 290i32;
+/// Changes when the HD picture does (an animation frame, an alert's blink, an agent's
+/// position), so it is only drawn and encoded again then.
+fn hd_key(agents: &[IsometricAgent], tick: usize) -> u64 {
+    let start = (tick / 3) as u64 ^ ((beacon_lit(tick) as u64) << 62);
+    agents.iter().fold(start, |key, agent| {
+        let (x, y) = hd_pos(agent);
+        key.wrapping_mul(1099511628211)
+            ^ (x as u64).wrapping_shl(16)
+            ^ (y as u64)
+            ^ ((agent.is_alert as u64) << 48)
+    })
+}
 
-        // Isometric diamond floor
-        for y in 120..500 {
-            for x in 100..860 {
-                let dx = (x - cx) as f32 / 360.0;
-                let dy = (y - cy) as f32 / 180.0;
-                if dx.abs() + dy.abs() <= 1.0 {
-                    let tile = (((x / 32) + (y / 16)) % 2) as u8;
-                    let c = if tile == 0 {
-                        Rgba([46, 52, 72, 255])
-                    } else {
-                        Rgba([40, 46, 65, 255])
-                    };
-                    img.put_pixel(x as u32, y as u32, c);
-                }
-            }
-        }
+/// Where an agent's frame goes on the office background.
+fn hd_pos(agent: &IsometricAgent) -> (i64, i64) {
+    (agent.x.round() as i64, agent.y.round() as i64)
+}
 
-        // Station markers (Whiteboard, DevDesk, ServerRack, ApprovalGate, Lounge)
-        let stations = [
-            (255, 225, Rgba([100, 180, 255, 255])),
-            (375, 255, Rgba([180, 120, 255, 255])),
-            (555, 195, Rgba([95, 220, 150, 255])),
-            (505, 345, Rgba([255, 110, 120, 255])),
-            (215, 340, Rgba([245, 190, 105, 255])),
-        ];
-        for (sx, sy, col) in stations {
-            let block = RgbaImage::from_pixel(56, 28, col);
-            imageops::overlay(&mut img, &block, sx, sy + 64);
-        }
-        img
+/// The light over an agent that waits blinks.
+fn beacon_lit(tick: usize) -> bool {
+    tick % 10 < 5
+}
+
+fn extract_frame(sheet: &RgbaImage, agent: &IsometricAgent, tick: usize) -> RgbaImage {
+    let col = ((tick / 3) % 4) as u32;
+    let x = (col * FRAME_W).min(sheet.width().saturating_sub(FRAME_W));
+    let y = (sheet_row(agent) * FRAME_H).min(sheet.height().saturating_sub(FRAME_H));
+    let frame = imageops::crop_imm(sheet, x, y, FRAME_W, FRAME_H).to_image();
+    if agent.facing.flipped() {
+        imageops::flip_horizontal(&frame)
+    } else {
+        frame
     }
+}
 
-    /// Built-in 4x4 (256x384) chibi sprite sheet fallback when assets/chars/<id>.png is absent.
-    fn procedural_sprite_sheet(accent: Rgba<u8>) -> RgbaImage {
-        let mut sheet = RgbaImage::from_pixel(256, 384, Rgba([0, 0, 0, 0]));
-        for row in 0..4u32 {
-            for col in 0..4u32 {
-                let ox = col * 64;
-                let oy = row * 96;
-                let bob = if row == 1 || row == 2 {
-                    if col % 2 == 0 { 0 } else { 3 }
-                } else if col == 2 {
-                    1
-                } else {
-                    0
-                };
-
-                // Head
-                let head = RgbaImage::from_pixel(28, 26, Rgba([250, 224, 204, 255]));
-                imageops::overlay(&mut sheet, &head, (ox + 18) as i64, (oy + 18 - bob) as i64);
-
-                // Hair / visor
-                let hair = RgbaImage::from_pixel(30, 12, accent);
-                imageops::overlay(&mut sheet, &hair, (ox + 17) as i64, (oy + 14 - bob) as i64);
-
-                // Torso
-                let body = RgbaImage::from_pixel(26, 28, accent);
-                imageops::overlay(&mut sheet, &body, (ox + 19) as i64, (oy + 44 - bob) as i64);
-
-                // Feet stride
-                let stride = if row == 1 || row == 2 {
-                    (col as i64 - 1) * 3
-                } else {
-                    0
-                };
-                let foot = RgbaImage::from_pixel(10, 12, Rgba([34, 38, 52, 255]));
-                imageops::overlay(
-                    &mut sheet,
-                    &foot,
-                    (ox + 19) as i64 + stride,
-                    (oy + 72) as i64,
-                );
-                imageops::overlay(
-                    &mut sheet,
-                    &foot,
-                    (ox + 35) as i64 - stride,
-                    (oy + 72) as i64,
-                );
-            }
-        }
-        sheet
+/// The row of a sprite sheet that shows what the agent does.
+fn sheet_row(agent: &IsometricAgent) -> u32 {
+    match agent.anim {
+        AnimState::Idle => 0,
+        AnimState::Walk if agent.facing.front() => 1,
+        AnimState::Walk => 2,
+        AnimState::Work => 3,
     }
+}
+
+/// Draws a `w`x`h` rectangle of one colour, the part of it that is on `canvas`.
+fn fill(canvas: &mut RgbaImage, (x, y): (i64, i64), (w, h): (u32, u32), color: Rgba<u8>) {
+    imageops::overlay(canvas, &RgbaImage::from_pixel(w, h, color), x, y);
+}
+
+/// Where the fallback background marks each station (Whiteboard, DevDesk, ServerRack,
+/// ApprovalGate, Lounge).
+const STATION_MARKS: [((i64, i64), Rgba<u8>); 5] = [
+    ((255, 289), Rgba([100, 180, 255, 255])),
+    ((375, 319), Rgba([180, 120, 255, 255])),
+    ((555, 259), Rgba([95, 220, 150, 255])),
+    ((505, 409), Rgba([255, 110, 120, 255])),
+    ((215, 404), Rgba([245, 190, 105, 255])),
+];
+
+/// The 960x540 isometric floor and stations drawn when assets/office_bg.png is absent.
+fn procedural_office_bg() -> RgbaImage {
+    let wall = Rgba([20, 24, 36, 255]);
+    let mut img = RgbaImage::from_fn(960, 540, |x, y| floor_color(x, y).unwrap_or(wall));
+    for (at, color) in STATION_MARKS {
+        fill(&mut img, at, (56, 28), color);
+    }
+    img
+}
+
+/// The checkered floor, a diamond around (480, 290) with its top cut off. `None` outside it.
+fn floor_color(x: u32, y: u32) -> Option<Rgba<u8>> {
+    const TILES: [Rgba<u8>; 2] = [Rgba([46, 52, 72, 255]), Rgba([40, 46, 65, 255])];
+    let dx = (x as f32 - 480.0) / 360.0;
+    let dy = (y as f32 - 290.0) / 180.0;
+    let tile = (x / 32 + y / 16) % 2;
+    (y >= 120 && dx.abs() + dy.abs() <= 1.0).then_some(TILES[tile as usize])
+}
+
+/// How the fallback character moves in the four frames of a row: how far its body rises, and
+/// how far its feet are apart.
+type Motion = [(i64, i64); 4];
+
+const STANDING: Motion = [(0, 0), (0, 0), (1, 0), (0, 0)];
+const WALKING: Motion = [(0, -3), (3, 0), (0, 3), (3, 6)];
+
+/// The rows of a sprite sheet (see [`sheet_row`]).
+const SHEET_MOTIONS: [Motion; 4] = [STANDING, WALKING, WALKING, STANDING];
+
+/// The 4x4 chibi sprite sheet drawn when assets/chars/<id>.png is absent.
+fn procedural_sprite_sheet(accent: Rgba<u8>) -> RgbaImage {
+    let mut sheet = RgbaImage::new(4 * FRAME_W, 4 * FRAME_H);
+    for (row, motion) in (0..).zip(SHEET_MOTIONS) {
+        for (col, (rise, stride)) in (0..).zip(motion) {
+            let (x, y) = (col * FRAME_W as i64, row * FRAME_H as i64);
+            let skin = Rgba([250, 224, 204, 255]);
+            let shoe = Rgba([34, 38, 52, 255]);
+            // Head, hair, torso, feet.
+            fill(&mut sheet, (x + 18, y + 18 - rise), (28, 26), skin);
+            fill(&mut sheet, (x + 17, y + 14 - rise), (30, 12), accent);
+            fill(&mut sheet, (x + 19, y + 44 - rise), (26, 28), accent);
+            fill(&mut sheet, (x + 19 + stride, y + 72), (10, 12), shoe);
+            fill(&mut sheet, (x + 35 - stride, y + 72), (10, 12), shoe);
+        }
+    }
+    sheet
 }
 
 #[cfg(test)]
@@ -796,25 +813,22 @@ mod tests {
             detail: None,
             picker,
             picker_queried: true,
-            image_state: None,
-            last_hd_key: None,
-            bg_layer: IsometricStudioRenderer::procedural_office_bg(),
+            hd_image: None,
+            bg_layer: procedural_office_bg(),
             sheets: vec![
                 (
                     "sora".to_string(),
-                    IsometricStudioRenderer::procedural_sprite_sheet(Rgba([112, 198, 255, 255])),
+                    procedural_sprite_sheet(Rgba([112, 198, 255, 255])),
                 ),
                 (
                     "mina".to_string(),
-                    IsometricStudioRenderer::procedural_sprite_sheet(Rgba([255, 134, 180, 255])),
+                    procedural_sprite_sheet(Rgba([255, 134, 180, 255])),
                 ),
                 (
                     "ren".to_string(),
-                    IsometricStudioRenderer::procedural_sprite_sheet(Rgba([138, 232, 168, 255])),
+                    procedural_sprite_sheet(Rgba([138, 232, 168, 255])),
                 ),
             ],
-            frame_w: 64,
-            frame_h: 96,
         }
     }
 
@@ -919,6 +933,54 @@ mod tests {
             m = m.next();
         }
         assert_eq!(m, RenderMode::Diorama);
+    }
+
+    #[test]
+    fn the_mode_table_is_in_the_order_of_the_modes() {
+        for (i, (mode, _, _)) in RENDER_MODES.into_iter().enumerate() {
+            assert_eq!(mode as usize, i);
+        }
+    }
+
+    #[test]
+    fn the_hd_picture_is_drawn_again_only_when_it_changes() {
+        let mut agent = IsometricAgent::new("sora", "Sora", "", Station::DevDesk, 0);
+        let key = |agent: &IsometricAgent, tick| hd_key(std::slice::from_ref(agent), tick);
+        let first = key(&agent, 0);
+        assert_eq!(key(&agent, 2), first, "the same animation frame");
+        assert_ne!(key(&agent, 3), first, "the next one");
+        agent.x += 1.0;
+        let moved = key(&agent, 0);
+        assert_ne!(moved, first);
+        agent.is_alert = true;
+        assert_ne!(key(&agent, 0), moved);
+    }
+
+    #[test]
+    fn an_hd_frame_shows_what_the_agent_does_and_faces_its_way() {
+        // Each frame has its own colour, and a mark at its left edge.
+        let sheet = RgbaImage::from_fn(4 * FRAME_W, 4 * FRAME_H, |x, y| {
+            let mark = if x % FRAME_W == 0 { 255 } else { 0 };
+            Rgba([(x / FRAME_W) as u8, (y / FRAME_H) as u8, mark, 255])
+        });
+        let mut agent = IsometricAgent::new("sora", "Sora", "", Station::DevDesk, 0);
+        for (anim, facing, row, flipped) in [
+            (AnimState::Idle, Facing::UpLeft, 0, true),
+            (AnimState::Walk, Facing::DownRight, 1, false),
+            (AnimState::Walk, Facing::DownLeft, 1, true),
+            (AnimState::Walk, Facing::UpRight, 2, false),
+            (AnimState::Walk, Facing::UpLeft, 2, true),
+            (AnimState::Work, Facing::DownRight, 3, false),
+        ] {
+            (agent.anim, agent.facing) = (anim, facing);
+            let frame = extract_frame(&sheet, &agent, 7);
+            let edge = if flipped { FRAME_W - 1 } else { 0 };
+            assert_eq!(
+                frame.get_pixel(edge, 0),
+                &Rgba([2, row, 255, 255]),
+                "{anim:?} {facing:?}"
+            );
+        }
     }
 
     #[test]
