@@ -9,6 +9,8 @@
 //! - Antigravity (`agy`) reads the Gemini folders too, and in print mode expands a prompt
 //!   starting with `/name` into that skill, so it gets the line as typed, like Claude.
 
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -90,54 +92,21 @@ pub struct SkillIndex {
 impl SkillIndex {
     /// Scans the project's and `home`'s skill folders and Claude's plugins.
     pub fn discover(project: &Path, home: Option<&Path>) -> Self {
-        let mut found: Vec<(Skill, bool)> = Vec::new(); // (skill, from a Claude folder)
-        let mut scan = |dir: PathBuf, source: Source, claude: bool| {
-            for (name, description, folder) in skills_in(&dir) {
-                found.push((
-                    Skill {
-                        name,
-                        description,
-                        source: source.clone(),
-                        claude,
-                        gemini: !claude,
-                        folder,
-                    },
-                    claude,
-                ));
-            }
-        };
-        for (base, source) in [(Some(project), Source::Project), (home, Source::User)] {
-            let Some(base) = base else { continue };
-            scan(base.join(".claude/skills"), source.clone(), true);
-            for gemini_dir in [".gemini/skills", ".agents/skills"] {
-                scan(base.join(gemini_dir), source.clone(), false);
-            }
-        }
+        let mut found = own_skills(project, Source::Project);
         if let Some(home) = home {
-            for (plugin, dir) in plugins_in(&home.join(".claude/plugins")) {
-                for (name, description, folder) in skills_below(&dir.join("skills"), 4) {
-                    found.push((
-                        Skill {
-                            name: format!("{plugin}:{name}"),
-                            description,
-                            source: Source::Plugin(plugin.clone()),
-                            claude: true,
-                            gemini: false,
-                            folder,
-                        },
-                        true,
-                    ));
-                }
-            }
+            found.extend(own_skills(home, Source::User));
+            found.extend(plugin_skills(&home.join(".claude/plugins")));
         }
 
         // One entry per name: the first place wins, and a name both harnesses see (like a
         // skill `hakoniwa skills add` put in .agents/ and linked into .claude/) is usable by both.
         let mut skills: Vec<Skill> = Vec::new();
-        for (skill, claude) in found {
+        for skill in found {
             match skills.iter_mut().find(|s| s.name == skill.name) {
-                Some(seen) if claude => seen.claude = true,
-                Some(seen) => seen.gemini = true,
+                Some(seen) => {
+                    seen.claude |= skill.claude;
+                    seen.gemini |= skill.gemini;
+                }
                 None => skills.push(skill),
             }
         }
@@ -160,6 +129,45 @@ impl SkillIndex {
             _ => None,
         }
     }
+}
+
+/// The skills in `base`'s own folders: Claude's, then those of the other harnesses.
+fn own_skills(base: &Path, source: Source) -> Vec<Skill> {
+    let dirs = [
+        (".claude/skills", true),
+        (".gemini/skills", false),
+        (".agents/skills", false),
+    ];
+    let skills = dirs.into_iter().flat_map(|(dir, claude)| {
+        let source = source.clone();
+        let found = skills_in(&base.join(dir)).into_iter();
+        found.map(move |(name, description, folder)| Skill {
+            name,
+            description,
+            source: source.clone(),
+            claude,
+            gemini: !claude,
+            folder,
+        })
+    });
+    skills.collect()
+}
+
+/// The skills of the Claude plugins below `dir`.
+fn plugin_skills(dir: &Path) -> Vec<Skill> {
+    let plugins = plugins_in(dir).into_iter();
+    let skills = plugins.flat_map(|(plugin, dir)| {
+        let found = skills_below(&dir.join("skills"), 4).into_iter();
+        found.map(move |(name, description, folder)| Skill {
+            name: format!("{plugin}:{name}"),
+            description,
+            source: Source::Plugin(plugin.clone()),
+            claude: true,
+            gemini: false,
+            folder,
+        })
+    });
+    skills.collect()
 }
 
 /// `<dir>/<name>/SKILL.md` for each skill folder directly in `dir`.
@@ -372,11 +380,7 @@ pub fn run(
     project: &Path,
     home: Option<&Path>,
 ) -> Result<String, ConfigError> {
-    let base = if opts.global {
-        home.ok_or_else(|| ConfigError::new("--global needs $HOME to be set"))?
-    } else {
-        project
-    };
+    let base = crate::connect::base_folder(opts.global, project, home)?;
     match &opts.command {
         SkillsCommand::Add { source, only } => add(base, source, only, opts.force),
         SkillsCommand::List => Ok(list(&SkillIndex::discover(project, home))),
@@ -392,122 +396,187 @@ fn is_git_url(source: &str) -> bool {
 }
 
 fn add(base: &Path, source: &str, only: &[String], force: bool) -> Result<String, ConfigError> {
-    // A git URL is cloned into a temporary folder that goes away afterwards.
-    let _clone;
-    let root = if is_git_url(source) && !Path::new(source).exists() {
-        let tmp = std::env::temp_dir().join(format!(
-            "hakoniwa-skills-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let status = Command::new("git")
-            .args(["clone", "--quiet", "--depth", "1", source])
-            .arg(&tmp)
-            .status()
-            .map_err(|e| ConfigError::new(format!("couldn't run git: {e}")))?;
-        _clone = TempDir(tmp.clone());
-        if !status.success() {
-            return Err(ConfigError::new(format!("git clone {source} failed")));
-        }
-        tmp
-    } else {
-        let path = PathBuf::from(source);
-        if !path.is_dir() {
-            return Err(ConfigError::new(format!(
-                "'{source}' is neither a folder nor a git URL"
-            )));
-        }
-        path
-    };
-
-    let mut found = skill_folders(&root, 5);
-    if !only.is_empty() {
-        for name in only {
-            if !found.iter().any(|(n, _)| n == name) {
-                return Err(ConfigError::new(format!(
-                    "no skill named '{name}' in {source}"
-                )));
-            }
-        }
-        found.retain(|(n, _)| only.contains(n));
+    let from = fetch(source)?;
+    let found = pick_skills(from.path(), source, only)?;
+    // Check everything before changing anything.
+    for (name, _) in found.iter().filter(|_| !force) {
+        check_replaceable(base, name)?;
     }
+    found
+        .iter()
+        .map(|(name, folder)| install_shared(base, name, folder, source))
+        .collect()
+}
+
+/// Where the skills to add are.
+enum Fetched {
+    Folder(PathBuf),
+    /// A clone in a temporary folder that goes away afterwards.
+    Clone(TempDir),
+}
+
+impl Fetched {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Folder(path) => path,
+            Self::Clone(tmp) => &tmp.0,
+        }
+    }
+}
+
+fn fetch(source: &str) -> Result<Fetched, ConfigError> {
+    let path = PathBuf::from(source);
+    if is_git_url(source) && !path.exists() {
+        return clone(source).map(Fetched::Clone);
+    }
+    if !path.is_dir() {
+        return Err(ConfigError::new(format!(
+            "'{source}' is neither a folder nor a git URL"
+        )));
+    }
+    Ok(Fetched::Folder(path))
+}
+
+fn clone(url: &str) -> Result<TempDir, ConfigError> {
+    let tmp = TempDir(std::env::temp_dir().join(format!(
+        "hakoniwa-skills-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    )));
+    let status = Command::new("git")
+        .args(["clone", "--quiet", "--depth", "1", url])
+        .arg(&tmp.0)
+        .status()
+        .map_err(|e| ConfigError::new(format!("couldn't run git: {e}")))?;
+    if !status.success() {
+        return Err(ConfigError::new(format!("git clone {url} failed")));
+    }
+    Ok(tmp)
+}
+
+/// The skills in `root`: those named in `only`, or all of them when it is empty.
+fn pick_skills(
+    root: &Path,
+    source: &str,
+    only: &[String],
+) -> Result<Vec<(String, PathBuf)>, ConfigError> {
+    let mut found = skill_folders(root, 5);
+    if let Some(name) = only.iter().find(|o| !found.iter().any(|(n, _)| n == *o)) {
+        return Err(ConfigError::new(format!(
+            "no skill named '{name}' in {source}"
+        )));
+    }
+    found.retain(|(n, _)| only.is_empty() || only.contains(n));
     if found.is_empty() {
         return Err(ConfigError::new(format!(
             "no skills (folders with a SKILL.md) in {source}"
         )));
     }
+    Ok(found)
+}
 
-    // Check everything before changing anything.
-    for (name, _) in &found {
-        let (shared, claude) = install_paths(base, name);
-        if !force {
-            if shared.exists() && !shared.join(MARKER).is_file() {
-                return Err(ConfigError::new(format!(
-                    "{} already exists and wasn't installed by Hakoniwa; pass --force to replace it",
-                    shared.display()
-                )));
-            }
-            if claude.symlink_metadata().is_ok() && !links_to(&claude, &shared) {
-                return Err(ConfigError::new(format!(
-                    "{} already exists; pass --force to replace it",
-                    claude.display()
-                )));
-            }
-        }
+/// An error when installing `name` would replace something Hakoniwa didn't put there.
+fn check_replaceable(base: &Path, name: &str) -> Result<(), ConfigError> {
+    let (shared, claude) = install_paths(base, name);
+    if shared.exists() && !is_ours(&shared) {
+        return Err(ConfigError::new(format!(
+            "{} already exists and wasn't installed by Hakoniwa; pass --force to replace it",
+            shared.display()
+        )));
     }
-
-    let mut out = String::new();
-    for (name, folder) in &found {
-        let (shared, claude) = install_paths(base, name);
-        let updating = shared.join(MARKER).is_file();
-        remove_path(&shared)?;
-        copy_dir(folder, &shared)?;
-        fs::write(shared.join(MARKER), format!("{source}\n")).map_err(io_err(&shared))?;
-        if !links_to(&claude, &shared) {
-            remove_path(&claude)?;
-            link_dir(&shared, &claude)?;
-        }
-        out.push_str(&format!(
-            "{} {name}: {} (Gemini) and {} (Claude)\n",
-            if updating { "Updated" } else { "Installed" },
-            shared.display(),
+    if claude.symlink_metadata().is_ok() && !links_to(&claude, &shared) {
+        return Err(ConfigError::new(format!(
+            "{} already exists; pass --force to replace it",
             claude.display()
-        ));
+        )));
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Hakoniwa installed this skill folder.
+fn is_ours(folder: &Path) -> bool {
+    folder.join(MARKER).is_file()
+}
+
+/// Installs one skill for every harness, and returns the line that says so.
+fn install_shared(
+    base: &Path,
+    name: &str,
+    folder: &Path,
+    source: &str,
+) -> Result<String, ConfigError> {
+    let (shared, claude) = install_paths(base, name);
+    let done = if is_ours(&shared) {
+        "Updated"
+    } else {
+        "Installed"
+    };
+    replace_copy(folder, &shared, source)?;
+    link_for_claude(&claude, &shared)?;
+    Ok(format!(
+        "{done} {name}: {} (Gemini) and {} (Claude)\n",
+        shared.display(),
+        claude.display()
+    ))
+}
+
+fn link_for_claude(claude: &Path, shared: &Path) -> Result<(), ConfigError> {
+    if links_to(claude, shared) {
+        return Ok(());
+    }
+    remove_path(claude)?;
+    link_dir(shared, claude)
+}
+
+/// Puts a copy of the skill in `folder` at `dest`, marked as ours and as coming from `origin`.
+fn replace_copy(folder: &Path, dest: &Path, origin: &str) -> Result<(), ConfigError> {
+    remove_path(dest)?;
+    copy_dir(folder, dest)?;
+    fs::write(dest.join(MARKER), format!("{origin}\n")).map_err(io_err(dest))
 }
 
 fn remove(base: &Path, name: &str, force: bool) -> Result<String, ConfigError> {
+    let (shared, claude) = install_paths(base, name);
+    check_removable(&shared, name, force)?;
+    let link = remove_link(&claude, &shared)?;
+    remove_path(&shared)?;
+    Ok(format!("Removed {}\n{link}", shared.display()))
+}
+
+fn check_removable(shared: &Path, name: &str, force: bool) -> Result<(), ConfigError> {
     if !valid_name(name) {
         return Err(ConfigError::new(format!("'{name}' isn't a skill name")));
     }
-    let (shared, claude) = install_paths(base, name);
     if !shared.exists() {
         return Err(ConfigError::new(format!(
             "no skill '{name}' in {}",
-            shared.parent().unwrap_or(&shared).display()
+            shared.parent().unwrap_or(shared).display()
         )));
     }
-    if !force && !shared.join(MARKER).is_file() {
+    if !force && !is_ours(shared) {
         return Err(ConfigError::new(format!(
             "{} wasn't installed by Hakoniwa; pass --force to remove it anyway",
             shared.display()
         )));
     }
-    let mut out = format!("Removed {}\n", shared.display());
-    if links_to(&claude, &shared) {
-        remove_path(&claude)?;
-        out.push_str(&format!("Removed {}\n", claude.display()));
-    } else if claude.symlink_metadata().is_ok() {
-        out.push_str(&format!(
+    Ok(())
+}
+
+/// Removes Claude's link to the skill, and says what happened to it.
+fn remove_link(claude: &Path, shared: &Path) -> Result<String, ConfigError> {
+    if links_to(claude, shared) {
+        remove_path(claude)?;
+        return Ok(format!("Removed {}\n", claude.display()));
+    }
+    if claude.symlink_metadata().is_ok() {
+        return Ok(format!(
             "Left {} alone: it isn't the link Hakoniwa made\n",
             claude.display()
         ));
     }
-    remove_path(&shared)?;
-    Ok(out)
+    Ok(String::new())
 }
 
 fn list(index: &SkillIndex) -> String {
@@ -515,24 +584,24 @@ fn list(index: &SkillIndex) -> String {
         return "No skills found. Add some with: hakoniwa skills add <git-url|path>\n".into();
     }
     let width = index.skills.iter().map(|s| s.name.len()).max().unwrap_or(0);
-    let mut out = String::new();
-    for s in &index.skills {
-        let who = match (s.claude, s.gemini) {
-            (true, true) => "claude+gemini",
-            (true, false) => "claude",
-            _ => "gemini",
-        };
-        let mut description: String = s.description.chars().take(70).collect();
-        if s.description.chars().count() > 70 {
-            description.push('…');
-        }
-        out.push_str(&format!(
-            "/{:<width$}  {who:<13}  {:<10}  {description}\n",
-            s.name,
-            s.source.label()
-        ));
+    index.skills.iter().map(|s| list_line(s, width)).collect()
+}
+
+fn list_line(skill: &Skill, width: usize) -> String {
+    let who = match (skill.claude, skill.gemini) {
+        (true, true) => "claude+gemini",
+        (true, false) => "claude",
+        _ => "gemini",
+    };
+    let mut description: String = skill.description.chars().take(70).collect();
+    if description.len() < skill.description.len() {
+        description.push('…');
     }
-    out
+    format!(
+        "/{:<width$}  {who:<13}  {:<10}  {description}\n",
+        skill.name,
+        skill.source.label()
+    )
 }
 
 /// What getting an agent's `skills` into a run's folder did.
@@ -547,6 +616,18 @@ pub struct RunSkills {
     pub kept: Vec<(String, PathBuf)>,
     /// Hakoniwa's copies in the run's folder, as git exclude patterns (`/.claude/skills/tdd/`).
     pub copies: Vec<String>,
+}
+
+impl RunSkills {
+    /// Notes a copy of `skill`, which replaced an older one of ours or is new.
+    fn note_copy(&mut self, skill: &str, replaced: bool) {
+        let done = if replaced {
+            &mut self.updated
+        } else {
+            &mut self.installed
+        };
+        done.push(skill.to_string());
+    }
 }
 
 /// Where `harness` reads a folder's skills, relative to that folder.
@@ -574,65 +655,69 @@ pub fn install_for_run(
     harness: Harness,
     names: &[String],
 ) -> Result<RunSkills, ConfigError> {
-    let mut skills = Vec::new();
-    let mut missing = Vec::new();
-    for name in names {
-        match index.find(name) {
-            Some(s) => skills.push(s),
-            None => missing.push(name.as_str()),
-        }
-    }
-    if !missing.is_empty() {
-        let s = if missing.len() == 1 { "" } else { "s" };
-        return Err(ConfigError::new(format!(
-            "skill{s} {} not found: Hakoniwa looked in .claude/skills, .agents/skills and \
-             .gemini/skills (in the project and your home folder) and in Claude's plugins; \
-             install it with `hakoniwa skills add` or Claude's /plugin",
-            missing
-                .iter()
-                .map(|n| format!("'{n}'"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
-    }
+    let skills = find_all(index, names)?;
     let in_project = same_dir(run_dir, project);
-    let dir = run_skills_dir(harness);
     let mut out = RunSkills::default();
     for skill in skills {
-        let sees_it = match skill.source {
-            Source::Plugin(_) => harness == Harness::Claude,
-            Source::User => skill.usable_by(harness),
-            Source::Project => in_project && skill.usable_by(harness),
-        };
-        if sees_it {
-            continue;
-        }
-        let short = skill.short_name();
-        let rel = Path::new(dir).join(short);
-        let dest = run_dir.join(&rel);
-        let ours = dest.join(MARKER).is_file();
-        if dest.symlink_metadata().is_ok() && !ours {
-            out.kept.push((short.to_string(), rel));
-            continue;
-        }
-        out.copies.push(format!("/{}/", rel.display()));
-        if ours && same_content(&skill.folder, &dest) {
-            continue;
-        }
-        remove_path(&dest)?;
-        copy_dir(&skill.folder, &dest)?;
-        fs::write(
-            dest.join(MARKER),
-            format!("{} from {}\n", skill.name, skill.folder.display()),
-        )
-        .map_err(io_err(&dest))?;
-        if ours {
-            out.updated.push(short.to_string());
-        } else {
-            out.installed.push(short.to_string());
+        if !sees(skill, harness, in_project) {
+            install_copy(skill, run_dir, harness, &mut out)?;
         }
     }
     Ok(out)
+}
+
+/// The skills called `names`, or an error naming those Hakoniwa can't find.
+fn find_all<'a>(index: &'a SkillIndex, names: &[String]) -> Result<Vec<&'a Skill>, ConfigError> {
+    let missing: Vec<String> = names
+        .iter()
+        .filter(|n| index.find(n).is_none())
+        .map(|n| format!("'{n}'"))
+        .collect();
+    if missing.is_empty() {
+        return Ok(names.iter().filter_map(|n| index.find(n)).collect());
+    }
+    let s = if missing.len() == 1 { "" } else { "s" };
+    Err(ConfigError::new(format!(
+        "skill{s} {} not found: Hakoniwa looked in .claude/skills, .agents/skills and \
+         .gemini/skills (in the project and your home folder) and in Claude's plugins; \
+         install it with `hakoniwa skills add` or Claude's /plugin",
+        missing.join(", ")
+    )))
+}
+
+/// Whether a `harness` run finds `skill` by itself, where it is.
+fn sees(skill: &Skill, harness: Harness, in_project: bool) -> bool {
+    match skill.source {
+        Source::Plugin(_) => harness == Harness::Claude,
+        Source::User => skill.usable_by(harness),
+        Source::Project => in_project && skill.usable_by(harness),
+    }
+}
+
+/// Copies `skill` to where `harness` reads skills in `run_dir`, and notes in `out` what was
+/// done.
+fn install_copy(
+    skill: &Skill,
+    run_dir: &Path,
+    harness: Harness,
+    out: &mut RunSkills,
+) -> Result<(), ConfigError> {
+    let short = skill.short_name();
+    let rel = Path::new(run_skills_dir(harness)).join(short);
+    let dest = run_dir.join(&rel);
+    let ours = is_ours(&dest);
+    if !ours && dest.symlink_metadata().is_ok() {
+        out.kept.push((short.to_string(), rel));
+        return Ok(());
+    }
+    out.copies.push(format!("/{}/", rel.display()));
+    if same_content(&skill.folder, &dest) {
+        return Ok(());
+    }
+    let origin = format!("{} from {}", skill.name, skill.folder.display());
+    replace_copy(&skill.folder, &dest, &origin)?;
+    out.note_copy(short, ours);
+    Ok(())
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -650,7 +735,7 @@ fn same_content(source: &Path, copy: &Path) -> bool {
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if name == ".git" || name == MARKER {
+            if is_left_out(&name) {
                 continue;
             }
             let path = entry.path();
@@ -684,23 +769,15 @@ fn install_paths(base: &Path, name: &str) -> (PathBuf, PathBuf) {
     )
 }
 
-/// `(name, folder)` for each skill in `root`: `root` itself, or folders below it.
+/// `(name, folder)` for each skill in `root`: `root` itself, or folders below it. The first
+/// of a name wins.
 fn skill_folders(root: &Path, depth: usize) -> Vec<(String, PathBuf)> {
-    if let Some((name, _)) = read_skill(root) {
-        return vec![(name, root.to_path_buf())];
-    }
-    if depth == 0 {
-        return Vec::new();
-    }
-    let mut out: Vec<(String, PathBuf)> = Vec::new();
-    for sub in subfolders(root) {
-        for (name, dir) in skill_folders(&sub, depth - 1) {
-            if !out.iter().any(|(n, _)| *n == name) {
-                out.push((name, dir));
-            }
-        }
-    }
-    out
+    let mut seen = HashSet::new();
+    skills_below(root, depth)
+        .into_iter()
+        .filter(|(name, _, _)| seen.insert(name.clone()))
+        .map(|(name, _, folder)| (name, folder))
+        .collect()
 }
 
 /// `link` is a symlink to `target` (as `link_dir` makes it).
@@ -747,25 +824,26 @@ fn relative_to(target: &Path, from: &Path) -> PathBuf {
 
 fn copy_dir(from: &Path, to: &Path) -> Result<(), ConfigError> {
     fs::create_dir_all(to).map_err(io_err(to))?;
-    for entry in fs::read_dir(from).map_err(io_err(from))?.flatten() {
-        let name = entry.file_name();
-        if name == ".git" || name == MARKER {
-            continue;
-        }
-        let (src, dst) = (entry.path(), to.join(&name));
-        let kind = entry.file_type().map_err(io_err(&src))?;
-        if kind.is_dir() {
-            copy_dir(&src, &dst)?;
-        } else if kind.is_file() {
-            fs::copy(&src, &dst).map_err(io_err(&src))?;
-        } else if kind.is_symlink() {
-            // Follow it: a skill's link may point outside the source we are copying.
-            if src.is_dir() {
-                copy_dir(&src, &dst)?;
-            } else if src.is_file() {
-                fs::copy(&src, &dst).map_err(io_err(&src))?;
-            }
-        }
+    let entries = fs::read_dir(from).map_err(io_err(from))?.flatten();
+    for name in entries.map(|e| e.file_name()).filter(|n| !is_left_out(n)) {
+        copy_entry(&from.join(&name), &to.join(&name))?;
+    }
+    Ok(())
+}
+
+/// What isn't part of a skill: git's data, and our marker.
+fn is_left_out(name: &OsStr) -> bool {
+    name == ".git" || name == MARKER
+}
+
+/// Copies a file or folder. A symlink is followed: a skill's link may point outside the
+/// source we are copying.
+fn copy_entry(src: &Path, dst: &Path) -> Result<(), ConfigError> {
+    if src.is_dir() {
+        return copy_dir(src, dst);
+    }
+    if src.is_file() {
+        fs::copy(src, dst).map_err(io_err(src))?;
     }
     Ok(())
 }
@@ -1211,6 +1289,85 @@ mod tests {
         assert_eq!(marker.trim(), url);
         assert!(!project.join(".agents/skills/tdd/.git").exists());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remove_leaves_claudes_own_skill_and_refuses_what_it_didnt_install() {
+        let base = tmp("remove");
+        let shared = base.join(".agents/skills/tdd");
+        let claude = base.join(".claude/skills/tdd");
+        skill(&shared, "tdd", "Shared");
+        skill(&claude, "tdd", "Claude's own");
+        let err = |name: &str| remove(&base, name, false).unwrap_err().to_string();
+        assert!(err("../tdd").contains("isn't a skill name"));
+        assert!(err("qa").contains("no skill 'qa'"));
+        assert!(err("tdd").contains("wasn't installed by Hakoniwa"));
+        assert!(shared.exists());
+
+        let out = remove(&base, "tdd", true).unwrap();
+        assert!(out.contains("it isn't the link Hakoniwa made"), "{out}");
+        assert!(!shared.exists() && claude.join("SKILL.md").is_file());
+        // Without a link or a folder for Claude there is nothing more to say.
+        fs::remove_dir_all(&claude).unwrap();
+        skill(&shared, "tdd", "Shared");
+        let out = remove(&base, "tdd", true).unwrap();
+        assert_eq!(out, format!("Removed {}\n", shared.display()));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_says_who_can_use_a_skill_and_where_it_is_from() {
+        let skill = |name: &str, claude, gemini, source, description: &str| Skill {
+            name: name.into(),
+            description: description.into(),
+            source,
+            claude,
+            gemini,
+            folder: PathBuf::new(),
+        };
+        let long = "é".repeat(71);
+        let index = SkillIndex {
+            skills: vec![
+                skill("both", true, true, Source::Project, "Short"),
+                skill("g", false, true, Source::User, &long),
+                skill("p:c", true, false, Source::Plugin("p".into()), ""),
+            ],
+        };
+        let want = format!(
+            "/both  claude+gemini  project     Short\n\
+             /g     gemini         user        {}…\n\
+             /p:c   claude         plugin p    \n",
+            "é".repeat(70)
+        );
+        assert_eq!(list(&index), want);
+        assert!(list(&SkillIndex::default()).starts_with("No skills found"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_follows_the_skills_links() {
+        let root = tmp("links");
+        let from = root.join("skill");
+        skill(&from, "tdd", "Test first");
+        fs::create_dir_all(from.join(".git")).unwrap();
+        fs::create_dir_all(root.join("outside")).unwrap();
+        fs::write(root.join("outside/a.txt"), "a").unwrap();
+        let link = |target: &str, name: &str| {
+            std::os::unix::fs::symlink(root.join(target), from.join(name)).unwrap();
+        };
+        link("outside", "folder");
+        link("outside/a.txt", "file.txt");
+        link("nowhere", "broken");
+
+        let to = root.join("copy");
+        copy_dir(&from, &to).unwrap();
+        for file in ["folder/a.txt", "file.txt"] {
+            assert_eq!(fs::read_to_string(to.join(file)).unwrap(), "a", "{file}");
+            assert!(!to.join(file).is_symlink(), "{file}");
+        }
+        assert!(to.join("broken").symlink_metadata().is_err());
+        assert!(!to.join(".git").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
