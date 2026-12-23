@@ -12,6 +12,9 @@ Each release's section here becomes its notes on the GitHub release.
 
 ### Changed
 
+- Keys are shortcuts until you open the prompt bar with `/`, `i`, `:` or `Enter`; then they type. Before, `check tests` on an empty prompt sent every agent to the lounge, and `quick fix` quit. The prompt bar, the header and the approval bar show which it is (#54).
+- `Esc` while typing goes back to the shortcuts and keeps the line, so you can answer a request with `Y` and go on. `Esc` again clears it (#54).
+- `q` asks for a second `q` while agents or a pipeline are at work (#54).
 - `Ctrl` with any other letter does nothing. It used to act as the letter alone, so `Ctrl+C` sent every agent to the lounge (#55).
 
 ### Fixed

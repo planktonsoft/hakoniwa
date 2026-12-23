@@ -578,6 +578,10 @@ A skill is copied into `.agents/skills/<name>/` (which Gemini reads) and linked 
 
 ## Controls
 
+Keys are shortcuts until you open the prompt bar. While it is open, they type.
+
+- `/`, `i`, `:` or `Enter`: Open the prompt bar, `/` with the list of commands. If a line was left there, you go on with it
+- While typing: `Enter` sends the line · `Esc` goes back to the shortcuts and keeps the line, for example to answer a request with `Y`. `Esc` again clears it
 - `1` / `2` / `3` (or custom `hotkey`): Toggle each agent between `station` and `hotkey_station`
 - `g`: Walk agent to the Sign-Off Gate · `c`: Send all agents to the Coffee Lounge
 - `Y` / `N`: Approve or reject the oldest pending gate request
@@ -588,11 +592,11 @@ A skill is copied into `.agents/skills/<name>/` (which Gemini reads) and linked 
 - `/pipeline <what to do>`, `/pipeline stop`: run the pipeline's stages in turn (see above)
 - `/pipeline clean [--force]`: remove the ticket and integration worktrees left over
 - `/skill … @agent`: run a skill (see above) · typing `/` or `@` lists what fits: `↑`/`↓` choose, `Tab` fills it in
-- While typing: `←`/`→` move the cursor · `Ctrl+W` deletes the word before it · `Ctrl+U` deletes everything before it · `Esc` clears the line
+- While typing: `←`/`→` move the cursor · `Ctrl+W` deletes the word before it · `Ctrl+U` deletes everything before it
 - `↑`/`↓`: Bring back what you sent earlier in this session, when no list is open
 - `z` or `b`: Zoom: hide the side panels so the office fills the window
 - `p`: Cycle render mode (`Diorama` → `Native Pixel` → `HD Halfblocks` → `HD Kitty` → `HD Sixel` → `HD iTerm2`)
-- `t`: Toggle midnight theme · `q`: Quit
+- `t`: Toggle midnight theme · `q`: Quit. While agents or a pipeline are at work, it asks for a second `q`
 
 ## Activity Log & Agent Inspector
 
