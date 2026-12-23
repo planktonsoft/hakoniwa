@@ -596,6 +596,7 @@ Keys are shortcuts until you open the prompt bar. While it is open, they type.
 - While typing: `←`/`→` move the cursor · `Ctrl+W` deletes the word before it · `Ctrl+U` deletes everything before it
 - `↑`/`↓`: Bring back what you sent earlier in this session, when no list is open
 - `z` or `b`: Zoom: hide the side panels so the office fills the window
+- `l`: Let the activity log fill the window, to read long logs on a small screen
 - `p`: Cycle render mode (`Diorama` → `Native Pixel` → `HD Halfblocks` → `HD Kitty` → `HD Sixel` → `HD iTerm2`)
 - `t`: Toggle midnight theme · `q`: Quit. While agents or a pipeline are at work, it asks for a second `q`
 
@@ -610,7 +611,7 @@ Press `Tab` to inspect an agent, and again for the next one. The inspected agent
 - its branch and worktree, once a hook event or a `/run` has told Hakoniwa;
 - its `/run` state: running (and how many prompts are queued), or how the last run ended.
 
-Below the card, the log shows only that agent's lines. `Esc` (or `Tab` past the last agent) goes back to everyone.
+Where that would leave fewer than 6 lines of log, only the last line of the card is shown. Below the card, the log shows only that agent's lines. `Esc` (or `Tab` past the last agent) goes back to everyone.
 
 ## Diorama Mode (Default)
 

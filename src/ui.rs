@@ -10,7 +10,7 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
-    app::{AgentInfo, App, ApprovalRequest, List, LogEntry, Overlay},
+    app::{AgentInfo, App, ApprovalRequest, List, LogEntry, Overlay, Zoom},
     config::{StageStatus, Station},
     diff::{DiffLine, DiffLineKind},
     dispatch::{RunRecord, UsageStats},
@@ -51,6 +51,12 @@ const MAX_SIDEBAR: u16 = 44;
 const MIN_SIDEBAR: u16 = 28;
 /// Sidebars at least this wide show the agents' roles too.
 const WIDE_SIDEBAR: u16 = 40;
+/// Rows of a log panel under the team list, with its borders, so that some lines show.
+const MIN_LOG_PANEL: u16 = 5;
+/// Rows of an office over the panels, with its borders.
+const MIN_OFFICE_ROWS: u16 = 8;
+/// Log lines the inspected agent's card must leave. If it can't, it is cut to one line.
+const LOG_ROWS_UNDER_CARD: u16 = 6;
 /// Rows used by the header, approval bar and command prompt.
 const CHROME_ROWS: u16 = 1 + 1 + 3;
 
@@ -214,8 +220,8 @@ struct Body<'a, 'f> {
 
 impl Body<'_, '_> {
     fn draw(&mut self, mode: LayoutMode) {
-        if self.zoomed() {
-            return self.draw_zoomed();
+        if let Some(zoom) = self.zoom() {
+            return self.draw_zoomed(zoom);
         }
         match mode {
             LayoutMode::Wide | LayoutMode::Standard => self.draw_beside(mode == LayoutMode::Wide),
@@ -224,14 +230,19 @@ impl Body<'_, '_> {
         }
     }
 
-    fn zoomed(&self) -> bool {
-        self.app.hide_sidebar && self.area.height >= 6 && self.area.width >= 20
+    /// The panel to fill the window with, unless the window is too small to gain from it.
+    fn zoom(&self) -> Option<Zoom> {
+        let fits = self.area.height >= 6 && self.area.width >= 20;
+        self.app.zoom.filter(|_| fits)
     }
 
-    fn draw_zoomed(&mut self) {
-        let [office, chips] =
+    fn draw_zoomed(&mut self, zoom: Zoom) {
+        let [panel, chips] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(self.area);
-        self.office(office);
+        match zoom {
+            Zoom::Office => self.office(panel),
+            Zoom::Log => draw_log(self.f, panel, self.app, self.p),
+        }
         draw_pipeline_chips(self.f, chips, self.app, self.p);
     }
 
@@ -261,15 +272,21 @@ impl Body<'_, '_> {
     /// The office over the panels.
     fn draw_stacked(&mut self) {
         let roster_rows = self.app.agents.len() as u16 + 2;
+        let side_by_side = self.area.width >= 70;
+        let panel_rows = if side_by_side {
+            roster_rows.max(6)
+        } else {
+            roster_rows + MIN_LOG_PANEL
+        };
         let [office, chips, lower] = Layout::vertical([
-            Constraint::Length(self.stacked_office_rows(roster_rows.max(6))),
+            Constraint::Length(self.stacked_office_rows(panel_rows)),
             Constraint::Length(1),
             Constraint::Min(3),
         ])
         .areas(self.area);
         self.office(office);
         draw_pipeline_chips(self.f, chips, self.app, self.p);
-        let panels = if lower.width >= 70 {
+        let panels = if side_by_side {
             Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
         } else {
             let roster_rows = roster_rows.min(lower.height);
@@ -280,9 +297,11 @@ impl Body<'_, '_> {
         draw_log(self.f, log, self.app, self.p);
     }
 
-    /// Rows for the largest crisp office that leaves room for the panels.
+    /// Rows for the largest crisp office that leaves room for the panels. A big team gets less
+    /// room rather than no office.
     fn stacked_office_rows(&self, panel_rows: u16) -> u16 {
         let most = self.area.height.saturating_sub(panel_rows + 1);
+        let most = most.max(MIN_OFFICE_ROWS);
         let width = self.area.width.saturating_sub(2);
         let scale = self.renderer.display_scale(width, most.saturating_sub(2));
         (self.renderer.rows_for_scale(scale) + 2).min(most)
@@ -357,12 +376,12 @@ fn format_usage_summary(u: &UsageStats) -> Option<String> {
 /// The hotkeys in the header, `{keys}` standing for the agents' own. The first that fits is
 /// shown.
 const HINTS: [&str; 8] = [
-    "{keys} move  [Tab] inspect  [o] out  [d] diff  [g] gate  [c] coffee  [t] theme  [p] mode  [z] zoom  [q] quit  [?] help ",
-    "{keys} move  [Tab] inspect  [o] out  [d] diff  [t] theme  [p] mode  [z] zoom  [q] quit  [?] help ",
-    "{keys} move  [Tab] inspect  [o] out  [d] diff  [z] zoom  [q] quit  [?] help ",
-    "[Tab] inspect  [z] zoom  [q] quit  [?] help ",
-    "[z] zoom  [q] quit  [?] help ",
-    "[z] zoom  [?] help ",
+    "{keys} move  [Tab] inspect  [o] out  [d] diff  [g] gate  [c] coffee  [t] theme  [p] mode  [z] zoom  [l] log  [q] quit  [?] help ",
+    "{keys} move  [Tab] inspect  [o] out  [d] diff  [t] theme  [p] mode  [z] zoom  [l] log  [q] quit  [?] help ",
+    "{keys} move  [Tab] inspect  [o] out  [d] diff  [z] zoom  [l] log  [q] quit  [?] help ",
+    "[Tab] inspect  [z] zoom  [l] log  [q] quit  [?] help ",
+    "[z] zoom  [l] log  [q] quit  [?] help ",
+    "[z] zoom  [l] log  [?] help ",
     "[?] help ",
     "[?] ",
 ];
@@ -391,7 +410,8 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, p: &Palette, mode: LayoutMo
 fn lit(hint: &str, app: &App, p: &Palette) -> Vec<Span<'static>> {
     let switches = [
         ("[t] theme", app.midnight_mode),
-        ("[z] zoom", app.hide_sidebar),
+        ("[z] zoom", app.zoom == Some(Zoom::Office)),
+        ("[l] log", app.zoom == Some(Zoom::Log)),
     ];
     let mut spans = Vec::new();
     let mut rest = hint;
@@ -1025,22 +1045,28 @@ fn log_title(app: &App) -> String {
     title
 }
 
-/// Draws the inspected agent's card at the top of `area`. Returns what is left under it for
-/// the agent's log: at least two rows, or all of it when the card doesn't fit.
-fn draw_card(f: &mut Frame, area: Rect, card: Vec<Line>, p: &Palette) -> Rect {
-    let card_rows = (card.len() as u16).min(area.height.saturating_sub(3));
-    if card_rows == 0 {
-        return area;
+/// Draws the inspected agent's card at the top of `area`, or only its last line, the latest
+/// news, when the log would get too short. Returns what is left under it for the log: at least
+/// two rows, or all of it when not even the line fits.
+fn draw_card(f: &mut Frame, area: Rect, mut card: Vec<Line>, p: &Palette) -> Rect {
+    let rows = card.len() as u16;
+    if area.height > rows + LOG_ROWS_UNDER_CARD {
+        let [card_area, rule, log] = Layout::vertical([
+            Constraint::Length(rows),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .areas(area);
+        f.render_widget(Paragraph::new(card), card_area);
+        let line = Span::styled("─".repeat(rule.width as usize), fg(p.border));
+        f.render_widget(Paragraph::new(line), rule);
+        return log;
     }
-    let [card_area, rule, log] = Layout::vertical([
-        Constraint::Length(card_rows),
-        Constraint::Length(1),
-        Constraint::Min(0),
-    ])
-    .areas(area);
-    f.render_widget(Paragraph::new(card), card_area);
-    let line = Span::styled("─".repeat(rule.width as usize), fg(p.border));
-    f.render_widget(Paragraph::new(line), rule);
+    let Some(news) = card.pop().filter(|_| area.height >= 3) else {
+        return area;
+    };
+    let [line, log] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    f.render_widget(Paragraph::new(news), line);
     log
 }
 
@@ -1996,6 +2022,65 @@ mod tests {
         assert_eq!(row_text(&rows[0]), "Sora Reading the spec");
     }
 
+    /// The lines of the ACTIVITY panel, without its borders.
+    fn log_panel(s: &str) -> Vec<String> {
+        let below = s.lines().skip_while(|l| !l.contains("ACTIVITY")).skip(1);
+        let rows = below.map(|l| l.trim_end_matches('│').rsplit('│').next().unwrap_or(l));
+        let rows = rows.take_while(|l| !l.contains('╯'));
+        rows.map(|l| l.trim().to_string()).collect()
+    }
+
+    #[test]
+    fn a_short_log_keeps_its_lines_when_an_agent_is_inspected() {
+        let mut app = inspected_team();
+        for n in 0..30 {
+            app.push_log(format!("[Sora] step {n}"));
+        }
+        let mut r = renderer();
+        for (w, h) in [(110, 32), (80, 32), (60, 24), (60, 40)] {
+            let panel = log_panel(&screen(&app, &mut r, w, h));
+            assert_eq!(panel[0], "✓ Parser shipped", "{w}x{h}: {panel:?}");
+            assert!(panel.len() >= 3, "{w}x{h}: {panel:?}");
+            let steps = panel.iter().filter(|l| l.contains("step")).count();
+            assert_eq!(steps, panel.len() - 1, "{w}x{h}: {panel:?}");
+        }
+        // With room, the whole card.
+        let panel = log_panel(&screen(&app, &mut r, 160, 48));
+        assert_eq!(panel[0], "Sora · dev · claude");
+    }
+
+    #[test]
+    fn the_log_can_fill_the_window() {
+        let mut app = inspected_team();
+        for n in 0..30 {
+            app.push_log(format!("[Sora] step {n}"));
+        }
+        app.zoom = Some(Zoom::Log);
+        let mut r = renderer();
+        for (w, h) in [(40, 14), (80, 20), (80, 32), (160, 48)] {
+            let s = screen(&app, &mut r, w, h);
+            assert!(!s.contains("OFFICE") && !s.contains("TEAM"), "{s}");
+            // All but the header, the bars, the stages and the borders.
+            assert_eq!(log_panel(&s).len(), h as usize - 8, "{s}");
+            assert!(s.contains("step 29"), "{s}");
+        }
+        // Too small to gain from it.
+        assert!(!screen(&app, &mut r, 19, 14).contains("ACTIVITY"));
+    }
+
+    #[test]
+    fn a_big_team_still_gets_an_office() {
+        let agent = |n| format!("[[agents]]\nid = \"a{n}\"\nname = \"A{n}\"\n");
+        let team: String = (0..20).map(agent).collect();
+        let app = App::from_config(&StudioConfig::parse_toml(&team).unwrap());
+        for w in [60, 80] {
+            let s = screen(&app, &mut renderer(), w, 24);
+            let office = s.lines().skip_while(|l| !l.contains("OFFICE"));
+            let rows = office.take_while(|l| !l.starts_with('╰')).count();
+            assert!(rows >= 4, "{s}");
+        }
+    }
+
     #[test]
     fn the_inspector_fits_every_layout() {
         let app = inspected_team();
@@ -2318,9 +2403,11 @@ mod tests {
             let lit = spans.iter().filter(|s| s.style == bold(p.accent));
             lit.map(|s| s.content.to_string()).collect()
         };
-        (app.midnight_mode, app.hide_sidebar) = (false, false);
+        (app.midnight_mode, app.zoom) = (false, None);
         assert!(lit_up(&app).is_empty());
-        app.hide_sidebar = true;
+        app.zoom = Some(Zoom::Log);
+        assert_eq!(lit_up(&app), ["[l] log"]);
+        app.zoom = Some(Zoom::Office);
         assert_eq!(lit_up(&app), ["[z] zoom"]);
         app.midnight_mode = true;
         assert_eq!(lit_up(&app), ["[t] theme", "[z] zoom"]);
@@ -2614,9 +2701,14 @@ mod tests {
             (160, 48),
             (240, 70),
         ] {
-            for (night, zoom) in [(false, false), (true, false), (false, true)] {
+            for (night, zoom) in [
+                (false, None),
+                (true, None),
+                (false, Some(Zoom::Office)),
+                (false, Some(Zoom::Log)),
+            ] {
                 app.midnight_mode = night;
-                app.hide_sidebar = zoom;
+                app.zoom = zoom;
                 let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
                 term.draw(|f| draw(f, &app, &mut r)).unwrap();
                 app.on_tick();
@@ -2858,14 +2950,14 @@ mod snapshots {
             app.on_tick();
         }
         for (w, h, zoom) in [
-            (200, 56, false),
-            (130, 40, false),
-            (90, 48, false),
-            (70, 20, false),
-            (100, 26, false),
-            (100, 26, true),
+            (200, 56, None),
+            (130, 40, None),
+            (90, 48, None),
+            (70, 20, None),
+            (100, 26, None),
+            (100, 26, Some(Zoom::Office)),
         ] {
-            app.hide_sidebar = zoom;
+            app.zoom = zoom;
             for night in [false, true] {
                 app.midnight_mode = night;
                 let mut r = IsometricStudioRenderer::with_picker(
@@ -2878,7 +2970,7 @@ mod snapshots {
                 std::fs::write(
                     dir.join(format!(
                         "tui-{w}x{h}{}-{theme}.html",
-                        if zoom { "-zoom" } else { "" }
+                        if zoom.is_some() { "-zoom" } else { "" }
                     )),
                     buffer_html(term.backend().buffer()),
                 )
