@@ -2,7 +2,7 @@
 //! worktree of its own, `<dir>/issue-<n>` on branch `hakoniwa/issue-<n>`.
 //!
 //! The app core never touches git. It asks with
-//! [`crate::app::RunAction::PrepareWorktree`] and [`crate::app::RunAction::RemoveWorktree`];
+//! [`crate::app::WorktreeAction::Prepare`] and [`crate::app::WorktreeAction::Remove`];
 //! the shell hands the request to [`Worktrees`], which works one request at a time off the
 //! UI thread, and hands each answer back with [`crate::app::App::apply_worktree_answer`].
 //!

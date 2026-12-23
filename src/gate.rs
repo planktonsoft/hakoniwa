@@ -317,6 +317,15 @@ pub fn run(opts: &GateOptions) -> Result<Outcome, ConfigError> {
     )
 }
 
+/// What `hakoniwa gate` says about the answer.
+pub fn describe(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Approved => "approved",
+        Outcome::Rejected => "rejected",
+        Outcome::NoAnswer => "no answer (Hakoniwa isn't running, or nobody pressed Y/N in time)",
+    }
+}
+
 /// The exit status of `hakoniwa gate`: 0 approved, 2 rejected, 3 no answer (no TUI running,
 /// or nobody answered in time), so a script can choose what to do then.
 pub fn exit_code(outcome: Outcome) -> i32 {

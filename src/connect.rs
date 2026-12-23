@@ -1209,7 +1209,7 @@ outfit = "#FF86B4"
 
     #[test]
     fn a_connected_project_can_run_its_agent_and_has_no_demo_stages() {
-        use crate::app::{App, RunAction};
+        use crate::app::{AgentAction, App, RunAction};
         let dir = temp_dir("connect_ready");
         let mut o = opts(false, false);
         o.targets = vec![Target::Claude];
@@ -1231,7 +1231,7 @@ outfit = "#FF86B4"
         app.input = "/run @claude say hi".to_string();
         app.submit_command();
         assert!(
-            matches!(app.take_run_actions().as_slice(), [RunAction::Run { agent, .. }] if agent == "claude"),
+            matches!(app.take_run_actions().as_slice(), [RunAction::Agent(AgentAction::Run { agent, .. })] if agent == "claude"),
             "{}",
             app.last_log()
         );
