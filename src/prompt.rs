@@ -89,8 +89,8 @@ impl Prompt {
     /// Replaces the word that ends at the cursor, and goes on to the next one.
     pub fn complete_word(&mut self, word: &str) {
         let (before, after) = self.around_cursor();
-        let start = before.len() - before.split_whitespace().last().unwrap_or("").len();
-        let spaced = after.starts_with(' ');
+        let start = before.trim_end_matches(|c: char| !c.is_whitespace()).len();
+        let spaced = after.starts_with(char::is_whitespace);
         self.delete_from(start);
         word.chars().for_each(|c| self.insert(c));
         if spaced {
@@ -199,6 +199,12 @@ mod tests {
             ("fix the| bug", Prompt::delete_to_start, "| bug"),
             ("say /re|", |p| p.complete_word("/review"), "say /review |"),
             ("/ru| go", |p| p.complete_word("/run"), "/run |go"),
+            (
+                "/ru|\u{3000}go",
+                |p| p.complete_word("/run"),
+                "/run\u{3000}|go",
+            ),
+            ("語 |", |p| p.complete_word("@mina"), "語 @mina |"),
         ];
         for (before, key, after) in table {
             let mut prompt = at(before);

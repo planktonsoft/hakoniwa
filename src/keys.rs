@@ -142,14 +142,16 @@ fn act(table: &[(KeyCode, Act)], app: &mut App, code: KeyCode) -> bool {
 
 fn press(app: &mut App, key: &KeyEvent) -> Vec<Effect> {
     let code = key.code;
-    if app.has_overlay() {
-        return press_on_overlay(app, code);
+    match (app.has_overlay(), is_ctrl_char(key)) {
+        // The prompt is hidden behind the overlay.
+        (true, true) => Vec::new(),
+        (true, false) => press_on_overlay(app, code),
+        (false, true) => {
+            act(WITH_CTRL, app, code);
+            Vec::new()
+        }
+        (false, false) => press_in_office(app, code),
     }
-    if is_ctrl_char(key) {
-        act(WITH_CTRL, app, code);
-        return Vec::new();
-    }
-    press_in_office(app, code)
 }
 
 /// `Ctrl` with a character. With `Alt` too it is AltGr, which types one on some keyboards.
@@ -381,6 +383,26 @@ mod tests {
         let event = Event::Key(KeyEvent::new(KeyCode::Char('@'), altgr));
         handle(&mut app, &event, &UiHitTargets::default());
         assert_eq!(app.input.text(), "@");
+    }
+
+    #[test]
+    fn ctrl_does_nothing_on_an_overlay_not_even_answer() {
+        for open in ["d", "o"] {
+            let mut app = office();
+            ask(&mut app);
+            app.input.set("half typed");
+            app.open_diff_for(None);
+            if open == "o" {
+                app.open_output_for(0);
+            }
+            let before = format!("{:?}", app.overlay);
+            for c in 'a'..='z' {
+                ctrl(&mut app, c);
+            }
+            assert_eq!(format!("{:?}", app.overlay), before);
+            assert!(app.current_approval().is_some());
+            assert_eq!(app.input.text(), "half typed", "it is hidden behind");
+        }
     }
 
     #[test]
