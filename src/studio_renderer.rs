@@ -1,7 +1,7 @@
 use std::{cmp::Ordering, collections::VecDeque, path::Path};
 
 use image::{DynamicImage, Rgba, RgbaImage, imageops};
-use ratatui::{Frame, layout::Rect};
+use ratatui::{Frame, layout::Rect, style::Style, text::Span};
 use ratatui_image::{
     Image, Resize, StatefulImage,
     picker::{Picker, ProtocolType},
@@ -300,9 +300,9 @@ pub fn choose_protocol(
 /// Below this scale the office is cropped rather than shrunk, when enough of it shows.
 const CROP_BELOW: f32 = 0.75;
 
-/// Whether a 1:1 crop of `base` into a `tw`×`th` canvas keeps at least half of each side.
-fn crop_shows_enough(base: &RgbaImage, tw: u32, th: u32) -> bool {
-    tw * 2 >= base.width() && th * 2 >= base.height()
+/// Whether a 1:1 crop of a `w`×`h` base into a `tw`×`th` canvas keeps at least half of each side.
+fn crop_shows_enough((w, h): (u32, u32), tw: u32, th: u32) -> bool {
+    tw * 2 >= w && th * 2 >= h
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -629,6 +629,41 @@ impl IsometricStudioRenderer {
         if let Some((_, _, image)) = &self.cache {
             f.render_widget(Image::new(image), area);
         }
+        self.name_inspected(f, area, agents);
+    }
+
+    fn name_inspected(&self, f: &mut Frame, area: Rect, agents: &[IsometricAgent]) {
+        // Text over a real image (Kitty, Sixel, iTerm2) would tear it.
+        if self.diorama_picker.protocol_type() != ProtocolType::Halfblocks {
+            return;
+        }
+        for agent in agents.iter().filter(|a| a.focused) {
+            self.draw_name(f, area, agent);
+        }
+    }
+
+    /// The agent's name over its head, as near as the area allows.
+    fn draw_name(&self, f: &mut Frame, area: Rect, agent: &IsometricAgent) {
+        let d = self.scene.detail() as f32;
+        let (x, y) = agent.sprite().above();
+        let fitted = self.fitted((BASE_W * d as u32, BASE_H * d as u32), area);
+        let (x, y) = fitted.place((x * d, y * d));
+        let (cw, ch) = self.cell_px();
+        let label = Span::styled(
+            format!(" {} ", agent.name),
+            Style::new()
+                .fg(agent.outfit.ink())
+                .bg(agent.outfit.to_ratatui())
+                .bold(),
+        );
+        let width = (label.width() as u16).min(area.width);
+        let col = (x / cw as f32) as u16;
+        let left = col.saturating_sub(width / 2).min(area.width - width);
+        let row = ((y / ch as f32) as u16)
+            .saturating_sub(1)
+            .min(area.height - 1);
+        let at = Rect::new(area.x + left, area.y + row, width, 1);
+        f.render_widget(label, at);
     }
 
     /// The picture for `area`. `None` when the terminal's protocol can't show it: the office
@@ -656,34 +691,72 @@ impl IsometricStudioRenderer {
     }
 
     /// Scales the base frame to the area, centred on a backdrop-coloured canvas that fills it.
+    pub fn fit(&self, base: &RgbaImage, area: Rect) -> RgbaImage {
+        let (cw, ch) = self.cell_px();
+        let (tw, th) = (area.width as u32 * cw, area.height as u32 * ch);
+        let to = self.fitted(base.dimensions(), area);
+        let shown = imageops::crop_imm(base, to.from.0, to.from.1, to.part.0, to.part.1);
+        let scaled = if to.size == to.part {
+            shown.to_image()
+        } else {
+            imageops::resize(&*shown, to.size.0, to.size.1, imageops::FilterType::Nearest)
+        };
+        let mut canvas = RgbaImage::from_pixel(tw, th, self.scene.theme().backdrop());
+        imageops::overlay(&mut canvas, &scaled, to.at.0 as i64, to.at.1 as i64);
+        canvas
+    }
+
+    /// How a `w` x `h` base frame goes in the area.
     ///
     /// Pixel art never goes through a smoothing filter, which blurs it. When it fits, it is
     /// scaled up by nearest neighbour. When it does not, a crisp 1:1 view is cropped around
     /// the floor if at least half the room still shows; otherwise it is shrunk, again by
     /// nearest neighbour, so pixels stay hard-edged.
-    pub fn fit(&self, base: &RgbaImage, area: Rect) -> RgbaImage {
+    fn fitted(&self, (w, h): (u32, u32), area: Rect) -> Fitted {
         let (cw, ch) = self.cell_px();
         let (tw, th) = (area.width as u32 * cw, area.height as u32 * ch);
-        let k = self.unit_scale(area.width, area.height, base.width(), base.height());
-        let scaled = if k < CROP_BELOW && crop_shows_enough(base, tw, th) {
-            let (w, h) = (base.width().min(tw), base.height().min(th));
-            let x = (base.width() - w) / 2;
+        let k = self.unit_scale(area.width, area.height, w, h);
+        let (from, part, size) = if k < CROP_BELOW && crop_shows_enough((w, h), tw, th) {
+            let part = (w.min(tw), h.min(th));
             // Centre a little above the middle, so the agents at the back keep their heads.
-            let cy = (base.height() as f32 * 0.47) as u32;
-            let y = cy.saturating_sub(h / 2).min(base.height() - h);
-            imageops::crop_imm(base, x, y, w, h).to_image()
+            let cy = (h as f32 * 0.47) as u32;
+            let y = cy.saturating_sub(part.1 / 2).min(h - part.1);
+            (((w - part.0) / 2, y), part, part)
         } else {
-            let (w, h) = (
-                ((base.width() as f32 * k) as u32).clamp(1, tw.max(1)),
-                ((base.height() as f32 * k) as u32).clamp(1, th.max(1)),
+            let size = (
+                ((w as f32 * k) as u32).clamp(1, tw.max(1)),
+                ((h as f32 * k) as u32).clamp(1, th.max(1)),
             );
-            imageops::resize(base, w, h, imageops::FilterType::Nearest)
+            ((0, 0), (w, h), size)
         };
-        let mut canvas = RgbaImage::from_pixel(tw, th, self.scene.theme().backdrop());
-        let x = (tw.saturating_sub(scaled.width())) / 2;
-        let y = (th.saturating_sub(scaled.height())) / 2;
-        imageops::overlay(&mut canvas, &scaled, x as i64, y as i64);
-        canvas
+        let at = (tw.saturating_sub(size.0) / 2, th.saturating_sub(size.1) / 2);
+        Fitted {
+            from,
+            part,
+            size,
+            at,
+        }
+    }
+}
+
+/// The part of a base frame that is shown, and where it goes on the canvas, in pixels.
+struct Fitted {
+    from: (u32, u32),
+    part: (u32, u32),
+    size: (u32, u32),
+    at: (u32, u32),
+}
+
+impl Fitted {
+    /// Where a base pixel ends up on the canvas; off it when it isn't shown.
+    fn place(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let along = |v: f32, from: u32, part: u32, size: u32, at: u32| {
+            (v - from as f32) * size as f32 / part as f32 + at as f32
+        };
+        (
+            along(x, self.from.0, self.part.0, self.size.0, self.at.0),
+            along(y, self.from.1, self.part.1, self.size.1, self.at.1),
+        )
     }
 }
 
@@ -830,6 +903,61 @@ mod tests {
                 ),
             ],
         }
+    }
+
+    #[test]
+    fn a_base_pixel_is_placed_where_the_fitted_picture_shows_it() {
+        let r = test_renderer(RenderMode::Diorama);
+        let mark = Rgba([1, 2, 3, 255]);
+        for (w, h) in [(200, 60), (110, 26), (90, 30), (70, 20), (58, 12), (40, 30)] {
+            let area = Rect::new(0, 0, w, h);
+            for (x, y) in [(30, 20), (48, 32), (60, 40)] {
+                let mut base = RgbaImage::from_pixel(BASE_W, BASE_H, Rgba([9, 9, 9, 255]));
+                fill(&mut base, (x - 2, y - 2), (5, 5), mark);
+                let shown = r.fit(&base, area);
+                let found = shown.enumerate_pixels().filter(|(.., c)| **c == mark);
+                let (n, sx, sy) = found.fold((0.0, 0.0, 0.0), |(n, sx, sy), (x, y, _)| {
+                    (n + 1.0, sx + x as f32 + 0.5, sy + y as f32 + 0.5)
+                });
+                let to = r.fitted((BASE_W, BASE_H), area);
+                let (px, py) = to.place((x as f32 + 0.5, y as f32 + 0.5));
+                let off = (px - sx / n).abs().max((py - sy / n).abs());
+                assert!(off <= 1.0, "{w}x{h} ({x}, {y}): {off} off");
+            }
+        }
+    }
+
+    #[test]
+    fn the_diorama_names_only_the_inspected_agent_and_only_in_text() {
+        let cfg = StudioConfig::default();
+        let agents = cfg.agents.iter().enumerate();
+        let mut agents: Vec<_> = agents
+            .map(|(i, a)| IsometricAgent::from_config(a, i))
+            .collect();
+        let shown = |agents: &[IsometricAgent], proto, w, h| {
+            let mut picker = fixed_picker(1, 2);
+            picker.set_protocol_type(proto);
+            let mut r = IsometricStudioRenderer::with_picker(&cfg, picker);
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| r.render(f, f.area(), agents, 3, false, false))
+                .unwrap();
+            let cells = term.backend().buffer().content().iter();
+            cells.map(|c| c.symbol()).collect::<String>()
+        };
+        let sizes = [(110, 40), (70, 14), (30, 6), (6, 3), (3, 1)];
+        for (w, h) in sizes {
+            assert!(!shown(&agents, ProtocolType::Halfblocks, w, h).contains("Mina"));
+        }
+        agents[1].focused = true;
+        for (w, h) in sizes {
+            for alert in [false, true] {
+                agents[1].is_alert = alert;
+                let s = shown(&agents, ProtocolType::Halfblocks, w, h);
+                assert_eq!(s.contains("Mina"), w >= 6, "{w}x{h}");
+                assert!(!s.contains("Sora"), "{w}x{h}");
+            }
+        }
+        assert!(!shown(&agents, ProtocolType::Sixel, 110, 40).contains(" Mina "));
     }
 
     #[test]

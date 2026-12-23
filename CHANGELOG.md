@@ -9,6 +9,8 @@ Each release's section here becomes its notes on the GitHub release.
 ### Added
 
 - `l` lets the activity log fill the window, as `z` does for the office (#57).
+- TEAM shows each agent's hotkey in its colour, and PIPELINE shows who is on each stage (#59).
+- The office names the agent you inspect: in its title and, in Diorama without a graphics protocol, over its head (#59).
 
 ### Changed
 

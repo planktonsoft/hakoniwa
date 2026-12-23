@@ -144,6 +144,17 @@ impl HexColor {
         ]
     }
 
+    /// Black or white, whichever reads better on this colour.
+    pub fn ink(self) -> Color {
+        let [r, g, b] = self.0.map(u32::from);
+        let brightness = (r * 299 + g * 587 + b * 114) / 1000;
+        if brightness >= 128 {
+            Color::Black
+        } else {
+            Color::White
+        }
+    }
+
     pub fn to_ratatui(self) -> Color {
         Color::Rgb(self.0[0], self.0[1], self.0[2])
     }

@@ -501,11 +501,11 @@ fn draw_office(
     p: &Palette,
 ) {
     let mode = renderer.protocol_name();
-    let title = if mode == "Diorama" {
-        "OFFICE".to_string()
-    } else {
-        format!("OFFICE · {mode}")
-    };
+    let mode = Some(mode).filter(|mode| *mode != "Diorama");
+    // Real images can't have the name over the agent's head, and zooming hides the panels.
+    let inspected = app.focus.map(|i| app.agents[i].name.as_str());
+    let title = ["OFFICE"].into_iter().chain(mode).chain(inspected);
+    let title = title.collect::<Vec<_>>().join(" · ");
     let mut block = panel(&title, p);
     // On the bottom border, so graphics-protocol cells (Kitty/Sixel/iTerm2) inside the
     // diorama are never overwritten or corrupted.
@@ -593,9 +593,12 @@ fn roster_line<'a>(
     let marker = if a.focused { "›" } else { " " };
     let place = format!(" {}", station_label(a.station));
     let harness = a.harness.map(|h| format!(" {}", h.as_str()));
+    let [left, key, right] = key_swatch(a);
     let columns = [
         Some(Span::styled(marker, bold(p.accent))),
-        Some(Span::styled("▐█▌", fg(swatch(a)))),
+        Some(left),
+        Some(key),
+        Some(right),
         Some(Span::styled(format!(" {:<5}", a.name), bold(p.text))),
         Some(Span::styled(format!(" {status:<8}"), fg(color))),
         (width >= 30).then(|| Span::styled(place, fg(p.dim))),
@@ -609,6 +612,21 @@ fn roster_line<'a>(
     } else {
         line
     }
+}
+
+/// The agent's outfit colour, with its hotkey inside: a column of its own would push the
+/// harness off a narrow sidebar.
+fn key_swatch(a: &IsometricAgent) -> [Span<'static>; 3] {
+    let color = swatch(a);
+    let middle = match a.hotkey {
+        Some(key) => Span::styled(key.to_string(), bold(a.outfit.ink()).bg(color)),
+        None => Span::styled("█", fg(color)),
+    };
+    [
+        Span::styled("▐", fg(color)),
+        middle,
+        Span::styled("▌", fg(color)),
+    ]
 }
 
 fn run_badge(run: RunStatus) -> Option<String> {
@@ -636,31 +654,73 @@ fn stage_style(s: StageStatus, p: &Palette) -> (&'static str, Style) {
     }
 }
 
+/// How much a stage says about who is on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum People {
+    Hidden,
+    /// A dot in each agent's colour.
+    Dots,
+    /// The dots, the first one's name, and how many more there are.
+    Named,
+}
+
+fn stage_people(app: &App, i: usize, show: People, p: &Palette) -> Vec<Span<'static>> {
+    let mut people = app.stage_people(i);
+    people.retain(|_| show != People::Hidden);
+    let Some(first) = people.first().map(|&who| &app.agents[who]) else {
+        return Vec::new();
+    };
+    let dots = people.iter().map(|&who| fg(swatch(&app.agents[who])));
+    let mut spans: Vec<Span> = dots.map(|color| Span::styled("●", color)).collect();
+    spans.insert(0, Span::raw(" "));
+    if show == People::Named {
+        let more = match people.len() - 1 {
+            0 => String::new(),
+            n => format!(" +{n}"),
+        };
+        spans.push(Span::styled(format!(" {}{more}", first.name), fg(p.dim)));
+    }
+    spans
+}
+
+/// Stage `i` with its status and who is on it.
+fn stage_spans(app: &App, i: usize, show: People, p: &Palette) -> Vec<Span<'static>> {
+    let stage = &app.pipeline[i];
+    let (icon, style) = stage_style(stage.status, p);
+    let mut spans = vec![Span::styled(format!("{icon} {}", stage.name), style)];
+    spans.extend(stage_people(app, i, show, p));
+    spans
+}
+
 fn draw_pipeline_list(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
-    let lines: Vec<Line> = app
-        .pipeline
-        .iter()
-        .map(|s| {
-            let (icon, style) = stage_style(s.status, p);
-            Line::from(vec![
-                Span::styled(format!(" {icon} "), style),
-                Span::styled(s.name.as_str(), style),
-            ])
-        })
-        .collect();
+    let lines = (0..app.pipeline.len()).map(|i| {
+        let mut line = Line::from(" ");
+        line.extend(stage_spans(app, i, People::Named, p));
+        line
+    });
+    let lines: Vec<Line> = lines.collect();
     f.render_widget(Paragraph::new(lines).block(panel("PIPELINE", p)), area);
 }
 
+/// The stages on one line, with as much about the agents as leaves room for every stage.
 fn draw_pipeline_chips(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
-    let mut spans = vec![Span::raw(" ")];
-    for (k, s) in app.pipeline.iter().enumerate() {
-        if k > 0 {
-            spans.push(Span::styled(" → ", fg(p.border)));
+    let fuller = [People::Named, People::Dots].map(|show| pipeline_chips(app, show, p));
+    let mut fuller = fuller.into_iter();
+    let line = fuller
+        .find(|line| line.width() <= area.width as usize)
+        .unwrap_or_else(|| pipeline_chips(app, People::Hidden, p));
+    f.render_widget(Paragraph::new(line), area);
+}
+
+fn pipeline_chips(app: &App, show: People, p: &Palette) -> Line<'static> {
+    let mut line = Line::from(" ");
+    for i in 0..app.pipeline.len() {
+        if i > 0 {
+            line.push_span(Span::styled(" → ", fg(p.border)));
         }
-        let (icon, style) = stage_style(s.status, p);
-        spans.push(Span::styled(format!("{icon} {}", s.name), style));
+        line.extend(stage_spans(app, i, show, p));
     }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    line
 }
 
 /// Tags wider than this are cut, so one long name can't push every message right.
@@ -1757,6 +1817,72 @@ mod tests {
             screen.contains("gemini"),
             "harness missing from the TEAM panel"
         );
+    }
+
+    #[test]
+    fn a_team_row_shows_the_agents_hotkey_at_no_cost_in_width() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let p = palette(&app);
+        let rows = |app: &App| -> Vec<String> {
+            let lines = roster_lines(app, &p, false, 26);
+            lines.iter().map(row_text).collect()
+        };
+        let keyed = rows(&app);
+        for (row, key) in keyed.iter().zip(["▐1▌ Sora", "▐2▌ Mina", "▐3▌ Ren"]) {
+            assert!(row.contains(key), "{row}");
+        }
+        app.agents.iter_mut().for_each(|a| a.hotkey = None);
+        for (row, keyed) in rows(&app).iter().zip(&keyed) {
+            assert!(row.contains("▐█▌"), "{row}");
+            assert_eq!(row.width(), keyed.width());
+        }
+    }
+
+    #[test]
+    fn a_stage_names_who_is_on_it() {
+        let app = App::from_config(&StudioConfig::default());
+        let s = screen(&app, &mut renderer(), 160, 48);
+        for stage in [
+            "/to-spec ● Sora",
+            "/tdd ● Mina",
+            "/review ● Sora",
+            "/qa ● Ren",
+        ] {
+            assert!(s.contains(stage), "{stage}: {s}");
+        }
+        // On one line, the names go before a stage does.
+        let s = screen(&app, &mut renderer(), 80, 32);
+        assert!(s.contains("▶ /tdd ● Mina → "), "{s}");
+        let s = screen(&app, &mut renderer(), 52, 32);
+        assert!(s.contains("▶ /tdd ● → ") && s.contains("/qa ●"), "{s}");
+        let s = screen(&app, &mut renderer(), 42, 32);
+        assert!(s.contains("▶ /tdd → ") && s.contains("/qa"), "{s}");
+    }
+
+    #[test]
+    fn a_stages_pool_shows_every_colour_and_counts_the_rest() {
+        let cfg = StudioConfig::parse_toml(
+            "[[agents]]\nid = \"mina\"\nname = \"Mina\"\nharness = \"claude\"\n\n\
+             [[agents]]\nid = \"kai\"\nname = \"Kai\"\nharness = \"claude\"\n\n\
+             [worktrees]\n\n\
+             [[pipeline]]\nname = \"build\"\nrole = [\"mina\", \"kai\"]\nper_ticket = true\n\n\
+             [[pipeline]]\nname = \"mystery\"\n",
+        );
+        let app = App::from_config(&cfg.unwrap());
+        let p = palette(&app);
+        let row = |i| row_text(&Line::from(stage_spans(&app, i, People::Named, &p)));
+        assert!(row(0).ends_with("build ●● Mina +1"), "{}", row(0));
+        assert!(row(1).ends_with("mystery"), "{}", row(1));
+    }
+
+    #[test]
+    fn the_office_title_names_the_inspected_agent() {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.zoom = Some(Zoom::Office);
+        assert!(!screen(&app, &mut renderer(), 80, 24).contains("OFFICE · "));
+        app.set_focus(Some(2));
+        let s = screen(&app, &mut renderer(), 80, 24);
+        assert!(s.contains("OFFICE · Ren"), "{s}");
     }
 
     #[test]
