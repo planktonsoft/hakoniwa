@@ -20,6 +20,7 @@ Each release's section here becomes its notes on the GitHub release.
 
 ### Fixed
 
+- `/pipeline start issue 67` works issue #67 and the tickets filed under it. A `per_ticket` stage used to start with the oldest `ready-for-agent` ticket, whatever issue you named, and work the whole backlog. When nothing is ready for the issue, it asks you.
 - The office shows at once in a terminal that doesn't say what it can draw. The screen used to stay blank for 2 seconds. With `HAKONIWA_GRAPHICS=halfblocks` the terminal isn't asked (#60).
 - The activity log always has room for some lines when it is under the team list. In a 60×24 terminal it had none (#57).
 - A big team no longer pushes the office off a short, narrow screen (#57).

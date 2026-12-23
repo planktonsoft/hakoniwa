@@ -11,6 +11,7 @@ mod flags;
 mod gate;
 mod help;
 mod hook;
+mod issues;
 mod keys;
 mod micro_studio;
 mod notify;

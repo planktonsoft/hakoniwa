@@ -4,6 +4,7 @@
 //! runs the stage's reviewers, asks for a Y/N at gates, and moves on. The state is saved
 //! after every step, so a restart picks up at the stage it stopped at.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -30,7 +31,8 @@ pub enum Phase {
     Gate,
     /// Waiting for Y/N on work the review loop couldn't settle.
     Hold,
-    /// Waiting for Y/N on listing the stage's tickets again: the list failed.
+    /// Waiting for Y/N on listing the stage's tickets again: the list failed, or had none
+    /// for the issues the input names.
     Unlisted,
     /// A parallel stage's tickets are being merged and tested together.
     Integrate,
@@ -278,6 +280,9 @@ impl Review {
 pub struct Ticket {
     pub number: u64,
     pub title: String,
+    /// The issues it was filed under.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<u64>,
 }
 
 impl Ticket {
@@ -285,6 +290,25 @@ impl Ticket {
     pub fn heading(&self) -> String {
         format!("#{} {}", self.number, self.title.trim())
     }
+
+    /// Whether it is issue `n`, or was filed under it.
+    pub fn belongs_to(&self, n: u64) -> bool {
+        self.number == n || self.parents.contains(&n)
+    }
+}
+
+/// The `ready` tickets a chain works: when its input named issues, those issues and the
+/// tickets filed directly under them; when it named none, the whole backlog.
+pub fn choose_tickets(ready: Vec<Ticket>, named: &BTreeSet<u64>) -> Vec<Ticket> {
+    let whole_backlog = named.is_empty();
+    let chosen = |t: &Ticket| whole_backlog || named.iter().any(|&n| t.belongs_to(n));
+    ready.into_iter().filter(chosen).collect()
+}
+
+/// The `named` issues that none of the `chosen` tickets belongs to.
+pub fn without_tickets(named: &BTreeSet<u64>, chosen: &[Ticket]) -> Vec<u64> {
+    let missing = |n: &u64| !chosen.iter().any(|t| t.belongs_to(*n));
+    named.iter().copied().filter(missing).collect()
 }
 
 /// A `per_ticket` stage's ticket and how far it got.
@@ -409,7 +433,7 @@ pub struct PipelineState {
     /// The tag of the ticket list a `per_ticket` stage is waiting for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<String>,
-    /// Why the ticket list failed, while you decide whether to try again.
+    /// Why the ticket list was no use, while you decide whether to try again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_error: Option<String>,
     /// On a `ship` stage: the tag of the git work it is waiting for.
@@ -469,7 +493,7 @@ impl PipelineState {
         }
     }
 
-    /// Why the ticket list failed, for the question and the log.
+    /// Why the ticket list was no use, for the question and the log.
     pub fn list_failure(&self) -> String {
         let why = self.list_error.as_deref();
         why.unwrap_or("couldn't list tickets").to_string()
@@ -956,6 +980,31 @@ mod tests {
     }
 
     #[test]
+    fn choosing_tickets_keeps_exactly_the_named_and_their_children() {
+        // Every set of named issues below 6, on tickets 1..6 whose parent is n / 2.
+        let ready: Vec<Ticket> = (1..6)
+            .map(|number| Ticket {
+                number,
+                title: String::new(),
+                parents: vec![number / 2],
+            })
+            .collect();
+        for bits in 0..32u64 {
+            let named: BTreeSet<u64> = (0..5)
+                .filter(|b| bits >> b & 1 == 1)
+                .map(|b| b + 1)
+                .collect();
+            let chosen = choose_tickets(ready.clone(), &named);
+            for t in &ready {
+                let wanted = named.is_empty()
+                    || named.contains(&t.number)
+                    || named.contains(&(t.number / 2));
+                assert_eq!(chosen.contains(t), wanted, "#{} of {named:?}", t.number);
+            }
+        }
+    }
+
+    #[test]
     fn a_stage_prompt_runs_its_skill_on_the_input_and_passes_the_last_result_on() {
         let skills = SkillIndex::default();
         let tdd = stage("tdd", Some("tdd"), None);
@@ -1146,6 +1195,7 @@ mod tests {
                 ticket: Ticket {
                     number: 9,
                     title: "Fix login".into(),
+                    parents: vec![],
                 },
                 tag: None,
                 result: Some("Done.".into()),
@@ -1170,6 +1220,7 @@ mod tests {
                 ..TicketRun::new(Ticket {
                     number: 10,
                     title: "Fix logout".into(),
+                    parents: vec![],
                 })
             },
             TicketRun {
@@ -1177,6 +1228,7 @@ mod tests {
                 ..TicketRun::new(Ticket {
                     number: 12,
                     title: "Add a parser".into(),
+                    parents: vec![],
                 })
             },
         ]);

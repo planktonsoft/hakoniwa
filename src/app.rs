@@ -1,7 +1,7 @@
 //! Pure studio state machine driven by keyboard commands and external `StudioEvent`s.
 
 use std::cmp::Ordering;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -2085,8 +2085,7 @@ impl App {
         match list {
             Ok(tickets) => self.work_listed(tickets),
             Err(e) => {
-                chain.list_error = Some(format!("couldn't list tickets: {}", first_line(&e)));
-                self.ask_to_list_again();
+                self.ask_about_list(format!("couldn't list tickets: {}", first_line(&e)));
             }
         }
     }
@@ -2097,7 +2096,15 @@ impl App {
         }
     }
 
-    /// A ticket list that failed waits for you: what stops `gh` often passes (a rate limit, no
+    /// Asks you what to do about a ticket list that was no use, saying `why`.
+    fn ask_about_list(&mut self, why: String) {
+        if let Some(chain) = &mut self.chain {
+            chain.list_error = Some(why);
+        }
+        self.ask_to_list_again();
+    }
+
+    /// A ticket list that was no use waits for you: what stops `gh` often passes (a rate limit, no
     /// network), and ending the chain would throw away what the stages before it did. Your Y
     /// lists again, your N fails the stage.
     fn ask_to_list_again(&mut self) {
@@ -2115,10 +2122,49 @@ impl App {
         self.fail_stage(chain.list_failure());
     }
 
-    fn take_tickets(&mut self, mut tickets: Vec<Ticket>) -> Result<(), String> {
+    /// Works the `ready` tickets the chain is about: those of the issues its input names, or
+    /// all of them when it names none. When it names some and none is ready, it asks you:
+    /// neither another issue's ticket nor nothing at all is what you asked for.
+    fn take_tickets(&mut self, ready: Vec<Ticket>) -> Result<(), String> {
+        let idx = self.worker(None)?;
+        let input = self.chain.as_ref().map_or("", |c| c.input.as_str());
+        let named = crate::issues::named_issues(input);
+        let mut tickets = crate::pipeline::choose_tickets(ready, &named);
         tickets.sort_by_key(|t| t.number);
         tickets.dedup_by_key(|t| t.number);
-        let idx = self.worker(None)?;
+        if named.is_empty() {
+            self.work_tickets(idx, tickets, "");
+        } else {
+            self.work_named(idx, tickets, &named);
+        }
+        Ok(())
+    }
+
+    /// Works the `tickets` chosen for the `named` issues.
+    fn work_named(&mut self, idx: usize, tickets: Vec<Ticket>, named: &BTreeSet<u64>) {
+        let list = |issues: &[u64]| crate::pipeline::ticket_list(issues);
+        let all: Vec<u64> = named.iter().copied().collect();
+        let missing = crate::pipeline::without_tickets(named, &tickets);
+        let label = crate::tickets::READY_LABEL;
+        if tickets.is_empty() {
+            return self.ask_about_list(format!(
+                "found no {label} ticket for {} (label it, or make its tickets sub-issues of it)",
+                list(&all)
+            ));
+        }
+        if !missing.is_empty() {
+            let stage = self.unit_label(None);
+            let missing = list(&missing);
+            self.pipeline_log(
+                None,
+                format!("[warn] {stage}: no {label} ticket for {missing}"),
+            );
+        }
+        self.work_tickets(idx, tickets, &format!(" for {}", list(&all)));
+    }
+
+    /// Starts on `tickets`; `whose` says in the log which issues they are for.
+    fn work_tickets(&mut self, idx: usize, tickets: Vec<Ticket>, whose: &str) {
         let stage = self.unit_label(None);
         let label = crate::tickets::READY_LABEL;
         if tickets.is_empty() {
@@ -2127,10 +2173,9 @@ impl App {
             self.nothing_to_do(none);
         } else {
             let (n, s) = (tickets.len(), plural(tickets.len()));
-            self.pipeline_log(Some(idx), format!("{stage}: {n} {label} ticket{s}"));
+            self.pipeline_log(Some(idx), format!("{stage}: {n} {label} ticket{s}{whose}"));
             self.start_tickets(idx, tickets);
         }
-        Ok(())
     }
 
     fn nothing_to_do(&mut self, why: String) {
@@ -4411,6 +4456,7 @@ mod tests {
             let ticket = Ticket {
                 number: 1,
                 title: "A".into(),
+                parents: vec![],
             };
             app.apply_ticket_list(&listing, Ok(vec![ticket]));
             assert!(
@@ -5801,12 +5847,25 @@ role = "qa"
         Ticket {
             number,
             title: title.into(),
+            parents: Vec::new(),
+        }
+    }
+
+    /// A ticket filed under issue `parent`.
+    fn child(number: u64, title: &str, parent: u64) -> Ticket {
+        Ticket {
+            parents: vec![parent],
+            ..ticket(number, title)
         }
     }
 
     /// Runs `/pipeline` up to the `tdd` stage asking for its tickets; returns the list's tag.
     fn up_to_tickets(app: &mut App) -> String {
-        command(app, "/pipeline build the parser");
+        up_to_tickets_of(app, "build the parser")
+    }
+
+    fn up_to_tickets_of(app: &mut App, input: &str) -> String {
+        command(app, &format!("/pipeline {input}"));
         let spec = runs_asked(app);
         finish(app, "dev", &spec[0].2, true, "Filed #12 and #9.");
         list_asked(app).expect("the tdd stage lists its tickets")
@@ -7132,6 +7191,83 @@ role = "rev"
         app.approve(true);
         let test = runs_asked(&mut app);
         assert!(test[0].1.contains("handed on:\nno ready-for-agent tickets"));
+    }
+
+    /// The prompts of the runs `/pipeline <input>` starts on `tickets`.
+    fn prompts_for(input: &str, tickets: Vec<Ticket>) -> Vec<String> {
+        let mut app = ticket_app();
+        let list = up_to_tickets_of(&mut app, input);
+        app.apply_ticket_list(&list, Ok(tickets));
+        let runs = runs_asked(&mut app).into_iter();
+        runs.map(|(_, prompt, _)| prompt.lines().next().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_pipeline_that_names_an_issue_works_it_and_its_tickets_only() {
+        let backlog = || {
+            vec![
+                child(145, "Keep reviews", 143),
+                child(152, "Count tokens", 67),
+                child(153, "Name unpriced usage", 67),
+            ]
+        };
+        // Older tickets of another issue are ready too: they aren't what was asked for.
+        assert_eq!(
+            prompts_for("start issue 67", backlog()),
+            ["/tdd #152 Count tokens", "/tdd #153 Name unpriced usage"]
+        );
+        assert_eq!(
+            prompts_for("do #153", backlog()),
+            ["/tdd #153 Name unpriced usage"]
+        );
+        assert_eq!(prompts_for("work the backlog", backlog()).len(), 3);
+    }
+
+    #[test]
+    fn a_named_issue_with_no_ready_ticket_asks_you_and_starts_nothing_else() {
+        let mut app = ticket_app();
+        let list = up_to_tickets_of(&mut app, "start issue 67");
+        app.apply_ticket_list(&list, Ok(vec![ticket(145, "Keep reviews")]));
+        assert!(runs_asked(&mut app).is_empty());
+        assert_eq!(statuses(&app), [Done, Active, Pending]);
+        assert_eq!(
+            app.current_approval().unwrap().summary,
+            "Pipeline: tdd found no ready-for-agent ticket for #67 (label it, or make its \
+             tickets sub-issues of it). Try again?"
+        );
+        // Labelled since: your Y finds it.
+        app.approve(true);
+        let again = list_asked(&mut app).expect("listed again");
+        app.apply_ticket_list(
+            &again,
+            Ok(vec![ticket(67, "Price Codex"), ticket(145, "K")]),
+        );
+        let runs = runs_asked(&mut app);
+        assert_eq!(runs.len(), 1);
+        assert!(
+            runs[0].1.starts_with("/tdd #67 Price Codex"),
+            "{}",
+            runs[0].1
+        );
+    }
+
+    #[test]
+    fn a_named_issue_that_is_not_ready_is_logged_while_the_others_are_worked() {
+        let mut app = ticket_app();
+        let list = up_to_tickets_of(&mut app, "#9 and #12");
+        app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login"), ticket(3, "A")]));
+        assert_eq!(runs_asked(&mut app).len(), 1);
+        for line in [
+            "[Pipeline] [warn] tdd: no ready-for-agent ticket for #12",
+            "[Pipeline] tdd: 1 ready-for-agent ticket for #9, #12",
+        ] {
+            assert!(
+                app.logs.iter().any(|l| l.text == line),
+                "{line}: {:?}",
+                app.logs
+            );
+        }
     }
 
     #[test]
