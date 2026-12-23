@@ -20,12 +20,12 @@
 //! It is locked while the chain uses it, so `git worktree prune` and friends leave it be.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
 
 use crate::config::WorktreesConfig;
-
+use crate::pipeline::Conflict;
 use crate::ship::{Tools, branch_name, run};
 
 /// Lines of a failed setup's output kept for the log.
@@ -296,165 +296,285 @@ pub fn ensure(tools: &Tools, req: &WorktreeRequest) -> Result<Ready, Failure> {
 
 /// [`ensure`], with its setup and teardown waiting on `gate`.
 fn ensure_gated(tools: &Tools, req: &WorktreeRequest, gate: &Gate) -> Result<Ready, Failure> {
-    let project = &req.project;
-    let git = |args: &[&str]| run(&tools.git, project, args);
-    let path = req.path.to_string_lossy().into_owned();
-    let branch = req
-        .branch
-        .clone()
-        .unwrap_or_else(|| branch_name(req.ticket));
-    let mut notes = Vec::new();
-    git(&["worktree", "prune"])?;
-
-    let is_worktree = req.path.join(".git").exists();
-    let default = match &req.base {
-        Base::Default { or_head } => {
-            match git(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
-                Ok(head) => Some(head.strip_prefix("origin/").unwrap_or(&head).to_string()),
-                Err(_) if *or_head => None,
-                Err(e) => {
-                    return Err(Failure::Error(format!(
-                        "couldn't tell origin's default branch ({e}); run git remote set-head origin --auto"
-                    )));
-                }
-            }
-        }
-        Base::Branch(_) => None,
+    let mut making = Making {
+        tools,
+        req,
+        gate,
+        path: req.path.to_string_lossy().into_owned(),
+        branch: req
+            .branch
+            .clone()
+            .unwrap_or_else(|| branch_name(req.ticket)),
+        notes: Vec::new(),
     };
-    // Keep the worktrees out of the main checkout's `git status`, and each worktree's
-    // ticket.env (which can hold secrets from [worktrees.env]) out of its own, before
-    // anything is written.
-    let mut patterns = vec![format!("/{TICKET_ENV_FILE}")];
-    if let Some(parent) = req.path.parent() {
-        patterns.extend(exclude_pattern(project, parent));
+    let default_branch = making.prepare()?;
+    making.bring_up(default_branch.as_deref())?;
+    mark_set_up(tools, &req.path)?;
+    Ok(Ready {
+        path: req.path.clone(),
+        default_branch,
+        notes: making.notes,
+    })
+}
+
+/// A worktree being got ready.
+struct Making<'a> {
+    tools: &'a Tools,
+    req: &'a WorktreeRequest,
+    gate: &'a Gate<'a>,
+    /// `req.path`, for git.
+    path: String,
+    branch: String,
+    /// What was done, for the log.
+    notes: Vec<String>,
+}
+
+impl Making<'_> {
+    /// Runs git in the main checkout.
+    fn git(&self, args: &[&str]) -> Result<String, String> {
+        run(&self.tools.git, &self.req.project, args)
     }
-    crate::dispatch::exclude_from_git(project, &patterns).map_err(|e| e.to_string())?;
-    if is_worktree && req.setup_completed {
-        write_env(&req.path, &req.env)?;
-        mark_set_up(tools, &req.path)?;
-        return Ok(Ready {
-            path: req.path.clone(),
-            default_branch: default,
-            notes,
-        });
+
+    /// What comes before the worktree is touched. Returns origin's default branch, if the
+    /// worktree starts from it.
+    fn prepare(&self) -> Result<Option<String>, String> {
+        self.git(&["worktree", "prune"])?;
+        let default_branch = self.default_branch()?;
+        self.hide_from_git()?;
+        Ok(default_branch)
     }
-    if is_worktree {
-        // Either its setup was cut short, or an earlier chain left it (a failed ticket, one
-        // that conflicted): start again rather than trust it, after stopping whatever it
-        // started. Once it was set up it may hold work, which goes on its branch first. The
-        // integration worktree is made from the tickets' branches each time, so has none.
-        let left = req.branch.is_none() && set_up_marker(tools, &req.path)?.exists();
-        if left {
-            keep_work(tools, &req.path, req.ticket)?;
+
+    fn default_branch(&self) -> Result<Option<String>, String> {
+        let Base::Default { or_head } = self.req.base else {
+            return Ok(None);
+        };
+        let head = self.git(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
+        if or_head && head.is_err() {
+            return Ok(None);
         }
-        if let Some(teardown) = &req.teardown {
-            // With the env it was set up with: a new chain may have given it another slot.
-            let run = with_own_env(&req.path, teardown);
-            if let Err(e) = shell("teardown", &run, &req.path, &req.env, gate) {
-                notes.push(e.replace(&run, teardown));
-            }
-        }
-        let _ = git(&["worktree", "unlock", &path]);
-        git(&["worktree", "remove", "--force", &path])?;
-        git(&["worktree", "prune"])?;
-        notes.push(if left {
-            format!("left by an earlier run, so it was made again; its work is on {branch}")
-        } else {
-            "its setup hadn't finished, so it was made again".to_string()
-        });
-    } else if req.path.exists() {
-        let empty = fs::read_dir(&req.path).is_ok_and(|mut d| d.next().is_none());
-        if !empty {
-            return Err(Failure::Error(format!(
-                "{path} is in the way: it is there but isn't a git worktree"
-            )));
-        }
-        fs::remove_dir(&req.path).map_err(|e| format!("{path}: {e}"))?;
+        head.map(|h| Some(h.strip_prefix("origin/").unwrap_or(&h).to_string()))
+            .map_err(|e| {
+                format!(
+                    "couldn't tell origin's default branch ({e}); run git remote set-head origin --auto"
+                )
+            })
     }
-    if !is_worktree {
-        // A deleted worktree that was locked stays registered until it is unlocked.
-        if git(&["worktree", "unlock", &path]).is_ok() {
-            git(&["worktree", "prune"])?;
+
+    /// Keeps the worktrees out of the main checkout's `git status`, and each worktree's
+    /// ticket.env (which can hold secrets from [worktrees.env]) out of its own, before
+    /// anything is written.
+    fn hide_from_git(&self) -> Result<(), String> {
+        let project = &self.req.project;
+        let mut patterns = vec![format!("/{TICKET_ENV_FILE}")];
+        if let Some(parent) = self.req.path.parent() {
+            patterns.extend(exclude_pattern(project, parent));
         }
-        if req.setup_completed {
-            notes.push(
+        crate::dispatch::exclude_from_git(project, &patterns).map_err(|e| e.to_string())
+    }
+
+    /// Uses the worktree as it is, or makes it, by the module's table.
+    fn bring_up(&mut self, default_branch: Option<&str>) -> Result<(), Failure> {
+        let is_worktree = self.req.path.join(".git").exists();
+        if is_worktree && self.req.setup_completed {
+            return Ok(write_env(&self.req.path, &self.req.env)?);
+        }
+        self.clear_the_way(is_worktree)?;
+        self.make(default_branch)
+    }
+
+    /// Leaves nothing at the worktree's path, on disk or in git's list.
+    fn clear_the_way(&mut self, is_worktree: bool) -> Result<(), String> {
+        if is_worktree {
+            return self.take_down();
+        }
+        self.remove_empty_folder()?;
+        self.forget_deleted()?;
+        if self.req.setup_completed {
+            self.notes.push(
                 "its folder was gone, so it was made again on its branch; what wasn't committed is lost"
                     .to_string(),
             );
         }
+        Ok(())
     }
 
-    // A new slot's ports are checked before git is touched, so a busy one costs nothing.
-    if let Some((first, count)) = req.probe
-        && let Some(port) = busy_port(first, count)
-    {
-        return Err(Failure::PortBusy(port));
+    /// A deleted worktree that was locked stays registered until it is unlocked.
+    fn forget_deleted(&self) -> Result<(), String> {
+        if self.git(&["worktree", "unlock", &self.path]).is_ok() {
+            self.git(&["worktree", "prune"])?;
+        }
+        Ok(())
     }
-    if let Some(parent) = req.path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+
+    /// Removes a worktree whose setup was cut short, or that an earlier chain left (a failed
+    /// ticket, one that conflicted): start again rather than trust it, after stopping
+    /// whatever it started. Once it was set up it may hold work, which goes on its branch
+    /// first.
+    fn take_down(&mut self) -> Result<(), String> {
+        let note = self.save_work()?;
+        self.tear_down();
+        let _ = self.git(&["worktree", "unlock", &self.path]);
+        self.git(&["worktree", "remove", "--force", &self.path])?;
+        self.git(&["worktree", "prune"])?;
+        self.notes.push(note);
+        Ok(())
     }
-    let reason = match &req.branch {
-        Some(b) => format!("hakoniwa {b}"),
-        None => format!("hakoniwa #{}", req.ticket),
-    };
-    let lock = ["worktree", "add", "--quiet", "--lock", "--reason", &reason];
-    let branch_exists = git(&[
-        "rev-parse",
-        "--verify",
-        "--quiet",
-        &format!("refs/heads/{branch}"),
-    ])
-    .is_ok();
-    if branch_exists {
-        git(&[&lock[..], &[&path, &branch]].concat())?;
-        notes.push(format!("made on its branch {branch}"));
-    } else {
-        let start = match (&req.base, &default) {
-            (Base::Branch(b), _) => b.clone(),
-            (Base::Default { .. }, Some(d)) => {
-                git(&["fetch", "--quiet", "origin", d])?;
-                format!("origin/{d}")
-            }
-            (Base::Default { .. }, None) => "HEAD".to_string(),
+
+    /// Puts the work the worktree may hold on its branch. Returns why it is made again.
+    fn save_work(&self) -> Result<String, String> {
+        if !self.may_hold_work()? {
+            return Ok("its setup hadn't finished, so it was made again".to_string());
+        }
+        keep_work(self.tools, &self.req.path, self.req.ticket)?;
+        Ok(format!(
+            "left by an earlier run, so it was made again; its work is on {}",
+            self.branch
+        ))
+    }
+
+    /// The integration worktree is made from the tickets' branches each time, so it holds
+    /// none.
+    fn may_hold_work(&self) -> Result<bool, String> {
+        Ok(self.req.branch.is_none() && set_up_marker(self.tools, &self.req.path)?.exists())
+    }
+
+    /// Stops what the setup started. A failure is only noted.
+    fn tear_down(&mut self) {
+        let Some(teardown) = &self.req.teardown else {
+            return;
         };
-        git(&[&lock[..], &["-b", &branch, &path, &start]].concat())?;
-        notes.push(format!("made on a new branch {branch} from {start}"));
+        // With the env it was set up with: a new chain may have given it another slot.
+        let run = with_own_env(&self.req.path, teardown);
+        if let Err(e) = shell("teardown", &run, &self.req.path, &self.req.env, self.gate) {
+            self.notes.push(e.replace(&run, teardown));
+        }
     }
 
-    write_env(&req.path, &req.env)?;
-    for f in &req.copy {
-        let from = project.join(f);
+    /// Removes the folder at the worktree's path, if there is one. Fails when it holds
+    /// anything.
+    fn remove_empty_folder(&self) -> Result<(), String> {
+        let folder = &self.req.path;
+        if !folder.exists() {
+            return Ok(());
+        }
+        let empty = fs::read_dir(folder).is_ok_and(|mut d| d.next().is_none());
+        if !empty {
+            return Err(format!(
+                "{} is in the way: it is there but isn't a git worktree",
+                self.path
+            ));
+        }
+        fs::remove_dir(folder).map_err(|e| format!("{}: {e}", self.path))
+    }
+
+    /// Makes the worktree and gets it set up.
+    fn make(&mut self, default_branch: Option<&str>) -> Result<(), Failure> {
+        // A new slot's ports are checked before git is touched, so a busy one costs nothing.
+        let busy = |(first, count)| busy_port(first, count);
+        if let Some(port) = self.req.probe.and_then(busy) {
+            return Err(Failure::PortBusy(port));
+        }
+        create_parent(&self.req.path)?;
+        self.add(default_branch)?;
+        Ok(self.fill()?)
+    }
+
+    /// `git worktree add`, on the ticket's branch when that exists, or else on a new one.
+    fn add(&mut self, default_branch: Option<&str>) -> Result<(), String> {
+        let (path, branch) = (&self.path, &self.branch);
+        let who = self.req.branch.clone();
+        let reason = format!(
+            "hakoniwa {}",
+            who.unwrap_or_else(|| format!("#{}", self.req.ticket))
+        );
+        let add = ["worktree", "add", "--quiet", "--lock", "--reason", &reason];
+        let local = format!("refs/heads/{branch}");
+        let note = if self
+            .git(&["rev-parse", "--verify", "--quiet", &local])
+            .is_ok()
+        {
+            self.git(&[&add[..], &[path, branch]].concat())?;
+            format!("made on its branch {branch}")
+        } else {
+            let start = fetch_base(
+                self.tools,
+                &self.req.project,
+                &self.req.base,
+                default_branch,
+            )?
+            .unwrap_or_else(|| "HEAD".to_string());
+            self.git(&[&add[..], &["-b", branch, path, &start]].concat())?;
+            format!("made on a new branch {branch} from {start}")
+        };
+        self.notes.push(note);
+        Ok(())
+    }
+
+    /// Puts into the new worktree what git doesn't: its env, the copied files, and whatever
+    /// the setup makes.
+    fn fill(&mut self) -> Result<(), String> {
+        write_env(&self.req.path, &self.req.env)?;
+        for file in &self.req.copy {
+            let note = self.copy_in(file)?;
+            self.notes.push(note);
+        }
+        set_up(self.req, self.gate, &mut self.notes)
+    }
+
+    /// Copies `file` from the project, and says so, or why not.
+    fn copy_in(&self, file: &str) -> Result<String, String> {
+        let from = self.req.project.join(file);
         if !from.is_file() {
-            notes.push(format!("{f} isn't in the project, so it wasn't copied"));
-            continue;
+            return Ok(format!("{file} isn't in the project, so it wasn't copied"));
         }
         // A file git doesn't ignore would be committed with the ticket's work, and would
         // keep its worktree from being removed: a `.env` must never end up in a commit.
-        if run(&tools.git, &req.path, &["check-ignore", "-q", "--", f]).is_err() {
-            notes.push(format!(
-                "{f} wasn't copied: git doesn't ignore it, so it would be committed; \
+        let ignored = ["check-ignore", "-q", "--", file];
+        if run(&self.tools.git, &self.req.path, &ignored).is_err() {
+            return Ok(format!(
+                "{file} wasn't copied: git doesn't ignore it, so it would be committed; \
                  add it to .gitignore"
             ));
-            continue;
         }
-        let to = req.path.join(f);
-        if let Some(dir) = to.parent() {
-            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        fs::copy(&from, &to).map_err(|e| format!("couldn't copy {f}: {e}"))?;
-        notes.push(format!("copied {f}"));
+        let to = self.req.path.join(file);
+        create_parent(&to)?;
+        fs::copy(&from, &to).map_err(|e| format!("couldn't copy {file}: {e}"))?;
+        Ok(format!("copied {file}"))
     }
+}
 
+/// Runs the request's setup, if it has one, in its worktree.
+fn set_up(req: &WorktreeRequest, gate: &Gate, notes: &mut Vec<String>) -> Result<(), String> {
     if let Some(setup) = &req.setup {
         shell("setup", setup, &req.path, &req.env, gate)?;
         notes.push(format!("set up with '{setup}'"));
     }
-    mark_set_up(tools, &req.path)?;
-    Ok(Ready {
-        path: req.path.clone(),
-        default_branch: default,
-        notes,
-    })
+    Ok(())
+}
+
+/// The commit to start from for `base`, brought up to date by git in `dir`. `None` when
+/// that is the project's `HEAD`.
+fn fetch_base(
+    tools: &Tools,
+    dir: &Path,
+    base: &Base,
+    default_branch: Option<&str>,
+) -> Result<Option<String>, String> {
+    match (base, default_branch) {
+        (Base::Branch(b), _) => Ok(Some(b.clone())),
+        (Base::Default { .. }, Some(d)) => {
+            run(&tools.git, dir, &["fetch", "--quiet", "origin", d])?;
+            Ok(Some(format!("origin/{d}")))
+        }
+        (Base::Default { .. }, None) => Ok(None),
+    }
+}
+
+fn create_parent(path: &Path) -> Result<(), String> {
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// The file that says a worktree's setup finished, so agents (or you) may have worked in it.
@@ -499,29 +619,41 @@ fn unfinished(tools: &Tools, path: &Path) -> Result<Option<&'static str>, String
 /// Puts what a worktree about to be made again holds on ticket `n`'s branch. An error means
 /// it couldn't without losing or garbling something: the worktree must then stay.
 fn keep_work(tools: &Tools, path: &Path, n: u64) -> Result<(), String> {
+    check_nothing_unfinished(tools, path)?;
+    // Moving the branch to where the worktree is must not drop commits the branch has.
     let git = |args: &[&str]| run(&tools.git, path, args);
-    let branch = branch_name(n);
-    // The log shows the first line, up to 72 characters.
-    let kept = |why: &str| format!("it holds unsaved work {why}; commit or discard it");
-    // Committing now would drop the rest of a rebase, or finish a merge behind your back.
+    let local = format!("refs/heads/{}", branch_name(n));
+    if git(&["rev-parse", "--verify", "--quiet", &local]).is_ok()
+        && git(&["merge-base", "--is-ancestor", &local, "HEAD"]).is_err()
+    {
+        return Err(unsaved_work("off its branch"));
+    }
+    commit_leftovers(tools, path, n)
+        .map(|_| ())
+        .map_err(|e| format!("{}\n{e}", unsaved_work("git couldn't commit")))
+}
+
+/// Committing in the middle of a rebase would drop the rest of it, and in a merge finish it
+/// behind your back.
+fn check_nothing_unfinished(tools: &Tools, path: &Path) -> Result<(), String> {
     if let Some(what) = unfinished(tools, path)? {
         return Err(format!(
             "it holds an unfinished {what}; finish or abort it there"
         ));
     }
-    if !git(&["diff", "--name-only", "--diff-filter=U"])?.is_empty() {
-        return Err(kept("and unresolved conflicts"));
+    if !conflicted_paths(tools, path)?.is_empty() {
+        return Err(unsaved_work("and unresolved conflicts"));
     }
-    // Moving the branch to where the worktree is must not drop commits the branch has.
-    let local = format!("refs/heads/{branch}");
-    if git(&["rev-parse", "--verify", "--quiet", &local]).is_ok()
-        && git(&["merge-base", "--is-ancestor", &local, "HEAD"]).is_err()
-    {
-        return Err(kept("off its branch"));
-    }
-    commit_leftovers(tools, path, n)
-        .map(|_| ())
-        .map_err(|e| format!("{}\n{e}", kept("git couldn't commit")))
+    Ok(())
+}
+
+/// Why a worktree stays. The log shows the first line, up to 72 characters.
+fn unsaved_work(why: &str) -> String {
+    format!("it holds unsaved work {why}; commit or discard it")
+}
+
+fn conflicted_paths(tools: &Tools, dir: &Path) -> Result<String, String> {
+    run(&tools.git, dir, &["diff", "--name-only", "--diff-filter=U"])
 }
 
 /// Writes the ticket's env to [`TICKET_ENV_FILE`] in its worktree.
@@ -530,9 +662,7 @@ fn write_env(path: &Path, env: &[(String, String)]) -> Result<(), String> {
         return Ok(());
     }
     let file = path.join(TICKET_ENV_FILE);
-    if let Some(dir) = file.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    create_parent(&file)?;
     fs::write(&file, env_file(env)).map_err(|e| format!("{}: {e}", file.display()))
 }
 
@@ -562,19 +692,9 @@ fn remove_gated(
     r: &Removal,
     gate: &Gate,
 ) -> Result<(PathBuf, Option<String>), String> {
-    let (project, path) = (&r.project, &r.path);
-    let git = |args: &[&str]| run(&tools.git, project, args);
-    let p = path.to_string_lossy();
-    let mut failed = None;
-    if let Some(teardown) = &r.teardown {
-        match shell("teardown", teardown, path, &r.env, gate) {
-            Err(e) if !r.force || e.starts_with("cancelled") => {
-                return Err(format!("kept {p}: {e}"));
-            }
-            Err(e) => failed = Some(e),
-            Ok(()) => {}
-        }
-    }
+    let git = |args: &[&str]| run(&tools.git, &r.project, args);
+    let p = r.path.to_string_lossy();
+    let failed = tear_down(r, gate).map_err(|e| format!("kept {p}: {e}"))?;
     let _ = git(&["worktree", "unlock", &p]);
     let remove: &[&str] = if r.force {
         &["worktree", "remove", "--force"]
@@ -585,7 +705,20 @@ fn remove_gated(
         let _ = git(&["worktree", "lock", "--reason", "hakoniwa: kept", &p]);
         return Err(format!("kept {p}: {e}"));
     }
-    Ok((path.to_path_buf(), failed))
+    Ok((r.path.clone(), failed))
+}
+
+/// Runs the removal's teardown. A failure is an error, or with `force` returned as text; a
+/// cancelled one is always an error.
+fn tear_down(r: &Removal, gate: &Gate) -> Result<Option<String>, String> {
+    let run = |teardown| shell("teardown", teardown, &r.path, &r.env, gate);
+    let Err(e) = r.teardown.as_deref().map_or(Ok(()), run) else {
+        return Ok(None);
+    };
+    if r.force && !e.starts_with("cancelled") {
+        return Ok(Some(e));
+    }
+    Err(e)
 }
 
 /// `/pipeline clean`: every Hakoniwa worktree under `dir` to remove.
@@ -617,57 +750,57 @@ pub fn clean_now(tools: &Tools, req: &CleanRequest) -> Result<Cleaned, String> {
 }
 
 fn clean(tools: &Tools, req: &CleanRequest, gate: &Gate) -> Result<Cleaned, String> {
-    let project = &req.project;
-    run(&tools.git, project, &["worktree", "prune"])?;
-    let list = run(&tools.git, project, &["worktree", "list", "--porcelain"])?;
+    run(&tools.git, &req.project, &["worktree", "prune"])?;
+    let list = run(
+        &tools.git,
+        &req.project,
+        &["worktree", "list", "--porcelain"],
+    )?;
     // Git lists resolved paths; the project may have been opened through a symlink.
-    let dir = project.join(&req.dir);
+    let dir = req.project.join(&req.dir);
     let resolved = dir.canonicalize().unwrap_or_else(|_| dir.clone());
     let mut out = Cleaned::default();
-    for line in list.lines() {
-        let Some(path) = line.strip_prefix("worktree ") else {
-            continue;
-        };
-        let path = PathBuf::from(path);
-        let ours = path.parent().is_some_and(|p| p == resolved)
-            && path.file_name().is_some_and(|n| {
-                let n = n.to_string_lossy();
-                n == "integration"
-                    || n.strip_prefix("issue-")
-                        .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
-            });
-        if !ours {
-            continue;
-        }
-        // Named as the project was opened, like every other path Hakoniwa shows.
-        let path = path.file_name().map_or(path.clone(), |n| dir.join(n));
-        // The worktree's own env, as its runs had it.
-        let teardown = req.teardown.as_ref().map(|t| with_own_env(&path, t));
-        // Failures name the teardown as it was written, not with the env in front.
-        let plain = |e: String| match (&teardown, &req.teardown) {
-            (Some(run), Some(own)) => e.replace(run.as_str(), own),
-            _ => e,
-        };
-        let removal = Removal {
-            project: project.clone(),
-            path: path.clone(),
-            teardown: teardown.clone(),
-            env: Vec::new(),
-            force: req.force,
-        };
-        match remove_gated(tools, &removal, gate) {
-            Ok((p, failed)) => {
-                if let Some(e) = failed {
-                    let name = p.file_name().unwrap_or_default().to_string_lossy();
-                    out.warnings
-                        .push(format!("removed {name}, but {}", plain(e)));
-                }
-                out.removed.push(p);
-            }
-            Err(e) => out.kept.push(plain(e)),
+    for path in list.lines().filter_map(|l| l.strip_prefix("worktree ")) {
+        if let Some(name) = our_worktree(Path::new(path), &resolved) {
+            // Named as the project was opened, like every other path Hakoniwa shows.
+            clean_one(tools, req, gate, dir.join(name), &mut out);
         }
     }
     Ok(out)
+}
+
+/// The folder name of the worktree at `path`, if it is one Hakoniwa makes in `dir`.
+fn our_worktree<'a>(path: &'a Path, dir: &Path) -> Option<&'a str> {
+    let name = path.file_name()?.to_str()?;
+    let is_ticket = name
+        .strip_prefix("issue-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    (path.parent() == Some(dir) && (is_ticket || name == "integration")).then_some(name)
+}
+
+/// Removes the worktree at `path`, and notes in `out` how that went.
+fn clean_one(tools: &Tools, req: &CleanRequest, gate: &Gate, path: PathBuf, out: &mut Cleaned) {
+    let own = req.teardown.as_deref().unwrap_or_default();
+    // With the worktree's own env, as its runs had it.
+    let run = with_own_env(&path, own);
+    // Failures name the teardown as it was written, not with the env in front.
+    let plain = |e: String| e.replace(&run, own);
+    let name = path.file_name().unwrap_or_default().to_os_string();
+    let removal = Removal {
+        project: req.project.clone(),
+        path,
+        teardown: req.teardown.as_ref().map(|_| run.clone()),
+        env: Vec::new(),
+        force: req.force,
+    };
+    match remove_gated(tools, &removal, gate) {
+        Ok((path, failed)) => {
+            let warning = |e| format!("removed {}, but {}", name.to_string_lossy(), plain(e));
+            out.warnings.extend(failed.map(warning));
+            out.removed.push(path);
+        }
+        Err(e) => out.kept.push(plain(e)),
+    }
 }
 
 /// The stage's tickets to integrate, in the order they are merged.
@@ -688,7 +821,7 @@ pub struct Integrated {
     /// The tickets merged, in order.
     pub merged: Vec<u64>,
     /// The ticket whose merge conflicted, and the paths: nothing after it was merged.
-    pub conflict: Option<crate::pipeline::Conflict>,
+    pub conflict: Option<Conflict>,
     /// The suite's outcome, when it ran (every ticket merged and `test` is set).
     pub test: Option<Result<(), String>>,
     /// Where the integration branch ended.
@@ -720,13 +853,17 @@ fn commit_leftovers(tools: &Tools, dir: &Path, n: u64) -> Result<bool, String> {
     }
     let git = |args: &[&str]| run(&tools.git, dir, args);
     let branch = branch_name(n);
-    if git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .ok()
-        .as_deref()
-        != Some(&branch)
-    {
+    let current = git(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    if current.as_ref() != Ok(&branch) {
         git(&["switch", "--quiet", "-C", &branch])?;
     }
+    commit_everything(tools, dir, n)
+}
+
+/// Commits everything uncommitted in ticket `n`'s worktree where it is. `false` when there
+/// was nothing.
+fn commit_everything(tools: &Tools, dir: &Path, n: u64) -> Result<bool, String> {
+    let git = |args: &[&str]| run(&tools.git, dir, args);
     git(&["add", "--all"])?;
     if git(&["diff", "--cached", "--quiet"]).is_ok() {
         return Ok(false);
@@ -757,12 +894,23 @@ fn integrate_gated(
     req: &IntegrateRequest,
     gate: &Gate,
 ) -> Result<Integrated, Failure> {
-    let mut notes = Vec::new();
-    for (n, dir) in &req.tickets {
-        if commit_leftovers(tools, dir, *n)? {
-            notes.push(format!("committed what #{n} left uncommitted"));
-        }
-    }
+    let mut ready = start_integration(tools, req, gate)?;
+    let (merged, conflict) = merge_tickets(tools, &ready.path, &req.tickets)?;
+    let test = test_merged(req, conflict.as_ref(), gate, &mut ready.notes)?;
+    let sha = run(&tools.git, &ready.path, &["rev-parse", "HEAD"])?;
+    Ok(Integrated {
+        ready,
+        merged,
+        conflict,
+        test,
+        sha,
+    })
+}
+
+/// Commits what each ticket left uncommitted, and gets the integration worktree ready on
+/// its base.
+fn start_integration(tools: &Tools, req: &IntegrateRequest, gate: &Gate) -> Result<Ready, Failure> {
+    let mut notes = commit_tickets(tools, &req.tickets)?;
     // Setup runs once the tickets are merged, so it sees what they changed (dependencies,
     // migrations) and `git clean` doesn't undo it.
     let made = WorktreeRequest {
@@ -771,72 +919,104 @@ fn integrate_gated(
     };
     let mut ready = ensure_gated(tools, &made, gate)?;
     notes.append(&mut ready.notes);
-    let dir = ready.path.clone();
-    let git = |args: &[&str]| run(&tools.git, &dir, args);
-    let start = match (&req.worktree.base, &ready.default_branch) {
-        (Base::Branch(b), _) => b.clone(),
-        (Base::Default { .. }, Some(d)) => {
-            git(&["fetch", "--quiet", "origin", d])?;
-            format!("origin/{d}")
+    ready.notes = notes;
+    reset_to_base(tools, &req.worktree, ready.default_branch.as_deref())?;
+    Ok(ready)
+}
+
+/// Commits what each ticket left uncommitted, and says for which there was some.
+fn commit_tickets(tools: &Tools, tickets: &[(u64, PathBuf)]) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    for (n, dir) in tickets {
+        if commit_leftovers(tools, dir, *n)? {
+            notes.push(format!("committed what #{n} left uncommitted"));
         }
-        (Base::Default { .. }, None) => {
-            run(&tools.git, &req.worktree.project, &["rev-parse", "HEAD"])?
-        }
-    };
-    // Each integration starts again from the base. Ignored files (installed dependencies,
-    // ticket.env, copied files) stay.
+    }
+    Ok(notes)
+}
+
+/// Each integration starts again from the base. Ignored files (installed dependencies,
+/// ticket.env, copied files) stay.
+fn reset_to_base(
+    tools: &Tools,
+    req: &WorktreeRequest,
+    default_branch: Option<&str>,
+) -> Result<(), String> {
+    let git = |args: &[&str]| run(&tools.git, &req.path, args);
+    let head = || run(&tools.git, &req.project, &["rev-parse", "HEAD"]);
+    let start = fetch_base(tools, &req.path, &req.base, default_branch)?.map_or_else(head, Ok)?;
     let _ = git(&["merge", "--abort"]);
     git(&["reset", "--quiet", "--hard", &start])?;
-    git(&["clean", "--quiet", "-fd"])?;
-    let id = identity(tools, &dir);
+    git(&["clean", "--quiet", "-fd"]).map(|_| ())
+}
+
+/// Merges the tickets' branches in order, up to the first that conflicts: those merged, and
+/// that conflict.
+fn merge_tickets(
+    tools: &Tools,
+    dir: &Path,
+    tickets: &[(u64, PathBuf)],
+) -> Result<(Vec<u64>, Option<Conflict>), String> {
+    let id = identity(tools, dir);
     let mut merged = Vec::new();
-    let mut conflict = None;
-    for (n, _) in &req.tickets {
-        let branch = branch_name(*n);
-        let msg = format!("Merge #{n} ({branch})");
-        let merge = [
-            "merge",
-            "--quiet",
-            "--no-ff",
-            "--no-edit",
-            "-m",
-            &msg,
-            &branch,
-        ];
-        if let Err(e) = git(&[&id[..], &merge[..]].concat()) {
-            let paths: Vec<String> = git(&["diff", "--name-only", "--diff-filter=U"])
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_string)
-                .collect();
-            let _ = git(&["merge", "--abort"]);
-            if paths.is_empty() {
-                return Err(Failure::Error(format!("couldn't merge #{n}: {e}")));
-            }
-            conflict = Some(crate::pipeline::Conflict { ticket: *n, paths });
-            break;
+    for (n, _) in tickets {
+        let conflict = merge_ticket(tools, dir, &id, *n)?;
+        if conflict.is_some() {
+            return Ok((merged, conflict));
         }
         merged.push(*n);
     }
-    if let (None, Some(setup)) = (&conflict, &req.worktree.setup) {
-        shell("setup", setup, &dir, &req.worktree.env, gate)?;
-        notes.push(format!("set up with '{setup}'"));
-    }
-    let test = match (&conflict, req.test.as_deref().map(str::trim)) {
-        (None, Some(cmd)) if !cmd.is_empty() => {
-            Some(shell("test", cmd, &dir, &req.worktree.env, gate))
-        }
-        _ => None,
+    Ok((merged, None))
+}
+
+/// Merges ticket `n`'s branch. A merge that conflicts is aborted.
+fn merge_ticket(
+    tools: &Tools,
+    dir: &Path,
+    id: &[&str],
+    n: u64,
+) -> Result<Option<Conflict>, String> {
+    let branch = branch_name(n);
+    let msg = format!("Merge #{n} ({branch})");
+    let merge = [
+        "merge",
+        "--quiet",
+        "--no-ff",
+        "--no-edit",
+        "-m",
+        &msg,
+        &branch,
+    ];
+    let Err(e) = run(&tools.git, dir, &[id, &merge[..]].concat()) else {
+        return Ok(None);
     };
-    let sha = git(&["rev-parse", "HEAD"])?;
-    ready.notes = notes;
-    Ok(Integrated {
-        ready,
-        merged,
-        conflict,
-        test,
-        sha,
-    })
+    let paths: Vec<String> = conflicted_paths(tools, dir)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let _ = run(&tools.git, dir, &["merge", "--abort"]);
+    if paths.is_empty() {
+        return Err(format!("couldn't merge #{n}: {e}"));
+    }
+    Ok(Some(Conflict { ticket: n, paths }))
+}
+
+/// Sets the integration worktree up, then runs the suite, if there is one. Does nothing
+/// after a conflict.
+fn test_merged(
+    req: &IntegrateRequest,
+    conflict: Option<&Conflict>,
+    gate: &Gate,
+    notes: &mut Vec<String>,
+) -> Result<Option<Result<(), String>>, String> {
+    if conflict.is_some() {
+        return Ok(None);
+    }
+    let worktree = &req.worktree;
+    set_up(worktree, gate, notes)?;
+    let test = req.test.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    Ok(test.map(|cmd| shell("test", cmd, &worktree.path, &worktree.env, gate)))
 }
 
 enum Job {
@@ -850,20 +1030,22 @@ enum Job {
 /// checkout's `git status`: `/.worktrees/`. `None` when `dir` is the project itself or
 /// outside it (`../wt`), where there is nothing to hide.
 fn exclude_pattern(project: &Path, dir: &Path) -> Option<String> {
-    use std::path::Component;
     let rel = dir.strip_prefix(project).ok()?;
-    let mut parts = Vec::new();
-    for c in rel.components() {
-        match c {
-            Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                parts.pop()?;
-            }
-            Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
+    let parts = rel.components().try_fold(Vec::new(), step_into)?;
     (!parts.is_empty()).then(|| format!("/{}/", parts.join("/")))
+}
+
+/// Follows `part` from the folder `at`, given as its names. `None` when that leaves where
+/// the path began.
+fn step_into(mut at: Vec<String>, part: Component) -> Option<Vec<String>> {
+    match part {
+        Component::Normal(name) => at.push(name.to_string_lossy().into_owned()),
+        Component::ParentDir => {
+            at.pop()?;
+        }
+        _ => {}
+    }
+    Some(at)
 }
 
 /// Does the worktree work off the UI thread, one request at a time, so two setups never
