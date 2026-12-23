@@ -110,6 +110,13 @@ pub enum Overlay {
     },
 }
 
+/// The panel that fills the window, the others hidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zoom {
+    Office,
+    Log,
+}
+
 /// What a [`Overlay::List`] shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum List {
@@ -284,7 +291,7 @@ pub struct App {
     /// `q` was pressed while there is work, and quits if it is pressed again.
     pub quit_asked: bool,
     pub midnight_mode: bool,
-    pub hide_sidebar: bool,
+    pub zoom: Option<Zoom>,
     /// Optional studio session cost budget in USD (warns in header at 80% / 100%).
     pub budget_usd: Option<f64>,
     /// Whether to emit terminal notifications (OSC 9 / BEL) on gates & pipeline events.
@@ -478,7 +485,7 @@ impl App {
             typing: false,
             quit_asked: false,
             midnight_mode: cfg.midnight_mode,
-            hide_sidebar: false,
+            zoom: None,
             budget_usd: cfg.budget_usd,
             notify: cfg.notify,
             allow_rules: Vec::new(),
@@ -832,6 +839,11 @@ impl App {
     #[cfg(test)]
     pub fn last_log(&self) -> &str {
         self.logs.back().map_or("", |e| e.text.as_str())
+    }
+
+    /// Lets `panel` fill the window, or brings the others back when it does.
+    pub fn toggle_zoom(&mut self, panel: Zoom) {
+        self.zoom = (self.zoom != Some(panel)).then_some(panel);
     }
 
     /// Scrolls the log up (positive) or down (negative) by `lines`; it stops at the oldest

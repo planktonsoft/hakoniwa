@@ -8,7 +8,7 @@ use crossterm::event::{
 use ratatui::layout::Position;
 
 use crate::{
-    app::{App, List, Overlay},
+    app::{App, List, Overlay, Zoom},
     config::Station,
     events::WireDecision,
     prompt::Prompt,
@@ -112,12 +112,9 @@ const SHORTCUTS: &[(KeyCode, Act)] = &[
         app.send_agent_to(app.default_gate_agent(), Station::ApprovalGate);
     }),
     (KeyCode::Char('c'), |app| app.send_all_to_lounge()),
-    (KeyCode::Char('b'), |app| {
-        app.hide_sidebar = !app.hide_sidebar
-    }),
-    (KeyCode::Char('z'), |app| {
-        app.hide_sidebar = !app.hide_sidebar
-    }),
+    (KeyCode::Char('b'), |app| app.toggle_zoom(Zoom::Office)),
+    (KeyCode::Char('z'), |app| app.toggle_zoom(Zoom::Office)),
+    (KeyCode::Char('l'), |app| app.toggle_zoom(Zoom::Log)),
     (KeyCode::Char('t'), |app| {
         app.midnight_mode = !app.midnight_mode
     }),
@@ -383,10 +380,27 @@ mod tests {
     }
 
     #[test]
+    fn one_panel_at_a_time_fills_the_window() {
+        let mut app = office();
+        let cases = [
+            ('l', Some(Zoom::Log)),
+            ('z', Some(Zoom::Office)),
+            ('l', Some(Zoom::Log)),
+            ('l', None),
+            ('b', Some(Zoom::Office)),
+            ('z', None),
+        ];
+        for (c, zoom) in cases {
+            key(&mut app, KeyCode::Char(c));
+            assert_eq!(app.zoom, zoom, "after {c}");
+        }
+    }
+
+    #[test]
     fn characters_are_shortcuts_until_the_prompt_is_opened() {
         let mut app = office();
         keys(&mut app, "btz");
-        assert!(!app.hide_sidebar && app.midnight_mode != office().midnight_mode);
+        assert!(app.zoom.is_none() && app.midnight_mode != office().midnight_mode);
         assert_eq!(key(&mut app, KeyCode::Char('p')), [Effect::NextProtocol]);
         // One that is no shortcut does nothing.
         keys(&mut app, "x");

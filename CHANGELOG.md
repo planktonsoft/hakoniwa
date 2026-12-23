@@ -6,6 +6,19 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+### Added
+
+- `l` lets the activity log fill the window, as `z` does for the office (#57).
+
+### Changed
+
+- Inspecting an agent no longer hides its log on a small screen: where the log is short, the agent's card is a single line (#57).
+
+### Fixed
+
+- The activity log always has room for some lines when it is under the team list. In a 60×24 terminal it had none (#57).
+- A big team no longer pushes the office off a short, narrow screen (#57).
+
 ## [0.9.0] - 2026-12-23
 
 ### Added
