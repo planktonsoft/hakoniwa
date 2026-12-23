@@ -6,6 +6,12 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-23
+
+### Changed
+
+- Building from source asks for Rust 1.90 up front. A dependency of 0.8.0 already needed it, though 0.8.0 said 1.88.
+
 ### Fixed
 
 - A failed run always says why. Under load, the end of the agent's error output could be lost.
@@ -146,7 +152,8 @@ Each release's section here becomes its notes on the GitHub release.
 - `hakoniwa connect` and `hakoniwa disconnect` for Claude Code and Gemini CLI.
 - Install with Homebrew: `brew install planktonsoft/tap/hakoniwa`.
 
-[Unreleased]: https://github.com/planktonsoft/hakoniwa/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/planktonsoft/hakoniwa/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/planktonsoft/hakoniwa/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.5.0...v0.6.0

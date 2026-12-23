@@ -4352,6 +4352,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
         let error = hide("/a").unwrap_err().to_string();
         assert!(error.contains("failed to read"), "{error}");
         assert!(error.contains("exclude"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
