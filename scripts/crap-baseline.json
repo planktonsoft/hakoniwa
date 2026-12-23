@@ -8,17 +8,5 @@
   "src/studio_renderer.rs IsometricStudioRenderer::render_diorama": 7.1,
   "src/studio_renderer.rs RenderMode::label": 7.0,
   "src/studio_renderer.rs RenderMode::next": 7.0,
-  "src/studio_renderer.rs choose_protocol": 9.1,
-  "src/ui.rs agent_card": 70.0,
-  "src/ui.rs draw_approval": 6.0,
-  "src/ui.rs draw_header": 10.0,
-  "src/ui.rs draw_log": 7.0,
-  "src/ui.rs draw_office": 6.0,
-  "src/ui.rs draw_overlay": 15.9,
-  "src/ui.rs draw_screen": 13.0,
-  "src/ui.rs layout_mode": 7.0,
-  "src/ui.rs log_entry_rows": 8.0,
-  "src/ui.rs roster_line": 10.0,
-  "src/ui.rs station_label": 6.1,
-  "src/ui.rs wrap_words": 10.0
+  "src/studio_renderer.rs choose_protocol": 9.1
 }

@@ -1,16 +1,19 @@
+use std::collections::VecDeque;
+
 use ratatui::{
     Frame,
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
-    app::{App, LogEntry, Overlay},
+    app::{AgentInfo, App, ApprovalRequest, LogEntry, Overlay},
     config::{StageStatus, Station},
-    diff::DiffLineKind,
-    dispatch::UsageStats,
+    diff::{DiffLine, DiffLineKind},
+    dispatch::{RunRecord, UsageStats},
     scene::Theme,
     studio_renderer::{AnimState, IsometricAgent, IsometricStudioRenderer},
 };
@@ -19,6 +22,14 @@ use crate::{
 #[derive(Clone, Debug, Default)]
 pub struct UiHitTargets {
     pub team_rows: Vec<(Rect, usize)>,
+}
+
+impl UiHitTargets {
+    /// Records the TEAM rows drawn in `area`, one for each of the `agents` that fits.
+    fn add_team(&mut self, area: Rect, agents: usize) {
+        let rows = area.rows().take(agents);
+        self.team_rows.extend(rows.zip(0..));
+    }
 }
 
 /// Responsive layout tiers, chosen from the terminal size and how big the office can be drawn.
@@ -42,15 +53,22 @@ const WIDE_SIDEBAR: u16 = 40;
 const CHROME_ROWS: u16 = 1 + 1 + 3;
 
 pub fn layout_mode(area: Rect, renderer: &IsometricStudioRenderer) -> LayoutMode {
-    let (w, h) = (area.width, area.height);
-    if w < 40 || h < 14 {
-        return LayoutMode::Mini;
+    if area.width < 40 || area.height < 14 {
+        LayoutMode::Mini
+    } else if let Some(sidebar) = sidebar_width(area, renderer) {
+        beside_mode(sidebar)
+    } else if area.height >= 24 {
+        LayoutMode::Stacked
+    } else {
+        LayoutMode::Mini
     }
-    match sidebar_width(area, renderer) {
-        Some(s) if s >= WIDE_SIDEBAR => LayoutMode::Wide,
-        Some(_) => LayoutMode::Standard,
-        None if h >= 24 => LayoutMode::Stacked,
-        None => LayoutMode::Mini,
+}
+
+fn beside_mode(sidebar: u16) -> LayoutMode {
+    if sidebar >= WIDE_SIDEBAR {
+        LayoutMode::Wide
+    } else {
+        LayoutMode::Standard
     }
 }
 
@@ -76,6 +94,19 @@ struct Palette {
     focus_bg: Color,
 }
 
+const GREEN: Color = Color::Rgb(56, 183, 100);
+const RED: Color = Color::Rgb(177, 62, 83);
+const LIGHT_RED: Color = Color::Rgb(215, 85, 100);
+const CYAN: Color = Color::Rgb(115, 239, 247);
+
+fn fg(color: Color) -> Style {
+    Style::default().fg(color)
+}
+
+fn bold(color: Color) -> Style {
+    fg(color).add_modifier(Modifier::BOLD)
+}
+
 fn palette(app: &App) -> Palette {
     if app.midnight_mode {
         Palette {
@@ -96,15 +127,15 @@ fn palette(app: &App) -> Palette {
     }
 }
 
-fn panel<'a>(title: &'a str, p: &Palette) -> Block<'a> {
+fn rounded(border: Color) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(p.border))
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-        ))
+        .border_style(fg(border))
+}
+
+fn panel(title: &str, p: &Palette) -> Block<'static> {
+    rounded(p.border).title(Span::styled(format!(" {title} "), bold(p.accent)))
 }
 
 #[cfg(test)]
@@ -144,131 +175,153 @@ fn draw_screen(
     } else {
         Theme::Day
     });
-    let p = palette(app);
-    let area = f.area();
-    let mode = layout_mode(area, renderer);
+    let p = &palette(app);
+    let mode = layout_mode(f.area(), renderer);
+    let [header, area, approval, prompt] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(3),
+    ])
+    .areas(f.area());
 
-    let [header, body, approval, prompt] = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(3),
-        ])
-        .areas(area);
+    draw_header(f, header, app, p, mode);
+    draw_approval(f, approval, app, p);
+    draw_prompt(f, prompt, app, p);
+    let mut body = Body {
+        f,
+        area,
+        app,
+        renderer,
+        hits,
+        p,
+    };
+    body.draw(mode);
+}
 
-    draw_header(f, header, app, &p, mode);
-    draw_approval(f, approval, app, &p);
-    draw_prompt(f, prompt, app, &p);
+/// Everything between the header and the approval bar.
+struct Body<'a, 'f> {
+    f: &'a mut Frame<'f>,
+    area: Rect,
+    app: &'a App,
+    renderer: &'a mut IsometricStudioRenderer,
+    hits: &'a mut UiHitTargets,
+    p: &'a Palette,
+}
 
-    if app.hide_sidebar && body.height >= 6 && body.width >= 20 {
-        let [office, chips] = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(3), Constraint::Length(1)])
-            .areas(body);
-        draw_office(f, office, app, renderer, &p);
-        draw_pipeline_chips(f, chips, app, &p);
-        return;
+impl Body<'_, '_> {
+    fn draw(&mut self, mode: LayoutMode) {
+        if self.zoomed() {
+            return self.draw_zoomed();
+        }
+        match mode {
+            LayoutMode::Wide | LayoutMode::Standard => self.draw_beside(mode == LayoutMode::Wide),
+            LayoutMode::Stacked => self.draw_stacked(),
+            LayoutMode::Mini => self.draw_mini(),
+        }
     }
 
-    match mode {
-        LayoutMode::Wide | LayoutMode::Standard => {
-            let sidebar = sidebar_width(area, renderer).unwrap_or(MIN_SIDEBAR);
-            let [office, side] = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Min(1), Constraint::Length(sidebar)])
-                .areas(body);
-            draw_office(f, office, app, renderer, &p);
+    fn zoomed(&self) -> bool {
+        self.app.hide_sidebar && self.area.height >= 6 && self.area.width >= 20
+    }
 
-            let roster_rows = app.agents.len() as u16 + 2;
-            // No stages, no panel: it comes back when one is added or sent by an event.
-            let pipe_rows = match app.pipeline.len() as u16 {
-                0 => 0,
-                n => n + 2,
-            };
-            let [roster, pipe, log] = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(roster_rows),
-                    Constraint::Length(pipe_rows),
-                    Constraint::Min(3),
-                ])
-                .areas(side);
-            draw_roster(f, roster, app, &p, mode == LayoutMode::Wide, hits);
-            draw_pipeline_list(f, pipe, app, &p);
-            draw_log(f, log, app, &p);
+    fn draw_zoomed(&mut self) {
+        let [office, chips] =
+            Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(self.area);
+        self.office(office);
+        draw_pipeline_chips(self.f, chips, self.app, self.p);
+    }
+
+    /// The office with the panels in a sidebar; `wide` ones show the agents' roles.
+    fn draw_beside(&mut self, wide: bool) {
+        let sidebar = sidebar_width(self.f.area(), self.renderer).unwrap_or(MIN_SIDEBAR);
+        let [office, side] =
+            Layout::horizontal([Constraint::Min(1), Constraint::Length(sidebar)]).areas(self.area);
+        self.office(office);
+
+        // No stages, no panel: it comes back when one is added or sent by an event.
+        let pipe_rows = match self.app.pipeline.len() as u16 {
+            0 => 0,
+            n => n + 2,
+        };
+        let [roster, pipe, log] = Layout::vertical([
+            Constraint::Length(self.app.agents.len() as u16 + 2),
+            Constraint::Length(pipe_rows),
+            Constraint::Min(3),
+        ])
+        .areas(side);
+        self.roster(roster, wide);
+        draw_pipeline_list(self.f, pipe, self.app, self.p);
+        draw_log(self.f, log, self.app, self.p);
+    }
+
+    /// The office over the panels.
+    fn draw_stacked(&mut self) {
+        let roster_rows = self.app.agents.len() as u16 + 2;
+        let [office, chips, lower] = Layout::vertical([
+            Constraint::Length(self.stacked_office_rows(roster_rows.max(6))),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
+        .areas(self.area);
+        self.office(office);
+        draw_pipeline_chips(self.f, chips, self.app, self.p);
+        let panels = if lower.width >= 70 {
+            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+        } else {
+            let roster_rows = roster_rows.min(lower.height);
+            Layout::vertical([Constraint::Length(roster_rows), Constraint::Min(0)])
+        };
+        let [roster, log] = panels.areas(lower);
+        self.roster(roster, false);
+        draw_log(self.f, log, self.app, self.p);
+    }
+
+    /// Rows for the largest crisp office that leaves room for the panels.
+    fn stacked_office_rows(&self, panel_rows: u16) -> u16 {
+        let most = self.area.height.saturating_sub(panel_rows + 1);
+        let width = self.area.width.saturating_sub(2);
+        let scale = self.renderer.display_scale(width, most.saturating_sub(2));
+        (self.renderer.rows_for_scale(scale) + 2).min(most)
+    }
+
+    /// Text only.
+    fn draw_mini(&mut self) {
+        let (app, p) = (self.app, self.p);
+        let roster_rows = (app.agents.len() as u16).min(self.area.height);
+        // The inspected agent's latest news, on one line under its highlighted row.
+        let card = app
+            .focus
+            .and_then(|i| agent_card(app, i, p).pop())
+            .filter(|_| self.area.height > roster_rows + 2);
+        let [roster, card_row, chips, log] = Layout::vertical([
+            Constraint::Length(roster_rows),
+            Constraint::Length(card.is_some().into()),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .areas(self.area);
+        if let Some(line) = card {
+            self.f.render_widget(Paragraph::new(line), card_row);
         }
-        LayoutMode::Stacked => {
-            // Give the office the largest crisp scale that leaves room for the panels.
-            let panel_rows = (app.agents.len() as u16 + 2).max(6);
-            let max_office = body.height.saturating_sub(panel_rows + 1);
-            let scale =
-                renderer.display_scale(body.width.saturating_sub(2), max_office.saturating_sub(2));
-            let office_rows = (renderer.rows_for_scale(scale) + 2).min(max_office);
-            let [office, chips, lower] = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(office_rows),
-                    Constraint::Length(1),
-                    Constraint::Min(3),
-                ])
-                .areas(body);
-            draw_office(f, office, app, renderer, &p);
-            draw_pipeline_chips(f, chips, app, &p);
-            if lower.width >= 70 {
-                let [roster, log] = Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-                    .areas(lower);
-                draw_roster(f, roster, app, &p, false, hits);
-                draw_log(f, log, app, &p);
-            } else {
-                let roster_rows = (app.agents.len() as u16 + 2).min(lower.height);
-                let [roster, log] = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Length(roster_rows), Constraint::Min(0)])
-                    .areas(lower);
-                draw_roster(f, roster, app, &p, false, hits);
-                draw_log(f, log, app, &p);
-            }
-        }
-        LayoutMode::Mini => {
-            let roster_rows = (app.agents.len() as u16).min(body.height);
-            // The inspected agent's latest news, on one line under its highlighted row.
-            let card = app
-                .focus
-                .and_then(|i| agent_card(app, i, &p).pop())
-                .filter(|_| body.height > roster_rows + 2);
-            let [roster, card_row, chips, log] = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(roster_rows),
-                    Constraint::Length(card.is_some().into()),
-                    Constraint::Length(1),
-                    Constraint::Min(0),
-                ])
-                .areas(body);
-            if let Some(line) = card {
-                f.render_widget(Paragraph::new(line), card_row);
-            }
-            for i in 0..(roster.height as usize).min(app.agents.len()) {
-                hits.team_rows
-                    .push((Rect::new(roster.x, roster.y + i as u16, roster.width, 1), i));
-            }
-            let lines: Vec<Line> = app
-                .agents
-                .iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    let run = app.run_status.get(i).copied().unwrap_or((false, 0));
-                    roster_line(a, run, &p, false, roster.width)
-                })
-                .collect();
-            f.render_widget(Paragraph::new(lines), roster);
-            draw_pipeline_chips(f, chips, app, &p);
-            draw_log_lines(f, log, app, &p);
-        }
+        self.hits.add_team(roster, app.agents.len());
+        let lines = roster_lines(app, p, false, roster.width);
+        self.f.render_widget(Paragraph::new(lines), roster);
+        draw_pipeline_chips(self.f, chips, app, p);
+        draw_log_lines(self.f, log, app, p);
+    }
+
+    fn office(&mut self, area: Rect) {
+        draw_office(self.f, area, self.app, self.renderer, self.p);
+    }
+
+    fn roster(&mut self, area: Rect, wide: bool) {
+        let block = panel("TEAM", self.p);
+        let inner = block.inner(area);
+        self.hits.add_team(inner, self.app.agents.len());
+        let lines = roster_lines(self.app, self.p, wide, inner.width);
+        self.f
+            .render_widget(Paragraph::new(lines).block(block), area);
     }
 }
 
@@ -282,85 +335,92 @@ fn format_tokens(n: u64) -> String {
     }
 }
 
-fn format_usage_summary(u: &UsageStats) -> Option<String> {
-    if u.is_empty() {
-        return None;
-    }
-    let mut parts = Vec::new();
-    if u.cost_usd > 0.0 {
-        parts.push(format!("${:.2}", u.cost_usd));
-    }
-    let total = u.total_tokens();
-    if total > 0 {
-        parts.push(format!("{} tok", format_tokens(total)));
-    }
-    Some(parts.join(" · "))
+fn format_cost(u: &UsageStats) -> Option<String> {
+    (u.cost_usd > 0.0).then(|| format!("${:.2}", u.cost_usd))
 }
 
+/// The parts there are, on one line.
+fn joined(parts: [Option<String>; 2]) -> Option<String> {
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn format_usage_summary(u: &UsageStats) -> Option<String> {
+    let total = u.total_tokens();
+    let tokens = (total > 0).then(|| format!("{} tok", format_tokens(total)));
+    joined([format_cost(u), tokens])
+}
+
+/// The hotkeys in the header, `{keys}` standing for the agents' own. The first that fits is
+/// shown.
+const HINTS: [&str; 7] = [
+    "{keys} move  [Tab] inspect  [o] out  [d] diff  [g] gate  [c] coffee  [t] theme  [p] mode  [z] zoom  [q] quit ",
+    "{keys} move  [Tab] inspect  [o] out  [d] diff  [t] theme  [p] mode  [z] zoom  [q] quit ",
+    "{keys} move  [o] out  [d] diff  [g] gate  [t] theme  [z] zoom  [q] quit ",
+    "{keys} move  [g] gate  [t] theme  [z] zoom  [q] quit ",
+    "{keys} [o] [d] [t] theme [z] [q] quit ",
+    "[t] theme [q] quit ",
+    "[q] ",
+];
+
 fn draw_header(f: &mut Frame, area: Rect, app: &App, p: &Palette, mode: LayoutMode) {
-    let waiting = app.agents.iter().filter(|a| a.is_alert).count();
-    let title_text = format!(" ✦ {} ", app.title);
-    let agents_text = format!("{} agents", app.agents.len());
-    let mut left = vec![
+    let status = header_status(app, p);
+    let used: usize = status.iter().map(|s| s.content.chars().count()).sum();
+    f.render_widget(Paragraph::new(Line::from(status)), area);
+
+    let room = (area.width as usize).saturating_sub(used + 1);
+    if let Some(hint) = header_hint(app, mode, room) {
+        let hint = Span::styled(hint, fg(p.dim));
+        f.render_widget(Paragraph::new(hint).alignment(Alignment::Right), area);
+    }
+}
+
+/// The studio's name, how many agents there are and wait, and what they used.
+fn header_status(app: &App, p: &Palette) -> Vec<Span<'static>> {
+    let mut spans = vec![
         Span::styled(
-            title_text.clone(),
-            Style::default()
-                .fg(Color::Black)
-                .bg(p.accent)
-                .add_modifier(Modifier::BOLD),
+            format!(" ✦ {} ", app.title),
+            bold(Color::Black).bg(p.accent),
         ),
         Span::raw(" "),
-        Span::styled(agents_text.clone(), Style::default().fg(p.text)),
+        Span::styled(format!("{} agents", app.agents.len()), fg(p.text)),
     ];
-    let mut used = title_text.chars().count() + 1 + agents_text.chars().count();
+    let waiting = app.agents.iter().filter(|a| a.is_alert).count();
     if waiting > 0 {
-        let w_text = format!(" · {waiting} waiting");
-        used += w_text.chars().count();
-        left.push(Span::styled(w_text, Style::default().fg(Color::Yellow)));
+        spans.push(Span::styled(
+            format!(" · {waiting} waiting"),
+            fg(Color::Yellow),
+        ));
     }
     let usage = app.total_usage();
     if let Some(summary) = format_usage_summary(&usage) {
-        let u_text = format!(" · {summary}");
-        let color = match app.budget_usd {
-            Some(b) if usage.cost_usd >= b => Color::Rgb(235, 95, 110),
-            Some(b) if usage.cost_usd >= b * 0.8 => Color::Yellow,
-            _ => p.dim,
-        };
-        used += u_text.chars().count();
-        left.push(Span::styled(u_text, Style::default().fg(color)));
+        let color = cost_color(usage.cost_usd, app.budget_usd, p);
+        spans.push(Span::styled(format!(" · {summary}"), fg(color)));
     }
-    f.render_widget(Paragraph::new(Line::from(left)), area);
+    spans
+}
 
-    let room = (area.width as usize).saturating_sub(used + 1);
-    let keys = hotkey_hint(app);
-    let hints = [
-        format!(
-            "{keys} move  [Tab] inspect  [o] out  [d] diff  [g] gate  [c] coffee  [t] theme  [p] mode  [z] zoom  [q] quit "
-        ),
-        format!(
-            "{keys} move  [Tab] inspect  [o] out  [d] diff  [t] theme  [p] mode  [z] zoom  [q] quit "
-        ),
-        format!("{keys} move  [o] out  [d] diff  [g] gate  [t] theme  [z] zoom  [q] quit "),
-        format!("{keys} move  [g] gate  [t] theme  [z] zoom  [q] quit "),
-        format!("{keys} [o] [d] [t] theme [z] [q] quit "),
-        "[t] theme [q] quit ".to_string(),
-        "[q] ".to_string(),
-    ];
-    if let Some(h) = hints.iter().find(|h| h.chars().count() <= room) {
-        let theme = if app.midnight_mode { "☾ " } else { "☀ " };
-        let text = if mode == LayoutMode::Mini {
-            h.to_string()
-        } else {
-            format!("{theme}{h}")
-        };
-        if text.chars().count() <= room {
-            f.render_widget(
-                Paragraph::new(Span::styled(text, Style::default().fg(p.dim)))
-                    .alignment(Alignment::Right),
-                area,
-            );
-        }
+/// Red once the budget is spent, yellow from 80% of it.
+fn cost_color(cost: f64, budget: Option<f64>, p: &Palette) -> Color {
+    match budget {
+        Some(b) if cost >= b => Color::Rgb(235, 95, 110),
+        Some(b) if cost >= b * 0.8 => Color::Yellow,
+        _ => p.dim,
     }
+}
+
+/// The hotkeys that fit in `room` columns.
+fn header_hint(app: &App, mode: LayoutMode, room: usize) -> Option<String> {
+    let fits = |hint: &String| hint.chars().count() <= room;
+    let keys = hotkey_hint(app);
+    let mut hints = HINTS.iter().map(|hint| hint.replace("{keys}", &keys));
+    let hint = hints.find(fits)?;
+    let theme = match mode {
+        LayoutMode::Mini => "",
+        _ if app.midnight_mode => "☾ ",
+        _ => "☀ ",
+    };
+    Some(format!("{theme}{hint}")).filter(fits)
 }
 
 /// The agents' hotkeys for the header, e.g. `[1-3]`, or `[1..n]` when there are none.
@@ -390,37 +450,10 @@ fn draw_office(
         format!("OFFICE · {mode}")
     };
     let mut block = panel(&title, p);
-    // Render active agents' speech bubbles on the OFFICE bottom border so graphics-protocol
-    // cells (Kitty/Sixel/iTerm2) inside the diorama are never overwritten or corrupted.
-    let bubbles: Vec<(&IsometricAgent, &str)> = app
-        .agents
-        .iter()
-        .zip(&app.info)
-        .filter(|(a, _)| a.station != Station::Lounge)
-        .filter_map(|(a, info)| info.bubble.as_ref().map(|b| (a, b.text.as_str())))
-        .take(2)
-        .collect();
-    if !bubbles.is_empty() && area.width >= 20 {
-        let max_budget = area.width.saturating_sub(4) as usize;
-        let per = (max_budget / bubbles.len()).saturating_sub(2);
-        let mut spans = vec![Span::raw(" ")];
-        for (idx, (a, text)) in bubbles.iter().enumerate() {
-            if idx > 0 {
-                spans.push(Span::styled(" · ", Style::default().fg(p.border)));
-            }
-            spans.push(Span::styled("● ", Style::default().fg(swatch(a))));
-            spans.push(Span::styled(
-                format!("{}: ", a.name),
-                Style::default().fg(p.text).add_modifier(Modifier::BOLD),
-            ));
-            let text_room = per.saturating_sub(a.name.chars().count() + 4);
-            spans.push(Span::styled(
-                truncate(text, text_room.max(6)),
-                Style::default().fg(p.dim),
-            ));
-        }
-        spans.push(Span::raw(" "));
-        block = block.title_bottom(Line::from(spans));
+    // On the bottom border, so graphics-protocol cells (Kitty/Sixel/iTerm2) inside the
+    // diorama are never overwritten or corrupted.
+    if let Some(bubbles) = speech_bubbles(app, p, area.width) {
+        block = block.title_bottom(bubbles);
     }
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -434,88 +467,86 @@ fn draw_office(
     );
 }
 
+/// What the first two agents at work say, in a line for an office `width` columns wide.
+fn speech_bubbles(app: &App, p: &Palette, width: u16) -> Option<Line<'static>> {
+    let agents = app.agents.iter().zip(&app.info);
+    let bubbles: Vec<(&IsometricAgent, &str)> = agents
+        .filter(|(a, _)| a.station != Station::Lounge)
+        .filter_map(|(a, info)| info.bubble.as_ref().map(|b| (a, b.text.as_str())))
+        .take(2)
+        .collect();
+    if bubbles.is_empty() || width < 20 {
+        return None;
+    }
+    let each = ((width as usize - 4) / bubbles.len()).saturating_sub(2);
+    let mut spans = vec![Span::raw(" ")];
+    for (k, (a, text)) in bubbles.iter().enumerate() {
+        if k > 0 {
+            spans.push(Span::styled(" · ", fg(p.border)));
+        }
+        let room = each.saturating_sub(a.name.chars().count() + 4);
+        spans.extend([
+            Span::styled("● ", fg(swatch(a))),
+            Span::styled(format!("{}: ", a.name), bold(p.text)),
+            Span::styled(truncate(text, room.max(6)), fg(p.dim)),
+        ]);
+    }
+    spans.push(Span::raw(" "));
+    Some(Line::from(spans))
+}
+
 fn agent_status(a: &IsometricAgent) -> (&'static str, Color) {
     if a.is_alert {
         ("waiting", Color::Yellow)
     } else {
         match a.anim {
-            AnimState::Walk => ("walking", Color::Rgb(115, 239, 247)),
+            AnimState::Walk => ("walking", CYAN),
             AnimState::Work => ("working", Color::Rgb(167, 240, 112)),
             AnimState::Idle => ("resting", Color::Rgb(148, 176, 194)),
         }
     }
 }
 
+/// In the order of [`Station`].
+const STATION_LABELS: [&str; 5] = ["whiteboard", "desk", "servers", "gate", "lounge"];
+
 fn station_label(station: Station) -> &'static str {
-    match station {
-        Station::Whiteboard => "whiteboard",
-        Station::DevDesk => "desk",
-        Station::ServerRack => "servers",
-        Station::ApprovalGate => "gate",
-        Station::Lounge => "lounge",
-    }
+    STATION_LABELS[station as usize]
 }
 
 fn swatch(a: &IsometricAgent) -> Color {
     a.outfit.to_ratatui()
 }
 
+/// Whether an agent is in a run Hakoniwa started (`/run`), and how many prompts wait behind it.
+type RunStatus = (bool, usize);
+
+fn run_status(app: &App, i: usize) -> RunStatus {
+    app.run_status.get(i).copied().unwrap_or((false, 0))
+}
+
 fn roster_line<'a>(
     a: &'a IsometricAgent,
-    run: (bool, usize),
+    run: RunStatus,
     p: &Palette,
     wide: bool,
     width: u16,
 ) -> Line<'a> {
-    let (status, scol) = agent_status(a);
+    let (status, color) = agent_status(a);
     let marker = if a.focused { "›" } else { " " };
-    let mut spans = vec![
-        Span::styled(
-            marker,
-            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("▐█▌", Style::default().fg(swatch(a))),
-        Span::styled(
-            format!(" {:<5}", a.name),
-            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!(" {:<8}", status), Style::default().fg(scol)),
+    let place = format!(" {}", station_label(a.station));
+    let harness = a.harness.map(|h| format!(" {}", h.as_str()));
+    let columns = [
+        Some(Span::styled(marker, bold(p.accent))),
+        Some(Span::styled("▐█▌", fg(swatch(a)))),
+        Some(Span::styled(format!(" {:<5}", a.name), bold(p.text))),
+        Some(Span::styled(format!(" {status:<8}"), fg(color))),
+        (width >= 30).then(|| Span::styled(place, fg(p.dim))),
+        harness.map(|h| Span::styled(h, fg(p.dim).add_modifier(Modifier::ITALIC))),
+        run_badge(run).map(|badge| Span::styled(badge, bold(GREEN))),
+        wide.then(|| Span::styled(format!("  {}", a.role), fg(p.dim))),
     ];
-    if width >= 30 {
-        spans.push(Span::styled(
-            format!(" {}", station_label(a.station)),
-            Style::default().fg(p.dim),
-        ));
-    }
-    if let Some(h) = a.harness {
-        spans.push(Span::styled(
-            format!(" {}", h.as_str()),
-            Style::default().fg(p.dim).add_modifier(Modifier::ITALIC),
-        ));
-    }
-    // A run Hakoniwa started (`/run`), and prompts waiting behind it.
-    match run {
-        (false, 0) => {}
-        (running, queued) => {
-            let mut badge = String::from(if running { " ▶" } else { " " });
-            if queued > 0 {
-                badge.push_str(&format!("+{queued}"));
-            }
-            spans.push(Span::styled(
-                badge,
-                Style::default()
-                    .fg(Color::Rgb(56, 183, 100))
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-    }
-    if wide {
-        spans.push(Span::styled(
-            format!("  {}", a.role),
-            Style::default().fg(p.dim),
-        ));
-    }
-    let line = Line::from(spans);
+    let line = Line::from_iter(columns.into_iter().flatten());
     if a.focused {
         line.style(Style::default().bg(p.focus_bg))
     } else {
@@ -523,43 +554,28 @@ fn roster_line<'a>(
     }
 }
 
-fn draw_roster(
-    f: &mut Frame,
-    area: Rect,
-    app: &App,
-    p: &Palette,
-    wide: bool,
-    hits: &mut UiHitTargets,
-) {
-    let block = panel("TEAM", p);
-    let inner = block.inner(area);
-    for i in 0..(inner.height as usize).min(app.agents.len()) {
-        hits.team_rows
-            .push((Rect::new(inner.x, inner.y + i as u16, inner.width, 1), i));
+fn run_badge(run: RunStatus) -> Option<String> {
+    match run {
+        (false, 0) => None,
+        (true, 0) => Some(" ▶".into()),
+        (true, queued) => Some(format!(" ▶+{queued}")),
+        (false, queued) => Some(format!(" +{queued}")),
     }
-    let lines: Vec<Line> = app
-        .agents
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            let run = app.run_status.get(i).copied().unwrap_or((false, 0));
-            roster_line(a, run, p, wide, inner.width)
-        })
-        .collect();
-    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn roster_lines<'a>(app: &'a App, p: &Palette, wide: bool, width: u16) -> Vec<Line<'a>> {
+    let agents = app.agents.iter().enumerate();
+    agents
+        .map(|(i, a)| roster_line(a, run_status(app, i), p, wide, width))
+        .collect()
 }
 
 fn stage_style(s: StageStatus, p: &Palette) -> (&'static str, Style) {
     match s {
-        StageStatus::Done => ("✓", Style::default().fg(Color::Rgb(56, 183, 100))),
-        StageStatus::Active => (
-            "▶",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-        StageStatus::Pending => ("·", Style::default().fg(p.dim)),
-        StageStatus::Failed => ("✗", Style::default().fg(Color::Rgb(177, 62, 83))),
+        StageStatus::Done => ("✓", fg(GREEN)),
+        StageStatus::Active => ("▶", bold(Color::Yellow)),
+        StageStatus::Pending => ("·", fg(p.dim)),
+        StageStatus::Failed => ("✗", fg(RED)),
     }
 }
 
@@ -582,7 +598,7 @@ fn draw_pipeline_chips(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let mut spans = vec![Span::raw(" ")];
     for (k, s) in app.pipeline.iter().enumerate() {
         if k > 0 {
-            spans.push(Span::styled(" → ", Style::default().fg(p.border)));
+            spans.push(Span::styled(" → ", fg(p.border)));
         }
         let (icon, style) = stage_style(s.status, p);
         spans.push(Span::styled(format!("{icon} {}", s.name), style));
@@ -608,8 +624,8 @@ fn names_agent(a: &IsometricAgent, tag: &str) -> bool {
 /// A tag names an outcome (green or red) or an agent (its TEAM outfit colour).
 fn tag_color(tag: &str, agents: &[IsometricAgent], p: &Palette) -> Color {
     match tag {
-        "APPROVED" | "AUTO-APPROVED" => Color::Rgb(56, 183, 100),
-        "REJECTED" => Color::Rgb(177, 62, 83),
+        "APPROVED" | "AUTO-APPROVED" => GREEN,
+        "REJECTED" => RED,
         _ => agents
             .iter()
             .find(|a| names_agent(a, tag))
@@ -633,40 +649,66 @@ fn shown_tag<'a>(
 /// Splits `text` into rows at most `width` columns wide, breaking between words and inside
 /// a word only when it alone is too wide. Runs of spaces become one.
 fn wrap_words(text: &str, width: usize) -> Vec<String> {
-    use unicode_width::UnicodeWidthChar;
-    let width = width.max(1);
-    let mut rows = Vec::new();
-    let mut row = String::new();
-    let mut row_w = 0;
+    let mut wrap = Wrap {
+        width: width.max(1),
+        ..Wrap::default()
+    };
     for word in text.split(' ').filter(|w| !w.is_empty()) {
-        let word_w = unicode_width::UnicodeWidthStr::width(word);
-        let gap = usize::from(!row.is_empty());
-        if row_w + gap + word_w <= width {
-            if gap == 1 {
-                row.push(' ');
-            }
-            row.push_str(word);
-            row_w += gap + word_w;
-            continue;
+        wrap.word(word);
+    }
+    wrap.finish()
+}
+
+/// Rows being filled from left to right.
+#[derive(Default)]
+struct Wrap {
+    width: usize,
+    rows: Vec<String>,
+    /// The row being filled, and its width.
+    row: String,
+    used: usize,
+}
+
+impl Wrap {
+    fn word(&mut self, word: &str) {
+        let gap = if self.row.is_empty() { "" } else { " " };
+        let wide = gap.len() + word.width();
+        if self.used + wide <= self.width {
+            self.row.push_str(gap);
+            self.row.push_str(word);
+            self.used += wide;
+            return;
         }
-        if !row.is_empty() {
-            rows.push(std::mem::take(&mut row));
-            row_w = 0;
-        }
+        self.end_row();
         for c in word.chars() {
-            let w = c.width().unwrap_or(0);
-            if row_w + w > width && !row.is_empty() {
-                rows.push(std::mem::take(&mut row));
-                row_w = 0;
-            }
-            row.push(c);
-            row_w += w;
+            self.letter(c);
         }
     }
-    if !row.is_empty() || rows.is_empty() {
-        rows.push(row);
+
+    fn letter(&mut self, c: char) {
+        let wide = c.width().unwrap_or(0);
+        if self.used + wide > self.width {
+            self.end_row();
+        }
+        self.row.push(c);
+        self.used += wide;
     }
-    rows
+
+    fn end_row(&mut self) {
+        if !self.row.is_empty() {
+            self.rows.push(std::mem::take(&mut self.row));
+            self.used = 0;
+        }
+    }
+
+    /// At least one row, if an empty one.
+    fn finish(mut self) -> Vec<String> {
+        self.end_row();
+        if self.rows.is_empty() {
+            self.rows.push(String::new());
+        }
+        self.rows
+    }
 }
 
 /// The columns of one activity log view: a short time when there's room, then a tag column
@@ -688,7 +730,7 @@ impl LogLayout {
         let tag_width = entries
             .iter()
             .filter_map(|e| shown_tag(e, agents, focus))
-            .map(|(tag, _)| unicode_width::UnicodeWidthStr::width(tag).min(MAX_TAG_WIDTH))
+            .map(|(tag, _)| tag.width().min(MAX_TAG_WIDTH))
             .max()
             .unwrap_or(0);
         let tag_col = if tag_width > 0 { tag_width + 1 } else { 0 };
@@ -724,40 +766,47 @@ fn log_entry_rows<'a>(
 ) -> Vec<Line<'a>> {
     let tagged = shown_tag(e, agents, focus);
     let (msg, msg_style) = match tagged {
-        Some((_, msg)) => (msg, Style::default().fg(p.text)),
-        None => (e.text.as_str(), Style::default().fg(p.dim)),
+        Some((_, msg)) => (msg, fg(p.text)),
+        None => (e.text.as_str(), fg(p.dim)),
     };
-    let indent = layout.indent(tagged.is_some());
+    let tag = tagged.map(|(tag, _)| tag);
+    let indent = layout.indent(tag.is_some());
     // An untagged line also gets the tag column for its message.
-    let wrap_width = if tagged.is_some() {
-        layout.message_width
-    } else {
-        layout.message_width + layout.indent(true) - indent
-    };
-    let mut rows = Vec::new();
-    for (k, text) in wrap_words(msg, wrap_width).into_iter().enumerate() {
-        let mut spans = Vec::new();
-        if k == 0 {
-            if layout.time {
-                let hhmm = e.at.get(..5).unwrap_or(&e.at);
-                spans.push(Span::styled(format!("{hhmm} "), Style::default().fg(p.dim)));
-            }
-            if let Some((tag, _)) = tagged.filter(|_| layout.tag_width > 0) {
-                let w = layout.tag_width;
-                spans.push(Span::styled(
-                    format!("{:<w$} ", truncate(tag, w)),
-                    Style::default()
-                        .fg(tag_color(tag, agents, p))
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
+    let width = layout.message_width + layout.indent(true) - indent;
+    let rows = wrap_words(msg, width).into_iter().enumerate();
+    rows.map(|(k, text)| {
+        let mut spans = if k == 0 {
+            log_columns(e, layout, tag, agents, p)
         } else {
-            spans.push(Span::raw(" ".repeat(indent)));
-        }
+            vec![Span::raw(" ".repeat(indent))]
+        };
         spans.push(Span::styled(text, msg_style));
-        rows.push(Line::from(spans));
+        Line::from(spans)
+    })
+    .collect()
+}
+
+/// The time and tag before an entry's message, where `layout` has room for them.
+fn log_columns(
+    e: &LogEntry,
+    layout: &LogLayout,
+    tag: Option<&str>,
+    agents: &[IsometricAgent],
+    p: &Palette,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    if layout.time {
+        let hhmm = e.at.get(..5).unwrap_or(&e.at);
+        spans.push(Span::styled(format!("{hhmm} "), fg(p.dim)));
     }
-    rows
+    if let Some(tag) = tag.filter(|_| layout.tag_width > 0) {
+        let w = layout.tag_width;
+        spans.push(Span::styled(
+            format!("{:<w$} ", truncate(tag, w)),
+            bold(tag_color(tag, agents, p)),
+        ));
+    }
+    spans
 }
 
 /// The last `height` rows of `entries` laid out `width` columns wide, oldest at the top.
@@ -799,153 +848,126 @@ fn short_duration(d: std::time::Duration) -> String {
 
 /// The inspector card for agent `i`: who, where and for how long, branch, and its work.
 fn agent_card<'a>(app: &'a App, i: usize, p: &Palette) -> Vec<Line<'a>> {
-    let a = &app.agents[i];
     let info = &app.info[i];
-    let bold = Style::default().fg(p.text).add_modifier(Modifier::BOLD);
-    let dim = Style::default().fg(p.dim);
-
-    let mut who = vec![Span::styled(a.name.as_str(), bold)];
-    if !a.role.is_empty() {
-        who.push(Span::styled(format!(" · {}", a.role), dim));
-    }
-    if let Some(h) = a.harness {
-        who.push(Span::styled(format!(" · {}", h.as_str()), dim));
-    }
-
-    let (status, scol) = agent_status(a);
-    let mut place = vec![
-        Span::styled(status, Style::default().fg(scol)),
-        Span::styled(format!(" at {}", station_label(a.station)), dim),
-    ];
-    if let Some(d) = app.station_duration(i) {
-        place.push(Span::styled(format!(" for {}", short_duration(d)), dim));
-    }
-
-    let mut lines = vec![Line::from(who), Line::from(place)];
-    match (&info.branch, &info.worktree) {
-        (None, None) => {}
-        (branch, worktree) => {
-            let mut s = String::new();
-            if let Some(b) = branch {
-                s.push_str(&format!("branch {b}"));
-            }
-            if let Some(w) = worktree {
-                if !s.is_empty() {
-                    s.push_str(" · ");
-                }
-                s.push_str(&format!("worktree {}", w.display()));
-            }
-            lines.push(Line::from(Span::styled(s, dim)));
-        }
-    }
-
-    if !info.usage.is_empty() {
-        let mut parts = Vec::new();
-        if info.usage.input_tokens > 0 || info.usage.output_tokens > 0 {
-            parts.push(format!(
-                "{} in · {} out",
-                format_tokens(info.usage.input_tokens),
-                format_tokens(info.usage.output_tokens)
-            ));
-        }
-        if info.usage.cost_usd > 0.0 {
-            parts.push(format!("${:.2}", info.usage.cost_usd));
-        }
-        if !parts.is_empty() {
-            lines.push(Line::from(Span::styled(parts.join(" · "), dim)));
-        }
-    }
-
-    let run = app.run_status.get(i).copied().unwrap_or((false, 0));
-    let green = Style::default().fg(Color::Rgb(56, 183, 100));
-    let red = Style::default().fg(Color::Rgb(177, 62, 83));
-    let work = match (run, &info.last_run) {
-        ((true, queued), _) => {
-            let more = if queued > 0 {
-                format!(" (+{queued} queued)")
-            } else {
-                String::new()
-            };
-            Some(Line::from(Span::styled(format!("▶ running{more}"), green)))
-        }
-        (_, Some(rec)) if rec.cancelled => {
-            Some(Line::from(Span::styled("■ last run cancelled", dim)))
-        }
-        (_, Some(rec)) if rec.ok => {
-            let text = rec
-                .result
-                .as_deref()
-                .and_then(|r| r.lines().find(|l| !l.trim().is_empty()));
-            Some(Line::from(vec![
-                Span::styled("✓ ", green),
-                Span::styled(
-                    text.unwrap_or("last run done").trim().to_string(),
-                    Style::default().fg(p.text),
-                ),
-            ]))
-        }
-        (_, Some(rec)) => {
-            let code = rec
-                .exit_code
-                .map_or(String::new(), |c| format!(" (exit {c})"));
-            Some(Line::from(Span::styled(
-                format!("✗ last run failed{code}"),
-                red,
-            )))
-        }
-        _ => None,
-    };
-    lines.extend(work);
+    let mut lines = vec![card_who(&app.agents[i], p), card_place(app, i, p)];
+    let more = [card_checkout(info), card_usage(&info.usage)];
+    let more = more.into_iter().flatten();
+    lines.extend(more.map(|text| Line::from(Span::styled(text, fg(p.dim)))));
+    lines.extend(card_work(run_status(app, i), info.last_run.as_ref(), p));
     lines
 }
 
-fn draw_log(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
-    let mut title = match app.focus {
-        Some(i) => format!("ACTIVITY · {}", app.agents[i].name),
-        None => "ACTIVITY".to_string(),
+fn card_who<'a>(a: &'a IsometricAgent, p: &Palette) -> Line<'a> {
+    let role = Some(a.role.as_str()).filter(|role| !role.is_empty());
+    let more = [role, a.harness.map(|h| h.as_str())].into_iter().flatten();
+    let more = more.map(|text| Span::styled(format!(" · {text}"), fg(p.dim)));
+    let name = Span::styled(a.name.as_str(), bold(p.text));
+    Line::from_iter(std::iter::once(name).chain(more))
+}
+
+fn card_place(app: &App, i: usize, p: &Palette) -> Line<'static> {
+    let a = &app.agents[i];
+    let (status, color) = agent_status(a);
+    let since = app.station_duration(i);
+    let since = since.map(|d| format!(" for {}", short_duration(d)));
+    let place = format!(" at {}", station_label(a.station));
+    Line::from_iter([
+        Span::styled(status, fg(color)),
+        Span::styled(place, fg(p.dim)),
+        Span::styled(since.unwrap_or_default(), fg(p.dim)),
+    ])
+}
+
+/// The branch and worktree, where known.
+fn card_checkout(info: &AgentInfo) -> Option<String> {
+    let branch = info.branch.as_ref().map(|b| format!("branch {b}"));
+    let worktree = info.worktree.as_ref();
+    let worktree = worktree.map(|w| format!("worktree {}", w.display()));
+    joined([branch, worktree])
+}
+
+fn card_usage(u: &UsageStats) -> Option<String> {
+    let tokens = (u.input_tokens > 0 || u.output_tokens > 0).then(|| {
+        format!(
+            "{} in · {} out",
+            format_tokens(u.input_tokens),
+            format_tokens(u.output_tokens)
+        )
+    });
+    joined([tokens, format_cost(u)])
+}
+
+/// The run going on, else how the last one ended.
+fn card_work(run: RunStatus, last: Option<&RunRecord>, p: &Palette) -> Option<Line<'static>> {
+    let running = match run {
+        (true, 0) => "▶ running".to_string(),
+        (true, queued) => format!("▶ running (+{queued} queued)"),
+        (false, _) => return last.map(|rec| last_run_line(rec, p)),
     };
-    if app.log_scroll > 0 {
-        title.push_str(&format!(" ↑{}", app.log_scroll));
+    Some(Line::from(Span::styled(running, fg(GREEN))))
+}
+
+fn last_run_line(rec: &RunRecord, p: &Palette) -> Line<'static> {
+    if rec.cancelled {
+        return Line::from(Span::styled("■ last run cancelled", fg(p.dim)));
     }
-    let mut block = panel(&title, p);
+    if !rec.ok {
+        let code = rec.exit_code.map(|c| format!(" (exit {c})"));
+        let text = format!("✗ last run failed{}", code.unwrap_or_default());
+        return Line::from(Span::styled(text, fg(RED)));
+    }
+    let mut answer = rec.result.iter().flat_map(|r| r.lines()).map(str::trim);
+    let text = answer.find(|line| !line.is_empty());
+    let text = text.unwrap_or("last run done").to_string();
+    Line::from(vec![
+        Span::styled("✓ ", fg(GREEN)),
+        Span::styled(text, fg(p.text)),
+    ])
+}
+
+fn draw_log(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let mut block = panel(&log_title(app), p);
     if app.focus.is_some() && area.width >= 24 {
-        block = block.title_bottom(
-            Line::from(Span::styled(
-                " [o] output · [d] diff ",
-                Style::default().fg(p.dim),
-            ))
-            .right_aligned(),
-        );
+        let keys = Line::from(Span::styled(" [o] output · [d] diff ", fg(p.dim)));
+        block = block.title_bottom(keys.right_aligned());
     }
     let inner = block.inner(area);
     f.render_widget(block, area);
-
-    let Some(i) = app.focus else {
-        return draw_log_lines(f, inner, app, p);
+    let log = match app.focus {
+        Some(i) => draw_card(f, inner, agent_card(app, i, p), p),
+        None => inner,
     };
-    // The card first, leaving at least two rows for the agent's log.
-    let card = agent_card(app, i, p);
-    let card_rows = (card.len() as u16).min(inner.height.saturating_sub(3));
-    if card_rows == 0 {
-        return draw_log_lines(f, inner, app, p);
-    }
-    let [card_area, rule, log] = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(card_rows),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .areas(inner);
-    f.render_widget(Paragraph::new(card), card_area);
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            "─".repeat(rule.width as usize),
-            Style::default().fg(p.border),
-        ))),
-        rule,
-    );
     draw_log_lines(f, log, app, p);
+}
+
+fn log_title(app: &App) -> String {
+    let mut title = "ACTIVITY".to_string();
+    if let Some(i) = app.focus {
+        title.push_str(&format!(" · {}", app.agents[i].name));
+    }
+    if app.log_scroll > 0 {
+        title.push_str(&format!(" ↑{}", app.log_scroll));
+    }
+    title
+}
+
+/// Draws the inspected agent's card at the top of `area`. Returns what is left under it for
+/// the agent's log: at least two rows, or all of it when the card doesn't fit.
+fn draw_card(f: &mut Frame, area: Rect, card: Vec<Line>, p: &Palette) -> Rect {
+    let card_rows = (card.len() as u16).min(area.height.saturating_sub(3));
+    if card_rows == 0 {
+        return area;
+    }
+    let [card_area, rule, log] = Layout::vertical([
+        Constraint::Length(card_rows),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    f.render_widget(Paragraph::new(card), card_area);
+    let line = Span::styled("─".repeat(rule.width as usize), fg(p.border));
+    f.render_widget(Paragraph::new(line), rule);
+    log
 }
 
 /// Shows the log entries in view (all, or the focused agent's) that fit, wrapped, oldest at
@@ -978,7 +1000,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 /// The keys that answer `req`, as wide as fits. `[A]` is there only if it can make a rule, and
 /// `[S]` if there is more than one to choose from.
-fn approval_keys(app: &App, req: &crate::app::ApprovalRequest, w: usize) -> String {
+fn approval_keys(app: &App, req: &ApprovalRequest, w: usize) -> String {
     let widest = |all: [(usize, &str); 3]| {
         let fits = all.iter().find(|(min, _)| w >= *min);
         fits.map_or(String::new(), |(_, keys)| keys.to_string())
@@ -1001,7 +1023,7 @@ fn approval_keys(app: &App, req: &crate::app::ApprovalRequest, w: usize) -> Stri
 }
 
 /// The keys for a request whose `[A]` has several scopes, always naming the chosen one.
-fn scope_keys(app: &App, req: &crate::app::ApprovalRequest, w: usize) -> String {
+fn scope_keys(app: &App, req: &ApprovalRequest, w: usize) -> String {
     let scope = match app.chosen_rule(req) {
         Ok(rule @ crate::allow::AllowPattern::ShellPrefix(_)) => truncate(&rule.scope(), 32),
         _ => "exact".to_string(),
@@ -1017,52 +1039,45 @@ fn scope_keys(app: &App, req: &crate::app::ApprovalRequest, w: usize) -> String 
 
 fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let w = area.width as usize;
-    let line = if let Some(req) = app.current_approval() {
-        let badge = match app.approval_count() {
-            1 => " ⚠ APPROVAL ".to_string(),
-            n => format!(" ⚠ APPROVAL 1/{n} "),
-        };
-        let keys = approval_keys(app, req, w);
-        let budget = w.saturating_sub(badge.chars().count() + keys.chars().count() + 1);
-        let detail = if budget > req.summary.chars().count() + req.branch.chars().count() + 4 {
-            format!(" {} ({})", req.summary, req.branch)
-        } else {
-            format!(" {}", truncate(&req.summary, budget.saturating_sub(1)))
-        };
-        Line::from(vec![
-            Span::styled(
-                badge,
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(detail, Style::default().fg(p.text)),
-            Span::styled(keys, Style::default().fg(Color::Yellow)),
-        ])
-    } else {
-        // The agents' configured commands, then the built-ins.
-        let mut cmds: Vec<&str> = app
-            .agents
-            .iter()
-            .filter_map(|a| a.command.as_deref())
-            .collect();
-        if app.agents.iter().any(|a| a.harness.is_some()) {
-            cmds.extend(["/run", "/diff", "/output"]);
-        }
-        cmds.extend(["/move", "/gate", "/coffee"]);
-        Line::from(Span::styled(
-            truncate(
-                &format!(
-                    " ✓ No pending approvals · live bridge: hakoniwa emit · try {}",
-                    cmds.join(" ")
-                ),
-                w,
-            ),
-            Style::default().fg(p.dim),
-        ))
+    let line = match app.current_approval() {
+        Some(req) => approval_line(app, req, w, p),
+        None => no_approval_line(app, w, p),
     };
     f.render_widget(Paragraph::new(line), area);
+}
+
+fn approval_line(app: &App, req: &ApprovalRequest, w: usize, p: &Palette) -> Line<'static> {
+    let badge = match app.approval_count() {
+        1 => " ⚠ APPROVAL ".to_string(),
+        n => format!(" ⚠ APPROVAL 1/{n} "),
+    };
+    let keys = approval_keys(app, req, w);
+    let budget = w.saturating_sub(badge.chars().count() + keys.chars().count() + 1);
+    let detail = if budget > req.summary.chars().count() + req.branch.chars().count() + 4 {
+        format!(" {} ({})", req.summary, req.branch)
+    } else {
+        format!(" {}", truncate(&req.summary, budget.saturating_sub(1)))
+    };
+    Line::from(vec![
+        Span::styled(badge, bold(Color::Black).bg(Color::Yellow)),
+        Span::styled(detail, fg(p.text)),
+        Span::styled(keys, fg(Color::Yellow)),
+    ])
+}
+
+/// Commands to try: the agents' configured ones, then the built-ins.
+fn no_approval_line(app: &App, w: usize, p: &Palette) -> Line<'static> {
+    let configured = app.agents.iter().filter_map(|a| a.command.as_deref());
+    let mut cmds: Vec<&str> = configured.collect();
+    if app.agents.iter().any(|a| a.harness.is_some()) {
+        cmds.extend(["/run", "/diff", "/output"]);
+    }
+    cmds.extend(["/move", "/gate", "/coffee"]);
+    let text = format!(
+        " ✓ No pending approvals · live bridge: hakoniwa emit · try {}",
+        cmds.join(" ")
+    );
+    Line::from(Span::styled(truncate(&text, w), fg(p.dim)))
 }
 
 fn centered_modal(area: Rect, pct_w: u16, pct_h: u16) -> Rect {
@@ -1080,79 +1095,58 @@ fn centered_modal(area: Rect, pct_w: u16, pct_h: u16) -> Rect {
 }
 
 fn draw_overlay(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
-    if area.width < 12 || area.height < 6 {
-        return;
+    if let Some(modal) = open_modal(app, p) {
+        modal.draw(f, area, p);
     }
+}
+
+/// A window over the office.
+struct Modal<'a> {
+    /// How much of the screen it takes, in percent.
+    size: (u16, u16),
+    title: String,
+    /// The keys, on the bottom border.
+    keys: &'static str,
+    /// Its lines for a height, in rows.
+    lines: Lines<'a>,
+}
+
+type Lines<'a> = Box<dyn FnOnce(usize) -> Vec<Line<'a>> + 'a>;
+
+impl Modal<'_> {
+    fn draw(self, f: &mut Frame, area: Rect, p: &Palette) {
+        if area.width < 12 || area.height < 6 {
+            return;
+        }
+        let modal = centered_modal(area, self.size.0, self.size.1);
+        let keys = Line::from(Span::styled(self.keys, fg(p.dim)));
+        let block = rounded(p.accent)
+            .title(Span::styled(self.title, bold(p.accent)))
+            .title_bottom(keys.right_aligned());
+        let inner = block.inner(modal);
+        f.render_widget(Clear, modal);
+        f.render_widget(block, modal);
+        let lines = (self.lines)(inner.height as usize);
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+}
+
+fn open_modal<'a>(app: &'a App, p: &'a Palette) -> Option<Modal<'a>> {
     match &app.overlay {
-        Overlay::None => {}
+        Overlay::None => None,
         Overlay::Output {
             agent_idx,
             scroll,
             follow,
         } => {
-            let Some(agent) = app.agents.get(*agent_idx) else {
-                return;
-            };
+            let agent = app.agents.get(*agent_idx)?;
             let output = &app.info[*agent_idx].output;
-            let modal = centered_modal(area, 86, 80);
-            let title = if *scroll > 0 {
-                format!(
-                    " OUTPUT · {} ({} lines, ↑{}) ",
-                    agent.name,
-                    output.len(),
-                    scroll
-                )
-            } else if *follow {
-                format!(" OUTPUT · {} ({} lines · live) ", agent.name, output.len())
-            } else {
-                format!(" OUTPUT · {} ({} lines) ", agent.name, output.len())
-            };
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(p.accent))
-                .title(Span::styled(
-                    title,
-                    Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-                ))
-                .title_bottom(
-                    Line::from(Span::styled(
-                        " ↑↓/PgUp/PgDn scroll · End live · [o]/[Esc] close ",
-                        Style::default().fg(p.dim),
-                    ))
-                    .right_aligned(),
-                );
-            let inner = block.inner(modal);
-            let lines: Vec<Line> = if output.is_empty() {
-                vec![Line::from(Span::styled(
-                    format!(
-                        "No live stream output captured yet for {}. Start a run with /run @{} <prompt>.",
-                        agent.name, agent.id
-                    ),
-                    Style::default().fg(p.dim),
-                ))]
-            } else {
-                let end = output.len().saturating_sub(*scroll);
-                let start = end.saturating_sub(inner.height as usize);
-                output
-                    .iter()
-                    .skip(start)
-                    .take(end.saturating_sub(start))
-                    .map(|l| {
-                        let style = if l.starts_with("─── ▶") {
-                            Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
-                        } else if l.starts_with("[tool]") {
-                            Style::default().fg(Color::Rgb(115, 239, 247))
-                        } else {
-                            Style::default().fg(p.text)
-                        };
-                        Line::from(Span::styled(l.as_str(), style))
-                    })
-                    .collect()
-            };
-            f.render_widget(Clear, modal);
-            f.render_widget(block, modal);
-            f.render_widget(Paragraph::new(lines), inner);
+            Some(Modal {
+                size: (86, 80),
+                title: output_title(&agent.name, output.len(), *scroll, *follow),
+                keys: " ↑↓/PgUp/PgDn scroll · End live · [o]/[Esc] close ",
+                lines: Box::new(|height| output_lines(agent, output, *scroll, height, p)),
+            })
         }
         Overlay::Diff {
             title,
@@ -1162,67 +1156,124 @@ fn draw_overlay(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
             scroll,
             error,
             ..
-        } => {
-            let modal = centered_modal(area, 88, 84);
-            let heading = if *loading {
-                format!(" {title} · loading… ")
-            } else if !branch.is_empty() {
-                format!(" {title} ({branch}) ")
-            } else {
-                format!(" {title} ")
-            };
-            let hint = if app.current_approval().is_some() {
-                " ↑↓/PgUp/PgDn scroll · [r] refresh · [Y]/[N]/[A] gate · [d]/[Esc] close "
-            } else {
-                " ↑↓/PgUp/PgDn scroll · [r] refresh · [d]/[Esc] close "
-            };
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(p.accent))
-                .title(Span::styled(
-                    heading,
-                    Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-                ))
-                .title_bottom(
-                    Line::from(Span::styled(hint, Style::default().fg(p.dim))).right_aligned(),
-                );
-            let inner = block.inner(modal);
-            let rendered: Vec<Line> = if *loading {
-                vec![Line::from(Span::styled(
-                    "Running git status & git diff…",
-                    Style::default().fg(p.dim),
-                ))]
-            } else if let Some(err) = error {
-                vec![Line::from(Span::styled(
-                    err.as_str(),
-                    Style::default().fg(Color::Rgb(215, 85, 100)),
-                ))]
-            } else {
-                lines
-                    .iter()
-                    .skip(*scroll)
-                    .take(inner.height as usize)
-                    .map(|l| {
-                        let style = match l.kind {
-                            DiffLineKind::FileHeader => {
-                                Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
-                            }
-                            DiffLineKind::Hunk => Style::default().fg(Color::Rgb(115, 239, 247)),
-                            DiffLineKind::Added => Style::default().fg(Color::Rgb(56, 183, 100)),
-                            DiffLineKind::Removed => Style::default().fg(Color::Rgb(215, 85, 100)),
-                            DiffLineKind::Meta => Style::default().fg(Color::Yellow),
-                            DiffLineKind::Context => Style::default().fg(p.text),
-                        };
-                        Line::from(Span::styled(l.text.as_str(), style))
-                    })
-                    .collect()
-            };
-            f.render_widget(Clear, modal);
-            f.render_widget(block, modal);
-            f.render_widget(Paragraph::new(rendered), inner);
-        }
+        } => Some(Modal {
+            size: (88, 84),
+            title: diff_title(title, *loading, branch),
+            keys: diff_keys(app),
+            lines: diff_content(*loading, error.as_deref(), lines, *scroll, p),
+        }),
     }
+}
+
+/// The diff from line `scroll` on, or why there is none (yet).
+fn diff_content<'a>(
+    loading: bool,
+    error: Option<&'a str>,
+    lines: &'a [DiffLine],
+    scroll: usize,
+    p: &'a Palette,
+) -> Lines<'a> {
+    if loading {
+        return note("Running git status & git diff…", p.dim);
+    }
+    match error {
+        Some(error) => note(error, LIGHT_RED),
+        None => Box::new(move |height| diff_lines(lines, scroll, height, p)),
+    }
+}
+
+/// A modal's only line.
+fn note<'a>(text: &'a str, color: Color) -> Lines<'a> {
+    Box::new(move |_| vec![Line::from(Span::styled(text, fg(color)))])
+}
+
+fn output_title(name: &str, lines: usize, scroll: usize, follow: bool) -> String {
+    let state = if scroll > 0 {
+        format!(", ↑{scroll}")
+    } else if follow {
+        " · live".to_string()
+    } else {
+        String::new()
+    };
+    format!(" OUTPUT · {name} ({lines} lines{state}) ")
+}
+
+/// The output's last `height` lines, or those ending `scroll` lines above.
+fn output_lines<'a>(
+    agent: &IsometricAgent,
+    output: &'a VecDeque<String>,
+    scroll: usize,
+    height: usize,
+    p: &Palette,
+) -> Vec<Line<'a>> {
+    if output.is_empty() {
+        let text = format!(
+            "No live stream output captured yet for {}. Start a run with /run @{} <prompt>.",
+            agent.name, agent.id
+        );
+        return vec![Line::from(Span::styled(text, fg(p.dim)))];
+    }
+    let end = output.len().saturating_sub(scroll);
+    let shown = output.range(end.saturating_sub(height)..end);
+    shown
+        .map(|l| Line::from(Span::styled(l.as_str(), output_style(l, p))))
+        .collect()
+}
+
+fn output_style(line: &str, p: &Palette) -> Style {
+    if line.starts_with("─── ▶") {
+        bold(p.accent)
+    } else if line.starts_with("[tool]") {
+        fg(CYAN)
+    } else {
+        fg(p.text)
+    }
+}
+
+fn diff_title(title: &str, loading: bool, branch: &str) -> String {
+    if loading {
+        format!(" {title} · loading… ")
+    } else if branch.is_empty() {
+        format!(" {title} ")
+    } else {
+        format!(" {title} ({branch}) ")
+    }
+}
+
+fn diff_keys(app: &App) -> &'static str {
+    if app.current_approval().is_some() {
+        " ↑↓/PgUp/PgDn scroll · [r] refresh · [Y]/[N]/[A] gate · [d]/[Esc] close "
+    } else {
+        " ↑↓/PgUp/PgDn scroll · [r] refresh · [d]/[Esc] close "
+    }
+}
+
+fn diff_lines<'a>(
+    lines: &'a [DiffLine],
+    scroll: usize,
+    height: usize,
+    p: &Palette,
+) -> Vec<Line<'a>> {
+    let shown = lines.iter().skip(scroll).take(height);
+    shown
+        .map(|l| Line::from(Span::styled(l.text.as_str(), diff_style(l.kind, p))))
+        .collect()
+}
+
+/// The kinds of line that look the same by day and by night.
+const DIFF_COLORS: [(DiffLineKind, Color); 4] = [
+    (DiffLineKind::Hunk, CYAN),
+    (DiffLineKind::Added, GREEN),
+    (DiffLineKind::Removed, LIGHT_RED),
+    (DiffLineKind::Meta, Color::Yellow),
+];
+
+fn diff_style(kind: DiffLineKind, p: &Palette) -> Style {
+    if kind == DiffLineKind::FileHeader {
+        return bold(p.accent);
+    }
+    let color = DIFF_COLORS.iter().find(|(k, _)| *k == kind);
+    fg(color.map_or(p.text, |(_, color)| *color))
 }
 
 /// The most completions shown at once; the list scrolls to keep the highlight in view.
@@ -1265,15 +1316,9 @@ fn draw_completions(f: &mut Frame, above: Rect, app: &App, p: &Palette) {
     } else {
         String::new()
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(p.border))
-        .title(Span::styled(
-            " Tab complete · ↑↓ choose ",
-            Style::default().fg(p.dim),
-        ))
-        .title_bottom(Line::from(Span::styled(more, Style::default().fg(p.dim))).right_aligned());
+    let block = rounded(p.border)
+        .title(Span::styled(" Tab complete · ↑↓ choose ", fg(p.dim)))
+        .title_bottom(Line::from(Span::styled(more, fg(p.dim))).right_aligned());
     let inner = block.inner(area);
     let lines: Vec<Line> = list[first..first + rows]
         .iter()
@@ -1281,11 +1326,8 @@ fn draw_completions(f: &mut Frame, above: Rect, app: &App, p: &Palette) {
         .map(|(i, c)| {
             let chosen = first + i == sel;
             let line = Line::from(vec![
-                Span::styled(
-                    format!("{:<text_w$}", c.text),
-                    Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("  {}", c.detail), Style::default().fg(p.dim)),
+                Span::styled(format!("{:<text_w$}", c.text), bold(p.accent)),
+                Span::styled(format!("  {}", c.detail), fg(p.dim)),
             ]);
             if chosen {
                 line.style(Style::default().bg(p.focus_bg))
@@ -1300,10 +1342,7 @@ fn draw_completions(f: &mut Frame, above: Rect, app: &App, p: &Palette) {
 }
 
 fn draw_prompt(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(p.accent));
+    let block = rounded(p.accent);
     let inner = block.inner(area);
     // Keep the end of long input visible.
     let room = (inner.width as usize).saturating_sub(3);
@@ -1312,15 +1351,9 @@ fn draw_prompt(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
         app.input.chars().skip(n.saturating_sub(room)).collect()
     };
     let line = Line::from(vec![
-        Span::styled(
-            "› ",
-            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(shown.clone(), Style::default().fg(p.text)),
-        Span::styled(
-            if app.tick % 30 < 15 { "▏" } else { " " },
-            Style::default().fg(p.accent),
-        ),
+        Span::styled("› ", bold(p.accent)),
+        Span::styled(shown.clone(), fg(p.text)),
+        Span::styled(if app.tick % 30 < 15 { "▏" } else { " " }, fg(p.accent)),
     ]);
     f.render_widget(Paragraph::new(line).block(block), area);
 }
@@ -1330,7 +1363,6 @@ mod tests {
     use super::*;
     use crate::config::StudioConfig;
     use ratatui::{Terminal, backend::TestBackend};
-    use unicode_width::UnicodeWidthStr;
 
     fn renderer() -> IsometricStudioRenderer {
         IsometricStudioRenderer::with_picker(
@@ -1824,6 +1856,125 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect()
+    }
+
+    #[test]
+    fn a_modal_says_what_it_shows() {
+        let mut app = inspected_team();
+        let mut r = renderer();
+        let mut shows = |app: &App, wanted: &[&str]| {
+            let s = screen(app, &mut r, 120, 36);
+            for text in wanted {
+                assert!(s.contains(text), "{text}: {s}");
+            }
+        };
+        let output = |scroll, follow| Overlay::Output {
+            agent_idx: 0,
+            scroll,
+            follow,
+        };
+        app.overlay = output(0, false);
+        app.info[0].output.clear();
+        shows(&app, &["Sora (0 lines) ", "Start a run with /run @sora"]);
+        app.info[0].output = (0..50).map(|k| format!("line {k}.")).collect();
+        app.overlay = output(0, true);
+        shows(&app, &["(50 lines · live)", "line 49."]);
+        app.overlay = output(5, true);
+        shows(&app, &["(50 lines, ↑5)", "line 44."]);
+
+        let diff = |loading, error: Option<&str>| Overlay::Diff {
+            title: "DIFF".into(),
+            worktree: "w".into(),
+            loading,
+            branch: String::new(),
+            lines: vec![],
+            scroll: 0,
+            error: error.map(Into::into),
+        };
+        app.overlay = diff(true, None);
+        shows(&app, &["DIFF · loading…", "Running git status"]);
+        app.overlay = diff(false, Some("not a git folder"));
+        shows(&app, &[" DIFF ", "not a git folder"]);
+    }
+
+    #[test]
+    fn the_cost_warns_near_the_budget_and_over_it() {
+        let p = palette(&App::from_config(&StudioConfig::default()));
+        assert_eq!(cost_color(9.0, None, &p), p.dim);
+        assert_eq!(cost_color(7.9, Some(10.0), &p), p.dim);
+        assert_eq!(cost_color(8.0, Some(10.0), &p), Color::Yellow);
+        assert_ne!(cost_color(10.0, Some(10.0), &p), Color::Yellow);
+        assert_ne!(cost_color(10.0, Some(10.0), &p), p.dim);
+    }
+
+    #[test]
+    fn every_station_has_its_label() {
+        for (station, label) in [
+            (Station::Whiteboard, "whiteboard"),
+            (Station::DevDesk, "desk"),
+            (Station::ServerRack, "servers"),
+            (Station::ApprovalGate, "gate"),
+            (Station::Lounge, "lounge"),
+        ] {
+            assert_eq!(station_label(station), label);
+        }
+    }
+
+    #[test]
+    fn the_card_shows_the_checkout_the_usage_and_how_the_last_run_ended() {
+        let mut app = inspected_team();
+        app.info[0].branch = Some("login".into());
+        app.info[0].worktree = Some("/w/sora".into());
+        app.info[0].usage = UsageStats {
+            input_tokens: 1_500,
+            output_tokens: 20,
+            cached_tokens: 0,
+            cost_usd: 0.5,
+        };
+        let card = |app: &App| -> Vec<String> {
+            let lines = agent_card(app, 0, &palette(app));
+            lines.iter().map(row_text).collect()
+        };
+        let lines = card(&app);
+        assert_eq!(lines[0], "Sora · dev · claude");
+        assert_eq!(lines[2], "branch login · worktree /w/sora");
+        assert_eq!(lines[3], "1.5k in · 20 out · $0.50");
+        assert_eq!(lines[4], "✓ Parser shipped");
+
+        let work = |app: &App| card(app).pop().unwrap();
+        let ended = |app: &mut App, ok, cancelled, exit_code| {
+            let rec = app.info[0].last_run.as_mut().unwrap();
+            (rec.ok, rec.cancelled, rec.exit_code) = (ok, cancelled, exit_code);
+        };
+        ended(&mut app, false, false, Some(2));
+        assert_eq!(work(&app), "✗ last run failed (exit 2)");
+        ended(&mut app, false, false, None);
+        assert_eq!(work(&app), "✗ last run failed");
+        ended(&mut app, false, true, None);
+        assert_eq!(work(&app), "■ last run cancelled");
+        app.run_status = vec![(true, 0)];
+        assert_eq!(work(&app), "▶ running");
+        app.run_status = vec![(true, 2)];
+        assert_eq!(work(&app), "▶ running (+2 queued)");
+    }
+
+    #[test]
+    fn wrapped_rows_fit_and_lose_no_word() {
+        let mut seed = 7_u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % n
+        };
+        for _ in 0..2_000 {
+            let text: String = (0..next(40))
+                .map(|_| ['a', 'b', ' ', '語'][next(4) as usize])
+                .collect();
+            let width = 2 + next(12) as usize;
+            let rows = wrap_words(&text, width);
+            assert!(rows.iter().all(|r| r.width() <= width), "{text:?} {rows:?}");
+            let letters = |s: &str| s.replace(' ', "");
+            assert_eq!(letters(&rows.concat()), letters(&text));
+        }
     }
 
     #[test]
