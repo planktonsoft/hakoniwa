@@ -11,6 +11,7 @@
 use image::{Rgba, RgbaImage, imageops};
 
 use crate::config::Station;
+use crate::studio_renderer::Facing;
 
 pub const BASE_W: u32 = 96;
 pub const BASE_H: u32 = 64;
@@ -79,6 +80,11 @@ fn mix(a: Px, b: Px, t: f32) -> Px {
     ])
 }
 
+/// `c` shaded by `f`, but only `when` asked to.
+fn shade_if(c: Px, f: f32, when: bool) -> Px {
+    if when { shade(c, f) } else { c }
+}
+
 fn put(img: &mut RgbaImage, x: i32, y: i32, c: Px) {
     if x >= 0 && y >= 0 && (x as u32) < img.width() && (y as u32) < img.height() {
         img.put_pixel(x as u32, y as u32, c);
@@ -95,22 +101,27 @@ pub enum Theme {
     Night,
 }
 
+struct Wall {
+    paint: Px,
+    wainscot: Px,
+}
+
 struct Env {
     backdrop: Px,
     floor: [Px; 3],
     seam: Px,
     slab: Px,
     slab_side: Px,
-    wall_l: Px,
-    wall_r: Px,
-    wainscot_l: Px,
-    wainscot_r: Px,
+    left: Wall,
+    right: Wall,
     trim: Px,
     baseboard: Px,
     sky_top: Px,
     sky_bottom: Px,
     rug: Px,
     rug_border: Px,
+    /// Light falling in through the windows, and how strong it is.
+    beam: (Px, f32),
 }
 
 impl Theme {
@@ -122,16 +133,21 @@ impl Theme {
                 seam: rgb(0x9a6a43),
                 slab: rgb(0x8a5a3a),
                 slab_side: rgb(0x6e452c),
-                wall_l: rgb(0xe8dcc6),
-                wall_r: rgb(0xf6eedf),
-                wainscot_l: rgb(0x7b8fa6),
-                wainscot_r: rgb(0x94a9bf),
+                left: Wall {
+                    paint: rgb(0xe8dcc6),
+                    wainscot: rgb(0x7b8fa6),
+                },
+                right: Wall {
+                    paint: rgb(0xf6eedf),
+                    wainscot: rgb(0x94a9bf),
+                },
                 trim: rgb(0xffffff),
                 baseboard: rgb(0x4a5674),
                 sky_top: rgb(0x41a6f6),
                 sky_bottom: rgb(0x9fe6f7),
                 rug: rgb(0x5f8f6e),
                 rug_border: rgb(0xe8c170),
+                beam: (rgb(0xfff3c4), 0.22),
             },
             Theme::Night => Env {
                 backdrop: rgb(0x10111c),
@@ -139,16 +155,21 @@ impl Theme {
                 seam: rgb(0x4a3530),
                 slab: rgb(0x4a3530),
                 slab_side: rgb(0x382624),
-                wall_l: rgb(0x3d4569),
-                wall_r: rgb(0x4a537c),
-                wainscot_l: rgb(0x2c3352),
-                wainscot_r: rgb(0x343c5e),
+                left: Wall {
+                    paint: rgb(0x3d4569),
+                    wainscot: rgb(0x2c3352),
+                },
+                right: Wall {
+                    paint: rgb(0x4a537c),
+                    wainscot: rgb(0x343c5e),
+                },
                 trim: rgb(0x6c78a6),
                 baseboard: rgb(0x1f2338),
                 sky_top: rgb(0x14183a),
                 sky_bottom: rgb(0x29366f),
                 rug: rgb(0x3b5a4f),
                 rug_border: rgb(0x9c8256),
+                beam: (rgb(0x8fa6ff), 0.1),
             },
         }
     }
@@ -189,6 +210,7 @@ pub const STATION_SLOTS: usize = 5;
 /// least 0.8 tiles from other stations' spots, to spread out on screen in both the
 /// diorama and Native Pixel rooms: spots far apart on the floor can still line up one
 /// behind the other. In order, each is as far from the ones before it as the floor allows.
+/// The rows are in the order of [`Station`].
 const SPOTS: [[(f32, f32); STATION_SLOTS]; 5] = [
     // Whiteboard
     [
@@ -238,16 +260,13 @@ pub const MIN_SLOT_GAP: f32 = 0.6;
 
 /// Where an agent stands at a station, in tile coordinates, and which way it faces there.
 /// Slots past [`STATION_SLOTS`] wrap around.
-pub fn station_spot(station: Station, slot: usize) -> ((f32, f32), crate::studio_renderer::Facing) {
-    use crate::studio_renderer::Facing::*;
-    let (row, facing) = match station {
-        Station::Whiteboard => (0, UpLeft),
-        Station::DevDesk => (1, UpRight),
-        Station::ServerRack => (2, UpRight),
-        Station::ApprovalGate => (3, DownRight),
-        Station::Lounge => (4, DownRight),
+pub fn station_spot(station: Station, slot: usize) -> ((f32, f32), Facing) {
+    let facing = match station {
+        Station::Whiteboard => Facing::UpLeft,
+        Station::DevDesk | Station::ServerRack => Facing::UpRight,
+        Station::ApprovalGate | Station::Lounge => Facing::DownRight,
     };
-    (SPOTS[row][slot % STATION_SLOTS], facing)
+    (SPOTS[station as usize][slot % STATION_SLOTS], facing)
 }
 
 /// Axis-aligned footprints (i0, j0, i1, j1) that agents must walk around.
@@ -288,94 +307,141 @@ pub fn find_path(from: (f32, f32), to: (f32, f32)) -> Vec<(f32, f32)> {
     if line_clear(from, to) {
         return vec![to];
     }
-    let n = (ROOM_TILES * NAV_RES) as i32;
-    let cell = |p: (f32, f32)| {
-        (
-            ((p.0 * NAV_RES) as i32).clamp(0, n - 1),
-            ((p.1 * NAV_RES) as i32).clamp(0, n - 1),
-        )
-    };
-    let center = |c: (i32, i32)| ((c.0 as f32 + 0.5) / NAV_RES, (c.1 as f32 + 0.5) / NAV_RES);
-    let idx = |c: (i32, i32)| (c.0 * n + c.1) as usize;
-    let (start, goal) = (cell(from), cell(to));
+    match Search::run(from, to) {
+        Some(points) => pull_straight(from, &points),
+        None => vec![to],
+    }
+}
 
-    let mut dist = vec![f32::INFINITY; (n * n) as usize];
-    let mut prev = vec![usize::MAX; (n * n) as usize];
-    let mut open = vec![start];
-    dist[idx(start)] = 0.0;
-    let h = |c: (i32, i32)| (((c.0 - goal.0).pow(2) + (c.1 - goal.1).pow(2)) as f32).sqrt();
+/// A cell of the navigation grid.
+type Cell = (i32, i32);
 
-    while let Some(pos) = open
-        .iter()
-        .enumerate()
-        .min_by(|a, b| {
-            (dist[idx(*a.1)] + h(*a.1))
-                .partial_cmp(&(dist[idx(*b.1)] + h(*b.1)))
-                .unwrap()
-        })
-        .map(|(k, _)| k)
-    {
-        let cur = open.swap_remove(pos);
-        if cur == goal {
-            break;
+/// Cells along each side of the room.
+const NAV_CELLS: i32 = (ROOM_TILES * NAV_RES) as i32;
+
+/// The steps from a cell to its neighbours, and how long each is.
+const STEPS: [(i32, i32, f32); 8] = [
+    (1, 0, 1.0),
+    (-1, 0, 1.0),
+    (0, 1, 1.0),
+    (0, -1, 1.0),
+    (1, 1, 1.414),
+    (1, -1, 1.414),
+    (-1, 1, 1.414),
+    (-1, -1, 1.414),
+];
+
+fn cell_at(p: (f32, f32)) -> Cell {
+    let cell = |v: f32| ((v * NAV_RES) as i32).clamp(0, NAV_CELLS - 1);
+    (cell(p.0), cell(p.1))
+}
+
+fn center(c: Cell) -> (f32, f32) {
+    let mid = |v: i32| (v as f32 + 0.5) / NAV_RES;
+    (mid(c.0), mid(c.1))
+}
+
+fn index(c: Cell) -> usize {
+    (c.0 * NAV_CELLS + c.1) as usize
+}
+
+fn in_grid(c: Cell) -> bool {
+    let cells = 0..NAV_CELLS;
+    cells.contains(&c.0) && cells.contains(&c.1)
+}
+
+/// An A* search over the grid.
+struct Search {
+    /// Where the path ends, inside the `goal` cell.
+    to: (f32, f32),
+    goal: Cell,
+    /// By cell: how far it is from the start, and the cell before it on the way there.
+    dist: Vec<f32>,
+    prev: Vec<Option<Cell>>,
+    open: Vec<Cell>,
+}
+
+impl Search {
+    /// The points to walk through, if there is a way.
+    fn run(from: (f32, f32), to: (f32, f32)) -> Option<Vec<(f32, f32)>> {
+        let (start, goal) = (cell_at(from), cell_at(to));
+        let cells = (NAV_CELLS * NAV_CELLS) as usize;
+        let mut search = Self {
+            to,
+            goal,
+            dist: vec![f32::INFINITY; cells],
+            prev: vec![None; cells],
+            open: vec![start],
+        };
+        search.dist[index(start)] = 0.0;
+        while let Some(cell) = search.take_best().filter(|c| *c != goal) {
+            for step in STEPS {
+                search.try_step(cell, step);
+            }
         }
-        for (di, dj) in [
-            (1, 0),
-            (-1, 0),
-            (0, 1),
-            (0, -1),
-            (1, 1),
-            (1, -1),
-            (-1, 1),
-            (-1, -1),
-        ] {
-            let nb = (cur.0 + di, cur.1 + dj);
-            if nb.0 < 0 || nb.1 < 0 || nb.0 >= n || nb.1 >= n {
-                continue;
-            }
-            let c = center(nb);
-            // Refuse steps (including diagonal corner cuts) that clip furniture.
-            let target = if nb == goal { to } else { c };
-            if !line_clear(center(cur), target) {
-                continue;
-            }
-            let step = if di != 0 && dj != 0 { 1.414 } else { 1.0 };
-            let nd = dist[idx(cur)] + step;
-            if nd < dist[idx(nb)] {
-                dist[idx(nb)] = nd;
-                prev[idx(nb)] = idx(cur);
-                if !open.contains(&nb) {
-                    open.push(nb);
-                }
-            }
+        search.points(start)
+    }
+
+    /// Takes the open cell that promises the shortest path.
+    fn take_best(&mut self) -> Option<Cell> {
+        let promise = |c: &Cell| {
+            let left = (c.0 - self.goal.0).pow(2) + (c.1 - self.goal.1).pow(2);
+            self.dist[index(*c)] + (left as f32).sqrt()
+        };
+        let open = self.open.iter().enumerate();
+        let (best, _) = open.min_by(|a, b| promise(a.1).total_cmp(&promise(b.1)))?;
+        Some(self.open.swap_remove(best))
+    }
+
+    fn try_step(&mut self, from: Cell, (di, dj, len): (i32, i32, f32)) {
+        let next = (from.0 + di, from.1 + dj);
+        if !in_grid(next) || !self.can_walk(from, next) {
+            return;
+        }
+        let dist = self.dist[index(from)] + len;
+        if dist >= self.dist[index(next)] {
+            return;
+        }
+        self.dist[index(next)] = dist;
+        self.prev[index(next)] = Some(from);
+        if !self.open.contains(&next) {
+            self.open.push(next);
         }
     }
 
-    if prev[idx(goal)] == usize::MAX {
-        return vec![to];
-    }
-    let mut cells = vec![];
-    let mut k = idx(goal);
-    while k != idx(start) && k != usize::MAX {
-        cells.push(center(((k as i32) / n, (k as i32) % n)));
-        k = prev[k];
-    }
-    cells.reverse();
-    if let Some(last) = cells.last_mut() {
-        *last = to;
+    /// Refuses steps (including diagonal corner cuts) that clip furniture.
+    fn can_walk(&self, from: Cell, next: Cell) -> bool {
+        let target = if next == self.goal {
+            self.to
+        } else {
+            center(next)
+        };
+        line_clear(center(from), target)
     }
 
-    // String-pull: keep only the waypoints needed for line of sight.
+    /// Follows the search back from the goal.
+    fn points(&self, start: Cell) -> Option<Vec<(f32, f32)>> {
+        let before = self.prev[index(self.goal)]?;
+        let way = std::iter::successors(Some(before), |c| self.prev[index(*c)]);
+        let mut points = vec![self.to];
+        points.extend(way.take_while(|c| *c != start).map(center));
+        points.reverse();
+        Some(points)
+    }
+}
+
+/// Keeps only the points needed for line of sight.
+fn pull_straight(from: (f32, f32), points: &[(f32, f32)]) -> Vec<(f32, f32)> {
     let mut out = vec![];
     let mut anchor = from;
     let mut k = 0;
-    while k < cells.len() {
+    while k < points.len() {
         let mut far = k;
-        while far + 1 < cells.len() && line_clear(anchor, cells[far + 1]) {
+        while far + 1 < points.len() && line_clear(anchor, points[far + 1]) {
             far += 1;
         }
-        out.push(cells[far]);
-        anchor = cells[far];
+        anchor = points[far];
+        out.push(anchor);
         k = far + 1;
     }
     out
@@ -498,310 +564,393 @@ fn draw_spotlight(cv: &mut Canvas, center: (f32, f32)) {
 
 fn draw_room(theme: Theme, detail: u32) -> RgbaImage {
     let env = theme.env();
-    let mut cv = Canvas::new(detail, env.backdrop);
+    let backdrop = env.backdrop;
+    let mut cv = Canvas::new(detail, backdrop);
     let d = cv.d;
-    let (w, h) = (cv.img.width() as i32, cv.img.height() as i32);
-    let left_x = project(0.0, ROOM_TILES, 0.0).0;
-    let right_x = project(ROOM_TILES, 0.0, 0.0).0;
-
-    for y in 0..h {
-        for x in 0..w {
-            let (fx, fy) = ((x as f32 + 0.5) / d, (y as f32 + 0.5) / d);
-            let (i, j) = unproject(fx, fy);
-            let px = 1.0 / d;
-
-            let c = if (0.0..ROOM_TILES).contains(&i) && (0.0..ROOM_TILES).contains(&j) {
-                Some(floor_px(&env, theme, i, j, px, x, y))
-            } else {
-                // Floor slab below the two front edges, so the room reads as a little box.
-                let ey_front_l = project(fx_to_i_on_j_edge(fx), ROOM_TILES, 0.0).1;
-                let ey_front_r = project(ROOM_TILES, fx_to_j_on_i_edge(fx), 0.0).1;
-                if fx <= ORIGIN_X && fx >= left_x && fy > ey_front_l && fy <= ey_front_l + SLAB_H {
-                    let lip = fy - ey_front_l < px * 1.5 && cv.hd();
-                    Some(if lip {
-                        shade(env.slab_side, 1.25)
-                    } else {
-                        env.slab_side
-                    })
-                } else if fx > ORIGIN_X
-                    && fx <= right_x
-                    && fy > ey_front_r
-                    && fy <= ey_front_r + SLAB_H
-                {
-                    let lip = fy - ey_front_r < px * 1.5 && cv.hd();
-                    Some(if lip { shade(env.slab, 1.25) } else { env.slab })
-                } else if fx <= ORIGIN_X && fx >= left_x {
-                    let t = (ORIGIN_X - fx) / TILE_HALF_W; // position along the left wall (= j)
-                    let hh = project(0.0, t, 0.0).1 - fy;
-                    (0.0..WALL_H)
-                        .contains(&hh)
-                        .then(|| wall_px(&env, true, t, hh, theme, px, x, y))
-                } else if fx > ORIGIN_X && fx <= right_x {
-                    let t = (fx - ORIGIN_X) / TILE_HALF_W; // position along the right wall (= i)
-                    let hh = project(t, 0.0, 0.0).1 - fy;
-                    (0.0..WALL_H)
-                        .contains(&hh)
-                        .then(|| wall_px(&env, false, t, hh, theme, px, x, y))
-                } else {
-                    None
-                }
-            };
-            if let Some(c) = c {
-                cv.img.put_pixel(x as u32, y as u32, c);
-            }
-        }
+    let room = Room {
+        env,
+        theme,
+        px: 1.0 / d,
+    };
+    for (x, y, p) in cv.img.enumerate_pixels_mut() {
+        let at = ((x as f32 + 0.5) / d, (y as f32 + 0.5) / d);
+        *p = room.pixel(at, (x as i32, y as i32)).unwrap_or(backdrop);
     }
-
-    // Moon in the right-hand window at night.
     if theme == Theme::Night {
-        let (mx, my) = project(3.75, 0.0, 11.8);
-        let moon = rgb(0xfff4c2);
-        let sky = rgb(0x29366f);
-        cv.ellipse((mx, my), (1.6, 1.6), |p, _, _| *p = moon);
-        cv.ellipse((mx + 0.8, my - 0.6), (1.2, 1.2), |p, _, _| *p = sky);
+        draw_moon(&mut cv);
     }
-
-    outline_room(&mut cv.img, env.backdrop);
+    outline_room(&mut cv.img, backdrop);
     cv.img
 }
 
-fn fx_to_i_on_j_edge(fx: f32) -> f32 {
-    // On the front-left edge (j = ROOM_TILES): x = OX + (i - 7) * 6
-    (fx - ORIGIN_X) / TILE_HALF_W + ROOM_TILES
+/// The moon in the right-hand window.
+fn draw_moon(cv: &mut Canvas) {
+    let (mx, my) = project(3.75, 0.0, 11.8);
+    let moon = rgb(0xfff4c2);
+    let sky = rgb(0x29366f);
+    cv.ellipse((mx, my), (1.6, 1.6), |p, _, _| *p = moon);
+    cv.ellipse((mx + 0.8, my - 0.6), (1.2, 1.2), |p, _, _| *p = sky);
 }
 
-fn fx_to_j_on_i_edge(fx: f32) -> f32 {
-    // On the front-right edge (i = ROOM_TILES): x = OX + (7 - j) * 6
-    ROOM_TILES - (fx - ORIGIN_X) / TILE_HALF_W
-}
-
+/// The windows on the right wall: where each starts and ends along it.
 const WINDOWS: [(f32, f32); 2] = [(1.0, 2.4), (2.9, 4.3)];
 
-/// `px` is the size of one output pixel in base units (1 at native, 0.5 at HD).
-fn floor_px(env: &Env, theme: Theme, i: f32, j: f32, px: f32, x: i32, y: i32) -> Px {
-    let hd = px < 1.0;
-    // Rug under the lounge.
-    let (ri0, rj0, ri1, rj1) = (0.55, 4.3, 2.95, 6.75);
-    let mut c = if i > ri0 && i < ri1 && j > rj0 && j < rj1 {
-        let edge = (i - ri0).min(ri1 - i).min(j - rj0).min(rj1 - j);
-        if edge < 0.16 {
-            env.rug_border
-        } else if edge < 0.3 {
-            shade(env.rug, 0.85)
-        } else if hd && edge < 0.36 {
-            env.rug_border
-        } else if ((i * 3.0).floor() + (j * 3.0).floor()) as i32 % 2 == 0 {
-            env.rug
-        } else {
-            shade(env.rug, 1.07)
+/// The wood of the clock and the print's frame.
+const FRAME: Px = rgb(0x5d3a2a);
+
+/// Colours the empty room. Every part of it answers for a point: its colour there, or
+/// `None` where it isn't.
+struct Room {
+    env: Env,
+    theme: Theme,
+    /// The size of one output pixel in base units (1 at native, 0.5 at HD).
+    px: f32,
+}
+
+/// A point on one of the back walls.
+struct WallPoint<'a> {
+    wall: &'a Wall,
+    left: bool,
+    /// How far along the wall from the corner, in tiles.
+    t: f32,
+    /// Height above the floor.
+    h: f32,
+    /// The output pixel, for patterns that shouldn't scale with the detail.
+    out: (i32, i32),
+}
+
+impl WallPoint<'_> {
+    /// The window at this point, or within `margin` tiles of it.
+    fn window(&self, margin: f32) -> Option<(f32, f32)> {
+        let near = |&(w0, w1): &(f32, f32)| (w0 - margin..=w1 + margin).contains(&self.t);
+        WINDOWS.into_iter().find(near).filter(|_| !self.left)
+    }
+}
+
+type WallPart = fn(&Room, &WallPoint) -> Option<Px>;
+
+/// What a wall shows, from front to back. Where there is none of these, it is wallpaper.
+const WALL_PARTS: [WallPart; 7] = [
+    Room::trim,
+    Room::baseboard,
+    Room::sill,
+    Room::window,
+    Room::clock,
+    Room::print,
+    Room::wainscot,
+];
+
+impl Room {
+    fn hd(&self) -> bool {
+        self.px < 1.0
+    }
+
+    /// The one that suits the detail level.
+    fn by_detail<T>(&self, native: T, hd: T) -> T {
+        if self.hd() { hd } else { native }
+    }
+
+    /// The colour at a point of the base canvas, which is output pixel `out`.
+    fn pixel(&self, at: (f32, f32), out: (i32, i32)) -> Option<Px> {
+        let (i, j) = unproject(at.0, at.1);
+        let tiles = 0.0..ROOM_TILES;
+        if tiles.contains(&i) && tiles.contains(&j) {
+            return Some(self.floor(i, j, out));
         }
-    } else {
-        // Planks run along i; each plank is half a tile wide in j, with staggered end joints.
-        let row = (j * 2.0).floor() as i32;
-        let fj = (j * 2.0).fract();
-        let stagger = if row % 2 == 0 { 0.0 } else { 1.25 };
-        let board = ((i + stagger) / 2.5).floor() as u32;
-        let joint = ((i + stagger) / 2.5).fract();
-        let base = env.floor[(hash(row as u32 * 7 + board) % 3) as usize];
-        let seam = if hd {
-            fj < 0.1 || joint < 0.018
+        let half = ROOM_TILES * TILE_HALF_W;
+        if (at.0 - ORIGIN_X).abs() > half {
+            return None;
+        }
+        self.slab(at).or_else(|| self.wall(at, out))
+    }
+
+    /// Floor slab below the two front edges, so the room reads as a little box.
+    fn slab(&self, (x, y): (f32, f32)) -> Option<Px> {
+        let along = (x - ORIGIN_X) / TILE_HALF_W;
+        let (edge, color) = if x <= ORIGIN_X {
+            (
+                project(along + ROOM_TILES, ROOM_TILES, 0.0),
+                self.env.slab_side,
+            )
         } else {
-            fj < 0.14 || joint < 0.035
+            (project(ROOM_TILES, ROOM_TILES - along, 0.0), self.env.slab)
         };
-        if seam {
-            env.seam
-        } else if hd {
-            // Wood grain: faint streaks along each board, plus the odd knot.
-            let g = hash(row as u32 * 131 + ((i * 9.0) as u32) * 17 + ((fj * 6.0) as u32));
-            if g.is_multiple_of(9) {
-                shade(base, 0.93)
-            } else if g.is_multiple_of(53) {
-                shade(base, 0.82)
-            } else if fj > 0.86 {
-                shade(base, 1.05)
-            } else {
-                base
-            }
+        if y <= edge.1 || y > edge.1 + SLAB_H {
+            return None;
+        }
+        let lip = self.hd() && y - edge.1 < self.px * 1.5;
+        Some(shade_if(color, 1.25, lip))
+    }
+
+    fn floor(&self, i: f32, j: f32, out: (i32, i32)) -> Px {
+        let c = self.rug(i, j).unwrap_or_else(|| self.planks(i, j));
+        let c = if in_beam(i, j) {
+            self.sunlit(c, out)
+        } else {
+            c
+        };
+        // Ambient occlusion along the back walls.
+        let ao = (i.min(j) / 0.9).min(1.0);
+        shade(c, 0.78 + 0.22 * ao)
+    }
+
+    /// The rug under the lounge.
+    fn rug(&self, i: f32, j: f32) -> Option<Px> {
+        let edge = (i - 0.55).min(2.95 - i).min(j - 4.3).min(6.75 - j);
+        (edge > 0.0).then(|| self.rug_at(edge, i, j))
+    }
+
+    /// The rug's colour `edge` tiles in from its edge.
+    fn rug_at(&self, edge: f32, i: f32, j: f32) -> Px {
+        let inner_border = self.hd() && (0.3..0.36).contains(&edge);
+        if edge < 0.16 || inner_border {
+            self.env.rug_border
+        } else if edge < 0.3 {
+            shade(self.env.rug, 0.85)
+        } else {
+            let check = ((i * 3.0).floor() + (j * 3.0).floor()) as i32 % 2;
+            shade_if(self.env.rug, 1.07, check != 0)
+        }
+    }
+
+    /// Planks run along i; each is half a tile wide in j, with staggered end joints.
+    fn planks(&self, i: f32, j: f32) -> Px {
+        let row = (j * 2.0).floor() as u32;
+        let across = (j * 2.0).fract();
+        let along = (i + [0.0, 1.25][row as usize % 2]) / 2.5;
+        let base = self.env.floor[(hash(row * 7 + along.floor() as u32) % 3) as usize];
+        let (side, end) = self.by_detail((0.14, 0.035), (0.1, 0.018));
+        if across < side || along.fract() < end {
+            self.env.seam
+        } else if self.hd() {
+            grain(base, row, i, across)
         } else {
             base
         }
-    };
+    }
 
-    // Light falling through the windows onto the floor.
-    let beam = WINDOWS.iter().any(|&(w0, w1)| {
-        let s = i - 0.45 * j;
-        j > 0.15 && j < 2.6 && s > w0 - 0.15 && s < w1 - 0.35
-    });
-    if beam {
-        c = match theme {
-            Theme::Day => mix(c, rgb(0xfff3c4), 0.22),
-            Theme::Night => mix(c, rgb(0x8fa6ff), 0.1),
+    /// Light falling through the windows onto the floor.
+    fn sunlit(&self, c: Px, (x, y): (i32, i32)) -> Px {
+        let (light, strength) = self.env.beam;
+        let mullion = self.hd() && (x + 2 * y) % 13 == 0;
+        shade_if(mix(c, light, strength), 0.97, mullion)
+    }
+
+    fn wall(&self, (x, y): (f32, f32), out: (i32, i32)) -> Option<Px> {
+        let left = x <= ORIGIN_X;
+        let t = (x - ORIGIN_X).abs() / TILE_HALF_W;
+        let point = WallPoint {
+            wall: if left {
+                &self.env.left
+            } else {
+                &self.env.right
+            },
+            left,
+            t,
+            h: project(t, 0.0, 0.0).1 - y,
+            out,
         };
-        // Window mullion shadows inside the beam.
-        if hd && (x + 2 * y) % 13 == 0 {
-            c = shade(c, 0.97);
+        if !(0.0..WALL_H).contains(&point.h) {
+            return None;
+        }
+        let part = WALL_PARTS.iter().find_map(|part| part(self, &point));
+        Some(part.unwrap_or_else(|| self.wallpaper(&point)))
+    }
+
+    fn trim(&self, p: &WallPoint) -> Option<Px> {
+        let lower = self.hd() && p.h < WALL_H - 0.5;
+        (p.h >= WALL_H - 1.0).then(|| shade_if(self.env.trim, 0.9, lower))
+    }
+
+    fn baseboard(&self, p: &WallPoint) -> Option<Px> {
+        let upper = self.hd() && p.h > 1.0;
+        (p.h < 1.5).then(|| shade_if(self.env.baseboard, 1.3, upper))
+    }
+
+    fn sill(&self, p: &WallPoint) -> Option<Px> {
+        p.window(0.1).filter(|_| (5.2..6.0).contains(&p.h))?;
+        Some(shade_if(self.env.trim, 0.8, p.h <= 5.6))
+    }
+
+    fn window(&self, p: &WallPoint) -> Option<Px> {
+        let window = p.window(0.0).filter(|_| (6.0..14.0).contains(&p.h))?;
+        if self.on_frame(p, window) || self.on_mullion(p, window) {
+            return Some(shade_if(self.env.trim, 0.92, self.theme == Theme::Day));
+        }
+        Some(self.sky(p, window.0))
+    }
+
+    /// The sky through the window that starts at `w0`.
+    fn sky(&self, p: &WallPoint, w0: f32) -> Px {
+        let k = ((p.h - 7.0) / 6.0).clamp(0.0, 1.0);
+        let sky = mix(self.env.sky_bottom, self.env.sky_top, k);
+        match self.theme {
+            Theme::Night => self.night_sky(p, sky),
+            Theme::Day => self.day_sky(p, w0, sky),
         }
     }
 
-    // Ambient occlusion along the back walls.
-    let ao = (i.min(j) / 0.9).min(1.0);
-    shade(c, 0.78 + 0.22 * ao)
+    fn on_frame(&self, p: &WallPoint, (w0, w1): (f32, f32)) -> bool {
+        let rail = self.px.max(1.0) * 0.9;
+        (p.t - w0).min(w1 - p.t) < self.px.max(0.17) || !(6.0 + rail..14.0 - rail).contains(&p.h)
+    }
+
+    fn on_mullion(&self, p: &WallPoint, (w0, w1): (f32, f32)) -> bool {
+        let (upright, cross) = self.by_detail((0.09, 0.5), (0.06, 0.3));
+        (p.t - (w0 + w1) / 2.0).abs() < upright || (p.h - 10.0).abs() < cross
+    }
+
+    /// Stars here and there.
+    fn night_sky(&self, p: &WallPoint, sky: Px) -> Px {
+        let (x, y) = p.out;
+        if hash(x as u32 * 131 + y as u32 * 977).is_multiple_of(self.by_detail(23, 41)) {
+            rgb(0xffeaa8)
+        } else {
+            sky
+        }
+    }
+
+    /// A cloud in each window, and a glint on the glass.
+    fn day_sky(&self, p: &WallPoint, w0: f32, sky: Px) -> Px {
+        let white = rgb(0xffffff);
+        if self.in_cloud(p, w0) {
+            let underside = self.hd() && p.h < 11.0;
+            return if underside { rgb(0xe4f4ff) } else { white };
+        }
+        if (p.out.0 + p.out.1) % self.by_detail(7, 11) == 0 {
+            mix(sky, white, 0.45)
+        } else {
+            sky
+        }
+    }
+
+    fn in_cloud(&self, p: &WallPoint, w0: f32) -> bool {
+        let puff = |t: f32, h: f32, (kt, kh): (f32, f32)| {
+            (p.t - (w0 + t)).powi(2) * kt + (p.h - h).powi(2) * kh < 1.0
+        };
+        puff(0.55, 11.2, (6.0, 0.6)) || (self.hd() && puff(0.85, 11.9, (9.0, 0.9)))
+    }
+
+    /// Wall clock between the whiteboard and the print.
+    fn clock(&self, p: &WallPoint) -> Option<Px> {
+        let (dx, dy) = ((p.t - 3.95) * TILE_HALF_W, p.h - 11.6);
+        let r = (dx * dx + dy * dy).sqrt();
+        if !p.left || r >= 2.2 {
+            return None;
+        }
+        Some(if r >= 1.6 {
+            FRAME
+        } else {
+            self.clock_face(dx, dy, r)
+        })
+    }
+
+    fn clock_face(&self, dx: f32, dy: f32, r: f32) -> Px {
+        let on_hand = |across: f32, along: f32, len: f32| {
+            across.abs() < self.px * 0.6 && (-0.2..len).contains(&along)
+        };
+        if on_hand(dx, dy, 1.2) || on_hand(dy, dx, 0.9) {
+            OUTLINE
+        } else if r < self.px * 0.8 {
+            rgb(0xb13e53)
+        } else {
+            rgb(0xf4f4f4)
+        }
+    }
+
+    /// A framed mountain print.
+    fn print(&self, p: &WallPoint) -> Option<Px> {
+        let edge = (p.t - 4.4).min(6.1 - p.t);
+        if !p.left || edge < 0.0 || !(8.6..14.4).contains(&p.h) {
+            return None;
+        }
+        let rail = self.px.max(0.6);
+        let inside = (8.6 + rail..14.4 - rail).contains(&p.h);
+        let picture = inside.then(|| self.mountain(p));
+        Some(
+            picture
+                .filter(|_| edge >= self.px.max(0.17))
+                .unwrap_or(FRAME),
+        )
+    }
+
+    fn mountain(&self, p: &WallPoint) -> Px {
+        let off = p.t - 5.25;
+        let below_peak = 13.0 - off.abs() * 3.4 - p.h;
+        if below_peak <= 0.0 {
+            self.dusk(p)
+        } else if below_peak < 1.6 && off.abs() < 0.45 {
+            rgb(0xf4f4f4)
+        } else {
+            self.slope(off, below_peak)
+        }
+    }
+
+    /// Its right side is in shadow at HD.
+    fn slope(&self, off: f32, below_peak: f32) -> Px {
+        if self.hd() && below_peak > 2.6 && off > 0.0 {
+            rgb(0x29366f)
+        } else {
+            rgb(0x3b5dc9)
+        }
+    }
+
+    /// Behind the mountain: the sun, the evening sky, and a meadow at HD.
+    fn dusk(&self, p: &WallPoint) -> Px {
+        if (p.h - 13.1).abs() < 0.5 && (p.t - 5.85).abs() < 0.12 {
+            rgb(0xb13e53)
+        } else if self.hd() && p.h < 10.4 {
+            rgb(0x38b764)
+        } else {
+            rgb(0xffcd75)
+        }
+    }
+
+    /// Wainscot panelling with vertical grooves and a cap rail.
+    fn wainscot(&self, p: &WallPoint) -> Option<Px> {
+        if p.h >= 6.0 {
+            return None;
+        }
+        let light = if p.h > 5.0 {
+            self.by_detail(1.25, if p.h > 5.5 { 1.4 } else { 1.25 })
+        } else if (p.t * 2.0).fract() < self.by_detail(0.1, 0.05) {
+            0.8
+        } else {
+            1.0
+        };
+        Some(shade(p.wall.wainscot, light))
+    }
+
+    /// Subtle stripes at HD; window light warms the right wall.
+    fn wallpaper(&self, p: &WallPoint) -> Px {
+        let striped = self.hd() && (p.t * 3.0).fract() < 0.5;
+        let stripe = if striped { 0.98 } else { 1.0 };
+        let light = if p.left {
+            1.0
+        } else {
+            0.97 + 0.03 * (p.h / WALL_H)
+        };
+        shade(p.wall.paint, light * stripe)
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn wall_px(env: &Env, left: bool, t: f32, h: f32, theme: Theme, px: f32, x: i32, y: i32) -> Px {
-    let hd = px < 1.0;
-    let (paint, wainscot) = if left {
-        (env.wall_l, env.wainscot_l)
+/// Whether light from a window falls on the floor here.
+fn in_beam(i: f32, j: f32) -> bool {
+    let s = i - 0.45 * j;
+    let lit = |&(w0, w1): &(f32, f32)| (w0 - 0.15..w1 - 0.35).contains(&s);
+    (0.15..2.6).contains(&j) && WINDOWS.iter().any(lit)
+}
+
+/// Wood grain: faint streaks along each board, plus the odd knot.
+fn grain(base: Px, row: u32, i: f32, across: f32) -> Px {
+    let g = hash(row * 131 + (i * 9.0) as u32 * 17 + (across * 6.0) as u32);
+    if g.is_multiple_of(9) {
+        shade(base, 0.93)
+    } else if g.is_multiple_of(53) {
+        shade(base, 0.82)
     } else {
-        (env.wall_r, env.wainscot_r)
-    };
-
-    if h >= WALL_H - 1.0 {
-        return if hd && h < WALL_H - 0.5 {
-            shade(env.trim, 0.9)
-        } else {
-            env.trim
-        };
+        shade_if(base, 1.05, across > 0.86)
     }
-    if h < 1.5 {
-        return if hd && h > 1.0 {
-            shade(env.baseboard, 1.3)
-        } else {
-            env.baseboard
-        };
-    }
-
-    // Windows on the right wall, with a sill underneath.
-    if !left {
-        for (w0, w1) in WINDOWS {
-            if t >= w0 - 0.1 && t <= w1 + 0.1 && (5.2..6.0).contains(&h) {
-                return if h > 5.6 {
-                    env.trim
-                } else {
-                    shade(env.trim, 0.8)
-                };
-            }
-            if t >= w0 && t <= w1 && (6.0..14.0).contains(&h) {
-                let frame = px.max(0.17);
-                let on_frame = t - w0 < frame
-                    || w1 - t < frame
-                    || !(6.0 + px.max(1.0) * 0.9..14.0 - px.max(1.0) * 0.9).contains(&h);
-                let mullion = (t - (w0 + w1) / 2.0).abs() < if hd { 0.06 } else { 0.09 }
-                    || (h - 10.0).abs() < if hd { 0.3 } else { 0.5 };
-                if on_frame || mullion {
-                    return shade(env.trim, if theme == Theme::Day { 0.92 } else { 1.0 });
-                }
-                let k = ((h - 7.0) / 6.0).clamp(0.0, 1.0);
-                let mut c = mix(env.sky_bottom, env.sky_top, k);
-                match theme {
-                    Theme::Night => {
-                        if hash((x as u32) * 131 + (y as u32) * 977).is_multiple_of(if hd {
-                            41
-                        } else {
-                            23
-                        }) {
-                            c = rgb(0xffeaa8);
-                        }
-                    }
-                    Theme::Day => {
-                        let cloud = ((t - (w0 + 0.55)).powi(2) * 6.0 + (h - 11.2).powi(2) * 0.6)
-                            < 1.0
-                            || (hd
-                                && ((t - (w0 + 0.85)).powi(2) * 9.0 + (h - 11.9).powi(2) * 0.9)
-                                    < 1.0);
-                        if cloud {
-                            c = if hd && h < 11.0 {
-                                rgb(0xe4f4ff)
-                            } else {
-                                rgb(0xffffff)
-                            };
-                        } else if ((x + y) % if hd { 11 } else { 7 }) == 0 {
-                            c = mix(c, rgb(0xffffff), 0.45);
-                        }
-                    }
-                }
-                return c;
-            }
-        }
-    }
-
-    if left {
-        // Wall clock between the whiteboard and the print.
-        let (dx, dy) = ((t - 3.95) * TILE_HALF_W, h - 11.6);
-        let r = (dx * dx + dy * dy).sqrt();
-        if r < 2.2 {
-            if r >= 1.6 {
-                return rgb(0x5d3a2a);
-            }
-            let hand = (dx.abs() < px * 0.6 && dy > -0.2 && dy < 1.2)
-                || (dy.abs() < px * 0.6 && dx > -0.2 && dx < 0.9);
-            return if hand {
-                OUTLINE
-            } else if r < px * 0.8 {
-                rgb(0xb13e53)
-            } else {
-                rgb(0xf4f4f4)
-            };
-        }
-
-        // A framed mountain print.
-        if (4.4..6.1).contains(&t) && (8.6..14.4).contains(&h) {
-            let fw = px.max(0.17);
-            let edge = (t - 4.4).min(6.1 - t) < fw
-                || !(8.6 + px.max(0.6)..14.4 - px.max(0.6)).contains(&h);
-            if edge {
-                return rgb(0x5d3a2a);
-            }
-            let mid = 5.25;
-            let peak = 13.0 - (t - mid).abs() * 3.4;
-            return if h < peak && h > peak - 1.6 && (t - mid).abs() < 0.45 {
-                rgb(0xf4f4f4)
-            } else if h < peak {
-                if hd && h < peak - 2.6 && (t - mid) > 0.0 {
-                    rgb(0x29366f)
-                } else {
-                    rgb(0x3b5dc9)
-                }
-            } else if (h - 13.1).abs() < 0.5 && (t - 5.85).abs() < 0.12 {
-                rgb(0xb13e53)
-            } else if hd && h < 10.4 {
-                rgb(0x38b764)
-            } else {
-                rgb(0xffcd75)
-            };
-        }
-    }
-
-    if h < 6.0 {
-        // Wainscot panelling with vertical grooves and a cap rail.
-        let groove = (t * 2.0).fract() < if hd { 0.05 } else { 0.1 };
-        if h > 5.0 {
-            return if hd && h > 5.5 {
-                shade(wainscot, 1.4)
-            } else {
-                shade(wainscot, 1.25)
-            };
-        }
-        return if groove {
-            shade(wainscot, 0.8)
-        } else {
-            wainscot
-        };
-    }
-
-    // Subtle wallpaper stripes at HD; window light warms the right wall.
-    let stripe = if hd && (t * 3.0).fract() < 0.5 {
-        0.98
-    } else {
-        1.0
-    };
-    let k = if left {
-        1.0
-    } else {
-        0.97 + 0.03 * (h / WALL_H)
-    };
-    shade(paint, k * stripe)
 }
 
 /// Dark outline around the whole diorama (where room pixels meet the backdrop).
@@ -959,22 +1108,61 @@ enum Prop {
     Lamp,
 }
 
-const PROPS: [Prop; 9] = [
-    Prop::Whiteboard,
-    Prop::Desk,
-    Prop::Racks,
-    Prop::ToriiBack,
-    Prop::ToriiFront,
-    Prop::Sofa,
-    Prop::Table,
-    Prop::Plant,
-    Prop::Lamp,
+/// What happens in the office right now, for what glows and moves.
+struct Moment {
+    tick: usize,
+    theme: Theme,
+    /// Someone waits at the gate.
+    alert: bool,
+}
+
+/// A piece of furniture: how to draw it, and what glows and moves on it, drawn untinted.
+struct PropSpec {
+    prop: Prop,
+    /// Where it stands from back (0) to front, to know what covers what.
+    depth: f32,
+    build: fn(&mut Canvas),
+    fx: fn(&mut Canvas, &Moment),
+}
+
+const fn still(prop: Prop, depth: f32, build: fn(&mut Canvas)) -> PropSpec {
+    animated(prop, depth, build, |_, _| {})
+}
+
+const fn animated(
+    prop: Prop,
+    depth: f32,
+    build: fn(&mut Canvas),
+    fx: fn(&mut Canvas, &Moment),
+) -> PropSpec {
+    PropSpec {
+        prop,
+        depth,
+        build,
+        fx,
+    }
+}
+
+const PROPS: [PropSpec; 9] = [
+    still(Prop::Whiteboard, 1.0, build_whiteboard),
+    animated(Prop::Desk, 2.4 + 0.6, build_desk, draw_code),
+    animated(Prop::Racks, 5.65 + 0.45, build_racks, draw_leds),
+    still(Prop::ToriiBack, 6.05 + 4.05, build_torii_back),
+    animated(
+        Prop::ToriiFront,
+        6.05 + 5.85,
+        build_torii_front,
+        draw_lantern,
+    ),
+    still(Prop::Sofa, 0.5 + 4.2, build_sofa),
+    animated(Prop::Table, 2.0 + 5.5, build_table, draw_steam),
+    still(Prop::Plant, 1.0, build_plant),
+    still(Prop::Lamp, 0.3 + 6.85, build_lamp),
 ];
 
 struct Furniture {
-    prop: Prop,
+    spec: &'static PropSpec,
     layer: RgbaImage,
-    depth: f32,
 }
 
 fn wood() -> (Px, Px, Px) {
@@ -988,459 +1176,459 @@ fn seam(cv: &mut Canvas, from: (f32, f32, f32), to: (f32, f32, f32), c: Px) {
     cv.line(a, b, c);
 }
 
-fn build_prop(prop: Prop, detail: u32) -> (RgbaImage, f32) {
-    let mut cv = Canvas::new(detail, TRANSPARENT);
-    let hd = cv.hd();
-    let depth;
-    match prop {
-        Prop::Whiteboard => {
-            let frame = rgb(0x94b0c2);
-            draw_box(
-                &mut cv,
-                &bx(0.05, 1.3, 0.2, 2.2, 5.0, 9.0, (frame, frame, rgb(0xf4f4f4))),
-            );
-            draw_box(
-                &mut cv,
-                &bx(0.25, 1.5, 0.15, 1.8, 5.0, 0.8, flat(rgb(0x566c86))),
-            );
-            for j in [1.45, 3.25] {
-                draw_box(
-                    &mut cv,
-                    &bx(0.12, j, 0.12, 0.12, 0.0, 5.0, (frame, rgb(0x566c86), frame)),
-                );
-            }
-            add_outline(&mut cv.img);
-            // Writing on the board face (plane i = 0.25).
-            let ink = [rgb(0x3b5dc9), rgb(0xb13e53), rgb(0x38b764)];
-            for (k, (j, z, len)) in [
-                (1.6, 12.4, 0.9),
-                (1.6, 10.6, 1.3),
-                (1.7, 8.8, 0.7),
-                (2.75, 8.8, 0.55),
-            ]
-            .iter()
-            .enumerate()
-            {
-                seam(&mut cv, (0.25, *j, *z), (0.25, j + len, *z), ink[k % 3]);
-            }
-            if hd {
-                // A tiny bar chart and a sticky note.
-                for (k, hgt) in [1.2, 2.0, 2.8].iter().enumerate() {
-                    let j = 2.75 + k as f32 * 0.18;
-                    seam(
-                        &mut cv,
-                        (0.25, j, 10.0),
-                        (0.25, j, 10.0 + hgt),
-                        rgb(0xef7d57),
-                    );
-                }
-                draw_box(
-                    &mut cv,
-                    &bx(0.25, 1.4, 0.02, 0.25, 12.4, 1.4, flat(rgb(0xffcd75))),
-                );
-            }
-            depth = 1.0;
-        }
-        Prop::Desk => {
-            let (top, left, right) = wood();
-            let screen = (rgb(0x333c57), rgb(0x1a1c2c), rgb(0x252a40));
-            draw_box(
-                &mut cv,
-                &bx(1.2, 0.15, 2.4, 0.95, 0.0, 6.0, (top, left, right)),
-            );
-            for i0 in [1.45, 2.45] {
-                draw_box(
-                    &mut cv,
-                    &bx(i0 + 0.28, 0.35, 0.1, 0.1, 6.0, 2.0, flat(screen.0)),
-                );
-                draw_box(&mut cv, &bx(i0, 0.3, 0.65, 0.15, 8.0, 5.0, screen));
-            }
-            draw_box(
-                &mut cv,
-                &bx(
-                    1.75,
-                    0.7,
-                    0.7,
-                    0.25,
-                    6.0,
-                    0.6,
-                    (rgb(0xd8dee9), rgb(0x94b0c2), rgb(0x94b0c2)),
-                ),
-            );
-            draw_box(
-                &mut cv,
-                &bx(
-                    3.2,
-                    0.55,
-                    0.2,
-                    0.2,
-                    6.0,
-                    2.0,
-                    (rgb(0xb13e53), rgb(0xef7d57), rgb(0xd0604a)),
-                ),
-            );
-            if hd {
-                // A little succulent and a notebook.
-                draw_box(
-                    &mut cv,
-                    &bx(
-                        1.25,
-                        0.25,
-                        0.18,
-                        0.18,
-                        6.0,
-                        1.2,
-                        (rgb(0xb06a45), rgb(0xb06a45), rgb(0x8a5034)),
-                    ),
-                );
-                draw_box(
-                    &mut cv,
-                    &bx(1.27, 0.27, 0.14, 0.14, 7.2, 1.0, flat(rgb(0x38b764))),
-                );
-                draw_box(
-                    &mut cv,
-                    &bx(
-                        2.75,
-                        0.6,
-                        0.35,
-                        0.3,
-                        6.0,
-                        0.4,
-                        (rgb(0x41a6f6), rgb(0x3b5dc9), rgb(0x3b5dc9)),
-                    ),
-                );
-            }
-            add_outline(&mut cv.img);
-            if hd {
-                // Key rows on the keyboard.
-                for (k, jj) in [0.77, 0.85].iter().enumerate() {
-                    let mut i = 1.8 + k as f32 * 0.04;
-                    while i < 2.4 {
-                        let (x, y) = project(i, *jj, 6.6);
-                        cv.dot(x, y, rgb(0x94b0c2));
-                        i += 0.09;
-                    }
-                }
-            }
-            // Drawers on the front face (plane j = 1.1) with handles.
-            for z in [2.0, 4.0] {
-                seam(&mut cv, (2.6, 1.1, z), (3.55, 1.1, z), shade(left, 0.7));
-            }
-            for z in [1.0, 3.0, 5.0] {
-                let (x, y) = project(3.05, 1.1, z);
-                cv.dot(x, y, rgb(0xffcd75));
-            }
-            depth = 2.4 + 0.6;
-        }
-        Prop::Racks => {
-            for i0 in [4.7, 5.7] {
-                draw_box(
-                    &mut cv,
-                    &bx(
-                        i0,
-                        0.05,
-                        0.9,
-                        0.85,
-                        0.0,
-                        15.0,
-                        (rgb(0x566c86), rgb(0x29304a), rgb(0x3a4466)),
-                    ),
-                );
-            }
-            add_outline(&mut cv.img);
-            // Drive bays and vents on the front faces.
-            let bay = rgb(0x1f2338);
-            for i0 in [4.7, 5.7] {
-                for z in [3.0, 5.5, 8.0, 10.5] {
-                    seam(&mut cv, (i0 + 0.12, 0.9, z), (i0 + 0.78, 0.9, z), bay);
-                }
-                if hd {
-                    seam(
-                        &mut cv,
-                        (i0 + 0.45, 0.9, 0.8),
-                        (i0 + 0.45, 0.9, 14.2),
-                        shade(rgb(0x29304a), 1.25),
-                    );
-                }
-            }
-            depth = 5.65 + 0.45;
-        }
-        Prop::ToriiBack | Prop::ToriiFront => {
-            let red = (rgb(0xe05050), rgb(0xc0404c), rgb(0x92303f));
-            let stone = (rgb(0xb4b4bc), rgb(0x74747e), rgb(0x92929c));
-            let post_j = if prop == Prop::ToriiBack { 3.9 } else { 5.7 };
-            draw_box(&mut cv, &bx(5.9, post_j, 0.3, 0.3, 0.0, 16.0, red));
-            draw_box(&mut cv, &bx(5.85, post_j - 0.05, 0.4, 0.4, 0.0, 1.5, stone));
-            if prop == Prop::ToriiBack {
-                // Tie beam (nuki), top beam (kasagi) with its dark cap, and the name plaque.
-                // They live in the back layer so the front post and anyone under the gate
-                // overlap them.
-                draw_box(&mut cv, &bx(5.92, 3.6, 0.26, 2.9, 12.0, 1.5, red));
-                draw_box(&mut cv, &bx(5.85, 3.3, 0.4, 3.5, 16.0, 1.5, red));
-                draw_box(
-                    &mut cv,
-                    &bx(
-                        5.82,
-                        3.15,
-                        0.46,
-                        3.8,
-                        17.5,
-                        1.0,
-                        (rgb(0x333c57), rgb(0x1a1c2c), rgb(0x252a40)),
-                    ),
-                );
-                draw_box(
-                    &mut cv,
-                    &bx(
-                        5.97,
-                        4.85,
-                        0.16,
-                        0.4,
-                        13.5,
-                        2.5,
-                        (rgb(0x333c57), rgb(0x1a1c2c), rgb(0x252a40)),
-                    ),
-                );
-                depth = 6.05 + 4.05;
-            } else {
-                depth = 6.05 + 5.85;
-            }
-            add_outline(&mut cv.img);
-            if prop == Prop::ToriiBack {
-                let (x, y) = project(6.13, 5.05, 14.6);
-                cv.dot(x, y, rgb(0xffcd75));
-                if hd {
-                    cv.dot(x, y + 0.5, rgb(0xffcd75));
-                }
-            }
-        }
-        Prop::Sofa => {
-            let (top, left, right) = (rgb(0x5b7fd6), rgb(0x3b5dc9), rgb(0x2f4aa3));
-            draw_box(
-                &mut cv,
-                &bx(0.1, 4.2, 0.35, 2.4, 0.0, 8.0, (top, left, right)),
-            );
-            draw_box(
-                &mut cv,
-                &bx(0.45, 4.2, 0.75, 2.4, 0.0, 3.5, (top, left, right)),
-            );
-            for j0 in [3.95, 6.6] {
-                draw_box(
-                    &mut cv,
-                    &bx(0.1, j0, 1.1, 0.25, 0.0, 5.0, (top, left, right)),
-                );
-            }
-            // A throw pillow.
-            draw_box(
-                &mut cv,
-                &bx(
-                    0.45,
-                    6.05,
-                    0.3,
-                    0.45,
-                    3.5,
-                    2.5,
-                    (rgb(0xffcd75), rgb(0xef7d57), rgb(0xd0604a)),
-                ),
-            );
-            add_outline(&mut cv.img);
-            // Seat cushion seams.
-            seam(&mut cv, (0.45, 5.4, 3.5), (1.2, 5.4, 3.5), shade(left, 0.8));
-            if hd {
-                seam(&mut cv, (0.1, 5.4, 7.5), (0.45, 5.4, 7.5), shade(left, 0.8));
-            }
-            depth = 0.5 + 4.2;
-        }
-        Prop::Table => {
-            draw_box(&mut cv, &bx(1.7, 5.0, 0.6, 1.0, 0.0, 3.0, wood()));
-            draw_box(
-                &mut cv,
-                &bx(
-                    1.85,
-                    5.2,
-                    0.2,
-                    0.2,
-                    3.0,
-                    1.5,
-                    (rgb(0xf4f4f4), rgb(0xc2c2d1), rgb(0xdadae6)),
-                ),
-            );
-            if hd {
-                draw_box(
-                    &mut cv,
-                    &bx(
-                        1.85,
-                        5.55,
-                        0.3,
-                        0.35,
-                        3.0,
-                        0.5,
-                        (rgb(0xb13e53), rgb(0x8f2f43), rgb(0x8f2f43)),
-                    ),
-                );
-            }
-            add_outline(&mut cv.img);
-            depth = 2.0 + 5.5;
-        }
-        Prop::Plant => {
-            draw_box(
-                &mut cv,
-                &bx(
-                    0.25,
-                    0.25,
-                    0.5,
-                    0.5,
-                    0.0,
-                    4.0,
-                    (rgb(0x5d3a2a), rgb(0xb06a45), rgb(0x8a5034)),
-                ),
-            );
-            // Leafy crown: a few overlapping ellipses shaded from light (top) to dark.
-            let (cx, cy) = project(0.5, 0.5, 4.0);
-            let leaves = [rgb(0x257179), rgb(0x38b764), rgb(0xa7f070)];
-            for (k, (ox, oy, rx, ry)) in [
-                (0.0, -4.5, 3.2, 3.2),
-                (-1.6, -6.2, 2.2, 2.0),
-                (1.5, -6.6, 2.0, 2.1),
-                (0.0, -8.2, 1.8, 1.6),
-            ]
-            .iter()
-            .enumerate()
-            {
-                cv.ellipse((cx + ox, cy + oy), (*rx, *ry), |p, bx_, by_| {
-                    let n = hash((bx_ * 7.0) as u32 * 31 + (by_ * 7.0) as u32 * 7 + k as u32);
-                    let tone = if by_ < cy + oy - ry * 0.3 && !n.is_multiple_of(3) {
-                        2
-                    } else if n.is_multiple_of(4) {
-                        0
-                    } else {
-                        1
-                    };
-                    *p = leaves[tone];
-                });
-            }
-            add_outline(&mut cv.img);
-            depth = 1.0;
-        }
-        Prop::Lamp => {
-            draw_box(
-                &mut cv,
-                &bx(0.3, 6.85, 0.08, 0.08, 0.0, 13.0, flat(rgb(0x333c57))),
-            );
-            draw_box(
-                &mut cv,
-                &bx(0.22, 6.77, 0.24, 0.24, 0.0, 0.6, flat(rgb(0x333c57))),
-            );
-            draw_box(
-                &mut cv,
-                &bx(
-                    0.1,
-                    6.65,
-                    0.45,
-                    0.45,
-                    12.0,
-                    3.0,
-                    (rgb(0xfff1c2), rgb(0xffcd75), rgb(0xf0b860)),
-                ),
-            );
-            add_outline(&mut cv.img);
-            depth = 0.3 + 6.85;
-        }
+fn build_whiteboard(cv: &mut Canvas) {
+    let frame = rgb(0x94b0c2);
+    draw_box(
+        cv,
+        &bx(0.05, 1.3, 0.2, 2.2, 5.0, 9.0, (frame, frame, rgb(0xf4f4f4))),
+    );
+    draw_box(cv, &bx(0.25, 1.5, 0.15, 1.8, 5.0, 0.8, flat(rgb(0x566c86))));
+    for j in [1.45, 3.25] {
+        draw_box(
+            cv,
+            &bx(0.12, j, 0.12, 0.12, 0.0, 5.0, (frame, rgb(0x566c86), frame)),
+        );
     }
-    (cv.img, depth)
+    add_outline(&mut cv.img);
+    // Writing on the board face (plane i = 0.25).
+    let ink = [rgb(0x3b5dc9), rgb(0xb13e53), rgb(0x38b764)];
+    for (k, (j, z, len)) in [
+        (1.6, 12.4, 0.9),
+        (1.6, 10.6, 1.3),
+        (1.7, 8.8, 0.7),
+        (2.75, 8.8, 0.55),
+    ]
+    .iter()
+    .enumerate()
+    {
+        seam(cv, (0.25, *j, *z), (0.25, j + len, *z), ink[k % 3]);
+    }
+    if cv.hd() {
+        // A tiny bar chart and a sticky note.
+        for (k, hgt) in [1.2, 2.0, 2.8].iter().enumerate() {
+            let j = 2.75 + k as f32 * 0.18;
+            seam(cv, (0.25, j, 10.0), (0.25, j, 10.0 + hgt), rgb(0xef7d57));
+        }
+        draw_box(
+            cv,
+            &bx(0.25, 1.4, 0.02, 0.25, 12.4, 1.4, flat(rgb(0xffcd75))),
+        );
+    }
 }
 
-/// Things that glow and animate on top of a prop, drawn untinted.
-fn draw_prop_fx(cv: &mut Canvas, prop: Prop, tick: usize, theme: Theme, alert: bool) {
-    let hd = cv.hd();
-    match prop {
-        Prop::Desk => {
-            // Scrolling code on both monitors (screen plane j = 0.45).
-            let colors = [rgb(0x73eff7), rgb(0xa7f070), rgb(0xffcd75), rgb(0xf4f4f4)];
-            let (rows, step, dz) = if hd { (6, 0.085, 0.7) } else { (3, 0.17, 1.4) };
-            for (m, i0) in [1.45, 2.45].iter().enumerate() {
-                for row in 0..rows {
-                    let seed = hash((tick / 8) as u32 + row as u32 * 17 + m as u32 * 101);
-                    let indent = if hd { (seed >> 4) % 3 } else { 0 } as f32;
-                    let len = if hd {
-                        2 + (seed % 5) as usize
-                    } else {
-                        1 + (seed % 3) as usize
-                    };
-                    for k in 0..len {
-                        let (x, y) = project(
-                            i0 + 0.1 + (indent + k as f32) * step,
-                            0.46,
-                            12.2 - row as f32 * dz,
-                        );
-                        cv.dot(x, y, colors[(seed as usize + k) % 4]);
-                    }
-                }
-                if hd && (tick / 15).is_multiple_of(2) {
-                    // Blinking cursor.
-                    let (x, y) = project(i0 + 0.1, 0.46, 12.2 - rows as f32 * dz);
-                    cv.dot(x, y, rgb(0xf4f4f4));
-                }
-            }
+fn build_desk(cv: &mut Canvas) {
+    let screen = (rgb(0x333c57), rgb(0x1a1c2c), rgb(0x252a40));
+    draw_box(cv, &bx(1.2, 0.15, 2.4, 0.95, 0.0, 6.0, wood()));
+    for i0 in [1.45, 2.45] {
+        draw_box(cv, &bx(i0 + 0.28, 0.35, 0.1, 0.1, 6.0, 2.0, flat(screen.0)));
+        draw_box(cv, &bx(i0, 0.3, 0.65, 0.15, 8.0, 5.0, screen));
+    }
+    draw_box(
+        cv,
+        &bx(
+            1.75,
+            0.7,
+            0.7,
+            0.25,
+            6.0,
+            0.6,
+            (rgb(0xd8dee9), rgb(0x94b0c2), rgb(0x94b0c2)),
+        ),
+    );
+    draw_box(
+        cv,
+        &bx(
+            3.2,
+            0.55,
+            0.2,
+            0.2,
+            6.0,
+            2.0,
+            (rgb(0xb13e53), rgb(0xef7d57), rgb(0xd0604a)),
+        ),
+    );
+    if cv.hd() {
+        build_desk_extras(cv);
+    }
+    add_outline(&mut cv.img);
+    if cv.hd() {
+        draw_keys(cv);
+    }
+    draw_drawers(cv);
+}
+
+/// A little succulent and a notebook.
+fn build_desk_extras(cv: &mut Canvas) {
+    draw_box(
+        cv,
+        &bx(
+            1.25,
+            0.25,
+            0.18,
+            0.18,
+            6.0,
+            1.2,
+            (rgb(0xb06a45), rgb(0xb06a45), rgb(0x8a5034)),
+        ),
+    );
+    draw_box(
+        cv,
+        &bx(1.27, 0.27, 0.14, 0.14, 7.2, 1.0, flat(rgb(0x38b764))),
+    );
+    draw_box(
+        cv,
+        &bx(
+            2.75,
+            0.6,
+            0.35,
+            0.3,
+            6.0,
+            0.4,
+            (rgb(0x41a6f6), rgb(0x3b5dc9), rgb(0x3b5dc9)),
+        ),
+    );
+}
+
+/// Key rows on the keyboard.
+fn draw_keys(cv: &mut Canvas) {
+    for (k, jj) in [0.77, 0.85].iter().enumerate() {
+        let mut i = 1.8 + k as f32 * 0.04;
+        while i < 2.4 {
+            let (x, y) = project(i, *jj, 6.6);
+            cv.dot(x, y, rgb(0x94b0c2));
+            i += 0.09;
         }
-        Prop::Racks => {
-            let (rows, cols) = if hd { (10, 3) } else { (6, 2) };
-            for (r, i0) in [4.7, 5.7].iter().enumerate() {
-                for row in 0..rows {
-                    for col in 0..cols {
-                        let seed = hash((tick / 6) as u32 * 31 + (r * 64 + row * 8 + col) as u32);
-                        let c = match seed % 7 {
-                            0 => rgb(0xffcd75),
-                            1 | 2 => rgb(0x1f6b3a),
-                            _ => rgb(0x38d96a),
-                        };
-                        let (ci, z) = if hd {
-                            (i0 + 0.16 + col as f32 * 0.1, 13.6 - row as f32 * 1.3)
-                        } else {
-                            (i0 + 0.2 + col as f32 * 0.35, 13.0 - row as f32 * 2.2)
-                        };
-                        let (x, y) = project(ci, 0.9, z);
-                        cv.dot(x, y, c);
-                    }
-                }
-            }
+    }
+}
+
+/// Drawers on the front face (plane j = 1.1) with handles.
+fn draw_drawers(cv: &mut Canvas) {
+    let (_, left, _) = wood();
+    for z in [2.0, 4.0] {
+        seam(cv, (2.6, 1.1, z), (3.55, 1.1, z), shade(left, 0.7));
+    }
+    for z in [1.0, 3.0, 5.0] {
+        let (x, y) = project(3.05, 1.1, z);
+        cv.dot(x, y, rgb(0xffcd75));
+    }
+}
+
+fn build_racks(cv: &mut Canvas) {
+    for i0 in [4.7, 5.7] {
+        draw_box(
+            cv,
+            &bx(
+                i0,
+                0.05,
+                0.9,
+                0.85,
+                0.0,
+                15.0,
+                (rgb(0x566c86), rgb(0x29304a), rgb(0x3a4466)),
+            ),
+        );
+    }
+    add_outline(&mut cv.img);
+    // Drive bays and vents on the front faces.
+    let bay = rgb(0x1f2338);
+    for i0 in [4.7, 5.7] {
+        for z in [3.0, 5.5, 8.0, 10.5] {
+            seam(cv, (i0 + 0.12, 0.9, z), (i0 + 0.78, 0.9, z), bay);
         }
-        Prop::ToriiFront if alert => {
-            // Paper lantern hanging from the tie beam, pulsing while someone waits.
-            let (x, y) = project(6.05, 4.95, 11.5);
-            let on = tick % 20 < 12;
-            let c = if on { rgb(0xffcd75) } else { rgb(0xef7d57) };
-            cv.ellipse((x, y + 1.6), (1.5, 1.6), |p, _, _| *p = c);
-            cv.block(x, y - 0.5, OUTLINE);
-            cv.block(x - 0.5, y + 3.0, OUTLINE);
-            if hd {
-                cv.line((x - 1.2, y + 1.6), (x + 1.2, y + 1.6), shade(c, 0.8));
-            }
+        if cv.hd() {
+            seam(
+                cv,
+                (i0 + 0.45, 0.9, 0.8),
+                (i0 + 0.45, 0.9, 14.2),
+                shade(rgb(0x29304a), 1.25),
+            );
         }
-        Prop::Table => {
-            // Coffee steam.
-            let (x, y) = project(1.95, 5.3, 5.5);
-            let phase = (tick / 6) % 3;
-            let c = if theme == Theme::Day {
-                rgb(0xffffff)
+    }
+}
+
+/// A post of the gate, with its stone foot.
+fn build_torii_post(cv: &mut Canvas, j: f32) {
+    let stone = (rgb(0xb4b4bc), rgb(0x74747e), rgb(0x92929c));
+    draw_box(cv, &bx(5.9, j, 0.3, 0.3, 0.0, 16.0, TORII_RED));
+    draw_box(cv, &bx(5.85, j - 0.05, 0.4, 0.4, 0.0, 1.5, stone));
+}
+
+const TORII_RED: (Px, Px, Px) = (rgb(0xe05050), rgb(0xc0404c), rgb(0x92303f));
+
+fn build_torii_back(cv: &mut Canvas) {
+    build_torii_post(cv, 3.9);
+    // Tie beam (nuki), top beam (kasagi) with its dark cap, and the name plaque.
+    // They live in the back layer so the front post and anyone under the gate
+    // overlap them.
+    draw_box(cv, &bx(5.92, 3.6, 0.26, 2.9, 12.0, 1.5, TORII_RED));
+    draw_box(cv, &bx(5.85, 3.3, 0.4, 3.5, 16.0, 1.5, TORII_RED));
+    draw_box(
+        cv,
+        &bx(
+            5.82,
+            3.15,
+            0.46,
+            3.8,
+            17.5,
+            1.0,
+            (rgb(0x333c57), rgb(0x1a1c2c), rgb(0x252a40)),
+        ),
+    );
+    draw_box(
+        cv,
+        &bx(
+            5.97,
+            4.85,
+            0.16,
+            0.4,
+            13.5,
+            2.5,
+            (rgb(0x333c57), rgb(0x1a1c2c), rgb(0x252a40)),
+        ),
+    );
+    add_outline(&mut cv.img);
+    let (x, y) = project(6.13, 5.05, 14.6);
+    cv.dot(x, y, rgb(0xffcd75));
+    if cv.hd() {
+        cv.dot(x, y + 0.5, rgb(0xffcd75));
+    }
+}
+
+fn build_torii_front(cv: &mut Canvas) {
+    build_torii_post(cv, 5.7);
+    add_outline(&mut cv.img);
+}
+
+fn build_sofa(cv: &mut Canvas) {
+    let (top, left, right) = (rgb(0x5b7fd6), rgb(0x3b5dc9), rgb(0x2f4aa3));
+    draw_box(cv, &bx(0.1, 4.2, 0.35, 2.4, 0.0, 8.0, (top, left, right)));
+    draw_box(cv, &bx(0.45, 4.2, 0.75, 2.4, 0.0, 3.5, (top, left, right)));
+    for j0 in [3.95, 6.6] {
+        draw_box(cv, &bx(0.1, j0, 1.1, 0.25, 0.0, 5.0, (top, left, right)));
+    }
+    // A throw pillow.
+    draw_box(
+        cv,
+        &bx(
+            0.45,
+            6.05,
+            0.3,
+            0.45,
+            3.5,
+            2.5,
+            (rgb(0xffcd75), rgb(0xef7d57), rgb(0xd0604a)),
+        ),
+    );
+    add_outline(&mut cv.img);
+    // Seat cushion seams.
+    seam(cv, (0.45, 5.4, 3.5), (1.2, 5.4, 3.5), shade(left, 0.8));
+    if cv.hd() {
+        seam(cv, (0.1, 5.4, 7.5), (0.45, 5.4, 7.5), shade(left, 0.8));
+    }
+}
+
+fn build_table(cv: &mut Canvas) {
+    draw_box(cv, &bx(1.7, 5.0, 0.6, 1.0, 0.0, 3.0, wood()));
+    draw_box(
+        cv,
+        &bx(
+            1.85,
+            5.2,
+            0.2,
+            0.2,
+            3.0,
+            1.5,
+            (rgb(0xf4f4f4), rgb(0xc2c2d1), rgb(0xdadae6)),
+        ),
+    );
+    if cv.hd() {
+        draw_box(
+            cv,
+            &bx(
+                1.85,
+                5.55,
+                0.3,
+                0.35,
+                3.0,
+                0.5,
+                (rgb(0xb13e53), rgb(0x8f2f43), rgb(0x8f2f43)),
+            ),
+        );
+    }
+    add_outline(&mut cv.img);
+}
+
+fn build_plant(cv: &mut Canvas) {
+    draw_box(
+        cv,
+        &bx(
+            0.25,
+            0.25,
+            0.5,
+            0.5,
+            0.0,
+            4.0,
+            (rgb(0x5d3a2a), rgb(0xb06a45), rgb(0x8a5034)),
+        ),
+    );
+    // Leafy crown: a few overlapping ellipses shaded from light (top) to dark.
+    let (cx, cy) = project(0.5, 0.5, 4.0);
+    let leaves = [rgb(0x257179), rgb(0x38b764), rgb(0xa7f070)];
+    for (k, (ox, oy, rx, ry)) in [
+        (0.0, -4.5, 3.2, 3.2),
+        (-1.6, -6.2, 2.2, 2.0),
+        (1.5, -6.6, 2.0, 2.1),
+        (0.0, -8.2, 1.8, 1.6),
+    ]
+    .iter()
+    .enumerate()
+    {
+        cv.ellipse((cx + ox, cy + oy), (*rx, *ry), |p, bx_, by_| {
+            let n = hash((bx_ * 7.0) as u32 * 31 + (by_ * 7.0) as u32 * 7 + k as u32);
+            let tone = if by_ < cy + oy - ry * 0.3 && !n.is_multiple_of(3) {
+                2
+            } else if n.is_multiple_of(4) {
+                0
             } else {
-                rgb(0x94b0c2)
+                1
             };
-            for k in 0..3usize {
-                let dx = if (phase + k).is_multiple_of(2) {
-                    0.0
-                } else {
-                    0.5
-                };
-                let dy = k as f32 * 1.2 + (phase % 2) as f32 * 0.5;
-                if hd {
-                    cv.dot(x + dx, y - dy, c);
-                } else if k < 2 {
-                    cv.block(x + dx.round(), y - (dy * 1.6).round(), c);
-                }
-            }
+            *p = leaves[tone];
+        });
+    }
+    add_outline(&mut cv.img);
+}
+
+fn build_lamp(cv: &mut Canvas) {
+    draw_box(
+        cv,
+        &bx(0.3, 6.85, 0.08, 0.08, 0.0, 13.0, flat(rgb(0x333c57))),
+    );
+    draw_box(
+        cv,
+        &bx(0.22, 6.77, 0.24, 0.24, 0.0, 0.6, flat(rgb(0x333c57))),
+    );
+    draw_box(
+        cv,
+        &bx(
+            0.1,
+            6.65,
+            0.45,
+            0.45,
+            12.0,
+            3.0,
+            (rgb(0xfff1c2), rgb(0xffcd75), rgb(0xf0b860)),
+        ),
+    );
+    add_outline(&mut cv.img);
+}
+
+/// Scrolling code on both monitors (screen plane j = 0.45).
+fn draw_code(cv: &mut Canvas, now: &Moment) {
+    for (monitor, i0) in [1.45, 2.45].into_iter().enumerate() {
+        draw_screen(cv, i0, monitor as u32 * 101, now.tick);
+    }
+}
+
+/// The screen of the monitor at `i0`; `seed` sets its code apart from the other's.
+fn draw_screen(cv: &mut Canvas, i0: f32, seed: u32, tick: usize) {
+    // Rows of code, and the step from one letter and one row to the next.
+    let (rows, step, dz) = if cv.hd() {
+        (6, 0.085, 0.7)
+    } else {
+        (3, 0.17, 1.4)
+    };
+    let at = |col: f32, row: u32| project(i0 + 0.1 + col * step, 0.46, 12.2 - row as f32 * dz);
+    for row in 0..rows {
+        let line = hash((tick / 8) as u32 + row * 17 + seed);
+        draw_code_line(cv, line, |col| at(col, row));
+    }
+    let cursor = cv.hd() && (tick / 15).is_multiple_of(2);
+    if cursor {
+        let (x, y) = at(0.0, rows);
+        cv.dot(x, y, rgb(0xf4f4f4));
+    }
+}
+
+/// A line of code made up from `seed`, with its columns `at` these points.
+fn draw_code_line(cv: &mut Canvas, seed: u32, at: impl Fn(f32) -> (f32, f32)) {
+    let colors = [rgb(0x73eff7), rgb(0xa7f070), rgb(0xffcd75), rgb(0xf4f4f4)];
+    let (indent, len) = if cv.hd() {
+        ((seed >> 4) % 3, 2 + seed % 5)
+    } else {
+        (0, 1 + seed % 3)
+    };
+    for k in 0..len {
+        let (x, y) = at(indent as f32 + k as f32);
+        cv.dot(x, y, colors[(seed as usize + k as usize) % 4]);
+    }
+}
+
+/// Blinking lights on the servers.
+fn draw_leds(cv: &mut Canvas, now: &Moment) {
+    // Rows and columns, where the first light is, and the step to the next.
+    let (rows, cols, (i, di), (z, dz)) = if cv.hd() {
+        (10, 3, (0.16, 0.1), (13.6, 1.3))
+    } else {
+        (6, 2, (0.2, 0.35), (13.0, 2.2))
+    };
+    for (rack, i0) in [4.7, 5.7].iter().enumerate() {
+        for light in 0..rows * cols {
+            let (row, col) = (light / cols, light % cols);
+            let seed = hash((now.tick / 6) as u32 * 31 + (rack * 64 + row * 8 + col) as u32);
+            let (x, y) = project(i0 + i + col as f32 * di, 0.9, z - row as f32 * dz);
+            cv.dot(x, y, led_color(seed));
         }
-        _ => {}
+    }
+}
+
+fn led_color(seed: u32) -> Px {
+    match seed % 7 {
+        0 => rgb(0xffcd75),
+        1 | 2 => rgb(0x1f6b3a),
+        _ => rgb(0x38d96a),
+    }
+}
+
+/// Paper lantern hanging from the tie beam, pulsing while someone waits.
+fn draw_lantern(cv: &mut Canvas, now: &Moment) {
+    if !now.alert {
+        return;
+    }
+    let (x, y) = project(6.05, 4.95, 11.5);
+    let c = if lantern_is_bright(now.tick) {
+        rgb(0xffcd75)
+    } else {
+        rgb(0xef7d57)
+    };
+    cv.ellipse((x, y + 1.6), (1.5, 1.6), |p, _, _| *p = c);
+    cv.block(x, y - 0.5, OUTLINE);
+    cv.block(x - 0.5, y + 3.0, OUTLINE);
+    if cv.hd() {
+        cv.line((x - 1.2, y + 1.6), (x + 1.2, y + 1.6), shade(c, 0.8));
+    }
+}
+
+fn lantern_is_bright(tick: usize) -> bool {
+    tick % 20 < 12
+}
+
+/// Coffee steam.
+fn draw_steam(cv: &mut Canvas, now: &Moment) {
+    let (x, y) = project(1.95, 5.3, 5.5);
+    let c = if now.theme == Theme::Day {
+        rgb(0xffffff)
+    } else {
+        rgb(0x94b0c2)
+    };
+    let phase = (now.tick / 6) % 3;
+    for k in 0..3 {
+        let dx = [0.0, 0.5][(phase + k) % 2];
+        let dy = k as f32 * 1.2 + (phase % 2) as f32 * 0.5;
+        if cv.hd() {
+            cv.dot(x + dx, y - dy, c);
+        } else if k < 2 {
+            cv.block(x + dx.round(), y - (dy * 1.6).round(), c);
+        }
     }
 }
 
@@ -1457,7 +1645,6 @@ const HEAD_FRONT: [&str; 7] = [
     ".osssssso.",
     "..oSSSSo..",
 ];
-const HEAD_FRONT_BLINK_ROW: &str = "ohssSsssSo";
 const HEAD_BACK: [&str; 7] = [
     "..oooooo..",
     ".ohhhhHho.",
@@ -1570,8 +1757,135 @@ const HD_LEGS_SIT: [&str; 6] = [
     "....................",
     "....................",
 ];
-const HD_BLINK_ROWS: [(usize, &str); 2] =
-    [(9, "ohssssssssssssssssho"), (10, "odssssssssssssssssdo")];
+/// Long hair falling down the back, over the shirt. Tapers towards the ends so the shoulders
+/// still show.
+const HD_HAIR_BACK: [&str; 9] = [
+    "....oDhhhhhhhhDo....",
+    "....oDhhhhhhhhDo....",
+    "....oDhhhhhhhhDo....",
+    "....oDhhhhhhhhDo....",
+    "....oDhhhhhhhhDo....",
+    "....oDhhhhhhhhDo....",
+    "......oDhhhhDo......",
+    "......oDhhhhDo......",
+    ".......oooooo.......",
+];
+/// Locks of long hair framing the face and falling over the shoulders.
+const HD_HAIR_FRONT: [&str; 10] = [
+    "ohD..............Dho",
+    "ohD..............Dho",
+    "ohD..............Dho",
+    "ohD..............Dho",
+    "ohD..............Dho",
+    "ohD..............Dho",
+    "ohD..............Dho",
+    "ohD..............Dho",
+    "ohD..............Dho",
+    "ooo..............ooo",
+];
+
+/// Rows of pixels, and the row of the frame they start at.
+type Part = (i32, &'static [&'static str]);
+
+/// The parts a character is put together from, at one detail level.
+struct Art {
+    size: (u32, u32),
+    head_front: Part,
+    /// Eyes closed, over `head_front`.
+    blink: Part,
+    head_back: Part,
+    /// Long hair, over the head or under its back. Too fine for the native size.
+    hair_front: Part,
+    hair_back: Part,
+    body: Part,
+    typing: [Part; 2],
+    stand: Part,
+    /// The four phases of a stride.
+    stride: [Part; 4],
+    sit: Part,
+}
+
+const NATIVE_ART: Art = Art {
+    size: (SPRITE_W, SPRITE_H),
+    head_front: (0, &HEAD_FRONT),
+    blink: (4, &["ohssSsssSo"]),
+    head_back: (0, &HEAD_BACK),
+    hair_front: (0, &[]),
+    hair_back: (0, &[]),
+    body: (7, &BODY_SIDE),
+    typing: [(7, &BODY_TYPE_A), (7, &BODY_TYPE_B)],
+    stand: (11, &LEGS_STAND),
+    stride: [
+        (11, &LEGS_STAND),
+        (11, &LEGS_STEP_A),
+        (11, &LEGS_STAND),
+        (11, &LEGS_STEP_B),
+    ],
+    sit: (11, &LEGS_SIT),
+};
+
+const HD_ART: Art = Art {
+    size: (SPRITE_W * 2, SPRITE_H * 2),
+    head_front: (0, &HD_HEAD_FRONT),
+    blink: (9, &["ohssssssssssssssssho", "odssssssssssssssssdo"]),
+    head_back: (0, &HD_HEAD_BACK),
+    hair_front: (10, &HD_HAIR_FRONT),
+    hair_back: (10, &HD_HAIR_BACK),
+    body: (14, &HD_BODY_SIDE),
+    typing: [(14, &HD_BODY_TYPE_A), (14, &HD_BODY_TYPE_B)],
+    stand: (22, &HD_LEGS_STAND),
+    stride: [
+        (22, &HD_LEGS_STAND),
+        (22, &HD_LEGS_STEP_A),
+        (22, &HD_LEGS_STAND),
+        (22, &HD_LEGS_STEP_B),
+    ],
+    sit: (22, &HD_LEGS_SIT),
+};
+
+impl Art {
+    fn body(&self, pose: Pose, tick: usize) -> Part {
+        match pose {
+            Pose::Work => self.typing[(tick / 5) % 2],
+            Pose::Idle | Pose::Walk | Pose::Sit => self.body,
+        }
+    }
+
+    fn legs(&self, pose: Pose, tick: usize) -> Part {
+        match pose {
+            Pose::Walk => self.stride[stride_phase(tick)],
+            Pose::Sit => self.sit,
+            Pose::Idle | Pose::Work => self.stand,
+        }
+    }
+
+    /// The head and long hair, from the back layer to the front one.
+    fn head(&self, look: &AgentLook, front: bool, tick: usize) -> Vec<Part> {
+        let blink = (tick % 90 < 4).then_some(self.blink);
+        let hair = |part: Part| look.long_hair.then_some(part);
+        let parts = if front {
+            [Some(self.head_front), blink, hair(self.hair_front)]
+        } else {
+            [hair(self.hair_back), Some(self.head_back), None]
+        };
+        parts.into_iter().flatten().collect()
+    }
+}
+
+fn stride_phase(tick: usize) -> usize {
+    (tick / 4) % 4
+}
+
+/// How far the upper body is lowered: on passing frames while walking, and slowly with each
+/// breath when idle.
+fn bob(pose: Pose, tick: usize) -> i32 {
+    let down = match pose {
+        Pose::Walk => stride_phase(tick) % 2,
+        Pose::Idle | Pose::Sit => (tick / 20) % 2,
+        Pose::Work => 0,
+    };
+    down as i32
+}
 
 const ALERT_BUBBLE: [&str; 7] = [
     "ooooo", "owrwo", "owrwo", "owwwo", "owrwo", "ooooo", ".oo..",
@@ -1653,29 +1967,37 @@ impl AgentLook {
     }
 
     fn color(&self, ch: char) -> Option<Px> {
-        Some(match ch {
-            'o' => OUTLINE,
-            'h' => self.hair,
-            'H' => mix(self.hair, rgb(0xffffff), 0.35),
-            'd' => shade(self.hair, 0.7),
-            's' => self.skin,
-            'S' => shade(self.skin, 0.82),
-            'e' => OUTLINE,
-            'c' => self.shirt,
-            'C' => shade(self.shirt, 0.78),
-            'p' => rgb(0x333c57),
-            'w' => rgb(0xf4f4f4),
-            'r' => rgb(0xb13e53),
-            'L' => mix(self.shirt, rgb(0xffffff), 0.35),
-            'P' => rgb(0x242a40),
-            'f' => rgb(0x5a3c32),
-            'F' => rgb(0x96705a),
-            'b' => mix(self.skin, rgb(0xff7b9c), 0.45),
-            'm' => rgb(0xaa4650),
-            _ => return None,
-        })
+        let (_, color) = PALETTE.iter().find(|(c, _)| *c == ch)?;
+        Some(color(self))
     }
 }
+
+/// A colour that depends on who is drawn.
+type LookColor = fn(&AgentLook) -> Px;
+
+/// What each letter of the pixel maps stands for. Other characters are left clear.
+const PALETTE: [(char, LookColor); 20] = [
+    ('o', |_| OUTLINE),
+    ('h', |look| look.hair),
+    ('H', |look| mix(look.hair, rgb(0xffffff), 0.35)),
+    ('d', |look| shade(look.hair, 0.7)),
+    ('D', |look| shade(look.hair, 0.75)),
+    ('s', |look| look.skin),
+    ('S', |look| shade(look.skin, 0.82)),
+    ('e', |_| OUTLINE),
+    ('c', |look| look.shirt),
+    ('C', |look| shade(look.shirt, 0.78)),
+    ('L', |look| mix(look.shirt, rgb(0xffffff), 0.35)),
+    ('p', |_| rgb(0x333c57)),
+    ('P', |_| rgb(0x242a40)),
+    ('f', |_| rgb(0x5a3c32)),
+    ('F', |_| rgb(0x96705a)),
+    ('b', |look| mix(look.skin, rgb(0xff7b9c), 0.45)),
+    ('m', |_| rgb(0xaa4650)),
+    ('w', |_| rgb(0xf4f4f4)),
+    ('r', |_| rgb(0xb13e53)),
+    ('y', |_| SPOTLIGHT),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pose {
@@ -1706,10 +2028,10 @@ fn scale2x(src: &RgbaImage) -> RgbaImage {
         for x in 0..w {
             let p = at(x, y);
             let (a, b, c, d) = (at(x, y - 1), at(x + 1, y), at(x - 1, y), at(x, y + 1));
-            let e0 = if c == a && c != d && a != b { a } else { p };
-            let e1 = if a == b && a != c && b != d { b } else { p };
-            let e2 = if d == c && d != b && c != a { c } else { p };
-            let e3 = if b == d && b != a && d != c { d } else { p };
+            let e0 = corner(p, [a, c], [b, d]);
+            let e1 = corner(p, [a, b], [c, d]);
+            let e2 = corner(p, [d, c], [a, b]);
+            let e3 = corner(p, [d, b], [a, c]);
             let (ox, oy) = (x as u32 * 2, y as u32 * 2);
             out.put_pixel(ox, oy, e0);
             out.put_pixel(ox + 1, oy, e1);
@@ -1718,6 +2040,16 @@ fn scale2x(src: &RgbaImage) -> RgbaImage {
         }
     }
     out
+}
+
+/// One of the four pixels `p` becomes: the colour of the two neighbours that `touch` that
+/// corner when they agree, and the `others` differ.
+fn corner(p: Px, touch: [Px; 2], others: [Px; 2]) -> Px {
+    if touch[0] == touch[1] && !others.contains(&touch[0]) {
+        touch[0]
+    } else {
+        p
+    }
 }
 
 /// Renders one character frame: 10x14 at `hd = false`, 20x28 with a detailed face at HD.
@@ -1730,132 +2062,26 @@ pub fn character_frame(
     tick: usize,
     hd: bool,
 ) -> RgbaImage {
-    let blink = front && (tick % 90) < 4;
-    let head: Vec<&str> = if front {
-        let mut h = HEAD_FRONT.to_vec();
-        if blink {
-            h[4] = HEAD_FRONT_BLINK_ROW;
-        }
-        h
-    } else {
-        HEAD_BACK.to_vec()
-    };
-    let step = (tick / 4) % 4;
-    let body: [&str; 4] = match pose {
-        Pose::Work if (tick / 5).is_multiple_of(2) => BODY_TYPE_A,
-        Pose::Work => BODY_TYPE_B,
-        _ => BODY_SIDE,
-    };
-    let legs = match pose {
-        Pose::Walk => match step {
-            1 => LEGS_STEP_A,
-            3 => LEGS_STEP_B,
-            _ => LEGS_STAND,
-        },
-        Pose::Sit => LEGS_SIT,
-        _ => LEGS_STAND,
-    };
-    // Bob: lift the upper body on passing frames while walking, breathe slowly when idle.
-    let bob = match pose {
-        Pose::Walk if step % 2 == 1 => 1,
-        Pose::Idle | Pose::Sit if (tick / 20) % 2 == 1 => 1,
-        _ => 0,
-    };
-
-    let mut img = RgbaImage::from_pixel(SPRITE_W, SPRITE_H, TRANSPARENT);
-    paint_map(&mut img, &legs, 0, 11, look);
-    paint_map(&mut img, &body, 0, 7 + bob, look);
-    paint_map(&mut img, &head, 0, bob, look);
-
-    if hd {
-        img = character_frame_hd(look, pose, front, blink, step, bob, tick);
+    let art = if hd { &HD_ART } else { &NATIVE_ART };
+    let mut img = RgbaImage::from_pixel(art.size.0, art.size.1, TRANSPARENT);
+    let (y, legs) = art.legs(pose, tick);
+    paint_map(&mut img, legs, 0, y, look);
+    let mut upper = vec![art.body(pose, tick)];
+    upper.extend(art.head(look, front, tick));
+    for (y, rows) in upper {
+        paint_map(&mut img, rows, 0, y + bob(pose, tick), look);
     }
-
     if flip {
-        imageops::flip_horizontal(&img)
-    } else {
-        img
-    }
-}
-
-fn character_frame_hd(
-    look: &AgentLook,
-    pose: Pose,
-    front: bool,
-    blink: bool,
-    step: usize,
-    bob: i32,
-    tick: usize,
-) -> RgbaImage {
-    let head: Vec<&str> = if front {
-        let mut h = HD_HEAD_FRONT.to_vec();
-        if blink {
-            for (row, text) in HD_BLINK_ROWS {
-                h[row] = text;
-            }
-        }
-        h
-    } else {
-        HD_HEAD_BACK.to_vec()
-    };
-    let body: [&str; 8] = match pose {
-        Pose::Work if (tick / 5).is_multiple_of(2) => HD_BODY_TYPE_A,
-        Pose::Work => HD_BODY_TYPE_B,
-        _ => HD_BODY_SIDE,
-    };
-    let legs = match pose {
-        Pose::Walk => match step {
-            1 => HD_LEGS_STEP_A,
-            3 => HD_LEGS_STEP_B,
-            _ => HD_LEGS_STAND,
-        },
-        Pose::Sit => HD_LEGS_SIT,
-        _ => HD_LEGS_STAND,
-    };
-    let mut img = RgbaImage::from_pixel(SPRITE_W * 2, SPRITE_H * 2, TRANSPARENT);
-    paint_map(&mut img, &legs, 0, 22, look);
-    paint_map(&mut img, &body, 0, 14 + bob, look);
-    if look.long_hair && !front {
-        // Hair falling down the back, drawn over the shirt and under nothing.
-        for y in 10..18 {
-            // Tapers towards the ends so the shoulders still show.
-            let inset = if y >= 16 { 6 } else { 4 };
-            for x in inset..(20 - inset) {
-                let edge = x == inset || x == 19 - inset;
-                let c = if edge {
-                    OUTLINE
-                } else if x == inset + 1 || x == 18 - inset {
-                    shade(look.hair, 0.75)
-                } else {
-                    look.hair
-                };
-                put(&mut img, x, y + bob, c);
-            }
-        }
-        for x in 7..13 {
-            put(&mut img, x, 18 + bob, OUTLINE);
-        }
-    }
-    paint_map(&mut img, &head, 0, bob, look);
-    if look.long_hair && front {
-        // Locks framing the face and falling over the shoulders.
-        for y in 10..19 {
-            for (x, c) in [
-                (0, OUTLINE),
-                (1, look.hair),
-                (2, shade(look.hair, 0.75)),
-                (17, shade(look.hair, 0.75)),
-                (18, look.hair),
-                (19, OUTLINE),
-            ] {
-                put(&mut img, x, y + bob, c);
-            }
-        }
-        for x in [0, 1, 2, 17, 18, 19] {
-            put(&mut img, x, 19 + bob, OUTLINE);
-        }
+        imageops::flip_horizontal_in_place(&mut img);
     }
     img
+}
+
+/// A small picture from its pixel map, at the scene's detail level.
+fn icon(rows: &[&str], look: &AgentLook, hd: bool) -> RgbaImage {
+    let mut img = RgbaImage::from_pixel(rows[0].len() as u32, rows.len() as u32, TRANSPARENT);
+    paint_map(&mut img, rows, 0, 0, look);
+    if hd { scale2x(&img) } else { img }
 }
 
 /// What the scene needs to know about one agent.
@@ -1868,6 +2094,38 @@ pub struct AgentSprite {
     pub alert: bool,
     /// Being inspected: a light ring is drawn on the floor around the feet.
     pub focused: bool,
+}
+
+impl AgentSprite {
+    /// The base pixel its feet are on.
+    fn feet(&self) -> (f32, f32) {
+        let (x, y) = project(self.pos.0, self.pos.1, 0.0);
+        (x.round(), y.round())
+    }
+
+    /// The top left base pixel of its frame.
+    fn corner(&self) -> (i64, i64) {
+        let (x, y) = self.feet();
+        let raised = if self.pose == Pose::Sit { 2 } else { 0 };
+        let top = y as i64 - SPRITE_H as i64 + 1 - raised;
+        (x as i64 - SPRITE_W as i64 / 2, top)
+    }
+}
+
+/// Something that stands in the room.
+enum Item<'a> {
+    Prop(&'a Furniture),
+    Agent(&'a AgentSprite),
+}
+
+impl Item<'_> {
+    /// Where it stands from back (0) to front.
+    fn depth(&self) -> f32 {
+        match self {
+            Item::Prop(f) => f.spec.depth,
+            Item::Agent(a) => a.pos.0 + a.pos.1,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1926,14 +2184,16 @@ impl Scene {
         }
         self.room = draw_room(self.theme, d);
         let tint = self.theme.tint();
-        self.furniture = PROPS
-            .into_iter()
-            .map(|prop| {
-                let (mut layer, depth) = build_prop(prop, d);
-                if prop != Prop::Lamp {
+        self.furniture = const { &PROPS }
+            .iter()
+            .map(|spec| {
+                let mut cv = Canvas::new(d, TRANSPARENT);
+                (spec.build)(&mut cv);
+                let mut layer = cv.img;
+                if spec.prop != Prop::Lamp {
                     tint_image(&mut layer, tint);
                 }
-                Furniture { prop, layer, depth }
+                Furniture { spec, layer }
             })
             .collect();
     }
@@ -1944,100 +2204,88 @@ impl Scene {
             img: self.room.clone(),
             d: self.detail as f32,
         };
-        let hd = cv.hd();
-        let any_alert = agents.iter().any(|a| a.alert);
-
-        enum Item<'a> {
-            Prop(&'a Furniture),
-            Agent(&'a AgentSprite),
+        let now = Moment {
+            tick,
+            theme: self.theme,
+            alert: agents.iter().any(|a| a.alert),
+        };
+        for item in self.back_to_front(agents) {
+            self.draw_item(&mut cv, item, &now);
         }
-        let mut items: Vec<(f32, Item)> = self
-            .furniture
-            .iter()
-            .map(|f| (f.depth, Item::Prop(f)))
-            .collect();
-        for a in agents {
-            items.push((a.pos.0 + a.pos.1, Item::Agent(a)));
-        }
-        items.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-        let tint = self.theme.tint();
-        let dd = self.detail as i64;
-        for (_, item) in items {
-            match item {
-                Item::Prop(f) => {
-                    imageops::overlay(&mut cv.img, &f.layer, 0, 0);
-                    draw_prop_fx(&mut cv, f.prop, tick, self.theme, any_alert);
-                }
-                Item::Agent(a) => {
-                    let (fx, fy) = project(a.pos.0, a.pos.1, 0.0);
-                    let (fx, fy) = (fx.round(), fy.round());
-                    if a.focused {
-                        draw_spotlight(&mut cv, (fx, fy - 0.3));
-                    }
-                    // Soft contact shadow.
-                    cv.ellipse((fx, fy - 0.3), (3.6, 1.3), |p, _, _| *p = shade(*p, 0.65));
-                    let mut frame = character_frame(&a.look, a.pose, a.front, a.flip, tick, hd);
-                    tint_image(
-                        &mut frame,
-                        [tint[0].max(0.8), tint[1].max(0.8), tint[2].max(0.9)],
-                    );
-                    let sit = if a.pose == Pose::Sit { 2 } else { 0 };
-                    let left = (fx as i64 - SPRITE_W as i64 / 2) * dd;
-                    let top = (fy as i64 - SPRITE_H as i64 + 1 - sit) * dd;
-                    imageops::overlay(&mut cv.img, &frame, left, top);
-                    if a.alert && tick % 16 < 11 {
-                        let mut bubble = RgbaImage::from_pixel(5, 7, TRANSPARENT);
-                        paint_map(&mut bubble, &ALERT_BUBBLE, 0, 0, &a.look);
-                        if hd {
-                            bubble = scale2x(&bubble);
-                        }
-                        imageops::overlay(&mut cv.img, &bubble, left + 7 * dd, top - 7 * dd);
-                    }
-                }
-            }
-        }
-
         // The inspected agent's marker goes on last, so furniture in front (the desk, the
         // gate) can hide its floor ring but never this.
         for a in agents.iter().filter(|a| a.focused) {
-            let (fx, fy) = project(a.pos.0, a.pos.1, 0.0);
-            let sit = if a.pose == Pose::Sit { 2 } else { 0 };
-            let head = fy.round() as i64 - SPRITE_H as i64 + 1 - sit;
-            let mut mark = RgbaImage::from_pixel(7, 4, TRANSPARENT);
-            for (y, row) in FOCUS_MARK.iter().enumerate() {
-                for (x, ch) in row.chars().enumerate() {
-                    let c = match ch {
-                        'o' => OUTLINE,
-                        'y' => SPOTLIGHT,
-                        _ => continue,
-                    };
-                    mark.put_pixel(x as u32, y as u32, c);
-                }
-            }
-            if hd {
-                mark = scale2x(&mark);
-            }
-            imageops::overlay(
-                &mut cv.img,
-                &mark,
-                (fx.round() as i64 - 3) * dd,
-                (head - 5) * dd,
-            );
+            self.draw_icon(&mut cv, a, &FOCUS_MARK, (2, -5));
         }
-
         if self.theme == Theme::Night && self.custom_bg.is_none() {
-            let (lx, ly) = project(0.33, 6.88, 13.0);
-            glow(&mut cv, (lx, ly), 18.0, [255.0, 190.0, 110.0], 0.35);
-            let (mx, my) = project(2.4, 0.6, 10.0);
-            glow(&mut cv, (mx, my), 12.0, [115.0, 239.0, 247.0], 0.22);
-            if any_alert {
-                let (gx, gy) = project(6.05, 4.95, 10.0);
-                let pulse = if tick % 20 < 12 { 0.35 } else { 0.2 };
-                glow(&mut cv, (gx, gy), 10.0, [255.0, 140.0, 90.0], pulse);
-            }
+            draw_night_lights(&mut cv, &now);
         }
         cv.img
+    }
+
+    fn back_to_front<'a>(&'a self, agents: &'a [AgentSprite]) -> Vec<Item<'a>> {
+        let furniture = self.furniture.iter().map(Item::Prop);
+        let mut items: Vec<Item> = furniture.chain(agents.iter().map(Item::Agent)).collect();
+        let order = |a: &Item, b: &Item| a.depth().partial_cmp(&b.depth());
+        items.sort_by(|a, b| order(a, b).unwrap_or(std::cmp::Ordering::Equal));
+        items
+    }
+
+    fn draw_item(&self, cv: &mut Canvas, item: Item, now: &Moment) {
+        match item {
+            Item::Prop(f) => {
+                imageops::overlay(&mut cv.img, &f.layer, 0, 0);
+                (f.spec.fx)(cv, now);
+            }
+            Item::Agent(a) => self.draw_agent(cv, a, now.tick),
+        }
+    }
+
+    fn draw_agent(&self, cv: &mut Canvas, a: &AgentSprite, tick: usize) {
+        let (x, y) = a.feet();
+        if a.focused {
+            draw_spotlight(cv, (x, y - 0.3));
+        }
+        // Soft contact shadow.
+        cv.ellipse((x, y - 0.3), (3.6, 1.3), |p, _, _| *p = shade(*p, 0.65));
+        let mut frame = character_frame(&a.look, a.pose, a.front, a.flip, tick, cv.hd());
+        // Lighter than the furniture, so agents stand out at night.
+        let [r, g, b] = self.theme.tint();
+        tint_image(&mut frame, [r.max(0.8), g.max(0.8), b.max(0.9)]);
+        self.overlay(cv, &frame, a.corner());
+        if a.alert && tick % 16 < 11 {
+            self.draw_icon(cv, a, &ALERT_BUBBLE, (7, -7));
+        }
+    }
+
+    /// Draws a small picture `offset` base pixels from the corner of an agent's frame.
+    fn draw_icon(&self, cv: &mut Canvas, a: &AgentSprite, rows: &[&str], offset: (i64, i64)) {
+        let picture = icon(rows, &a.look, cv.hd());
+        let (x, y) = a.corner();
+        self.overlay(cv, &picture, (x + offset.0, y + offset.1));
+    }
+
+    /// Lays `layer` over the canvas with its corner at a base pixel.
+    fn overlay(&self, cv: &mut Canvas, layer: &RgbaImage, at: (i64, i64)) {
+        let d = self.detail as i64;
+        imageops::overlay(&mut cv.img, layer, at.0 * d, at.1 * d);
+    }
+}
+
+/// The lamp, the monitors, and the lantern while someone waits.
+fn draw_night_lights(cv: &mut Canvas, now: &Moment) {
+    let lamp = project(0.33, 6.88, 13.0);
+    glow(cv, lamp, 18.0, [255.0, 190.0, 110.0], 0.35);
+    let monitors = project(2.4, 0.6, 10.0);
+    glow(cv, monitors, 12.0, [115.0, 239.0, 247.0], 0.22);
+    if now.alert {
+        let lantern = project(6.05, 4.95, 10.0);
+        let strength = if lantern_is_bright(now.tick) {
+            0.35
+        } else {
+            0.2
+        };
+        glow(cv, lantern, 10.0, [255.0, 140.0, 90.0], strength);
     }
 }
 
@@ -2141,6 +2389,47 @@ mod tests {
         let out = scale2x(&src);
         assert_eq!((out.width(), out.height()), (6, 4));
         assert!(out.pixels().all(|p| *p == rgb(0x123456)));
+    }
+
+    #[test]
+    fn scale2x_rounds_a_diagonal() {
+        let (o, x) = (TRANSPARENT, OUTLINE);
+        let src = RgbaImage::from_fn(2, 2, |i, j| if i == j { x } else { o });
+        let out = scale2x(&src);
+        let row = |y| (0..4).map(|i| out[(i, y)] == x).collect::<Vec<bool>>();
+        assert_eq!(row(0), [true, true, false, false]);
+        assert_eq!(row(1), [true, false, true, false]);
+        assert_eq!(row(2), [false, true, false, true]);
+        assert_eq!(row(3), [false, false, true, true]);
+    }
+
+    #[test]
+    fn pixel_maps_are_even_and_every_letter_has_a_colour() {
+        for art in [&NATIVE_ART, &HD_ART] {
+            let mut parts = vec![art.head_front, art.blink, art.head_back, art.body];
+            parts.extend([art.hair_front, art.hair_back, art.stand, art.sit]);
+            parts.extend(art.typing.into_iter().chain(art.stride));
+            for (y, rows) in parts {
+                assert!(y as usize + rows.len() <= art.size.1 as usize);
+                for row in rows {
+                    assert_eq!(row.len(), art.size.0 as usize, "{row}");
+                }
+                let letters = rows.iter().flat_map(|row| row.chars());
+                for ch in letters.filter(|ch| *ch != '.') {
+                    let known = PALETTE.iter().filter(|(c, _)| *c == ch).count();
+                    assert_eq!(known, 1, "{ch}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_hair_shows_from_both_sides_at_hd() {
+        let look = |long| AgentLook::from_colors("a", [200, 10, 10], [10, 10, 200], long);
+        for front in [true, false] {
+            let frame = |long| character_frame(&look(long), Pose::Idle, front, false, 0, true);
+            assert!(frame(true) != frame(false), "front: {front}");
+        }
     }
 
     #[test]
