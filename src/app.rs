@@ -1912,9 +1912,17 @@ impl App {
     fn resume_phase(&mut self, phase: Phase, stopped: Vec<Pending>) {
         match phase {
             Phase::Main | Phase::Review => self.resume_work(phase, stopped),
-            Phase::Gate => self.open_gate(),
-            Phase::Hold => self.open_hold(),
+            Phase::Gate | Phase::Hold | Phase::Unlisted => self.ask_again(phase),
             Phase::Integrate => self.resume_integration(),
+        }
+    }
+
+    /// Puts the question the chain waited on back in the approval bar.
+    fn ask_again(&mut self, phase: Phase) {
+        match phase {
+            Phase::Gate => self.open_gate(),
+            Phase::Unlisted => self.ask_to_list_again(),
+            _ => self.open_hold(),
         }
     }
 
@@ -2074,13 +2082,40 @@ impl App {
         }
         chain.listing = None;
         self.chain_changed = true;
-        if let Err(why) = self.take_tickets(list) {
+        match list {
+            Ok(tickets) => self.work_listed(tickets),
+            Err(e) => {
+                chain.list_error = Some(format!("couldn't list tickets: {}", first_line(&e)));
+                self.ask_to_list_again();
+            }
+        }
+    }
+
+    fn work_listed(&mut self, tickets: Vec<Ticket>) {
+        if let Err(why) = self.take_tickets(tickets) {
             self.fail_stage(why);
         }
     }
 
-    fn take_tickets(&mut self, list: Result<Vec<Ticket>, String>) -> Result<(), String> {
-        let mut tickets = list.map_err(|e| format!("couldn't list tickets: {}", first_line(&e)))?;
+    /// A ticket list that failed waits for you: what stops `gh` often passes (a rate limit, no
+    /// network), and ending the chain would throw away what the stages before it did. Your Y
+    /// lists again, your N fails the stage.
+    fn ask_to_list_again(&mut self) {
+        let stage = self.unit_label(None);
+        let Some(chain) = &mut self.chain else { return };
+        chain.phase = Phase::Unlisted;
+        self.chain_changed = true;
+        let why = chain.list_failure();
+        self.ask_at_gate(format!("Pipeline: {stage} {why}. Try again?"));
+    }
+
+    /// Your N on listing the tickets again.
+    fn give_up_listing(&mut self) {
+        let Some(chain) = &self.chain else { return };
+        self.fail_stage(chain.list_failure());
+    }
+
+    fn take_tickets(&mut self, mut tickets: Vec<Ticket>) -> Result<(), String> {
         tickets.sort_by_key(|t| t.number);
         tickets.dedup_by_key(|t| t.number);
         let idx = self.worker(None)?;
@@ -3556,11 +3591,29 @@ impl App {
     }
 
     fn gate_answered(&mut self, accepted: bool) {
-        let phase = self.chain.as_ref().map(|c| c.phase);
-        match (phase, accepted) {
-            (Some(Phase::Gate), true) => self.advance(),
-            (Some(Phase::Hold), true) => self.go_on_anyway(),
-            (Some(phase @ (Phase::Gate | Phase::Hold)), false) => self.rejected(phase),
+        let Some(phase) = self.chain.as_ref().map(|c| c.phase) else {
+            return;
+        };
+        if accepted {
+            self.gate_accepted(phase);
+        } else {
+            self.gate_refused(phase);
+        }
+    }
+
+    fn gate_accepted(&mut self, phase: Phase) {
+        match phase {
+            Phase::Gate => self.advance(),
+            Phase::Hold => self.go_on_anyway(),
+            Phase::Unlisted => self.begin_stage(),
+            _ => {}
+        }
+    }
+
+    fn gate_refused(&mut self, phase: Phase) {
+        match phase {
+            Phase::Gate | Phase::Hold => self.rejected(phase),
+            Phase::Unlisted => self.give_up_listing(),
             _ => {}
         }
     }
@@ -3720,11 +3773,21 @@ impl App {
         match chain.phase {
             Phase::Integrate => integrating_status(chain),
             Phase::Review => "in review".to_string(),
-            Phase::Hold => {
-                let asking = self.integration_asking().map(|_| "the integration");
-                format!("waiting for you on {}", asking.unwrap_or("its review"))
+            Phase::Hold | Phase::Unlisted => {
+                format!("waiting for you on {}", self.asking_about(chain))
             }
             Phase::Main | Phase::Gate => "waiting at the gate".to_string(),
+        }
+    }
+
+    /// What a chain on hold asks you about.
+    fn asking_about(&self, chain: &PipelineState) -> &'static str {
+        if chain.phase == Phase::Unlisted {
+            "its ticket list"
+        } else if self.integration_asking().is_some() {
+            "the integration"
+        } else {
+            "its review"
         }
     }
 
@@ -7095,23 +7158,111 @@ role = "rev"
         );
     }
 
+    /// `ticket_app` at its `tdd` stage, whose ticket list failed `failures` times, with a Y
+    /// after each. Returns the tag of the list it waits for.
+    fn listing_again(app: &mut App, failures: usize) -> String {
+        let mut list = up_to_tickets(app);
+        for _ in 0..failures {
+            app.apply_ticket_list(&list, Err("API rate limit exceeded".into()));
+            app.approve(true);
+            list = list_asked(app).expect("your Y lists the tickets again");
+        }
+        list
+    }
+
     #[test]
-    fn a_ticket_list_that_fails_fails_the_stage_and_stale_answers_are_ignored() {
+    fn a_ticket_list_that_fails_waits_for_you_at_its_stage() {
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
         app.apply_ticket_list("pipeline:1:99", Ok(vec![ticket(1, "Stale")]));
         assert!(runs_asked(&mut app).is_empty(), "not the list it asked for");
         app.apply_ticket_list(&list, Err("gh: not logged in\nrun gh auth login".into()));
+        assert_eq!(statuses(&app), [Done, Active, Pending]);
+        assert_eq!(
+            app.current_approval().unwrap().summary,
+            "Pipeline: tdd couldn't list tickets: gh: not logged in. Try again?"
+        );
+        assert_eq!(list_asked(&mut app), None, "not before you answer");
+        command(&mut app, "/pipeline");
+        assert!(
+            app.last_log()
+                .contains("is waiting for you on its ticket list"),
+            "{}",
+            app.last_log()
+        );
+        // A late answer to the list that failed changes nothing.
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "Late")]));
+        assert!(runs_asked(&mut app).is_empty());
+        assert_eq!(app.approval_count(), 1);
+    }
+
+    #[test]
+    fn however_often_the_list_fails_your_y_ends_up_at_the_same_runs() {
+        let runs_after = |failures| {
+            let mut app = ticket_app();
+            let list = listing_again(&mut app, failures);
+            assert_eq!(statuses(&app), [Done, Active, Pending]);
+            assert_eq!(app.approval_count(), 0);
+            app.apply_ticket_list(&list, Ok(vec![ticket(9, "B"), ticket(3, "A")]));
+            let runs = runs_asked(&mut app);
+            // Their tags differ: each list takes one too.
+            runs.into_iter()
+                .map(|(agent, prompt, _)| (agent, prompt))
+                .collect::<Vec<_>>()
+        };
+        let straight = runs_after(0);
+        assert_eq!(straight.len(), 2);
+        for failures in 1..5 {
+            assert_eq!(runs_after(failures), straight, "after {failures} failures");
+        }
+    }
+
+    #[test]
+    fn your_n_on_a_ticket_list_that_failed_fails_the_stage() {
+        let mut app = ticket_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Err("gh: not logged in".into()));
+        app.approve(false);
         assert_eq!(statuses(&app), [Done, Failed, Pending]);
         assert!(
             app.last_log()
-                .contains("tdd failed: couldn't list tickets: gh: not logged in")
+                .contains("tdd failed: couldn't list tickets: gh: not logged in"),
+            "{}",
+            app.last_log()
         );
-        // A late answer for the stopped chain changes nothing.
-        app.apply_ticket_list(&list, Ok(vec![ticket(1, "Late")]));
-        assert!(runs_asked(&mut app).is_empty());
+        assert!(app.chain.is_none());
+        assert_eq!(list_asked(&mut app), None);
 
-        // Stopping mid-stage cancels the tickets' runs.
+        // `/pipeline stop` takes the question back.
+        let mut app = ticket_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Err("gh: not logged in".into()));
+        command(&mut app, "/pipeline stop");
+        assert!(app.chain.is_none());
+        assert_eq!(app.approval_count(), 0);
+    }
+
+    #[test]
+    fn a_restart_asks_again_about_a_ticket_list_that_failed() {
+        let mut app = ticket_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Err("gh: not logged in".into()));
+        let question = app.current_approval().unwrap().summary.clone();
+        let saved = app.take_chain_change().unwrap().unwrap();
+        let saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+
+        let mut app = ticket_app();
+        app.resume_pipeline(saved);
+        assert_eq!(app.current_approval().unwrap().summary, question);
+        assert_eq!(list_asked(&mut app), None, "not before you answer");
+        app.approve(true);
+        let again = list_asked(&mut app).expect("listed again");
+        app.apply_ticket_list(&again, Ok(vec![ticket(5, "E")]));
+        assert_eq!(runs_asked(&mut app).len(), 1);
+    }
+
+    #[test]
+    fn stopping_mid_stage_cancels_the_tickets_runs() {
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
         app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));

@@ -30,6 +30,8 @@ pub enum Phase {
     Gate,
     /// Waiting for Y/N on work the review loop couldn't settle.
     Hold,
+    /// Waiting for Y/N on listing the stage's tickets again: the list failed.
+    Unlisted,
     /// A parallel stage's tickets are being merged and tested together.
     Integrate,
 }
@@ -407,6 +409,9 @@ pub struct PipelineState {
     /// The tag of the ticket list a `per_ticket` stage is waiting for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<String>,
+    /// Why the ticket list failed, while you decide whether to try again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_error: Option<String>,
     /// On a `ship` stage: the tag of the git work it is waiting for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shipping: Option<String>,
@@ -436,6 +441,7 @@ impl PipelineState {
             busy_slots: Vec::new(),
             tickets: None,
             listing: None,
+            list_error: None,
             shipping: None,
             default_branch: None,
             integration: None,
@@ -457,9 +463,16 @@ impl PipelineState {
         self.review = Review::default();
         self.tickets = None;
         self.listing = None;
+        self.list_error = None;
         if per_ticket {
             self.integration = None;
         }
+    }
+
+    /// Why the ticket list failed, for the question and the log.
+    pub fn list_failure(&self) -> String {
+        let why = self.list_error.as_deref();
+        why.unwrap_or("couldn't list tickets").to_string()
     }
 
     /// Takes the runs that were out, and those waiting for a worktree, to start them again.
