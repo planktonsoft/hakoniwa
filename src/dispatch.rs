@@ -1013,33 +1013,50 @@ fn has_branch(project: &Path, branch: &str) -> bool {
 }
 
 /// Adds `patterns` to the git exclude file of the checkout at `dir`, once each.
+///
+/// The file is the user's, so it is only added to: what is in it stays, byte for byte.
 pub(crate) fn exclude_from_git(dir: &Path, patterns: &[String]) -> Result<(), ConfigError> {
     let file = dir.join(git(dir, &["rev-parse", "--git-path", "info/exclude"])?);
-    let text = fs::read_to_string(&file).unwrap_or_default();
-    let Some(text) = with_lines(text, patterns) else {
-        return Ok(());
-    };
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            ConfigError::with_cause(format!("failed to create {}", parent.display()), e)
-        })?;
+    let text = read_if_there(&file)
+        .map_err(|e| ConfigError::with_cause(format!("failed to read {}", file.display()), e))?;
+    // Git reads any encoding, so a comment that isn't UTF-8 is no error here either.
+    match missing_lines(&String::from_utf8_lossy(&text), patterns) {
+        Some(missing) => append(&file, &missing)
+            .map_err(|e| ConfigError::with_cause(format!("failed to write {}", file.display()), e)),
+        None => Ok(()),
     }
-    fs::write(&file, text)
-        .map_err(|e| ConfigError::with_cause(format!("failed to write {}", file.display()), e))
 }
 
-/// `text` with the `lines` it doesn't have yet at its end; `None` when it has them all.
-fn with_lines(mut text: String, lines: &[String]) -> Option<String> {
+/// What `file` holds: nothing if it doesn't exist.
+fn read_if_there(file: &Path) -> std::io::Result<Vec<u8>> {
+    match fs::read(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => read,
+    }
+}
+
+/// Adds `text` at the end of `file`, which is made with its folder if it doesn't exist.
+fn append(file: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)?;
+    file.write_all(text.as_bytes())
+}
+
+/// What to add at the end of `text` for it to have all the `lines`; `None` when it does.
+fn missing_lines(text: &str, lines: &[String]) -> Option<String> {
     let have: Vec<&str> = text.lines().map(str::trim).collect();
     let missing = lines.iter().filter(|l| !have.contains(&l.as_str()));
     let missing: String = missing.map(|l| format!("{l}\n")).collect();
     if missing.is_empty() {
         return None;
     }
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    Some(text + &missing)
+    let unfinished = !text.is_empty() && !text.ends_with('\n');
+    Some(if unfinished { "\n" } else { "" }.to_string() + &missing)
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, ConfigError> {
@@ -4303,13 +4320,38 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
     }
 
     #[test]
-    fn lines_are_added_once_and_what_was_there_stays() {
+    fn only_missing_lines_are_added_each_on_its_own_line() {
         let lines = |l: &[&str]| l.iter().map(|l| l.to_string()).collect::<Vec<_>>();
-        let add = |text: &str, l: &[&str]| with_lines(text.to_string(), &lines(l));
+        let add = |text: &str, l: &[&str]| missing_lines(text, &lines(l));
         assert_eq!(add("", &["a", "b"]).unwrap(), "a\nb\n");
-        assert_eq!(add("# mine", &["a"]).unwrap(), "# mine\na\n");
-        assert_eq!(add("a\n", &["a", "b"]).unwrap(), "a\nb\n");
+        assert_eq!(add("# mine", &["a"]).unwrap(), "\na\n");
+        assert_eq!(add("a\n", &["a", "b"]).unwrap(), "b\n");
         assert_eq!(add(" a \nb", &["a", "b"]), None);
+    }
+
+    #[test]
+    fn excluding_keeps_what_the_file_has_in_any_encoding() {
+        let dir = temp_dir("exclude");
+        git(&dir, &["init", "-q"]).unwrap();
+        let file = dir.join(".git/info/exclude");
+        let hide = |line: &str| exclude_from_git(&dir, &[line.to_string()]);
+        // "# café" in Latin-1, which isn't UTF-8.
+        fs::write(&file, b"# caf\xe9\n/mine").unwrap();
+        hide("/a").unwrap();
+        hide("/a").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"# caf\xe9\n/mine\n/a\n");
+
+        // Without the folder, both are made.
+        fs::remove_dir_all(dir.join(".git/info")).unwrap();
+        hide("/a").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"/a\n");
+
+        // One that can't be read is an error.
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let error = hide("/a").unwrap_err().to_string();
+        assert!(error.contains("failed to read"), "{error}");
+        assert!(error.contains("exclude"), "{error}");
     }
 
     #[test]

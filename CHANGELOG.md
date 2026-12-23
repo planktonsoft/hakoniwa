@@ -9,6 +9,7 @@ Each release's section here becomes its notes on the GitHub release.
 ### Fixed
 
 - A failed run always says why. Under load, the end of the agent's error output could be lost.
+- Your own lines in `.git/info/exclude` are never lost. When the file held a character that isn't UTF-8, or couldn't be read, Hakoniwa replaced it with only its own lines.
 - The command shown to bring stashed files back always works. About one time in 280 it named the stash by digits alone, which git takes for a stash's number.
 
 ## [0.8.0] - 2026-12-22
