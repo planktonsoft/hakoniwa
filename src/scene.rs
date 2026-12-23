@@ -8,7 +8,7 @@
 //! `i` runs from the top corner towards the right corner, `j` from the top corner towards
 //! the left corner. The two back walls stand on the `i = 0` (left) and `j = 0` (right) edges.
 
-use image::{imageops, Rgba, RgbaImage};
+use image::{Rgba, RgbaImage, imageops};
 
 use crate::config::Station;
 
@@ -2108,7 +2108,10 @@ mod tests {
                     let path = find_path(from, station_spot(b, to_slot).0);
                     let mut prev = from;
                     for p in &path {
-                        assert!(line_clear(prev, *p), "{a:?} {from_slot} -> {b:?} {to_slot} crosses furniture at {prev:?}->{p:?}");
+                        assert!(
+                            line_clear(prev, *p),
+                            "{a:?} {from_slot} -> {b:?} {to_slot} crosses furniture at {prev:?}->{p:?}"
+                        );
                         prev = *p;
                     }
                     assert_eq!(path.last(), Some(&station_spot(b, to_slot).0));

@@ -9,7 +9,7 @@ use crate::{
     config::{AgentConfig, PipelineStageConfig, StageStatus, Station, StudioConfig},
     diff::{DiffLine, DiffResult},
     dispatch::UsageStats,
-    events::{StudioEvent, WireDecision, WIRE_VERSION},
+    events::{StudioEvent, WIRE_VERSION, WireDecision},
     pipeline::{Judgement, Pending, Phase, PipelineState, Review, RunKind, Ticket, TicketRun},
     skills::{Skill, SkillIndex},
     studio_renderer::{IsometricAgent, WALK_SPEED},
@@ -1855,7 +1855,7 @@ impl App {
                 return self
                     .integration_place()
                     .map(|(_, env)| env)
-                    .unwrap_or_default()
+                    .unwrap_or_default();
             }
         };
         self.chain
@@ -2542,7 +2542,7 @@ impl App {
                 return self.fail_stage(format!(
                     "{heading}: couldn't get its worktree ready: {}",
                     first_line(&e)
-                ))
+                ));
             }
         };
         t.worktree = Some(ready.path.clone());
@@ -2593,7 +2593,7 @@ impl App {
                 return self.push_log_for(
                     None,
                     format!("[warn] [Pipeline] couldn't clean: {}", first_line(&e)),
-                )
+                );
             }
         };
         let removed: Vec<String> = done.removed.iter().map(|p| self.shown_path(p)).collect();
@@ -3114,7 +3114,7 @@ impl App {
                             "{}: couldn't open its pull request: {}",
                             current.heading(),
                             first_line(&e)
-                        ))
+                        ));
                     }
                 };
                 if let Some(t) = self.ticket_mut(Some(current.number)) {
@@ -4291,22 +4291,26 @@ role = "reviewer"
         ]);
         app.input = "/".into();
         let all = app.completions();
-        assert!(all
-            .iter()
-            .any(|c| c.text == "/run" && c.detail.contains("start an agent's work")));
+        assert!(
+            all.iter()
+                .any(|c| c.text == "/run" && c.detail.contains("start an agent's work"))
+        );
         assert!(
             all.iter().any(|c| c.text == "/hk:gate"),
             "a shadowed built-in shows its full name"
         );
-        assert!(!all
-            .iter()
-            .any(|c| c.text == "/gate" && c.detail.contains("approval")));
-        assert!(all
-            .iter()
-            .any(|c| c.text == "/gate" && c.detail == "about gate"));
-        assert!(all
-            .iter()
-            .any(|c| c.text == "/pocock:tdd" && c.detail == "about pocock:tdd"));
+        assert!(
+            !all.iter()
+                .any(|c| c.text == "/gate" && c.detail.contains("approval"))
+        );
+        assert!(
+            all.iter()
+                .any(|c| c.text == "/gate" && c.detail == "about gate")
+        );
+        assert!(
+            all.iter()
+                .any(|c| c.text == "/pocock:tdd" && c.detail == "about pocock:tdd")
+        );
 
         app.input = "/td".into();
         assert_eq!(
@@ -4493,9 +4497,11 @@ role = "Ren"
         let runs = runs_asked(&mut app);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].0, "sec");
-        assert!(runs[0]
-            .1
-            .starts_with("Review the result of the spec stage, for: fix login timeouts"));
+        assert!(
+            runs[0]
+                .1
+                .starts_with("Review the result of the spec stage, for: fix login timeouts")
+        );
         assert!(runs[0].1.ends_with("Result:\nSpec in docs/login.md"));
         assert_eq!(app.chain.as_ref().unwrap().phase, Phase::Review);
 
@@ -4563,9 +4569,10 @@ role = "Ren"
         assert!(app.chain.is_none());
         assert!(runs_asked(&mut app).is_empty(), "no next stage");
         assert_eq!(statuses(&app), [Done, Pending, Pending]);
-        assert!(app
-            .last_log()
-            .contains("stopped: spec was rejected at the gate"));
+        assert!(
+            app.last_log()
+                .contains("stopped: spec was rejected at the gate")
+        );
         assert_eq!(app.take_chain_change(), Some(None), "the saved state goes");
     }
 
@@ -4850,12 +4857,14 @@ role = "qa"
 
     fn ship_asked(app: &mut App) -> (String, crate::ship::ShipRequest) {
         match git_asked(app).as_slice() {
-            [RunAction::ShipTicket {
-                tag,
-                agent,
-                request,
-                folder: None,
-            }] => {
+            [
+                RunAction::ShipTicket {
+                    tag,
+                    agent,
+                    request,
+                    folder: None,
+                },
+            ] => {
                 assert_eq!(agent, "dev");
                 (tag.clone(), request.clone())
             }
@@ -4903,9 +4912,11 @@ role = "qa"
         finish(&mut app, "dev", &first.2, true, "Login fixed.");
         let review = runs_asked(&mut app);
         assert_eq!(review[0].0, "sec");
-        assert!(review[0]
-            .1
-            .contains(&crate::pipeline::ship_review_note("main")));
+        assert!(
+            review[0]
+                .1
+                .contains(&crate::pipeline::ship_review_note("main"))
+        );
         command(&mut app, "/pipeline");
         assert!(
             app.last_log()
@@ -4933,9 +4944,10 @@ role = "qa"
         assert!(req.body.contains("Review by Kai:\nFine."));
         assert!(!req.body.contains("Stacked on"));
         command(&mut app, "/pipeline");
-        assert!(app
-            .last_log()
-            .contains("opening the pull request for #9 Fix login"));
+        assert!(
+            app.last_log()
+                .contains("opening the pull request for #9 Fix login")
+        );
 
         app.apply_ship_answer(&tag, shipped(9, 1));
         assert!(app.logs.iter().any(
@@ -4948,15 +4960,18 @@ role = "qa"
         // The second stacks on the first: reviewed against its branch, and its PR goes into it.
         finish(&mut app, "dev", &second[0].2, true, "Parser added.");
         let review = runs_asked(&mut app);
-        assert!(review[0]
-            .1
-            .contains(&crate::pipeline::ship_review_note("hakoniwa/issue-9")));
+        assert!(
+            review[0]
+                .1
+                .contains(&crate::pipeline::ship_review_note("hakoniwa/issue-9"))
+        );
         finish(&mut app, "sec", &review[0].2, true, PASS);
         let (tag, req) = ship_asked(&mut app);
         assert_eq!(req.base_branch, "hakoniwa/issue-9");
-        assert!(req
-            .body
-            .contains("Stacked on https://github.com/o/r/pull/1 (`hakoniwa/issue-9`)"));
+        assert!(
+            req.body
+                .contains("Stacked on https://github.com/o/r/pull/1 (`hakoniwa/issue-9`)")
+        );
         app.apply_ship_answer(&tag, shipped(12, 2));
 
         // Every ticket has its pull request: the stage's gate, then the next stage.
@@ -4964,12 +4979,16 @@ role = "qa"
         app.approve(true);
         let test = runs_asked(&mut app);
         assert_eq!(test[0].0, "qa");
-        assert!(test[0]
-            .1
-            .contains("Pull request: https://github.com/o/r/pull/1"));
-        assert!(test[0]
-            .1
-            .contains("Pull request: https://github.com/o/r/pull/2"));
+        assert!(
+            test[0]
+                .1
+                .contains("Pull request: https://github.com/o/r/pull/1")
+        );
+        assert!(
+            test[0]
+                .1
+                .contains("Pull request: https://github.com/o/r/pull/2")
+        );
     }
 
     #[test]
@@ -4982,11 +5001,12 @@ role = "qa"
             finish(&mut app, "sec", &review[0].2, true, "Looks odd.");
             // No verdict: you decide now, before #12 starts on top of it.
             assert_eq!(app.approval_count(), 1);
-            assert!(app
-                .current_approval()
-                .unwrap()
-                .summary
-                .contains("#9 Fix login"));
+            assert!(
+                app.current_approval()
+                    .unwrap()
+                    .summary
+                    .contains("#9 Fix login")
+            );
             assert!(git_asked(&mut app).is_empty());
             app.approve(accept);
             if accept {
@@ -5060,9 +5080,10 @@ role = "qa"
         );
         assert!(app.chain.is_none());
         assert_eq!(statuses(&app), [Done, Failed, Pending]);
-        assert!(app.logs.iter().any(|l| l
-            .text
-            .contains("tdd failed: couldn't get the folder ready: couldn't tell origin's")));
+        assert!(app.logs.iter().any(|l| {
+            l.text
+                .contains("tdd failed: couldn't get the folder ready: couldn't tell origin's")
+        }));
 
         let mut app = ship_app();
         let first = up_to_first_ticket(&mut app);
@@ -5075,9 +5096,11 @@ role = "qa"
             ShipAnswer::Shipped(Err("git push failed: rejected".into())),
         );
         assert!(app.chain.is_none());
-        assert!(app.logs.iter().any(|l| l
-            .text
-            .contains("#9 Fix login: couldn't open its pull request: git push failed: rejected")));
+        assert!(
+            app.logs.iter().any(|l| l.text.contains(
+                "#9 Fix login: couldn't open its pull request: git push failed: rejected"
+            ))
+        );
         assert!(
             runs_asked(&mut app).is_empty(),
             "#12 doesn't start on a failed ticket"
@@ -5103,9 +5126,11 @@ role = "qa"
         let (tag, req) = ship_asked(&mut app);
         assert_eq!((req.ticket, req.base_branch.as_str()), (9, "main"));
         app.apply_ship_answer(&tag, shipped(9, 1));
-        assert!(runs_asked(&mut app)[0]
-            .1
-            .starts_with("/tdd #12 Add a parser"));
+        assert!(
+            runs_asked(&mut app)[0]
+                .1
+                .starts_with("/tdd #12 Add a parser")
+        );
 
         // Stopped before the folder was ready: the tickets are listed again.
         let mut app = ship_app();
@@ -5397,8 +5422,8 @@ role = "rev"
     }
 
     #[test]
-    fn a_pool_works_tickets_in_parallel_a_failed_one_only_fails_itself_and_fixes_go_back_to_who_did_it(
-    ) {
+    fn a_pool_works_tickets_in_parallel_a_failed_one_only_fails_itself_and_fixes_go_back_to_who_did_it()
+     {
         let mut app = pool_app("");
         let list = up_to_tickets(&mut app);
         app.apply_ticket_list(
@@ -5607,10 +5632,11 @@ role = "rev"
             "[Pipeline] tdd: integrating #1, #2, #3 in .worktrees/integration (slot 3)"
         ));
         app.pipeline_status();
-        assert!(app
-            .logs
-            .iter()
-            .any(|l| l.text.contains("is integrating its tickets")));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.text.contains("is integrating its tickets"))
+        );
 
         // #2 conflicts with #1: you decide.
         app.apply_worktree_answer(tag, integrated(&[1], Some((2, "src/app.rs")), None));
@@ -5705,10 +5731,11 @@ role = "rev"
         let hold = app.current_approval().unwrap().summary.clone();
         assert!(!hold.contains("integration"), "{hold}");
         app.pipeline_status();
-        assert!(app
-            .logs
-            .back()
-            .is_some_and(|l| l.text.contains("waiting for you on its review")));
+        assert!(
+            app.logs
+                .back()
+                .is_some_and(|l| l.text.contains("waiting for you on its review"))
+        );
         app.approve(true);
         assert!(!has_log(
             &app,
@@ -5800,10 +5827,11 @@ role = "rev"
             "{body}"
         );
         app.pipeline_status();
-        assert!(app
-            .logs
-            .iter()
-            .any(|l| l.text.contains("opening pull requests (0/2 open)")));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.text.contains("opening pull requests (0/2 open)"))
+        );
 
         // A restart while shipping opens what isn't open yet, without integrating again.
         app.apply_ship_answer(tag, shipped(1, 1));
@@ -5861,10 +5889,11 @@ role = "rev"
             ships[0].4
         );
         app.pipeline_status();
-        assert!(app
-            .logs
-            .back()
-            .is_some_and(|l| l.text.contains("opening pull requests (0/2 open)")));
+        assert!(
+            app.logs
+                .back()
+                .is_some_and(|l| l.text.contains("opening pull requests (0/2 open)"))
+        );
 
         let saved = app.take_chain_change().unwrap().unwrap();
         let mut app = pool_app("");
@@ -5962,10 +5991,11 @@ role = "rev"
         );
         // An answer to the integration from before the restart is ignored.
         app.apply_worktree_answer(&first[0].0, integrated(&[1, 2], None, Some(Ok(()))));
-        assert!(app
-            .chain
-            .as_ref()
-            .is_some_and(|c| c.phase == Phase::Integrate));
+        assert!(
+            app.chain
+                .as_ref()
+                .is_some_and(|c| c.phase == Phase::Integrate)
+        );
 
         app.stop_pipeline();
         let cancelled: Vec<_> = app
@@ -6270,12 +6300,14 @@ role = "rev"
         let work = runs_with_folders(&mut app);
         finish(&mut app, "dev", &work[0].1, true, "Fixed.");
         let ship = match git_asked(&mut app).as_slice() {
-            [RunAction::ShipTicket {
-                tag,
-                request,
-                folder,
-                ..
-            }] => {
+            [
+                RunAction::ShipTicket {
+                    tag,
+                    request,
+                    folder,
+                    ..
+                },
+            ] => {
                 assert_eq!(request.base_branch, "main", "from the worktree's answer");
                 assert_eq!(
                     folder.as_deref(),
@@ -6334,9 +6366,10 @@ role = "rev"
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
         assert!(runs_asked(&mut app).is_empty(), "no run before the list");
-        assert!(app
-            .last_log()
-            .contains("tdd: listing ready-for-agent tickets"));
+        assert!(
+            app.last_log()
+                .contains("tdd: listing ready-for-agent tickets")
+        );
         command(&mut app, "/pipeline");
         assert!(
             app.last_log().contains("listing tickets"),
@@ -6386,10 +6419,11 @@ role = "rev"
             app.last_log()
         );
         finish(&mut app, "sec", &review[0].2, true, PASS);
-        assert!(app
-            .logs
-            .iter()
-            .any(|l| l.text == "[Pipeline] #9 Fix login: review passed"));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.text == "[Pipeline] #9 Fix login: review passed")
+        );
         assert!(
             runs_asked(&mut app).is_empty(),
             "the stage waits for every ticket"
@@ -6424,10 +6458,11 @@ role = "rev"
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
         app.apply_ticket_list(&list, Ok(Vec::new()));
-        assert!(app
-            .logs
-            .iter()
-            .any(|l| l.text == "[Pipeline] tdd: no ready-for-agent tickets"));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.text == "[Pipeline] tdd: no ready-for-agent tickets")
+        );
         // Nothing to review: on to the stage's gate.
         assert!(runs_asked(&mut app).is_empty());
         assert_eq!(app.approval_count(), 1);
@@ -6468,9 +6503,10 @@ role = "rev"
         assert!(runs_asked(&mut app).is_empty(), "not the list it asked for");
         app.apply_ticket_list(&list, Err("gh: not logged in\nrun gh auth login".into()));
         assert_eq!(statuses(&app), [Done, Failed, Pending]);
-        assert!(app
-            .last_log()
-            .contains("tdd failed: couldn't list tickets: gh: not logged in"));
+        assert!(
+            app.last_log()
+                .contains("tdd failed: couldn't list tickets: gh: not logged in")
+        );
         // A late answer for the stopped chain changes nothing.
         app.apply_ticket_list(&list, Ok(vec![ticket(1, "Late")]));
         assert!(runs_asked(&mut app).is_empty());
@@ -6702,9 +6738,11 @@ reviewers = ["security", "qa"]
             "The review of your build work on add login found problems that must be fixed \
              before it goes on (fix round 1 of 2)."
         ));
-        assert!(fix[0]
-            .1
-            .contains("Review by Ren:\n1. No test for a wrong password."));
+        assert!(
+            fix[0]
+                .1
+                .contains("Review by Ren:\n1. No test for a wrong password.")
+        );
         assert!(!fix[0].1.contains("Nit: name."), "{}", fix[0].1);
         assert!(has_log(
             &app,
@@ -6722,9 +6760,11 @@ reviewers = ["security", "qa"]
         let again = runs_asked(&mut app);
         assert_eq!(again.len(), 2);
         assert!(again[0].1.contains("sent back once"));
-        assert!(again[0]
-            .1
-            .ends_with("Result:\nLogin added.\n\nAfter fix round 1:\nAdded the test."));
+        assert!(
+            again[0]
+                .1
+                .ends_with("Result:\nLogin added.\n\nAfter fix round 1:\nAdded the test.")
+        );
         finish(&mut app, "sec", &again[0].2, true, PASS);
         finish(
             &mut app,
@@ -6785,16 +6825,18 @@ reviewers = ["security", "qa"]
         command(&mut app, "/pipeline add login");
         step(&mut app, "dev", "Done.");
         step(&mut app, "sec", block);
-        assert!(app
-            .current_approval()
-            .unwrap()
-            .summary
-            .contains("build: blocked by Kai."));
+        assert!(
+            app.current_approval()
+                .unwrap()
+                .summary
+                .contains("build: blocked by Kai.")
+        );
         app.approve(false);
         assert!(app.chain.is_none());
-        assert!(app
-            .last_log()
-            .contains("stopped: build's review was rejected at the gate"));
+        assert!(
+            app.last_log()
+                .contains("stopped: build's review was rejected at the gate")
+        );
     }
 
     #[test]
@@ -6807,11 +6849,12 @@ reviewers = ["security", "qa"]
             runs_asked(&mut app).is_empty(),
             "no fix round for an unclear review"
         );
-        assert!(app
-            .current_approval()
-            .unwrap()
-            .summary
-            .contains("build: no verdict from Kai."));
+        assert!(
+            app.current_approval()
+                .unwrap()
+                .summary
+                .contains("build: no verdict from Kai.")
+        );
         assert!(has_log(&app, "[Pipeline]   Kai: Hmm, not sure."));
     }
 
@@ -6839,9 +6882,11 @@ reviewers = ["security", "qa"]
 
         let fix = runs_asked(&mut app);
         assert_eq!(fix.len(), 1, "only #9");
-        assert!(fix[0]
-            .1
-            .contains("your tdd work on #9 Fix login (part of: build the parser)"));
+        assert!(
+            fix[0]
+                .1
+                .contains("your tdd work on #9 Fix login (part of: build the parser)")
+        );
         assert!(has_log(
             &app,
             "[Pipeline] #9 Fix login: blocked by Kai; back to Mina (fix round 1/2)"
@@ -6876,11 +6921,12 @@ reviewers = ["security", "qa"]
         assert_eq!(held.phase, Phase::Hold);
         let mut app = loop_app(r#"["security"]"#, "");
         app.resume_pipeline(held);
-        assert!(app
-            .current_approval()
-            .unwrap()
-            .summary
-            .contains("no verdict from Kai"));
+        assert!(
+            app.current_approval()
+                .unwrap()
+                .summary
+                .contains("no verdict from Kai")
+        );
         app.approve(true);
         assert_eq!(runs_asked(&mut app)[0].0, "qa");
 
@@ -7243,10 +7289,11 @@ harness = "claude"
         assert_eq!(new.id, "claude-review");
         assert_eq!(new.name, "Claude-review");
         assert_eq!(new.station, Station::DevDesk);
-        assert!(app
-            .logs
-            .iter()
-            .any(|l| l.text.contains("[Claude-review] joined the office")));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.text.contains("[Claude-review] joined the office"))
+        );
         assert!(app.last_log().contains("[Claude-review] Read lib.rs"));
         assert!(!app.logs.iter().any(|l| l.text.contains("[warn]")));
 
@@ -7261,10 +7308,11 @@ harness = "claude"
         let mut app = App::from_config(&cfg);
         app.apply_event(event(r#"{"agent":"stranger","station":"DevDesk"}"#));
         assert_eq!(app.agents.len(), 3);
-        assert!(app
-            .logs
-            .iter()
-            .any(|l| l.text.contains("[warn] Unknown agent 'stranger'")));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.text.contains("[warn] Unknown agent 'stranger'"))
+        );
     }
 
     #[test]
@@ -7351,14 +7399,17 @@ harness = "claude"
             .map(|d| d.request_id.as_deref().unwrap())
             .collect();
         assert_eq!(ids, ["r1", "r2"], "only mina's same command is approved");
-        assert!(decisions
-            .iter()
-            .all(|d| d.accepted && d.always == Some(true)));
+        assert!(
+            decisions
+                .iter()
+                .all(|d| d.accepted && d.always == Some(true))
+        );
         assert_eq!(app.approval_count(), 2, "cargo fmt and ren's request wait");
-        assert!(app
-            .logs
-            .iter()
-            .any(|l| l.text.contains("(always allow Bash: cargo test)")));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.text.contains("(always allow Bash: cargo test)"))
+        );
 
         // The same command again is allowed at once.
         let auto = app
@@ -7415,10 +7466,11 @@ harness = "claude"
         assert_eq!(ids, [Some("r1"), Some("r2")]);
         let rule = AllowPattern::ShellPrefix(vec!["cargo".into(), "test".into()]);
         assert!(decisions.iter().all(|d| d.rule.as_ref() == Some(&rule)));
-        assert!(app
-            .logs
-            .iter()
-            .any(|l| l.text.contains("(always allow Bash: cargo test …)")));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.text.contains("(always allow Bash: cargo test …)"))
+        );
 
         // The one that hides a second command still waits, and `A` approves it only once.
         let front = app.current_approval().unwrap();
@@ -7426,10 +7478,11 @@ harness = "claude"
         app.answer_key('s');
         let once = app.answer_key('a');
         assert_eq!((once[0].always, &once[0].rule), (None, &None));
-        assert!(app
-            .logs
-            .iter()
-            .any(|l| l.text.contains("could hide another")));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.text.contains("could hide another"))
+        );
         assert_eq!(app.allow_rules.len(), 1);
     }
 
@@ -7458,15 +7511,17 @@ harness = "claude"
         std::fs::write(file().unwrap().path(), "oops").unwrap();
         let mut app = App::from_config(&StudioConfig::default());
         app.load_allow_rules(file());
-        assert!(app
-            .last_log()
-            .contains("[warn] No saved Always Allow rules"));
+        assert!(
+            app.last_log()
+                .contains("[warn] No saved Always Allow rules")
+        );
         assert!(app.apply_event(ask()).is_none());
         app.answer_key('A');
-        assert!(app
-            .logs
-            .iter()
-            .any(|l| l.text.contains("lasts until you close")));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.text.contains("lasts until you close"))
+        );
         assert!(app.apply_event(ask()).is_some());
         let _ = std::fs::remove_dir_all(dir);
     }

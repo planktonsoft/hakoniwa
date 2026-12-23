@@ -26,7 +26,7 @@ use std::sync::mpsc;
 
 use crate::config::WorktreesConfig;
 
-use crate::ship::{branch_name, run, Tools};
+use crate::ship::{Tools, branch_name, run};
 
 /// Lines of a failed setup's output kept for the log.
 const SETUP_TAIL: usize = 5;
@@ -308,15 +308,17 @@ fn ensure_gated(tools: &Tools, req: &WorktreeRequest, gate: &Gate) -> Result<Rea
 
     let is_worktree = req.path.join(".git").exists();
     let default = match &req.base {
-        Base::Default { or_head } => match git(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
-            Ok(head) => Some(head.strip_prefix("origin/").unwrap_or(&head).to_string()),
-            Err(_) if *or_head => None,
-            Err(e) => {
-                return Err(Failure::Error(format!(
-                    "couldn't tell origin's default branch ({e}); run git remote set-head origin --auto"
-                )))
+        Base::Default { or_head } => {
+            match git(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+                Ok(head) => Some(head.strip_prefix("origin/").unwrap_or(&head).to_string()),
+                Err(_) if *or_head => None,
+                Err(e) => {
+                    return Err(Failure::Error(format!(
+                        "couldn't tell origin's default branch ({e}); run git remote set-head origin --auto"
+                    )));
+                }
             }
-        },
+        }
         Base::Branch(_) => None,
     };
     // Keep the worktrees out of the main checkout's `git status`, and each worktree's
@@ -567,7 +569,7 @@ fn remove_gated(
     if let Some(teardown) = &r.teardown {
         match shell("teardown", teardown, path, &r.env, gate) {
             Err(e) if !r.force || e.starts_with("cancelled") => {
-                return Err(format!("kept {p}: {e}"))
+                return Err(format!("kept {p}: {e}"));
             }
             Err(e) => failed = Some(e),
             Ok(()) => {}
@@ -1657,9 +1659,11 @@ mod tests {
             "not the new slot"
         );
         let env = project.join(".worktrees/issue-9").join(TICKET_ENV_FILE);
-        assert!(fs::read_to_string(env)
-            .unwrap()
-            .contains("HAKONIWA_SLOT='3'"));
+        assert!(
+            fs::read_to_string(env)
+                .unwrap()
+                .contains("HAKONIWA_SLOT='3'")
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1815,8 +1819,8 @@ mod tests {
     }
 
     #[test]
-    fn a_job_cancelled_while_waiting_for_a_place_runs_no_setup_and_one_without_commands_doesnt_wait(
-    ) {
+    fn a_job_cancelled_while_waiting_for_a_place_runs_no_setup_and_one_without_commands_doesnt_wait()
+     {
         let (dir, project) = project("cap-cancel");
         let cap = crate::dispatch::RunCap::new(1);
         let place = cap.take();

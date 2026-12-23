@@ -205,9 +205,11 @@ pub(crate) mod tests {
             "To get started with GitHub CLI, please run:  gh auth login"
         );
         let bad = fake_gh(&dir, "echo 'not json'");
-        assert!(list_ready(&bad, &dir)
-            .unwrap_err()
-            .starts_with("couldn't read gh's issue list"));
+        assert!(
+            list_ready(&bad, &dir)
+                .unwrap_err()
+                .starts_with("couldn't read gh's issue list")
+        );
         let missing = list_ready(&dir.join("no-such-gh"), &dir).unwrap_err();
         assert!(missing.contains("install the GitHub CLI"), "{missing}");
         let _ = fs::remove_dir_all(&dir);

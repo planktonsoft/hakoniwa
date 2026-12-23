@@ -236,21 +236,31 @@ mod tests {
             " src/lib.rs | 2 +-\n",
             "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n",
         );
-        assert!(lines
-            .iter()
-            .any(|l| l.kind == DiffLineKind::FileHeader && l.text.starts_with("diff --git")));
-        assert!(lines
-            .iter()
-            .any(|l| l.kind == DiffLineKind::Hunk && l.text.starts_with("@@")));
-        assert!(lines
-            .iter()
-            .any(|l| l.kind == DiffLineKind::Removed && l.text == "-old"));
-        assert!(lines
-            .iter()
-            .any(|l| l.kind == DiffLineKind::Added && l.text == "+new"));
-        assert!(lines
-            .iter()
-            .any(|l| l.kind == DiffLineKind::Added && l.text.contains("?? new.txt")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::FileHeader && l.text.starts_with("diff --git"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Hunk && l.text.starts_with("@@"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Removed && l.text == "-old")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Added && l.text == "+new")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Added && l.text.contains("?? new.txt"))
+        );
 
         let clean = parse_diff_lines("", "", "");
         assert_eq!(clean.len(), 1);
@@ -319,10 +329,11 @@ mod tests {
         let res = got.expect("diff worker should return a result");
         assert!(res.error.is_none(), "{:?}", res.error);
         assert_eq!(res.branch, "main");
-        assert!(res
-            .lines
-            .iter()
-            .any(|l| l.kind == DiffLineKind::Added && l.text == "+hello world"));
+        assert!(
+            res.lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Added && l.text == "+hello world")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

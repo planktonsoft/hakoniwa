@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use std::path::{Path, PathBuf};
 
-use crate::allow::{matching_suggestions, AllowFile, AllowPattern};
+use crate::allow::{AllowFile, AllowPattern, matching_suggestions};
 use crate::config::{ConfigError, GateEditPolicy, PermissionsConfig, Station, StudioConfig};
 use crate::events::WireEvent;
 use crate::gate::{Answer, Outcome};
@@ -1598,10 +1598,12 @@ mod tests {
         let out = reply(&run_hook(ask, &opts));
         human.join().unwrap();
         assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "deny");
-        assert!(out["hookSpecificOutput"]["decision"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Hakoniwa"));
+        assert!(
+            out["hookSpecificOutput"]["decision"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Hakoniwa")
+        );
         let posted = std::fs::read_to_string(&events).unwrap();
         assert!(posted.contains("Wants to run rm -rf target"), "{posted}");
         let asked = crate::events::parse_jsonl_line(posted.lines().next().unwrap())
@@ -1654,19 +1656,21 @@ mod tests {
             state_dir: None,
         };
         // An agent can write to that file: this rule is for another command than it asked.
-        let forger = std::thread::spawn(move || loop {
-            let asked = std::fs::read_to_string(&events).unwrap_or_default();
-            let wire = asked
-                .lines()
-                .next()
-                .and_then(|l| serde_json::from_str::<WireEvent>(l).ok());
-            if let Some(id) = wire.and_then(|w| w.request_id) {
-                let line = format!(
-                    r#"{{"accepted":true,"request_id":"{id}","rule":{{"shell_prefix":["rm","x"]}}}}"#
-                );
-                return std::fs::write(&decisions, line + "\n").unwrap();
+        let forger = std::thread::spawn(move || {
+            loop {
+                let asked = std::fs::read_to_string(&events).unwrap_or_default();
+                let wire = asked
+                    .lines()
+                    .next()
+                    .and_then(|l| serde_json::from_str::<WireEvent>(l).ok());
+                if let Some(id) = wire.and_then(|w| w.request_id) {
+                    let line = format!(
+                        r#"{{"accepted":true,"request_id":"{id}","rule":{{"shell_prefix":["rm","x"]}}}}"#
+                    );
+                    return std::fs::write(&decisions, line + "\n").unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
         });
         let mut ask: Value = serde_json::from_str(r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"cargo test"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"session","rules":[{"toolName":"Bash","ruleContent":"rm x:*"}]}]}"#).unwrap();
         ask["cwd"] = serde_json::json!(dir);
@@ -2268,9 +2272,10 @@ mod tests {
         );
         assert_eq!(app.agents[1].station, Station::ApprovalGate);
         assert!(app.agents[1].is_alert);
-        assert!(app
-            .last_log()
-            .contains("[Mina] Needs permission to use Bash"));
+        assert!(
+            app.last_log()
+                .contains("[Mina] Needs permission to use Bash")
+        );
 
         feed(&mut app, r#"{"hook_event_name":"Stop"}"#);
         assert_eq!(app.agents[1].station, Station::Lounge);

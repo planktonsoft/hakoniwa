@@ -1201,9 +1201,11 @@ mod tests {
             if area_w < 32 {
                 assert!(badges.iter().all(|b| b.label.chars().count() <= 2));
             } else if area_w < 64 {
-                assert!(badges
-                    .iter()
-                    .all(|b| b.label.starts_with(['S', 'M', 'R', 'K'])));
+                assert!(
+                    badges
+                        .iter()
+                        .all(|b| b.label.starts_with(['S', 'M', 'R', 'K']))
+                );
                 assert!(badges.iter().all(|b| !b.label.contains("Sora")));
             } else {
                 assert!(badges.iter().any(|b| b.label.contains("Sora")));

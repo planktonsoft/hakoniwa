@@ -23,11 +23,11 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::config::{ConfigError, Harness, PermissionMode, StudioConfig};
 use crate::flags::{Flag, Table};
@@ -740,7 +740,7 @@ fn stream_wire_event(
 }
 
 fn agy_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::WireEvent> {
-    use crate::hook::{classify, Harness as HookHarness};
+    use crate::hook::{Harness as HookHarness, classify};
     let (event, payload) = match item {
         StreamItem::Session(_) => ("PreInvocation", json!({ "invocationNum": 0 })),
         StreamItem::Tool { name, input } => (
@@ -762,7 +762,7 @@ fn agy_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::WireE
 }
 
 fn gemini_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::WireEvent> {
-    use crate::hook::{classify, Harness as HookHarness};
+    use crate::hook::{Harness as HookHarness, classify};
     let payload = match item {
         StreamItem::Session(_) => json!({ "hook_event_name": "BeforeAgent" }),
         StreamItem::Tool { name, input } => json!({
@@ -777,7 +777,7 @@ fn gemini_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::Wi
                 alert: Some(false),
                 log: Some("Turn failed".to_string()),
                 ..Default::default()
-            })
+            });
         }
         StreamItem::Result(_) => json!({ "hook_event_name": "AfterAgent" }),
         StreamItem::Text(_) | StreamItem::Usage(_) | StreamItem::Notice(_) => return None,
@@ -788,7 +788,7 @@ fn gemini_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::Wi
 }
 
 fn codex_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::WireEvent> {
-    use crate::hook::{classify, Harness as HookHarness};
+    use crate::hook::{Harness as HookHarness, classify};
     let payload = match item {
         StreamItem::Session(_) => json!({ "hook_event_name": "UserPromptSubmit" }),
         StreamItem::Tool { name, input } => json!({
@@ -803,7 +803,7 @@ fn codex_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::Wir
                 alert: Some(false),
                 log: Some("Turn failed".to_string()),
                 ..Default::default()
-            })
+            });
         }
         StreamItem::Result(_) => json!({ "hook_event_name": "Stop" }),
         StreamItem::Text(_) | StreamItem::Usage(_) | StreamItem::Notice(_) => return None,
@@ -814,7 +814,7 @@ fn codex_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::Wir
 }
 
 fn opencode_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::WireEvent> {
-    use crate::hook::{classify, Harness as HookHarness};
+    use crate::hook::{Harness as HookHarness, classify};
     let payload = match item {
         StreamItem::Session(_) => json!({ "hook_event_name": "UserPromptSubmit" }),
         StreamItem::Tool { name, input } => json!({
@@ -829,7 +829,7 @@ fn opencode_wire_event(agent: &str, item: &StreamItem) -> Option<crate::events::
                 alert: Some(false),
                 log: Some("Turn failed".to_string()),
                 ..Default::default()
-            })
+            });
         }
         StreamItem::Result(_) => json!({ "hook_event_name": "Stop" }),
         StreamItem::Text(_) | StreamItem::Usage(_) | StreamItem::Notice(_) => return None,
@@ -1487,7 +1487,7 @@ impl Dispatcher {
                     "{} has no harness; set harness = \"claude\", \"gemini\", \"antigravity\", \
                      \"codex\" or \"opencode\" in hakoniwa.toml",
                     spec.agent_id
-                ))
+                ));
             }
         };
         let session = match &spec.resume {
@@ -1892,9 +1892,9 @@ pub fn run_cli(opts: &RunOptions) -> Result<i32, ConfigError> {
         Some(Harness::Codex) => eprintln!(
             "hakoniwa run: Codex CLI runs headless via `codex exec --json` using its configured sandbox policy"
         ),
-        Some(Harness::OpenCode) => eprintln!(
-            "hakoniwa run: OpenCode runs headless via `opencode run --format json`"
-        ),
+        Some(Harness::OpenCode) => {
+            eprintln!("hakoniwa run: OpenCode runs headless via `opencode run --format json`")
+        }
         Some(Harness::Claude)
             if !crate::gate::is_alive(&crate::gate::alive_file(&paths.events)) =>
         {
@@ -2336,10 +2336,11 @@ skill = "tdd"
         let statuses: Vec<_> = app.pipeline.iter().map(|s| s.status).collect();
         assert_eq!(statuses, [Done, Pending]);
         assert_eq!(prompts.len(), 2, "the build stage never runs: {prompts:?}");
-        assert!(app
-            .logs
-            .iter()
-            .any(|l| l.text.contains("rejected at the gate")));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.text.contains("rejected at the gate"))
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2607,9 +2608,11 @@ reviewers = ["qa"]
                 format!("{port} http://localhost:{port}"),
                 "setup gets the ticket's env, its own variables filled in"
             );
-            assert!(fs::read_to_string(wt(n).join(".hakoniwa/ticket.env"))
-                .unwrap()
-                .contains(&format!("export HAKONIWA_TICKET='{n}'")));
+            assert!(
+                fs::read_to_string(wt(n).join(".hakoniwa/ticket.env"))
+                    .unwrap()
+                    .contains(&format!("export HAKONIWA_TICKET='{n}'"))
+            );
             assert_eq!(
                 fs::read_to_string(wt(n).join("setup-ran")).unwrap().trim(),
                 wt(n).display().to_string(),
@@ -2620,12 +2623,16 @@ reviewers = ["qa"]
                 format!("hakoniwa/issue-{n}")
             );
             // Each starts from origin's main, not from the ticket before.
-            assert!(fs::read_to_string(wt(n).join("work-log.txt"))
-                .unwrap()
-                .contains(&format!("#{n}")));
-            assert!(!fs::read_to_string(wt(n).join("work-log.txt"))
-                .unwrap()
-                .contains(&format!("#{}", 41 - n)));
+            assert!(
+                fs::read_to_string(wt(n).join("work-log.txt"))
+                    .unwrap()
+                    .contains(&format!("#{n}"))
+            );
+            assert!(
+                !fs::read_to_string(wt(n).join("work-log.txt"))
+                    .unwrap()
+                    .contains(&format!("#{}", 41 - n))
+            );
         }
         assert!(
             !dir.join("wt-mina").exists(),
@@ -2732,9 +2739,10 @@ role = "ren"
         ] {
             assert!(logs.contains(&line), "{line:?} not in {logs:#?}");
         }
-        assert!(logs
-            .iter()
-            .any(|l| l.starts_with("[Pipeline] tdd: integrated at ")));
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("[Pipeline] tdd: integrated at "))
+        );
         let integration = real.join(".worktrees/integration");
         assert_eq!(
             fs::read_to_string(integration.join("suite-ran")).unwrap(),
@@ -2812,10 +2820,11 @@ esac"#,
         assert!(!dir.join(".tickets/issue-21").exists());
         assert_eq!(g(&["branch", "--show-current"]), "main");
         assert_eq!(fs::read_to_string(dir.join("mine.txt")).unwrap(), "draft");
-        assert!(app
-            .logs
-            .iter()
-            .any(|l| l.text.contains("removed its worktree .tickets/issue-21")));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.text.contains("removed its worktree .tickets/issue-21"))
+        );
         assert_eq!(
             fs::read_to_string(dir.join("torn-down")).unwrap(),
             "20\n21\n",
@@ -2932,10 +2941,11 @@ esac"#,
             fs::read_to_string(dir.join("torn-down")).unwrap(),
             "20\n21\nintegration\n"
         );
-        assert!(app
-            .logs
-            .iter()
-            .any(|l| l.text == "[Pipeline] clean: removed .worktrees/integration"));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.text == "[Pipeline] clean: removed .worktrees/integration")
+        );
         assert!(g(&["branch", "--list", "hakoniwa/*"]).contains("hakoniwa/integration"));
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&origin);
@@ -2992,10 +3002,11 @@ prompt = "Run the tests."
         let (app, prompts) = drive_pipeline(&dir, TICKETS, "work the backlog", true);
         assert_eq!(statuses(&app), [Done, Done]);
         assert_eq!(prompts.len(), 1, "only the check stage runs: {prompts:?}");
-        assert!(app
-            .logs
-            .iter()
-            .any(|l| l.text.contains("tdd: no ready-for-agent tickets")));
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l.text.contains("tdd: no ready-for-agent tickets"))
+        );
         let _ = fs::remove_dir_all(&dir);
 
         // One failing (the fake harness fails a prompt that mentions "fail").
@@ -3540,9 +3551,11 @@ prompt = "Run the tests."
         assert!(
             matches!(&updates[0], RunUpdate::Started { resumed: Some(s), .. } if *s == session)
         );
-        assert!(calls(&dir)[1]
-            .windows(2)
-            .any(|w| w == ["arg=--resume", &format!("arg={session}")]));
+        assert!(
+            calls(&dir)[1]
+                .windows(2)
+                .any(|w| w == ["arg=--resume", &format!("arg={session}")])
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3573,9 +3586,11 @@ prompt = "Run the tests."
             .into_iter()
             .find(|c| c.last().unwrap() == "arg=second")
             .unwrap();
-        assert!(second_call
-            .windows(2)
-            .any(|w| w == ["arg=--resume", &format!("arg={first_session}")]));
+        assert!(
+            second_call
+                .windows(2)
+                .any(|w| w == ["arg=--resume", &format!("arg={first_session}")])
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3615,10 +3630,11 @@ prompt = "Run the tests."
         d.submit(spec("mina", "five"));
         assert_eq!(d.status("mina"), (false, 2));
         std::thread::sleep(Duration::from_millis(100));
-        assert!(!d
-            .poll()
-            .iter()
-            .any(|u| matches!(u, RunUpdate::Started { .. })));
+        assert!(
+            !d.poll()
+                .iter()
+                .any(|u| matches!(u, RunUpdate::Started { .. }))
+        );
         // Its waiting run cancelled by tag, the agent's next takes its turn.
         assert!(d.cancel_tag("t4"));
         assert_eq!(d.status("mina"), (false, 1));
@@ -3895,9 +3911,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
         )
         .unwrap();
         let exclude = dir.join("wt-mina").join(exclude);
-        assert!(fs::read_to_string(&exclude)
-            .unwrap()
-            .contains("/.claude/skills/tdd/\n"));
+        assert!(
+            fs::read_to_string(&exclude)
+                .unwrap()
+                .contains("/.claude/skills/tdd/\n")
+        );
 
         // The next run has nothing new to install, and says nothing.
         d.submit(s.clone());
@@ -4059,7 +4077,9 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
         );
         assert_eq!(
             codex_args(&s, Some("th-1")),
-            ["exec", "resume", "th-1", "--json", "--model", "o3", "--", "-v check"]
+            [
+                "exec", "resume", "th-1", "--json", "--model", "o3", "--", "-v check"
+            ]
         );
         // Codex takes its reasoning effort as a config override, on new and resumed runs.
         s.effort = Some("high".into());

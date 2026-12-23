@@ -37,13 +37,13 @@ use crossterm::{
         MouseEventKind,
     },
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use events::{
-    append_decision, append_wire_event, cli_usage, parse_cli_args, resolve_events_path, CliCommand,
-    EventTailer,
+    CliCommand, EventTailer, append_decision, append_wire_event, cli_usage, parse_cli_args,
+    resolve_events_path,
 };
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::{Terminal, backend::CrosstermBackend};
 use studio_renderer::IsometricStudioRenderer;
 
 /// Log entries one `PgUp`/`PgDn` (or `[`/`]`) scrolls.
