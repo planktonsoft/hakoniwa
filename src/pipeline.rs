@@ -717,7 +717,6 @@ fn body_with(t: &TicketRun, goal: &str, note: Option<String>) -> String {
     out
 }
 
-/// `#3, #5`.
 /// `#1, #2`.
 pub fn ticket_list(tickets: &[u64]) -> String {
     let numbers: Vec<String> = tickets.iter().map(|n| format!("#{n}")).collect();
