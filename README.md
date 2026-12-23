@@ -588,6 +588,8 @@ A skill is copied into `.agents/skills/<name>/` (which Gemini reads) and linked 
 - `/pipeline <what to do>`, `/pipeline stop`: run the pipeline's stages in turn (see above)
 - `/pipeline clean [--force]`: remove the ticket and integration worktrees left over
 - `/skill … @agent`: run a skill (see above) · typing `/` or `@` lists what fits: `↑`/`↓` choose, `Tab` fills it in
+- While typing: `←`/`→` move the cursor · `Ctrl+W` deletes the word before it · `Ctrl+U` deletes everything before it · `Esc` clears the line
+- `↑`/`↓`: Bring back what you sent earlier in this session, when no list is open
 - `z` or `b`: Zoom: hide the side panels so the office fills the window
 - `p`: Cycle render mode (`Diorama` → `Native Pixel` → `HD Halfblocks` → `HD Kitty` → `HD Sixel` → `HD iTerm2`)
 - `t`: Toggle midnight theme · `q`: Quit

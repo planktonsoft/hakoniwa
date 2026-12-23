@@ -2,13 +2,16 @@
 //!
 //! Pure: a key changes the [`App`] and returns, as [`Effect`]s, what the shell must do.
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Position;
 
 use crate::{
     app::{App, Overlay},
     config::Station,
     events::WireDecision,
+    prompt::Prompt,
     ui::UiHitTargets,
 };
 
@@ -45,14 +48,24 @@ const CONTROLS: &[(KeyCode, Act)] = &[
         if app.input.is_empty() {
             app.set_focus(None);
         } else {
-            app.input.clear();
+            app.edit(Prompt::clear);
         }
     }),
     (KeyCode::PageUp, |app| app.scroll_log(LOG_PAGE)),
     (KeyCode::PageDown, |app| app.scroll_log(-LOG_PAGE)),
     (KeyCode::End, |app| app.scroll_log(isize::MIN)),
     (KeyCode::Enter, |app| app.submit_command()),
-    (KeyCode::Backspace, |app| app.backspace()),
+    (KeyCode::Backspace, |app| app.edit(Prompt::backspace)),
+    (KeyCode::Left, |app| app.edit(Prompt::left)),
+    (KeyCode::Right, |app| app.edit(Prompt::right)),
+    (KeyCode::Up, |app| app.edit(Prompt::older)),
+    (KeyCode::Down, |app| app.edit(Prompt::newer)),
+];
+
+/// Characters with `Ctrl`, as in a shell.
+const WITH_CTRL: &[(KeyCode, Act)] = &[
+    (KeyCode::Char('u'), |app| app.edit(Prompt::delete_to_start)),
+    (KeyCode::Char('w'), |app| app.edit(Prompt::delete_word)),
 ];
 
 /// Characters that do something while the prompt is empty. `p` is in [`shortcut`]. None may be
@@ -111,7 +124,7 @@ const OUTPUT_OVERLAY: &[(KeyCode, Act)] = &[(KeyCode::Char('o'), |app| app.close
 /// Does what `event` asks for; `hits` says where things were on the screen it was made on.
 pub fn handle(app: &mut App, event: &Event, hits: &UiHitTargets) -> Vec<Effect> {
     match event {
-        Event::Key(key) if key.kind == KeyEventKind::Press => return press(app, key.code),
+        Event::Key(key) if key.kind == KeyEventKind::Press => return press(app, key),
         Event::Mouse(m) => mouse(app, m, hits),
         _ => {}
     }
@@ -127,10 +140,25 @@ fn act(table: &[(KeyCode, Act)], app: &mut App, code: KeyCode) -> bool {
     found.is_some()
 }
 
-fn press(app: &mut App, code: KeyCode) -> Vec<Effect> {
+fn press(app: &mut App, key: &KeyEvent) -> Vec<Effect> {
+    let code = key.code;
     if app.has_overlay() {
         return press_on_overlay(app, code);
     }
+    if is_ctrl_char(key) {
+        act(WITH_CTRL, app, code);
+        return Vec::new();
+    }
+    press_in_office(app, code)
+}
+
+/// `Ctrl` with a character. With `Alt` too it is AltGr, which types one on some keyboards.
+fn is_ctrl_char(key: &KeyEvent) -> bool {
+    let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    key.code.as_char().is_some() && key.modifiers & ctrl_alt == KeyModifiers::CONTROL
+}
+
+fn press_in_office(app: &mut App, code: KeyCode) -> Vec<Effect> {
     let completing = !app.completions().is_empty() && act(COMPLETING, app, code);
     if completing || act(CONTROLS, app, code) {
         return Vec::new();
@@ -218,7 +246,6 @@ fn click(app: &mut App, at: Position, hits: &UiHitTargets) {
 mod tests {
     use super::*;
     use crate::{config::StudioConfig, events::StudioEvent};
-    use crossterm::event::{KeyEvent, KeyModifiers};
     use ratatui::layout::Rect;
 
     fn office() -> App {
@@ -228,6 +255,11 @@ mod tests {
     fn key(app: &mut App, code: KeyCode) -> Vec<Effect> {
         let event = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
         handle(app, &event, &UiHitTargets::default())
+    }
+
+    fn ctrl(app: &mut App, c: char) {
+        let event = Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        assert_eq!(handle(app, &event, &UiHitTargets::default()), []);
     }
 
     fn keys(app: &mut App, text: &str) {
@@ -264,6 +296,7 @@ mod tests {
         let tables = [
             COMPLETING,
             CONTROLS,
+            WITH_CTRL,
             SHORTCUTS,
             &[OVERLAY, DIFF_OVERLAY, OUTPUT_OVERLAY].concat(),
         ];
@@ -288,12 +321,12 @@ mod tests {
         assert!(app.input.is_empty());
 
         keys(&mut app, "x/ qp");
-        assert_eq!(app.input, "x/ qp");
+        assert_eq!(app.input.text(), "x/ qp");
         assert!(!app.should_quit);
         key(&mut app, KeyCode::Backspace);
-        assert_eq!(app.input, "x/ q");
+        assert_eq!(app.input.text(), "x/ q");
         key(&mut app, KeyCode::Esc);
-        assert_eq!(app.input, "");
+        assert_eq!(app.input.text(), "");
         keys(&mut app, "q");
         assert!(app.should_quit);
     }
@@ -315,8 +348,83 @@ mod tests {
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Up);
         key(&mut app, KeyCode::Tab);
-        assert_eq!(app.input, format!("{} ", list[1].text));
+        assert_eq!(app.input.text(), format!("{} ", list[1].text));
         assert_eq!(app.focus, None);
+    }
+
+    #[test]
+    fn the_prompt_is_edited_in_place() {
+        let mut app = office();
+        keys(&mut app, "/run fix he bug");
+        for _ in 0.." he bug".len() {
+            key(&mut app, KeyCode::Left);
+        }
+        key(&mut app, KeyCode::Right);
+        keys(&mut app, "t");
+        assert_eq!(app.input.text(), "/run fix the bug");
+        ctrl(&mut app, 'w');
+        assert_eq!(app.input.text(), "/run fix he bug");
+        ctrl(&mut app, 'u');
+        assert_eq!(app.input.text(), "he bug");
+        assert_eq!(app.input.around_cursor().0, "");
+    }
+
+    #[test]
+    fn ctrl_with_another_character_neither_types_nor_acts() {
+        let mut app = office();
+        for c in ('a'..='z').chain('4'..='7') {
+            ctrl(&mut app, c);
+        }
+        assert!(app.input.is_empty() && !app.should_quit && !app.has_overlay());
+        // AltGr is Ctrl and Alt on some systems, and types.
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let event = Event::Key(KeyEvent::new(KeyCode::Char('@'), altgr));
+        handle(&mut app, &event, &UiHitTargets::default());
+        assert_eq!(app.input.text(), "@");
+    }
+
+    #[test]
+    fn up_and_down_go_through_the_history_unless_a_list_is_open() {
+        let mut app = office();
+        for line in ["/coffee", "hello"] {
+            keys(&mut app, line);
+            key(&mut app, KeyCode::Enter);
+        }
+        keys(&mut app, "/");
+        assert!(!app.completions().is_empty());
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input.text(), "/", "the list has the keys");
+        key(&mut app, KeyCode::Esc);
+
+        // A recalled command opens no list, so the keys go on through the history.
+        for (code, text) in [
+            (KeyCode::Up, "hello"),
+            (KeyCode::Up, "/coffee"),
+            (KeyCode::Up, "/coffee"),
+            (KeyCode::Down, "hello"),
+            (KeyCode::Down, ""),
+        ] {
+            key(&mut app, code);
+            assert_eq!(app.input.text(), text);
+            assert!(app.completions().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_word_is_completed_where_the_cursor_is_when_it_ends_there() {
+        let mut app = office();
+        keys(&mut app, "/ru @mina go");
+        assert!(app.completions().is_empty());
+        for _ in 0.." @mina go".len() {
+            key(&mut app, KeyCode::Left);
+        }
+        assert_eq!(app.completions()[0].text, "/run");
+        key(&mut app, KeyCode::Left);
+        assert!(app.completions().is_empty(), "inside the word");
+        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.input.text(), "/run @mina go");
+        assert_eq!(app.input.around_cursor().0, "/run ");
     }
 
     #[test]
@@ -438,6 +546,6 @@ mod tests {
         // Enter submits what was typed.
         keys(&mut app, "hello");
         key(&mut app, KeyCode::Enter);
-        assert_eq!(app.input, "");
+        assert_eq!(app.input.text(), "");
     }
 }

@@ -2308,7 +2308,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
         if let Some(n) = cfg.max_parallel_runs {
             d = d.with_cap(RunCap::new(n));
         }
-        app.input = format!("/pipeline {input}");
+        app.input.set(format!("/pipeline {input}"));
         app.submit_command();
         let mut prompts = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -3062,7 +3062,7 @@ esac"#,
         assert!(dir.join(".worktrees/integration").exists());
 
         // /pipeline clean takes the rest, with its own env for the teardown; branches stay.
-        app.input = "/pipeline clean".into();
+        app.input.set("/pipeline clean");
         app.submit_command();
         for action in app.take_run_actions() {
             if let crate::app::RunAction::Worktree(crate::app::WorktreeAction::Clean {

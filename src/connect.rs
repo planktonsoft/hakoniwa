@@ -1228,14 +1228,14 @@ outfit = "#FF86B4"
             "no demo stages for a connected roster"
         );
         let mut app = App::from_config(&cfg);
-        app.input = "/run @claude say hi".to_string();
+        app.input.set("/run @claude say hi");
         app.submit_command();
         assert!(
             matches!(app.take_run_actions().as_slice(), [RunAction::Agent(AgentAction::Run { agent, .. })] if agent == "claude"),
             "{}",
             app.last_log()
         );
-        app.input = "/pipeline fix the bug".to_string();
+        app.input.set("/pipeline fix the bug");
         app.submit_command();
         assert!(app.last_log().contains("no stages"), "{}", app.last_log());
 

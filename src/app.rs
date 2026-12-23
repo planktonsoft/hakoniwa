@@ -14,6 +14,7 @@ use crate::{
     dispatch::{RunRecord, RunUpdate, UsageStats},
     events::{StudioEvent, WIRE_VERSION, WireDecision},
     pipeline::{NextStep, Pending, Phase, PipelineState, RunKind, Ticket, TicketRun},
+    prompt::Prompt,
     ship::{Prepared, ShipAnswer, Shipped},
     skills::{Skill, SkillIndex},
     studio_renderer::{IsometricAgent, WALK_SPEED},
@@ -261,7 +262,7 @@ pub struct App {
     pub focus: Option<usize>,
     /// Per agent (same order as `agents`): what the inspector card shows.
     pub info: Vec<AgentInfo>,
-    pub input: String,
+    pub input: Prompt,
     pub midnight_mode: bool,
     pub hide_sidebar: bool,
     /// Optional studio session cost budget in USD (warns in header at 80% / 100%).
@@ -453,7 +454,7 @@ impl App {
             log_scroll: 0,
             focus: None,
             info,
-            input: String::new(),
+            input: Prompt::default(),
             midnight_mode: cfg.midnight_mode,
             hide_sidebar: false,
             budget_usd: cfg.budget_usd,
@@ -982,7 +983,7 @@ impl App {
     }
 
     pub fn submit_command(&mut self) {
-        let cmd = std::mem::take(&mut self.input).trim().to_string();
+        let cmd = self.input.send();
         if cmd.is_empty() {
             return;
         }
@@ -1245,11 +1246,11 @@ impl App {
     /// What the word being typed in the prompt bar could become: a command or skill for the
     /// first word after `/`, an agent or role after `@`. Empty when nothing fits.
     pub fn completions(&self) -> Vec<Completion> {
-        if self.input.ends_with(char::is_whitespace) {
+        let Some((earlier, word)) = self.typed_word() else {
             return Vec::new();
-        }
-        let word = self.input.split_whitespace().last().unwrap_or("");
-        let mut out = self.completions_of(word);
+        };
+        let first = earlier.trim().is_empty();
+        let mut out = self.completions_of(word, first);
         let mut seen = HashSet::new();
         out.retain(|c| seen.insert(c.text.clone()));
         // `/` or `@` alone lists everything; a finished word lists nothing more.
@@ -1259,8 +1260,17 @@ impl App {
         out
     }
 
-    fn completions_of(&self, word: &str) -> Vec<Completion> {
-        let first = !self.input.trim_start().contains(char::is_whitespace);
+    /// The word that ends at the cursor, after what comes before it. None in a line from the
+    /// history, where a list would take over the keys that go through it.
+    fn typed_word(&self) -> Option<(&str, &str)> {
+        let (before, after) = self.input.around_cursor();
+        let ends = after.is_empty() || after.starts_with(char::is_whitespace);
+        let word = before.rsplit(char::is_whitespace).next()?;
+        let typed = ends && !word.is_empty() && !self.input.is_recalled();
+        typed.then(|| (before.strip_suffix(word).unwrap_or(""), word))
+    }
+
+    fn completions_of(&self, word: &str, first: bool) -> Vec<Completion> {
         match word.chars().next() {
             Some('/') if first => self.command_completions(word),
             Some('@') => self.agent_completions(word),
@@ -1356,22 +1366,17 @@ impl App {
         let Some(choice) = list.get(self.completion_index(list.len())) else {
             return false;
         };
-        let keep =
-            self.input.trim_end().len() - self.input.split_whitespace().last().unwrap_or("").len();
-        self.input.truncate(keep);
-        self.input.push_str(&choice.text);
-        self.input.push(' ');
-        self.completion_sel = 0;
+        self.edit(|input| input.complete_word(&choice.text));
         true
     }
 
     pub fn type_char(&mut self, c: char) {
-        self.input.push(c);
-        self.completion_sel = 0;
+        self.edit(|input| input.insert(c));
     }
 
-    pub fn backspace(&mut self) {
-        self.input.pop();
+    /// Changes the prompt, or moves in it. Its completion list starts from the top again.
+    pub fn edit(&mut self, change: impl FnOnce(&mut Prompt)) {
+        change(&mut self.input);
         self.completion_sel = 0;
     }
 
@@ -4089,7 +4094,7 @@ mod tests {
         let mut app = App::from_config(&StudioConfig::default());
         app.set_focus(Some(2));
         for command in commands {
-            app.input = command.to_string();
+            app.input.set(*command);
             app.submit_command();
         }
         app
@@ -4143,7 +4148,7 @@ mod tests {
             agents: Vec::new(),
             ..StudioConfig::default()
         });
-        empty.input = "/output".into();
+        empty.input.set("/output");
         empty.submit_command();
         assert_eq!(empty.last_log(), "[warn] No agent to inspect");
     }
@@ -4179,7 +4184,7 @@ mod tests {
             // No config can ask for this; a slot far enough up gets there.
             let wt = app.worktrees.as_mut().unwrap();
             (wt.port_base, wt.port_block) = (65_535, 10);
-            app.input = "/pipeline go".into();
+            app.input.set("/pipeline go");
             app.submit_command();
             let listing = app.chain.as_ref().unwrap().listing.clone().unwrap();
             let ticket = Ticket {
@@ -4388,7 +4393,7 @@ role = "reviewer"
     }
 
     fn command(app: &mut App, text: &str) {
-        app.input = text.to_string();
+        app.input.set(text);
         app.submit_command();
     }
 
@@ -4670,7 +4675,7 @@ role = "reviewer"
             skill("pocock:tdd", true, false),
             skill("review", true, true),
         ]);
-        app.input = "/".into();
+        app.input.set("/");
         let all = app.completions();
         assert!(
             all.iter()
@@ -4693,21 +4698,21 @@ role = "reviewer"
                 .any(|c| c.text == "/pocock:tdd" && c.detail == "about pocock:tdd")
         );
 
-        app.input = "/td".into();
+        app.input.set("/td");
         assert_eq!(
             texts_of(&app),
             ["/pocock:tdd"],
             "a plugin skill by its own name"
         );
-        app.input = "/RE".into();
+        app.input.set("/RE");
         assert_eq!(texts_of(&app), ["/resume", "/review"]);
-        app.input = "/hk:".into();
+        app.input.set("/hk:");
         assert!(texts_of(&app).iter().all(|t| t.starts_with("/hk:")));
-        app.input = "/review".into();
+        app.input.set("/review");
         assert!(app.completions().is_empty(), "nothing left to complete");
-        app.input = "/review ".into();
+        app.input.set("/review ");
         assert!(app.completions().is_empty());
-        app.input = "say /re".into();
+        app.input.set("say /re");
         assert!(
             app.completions().is_empty(),
             "only the first word is a command"
@@ -4717,7 +4722,7 @@ role = "reviewer"
     #[test]
     fn at_completes_agents_and_unique_roles() {
         let mut app = team();
-        app.input = "/run @".into();
+        app.input.set("/run @");
         let all = texts_of(&app);
         for t in [
             "@dev-claude",
@@ -4733,7 +4738,7 @@ role = "reviewer"
             !all.contains(&"@reviewer".to_string()),
             "a shared role names nobody"
         );
-        app.input = "/run @mi".into();
+        app.input.set("/run @mi");
         assert_eq!(texts_of(&app), ["@dev-claude"], "by name too");
     }
 
@@ -4745,7 +4750,7 @@ role = "reviewer"
         }
         app.move_completion(1);
         assert!(app.accept_completion());
-        assert_eq!(app.input, "/review ");
+        assert_eq!(app.input.text(), "/review ");
         assert!(
             !app.accept_completion(),
             "nothing to complete after a space"
@@ -4755,10 +4760,10 @@ role = "reviewer"
             app.type_char(c);
         }
         assert!(app.accept_completion());
-        assert_eq!(app.input, "/review now @qa-gemini ");
+        assert_eq!(app.input.text(), "/review now @qa-gemini ");
 
         app.move_completion(-1);
-        app.input = "/re".into();
+        app.input.set("/re");
         app.move_completion(-1);
         assert_eq!(
             app.completions()[app.completion_index(2)].text,

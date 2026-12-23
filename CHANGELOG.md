@@ -6,6 +6,18 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+### Added
+
+- The prompt bar can be edited: `←`/`→` move the cursor, `Ctrl+W` deletes a word and `Ctrl+U` everything before the cursor. `↑`/`↓` bring back what you sent earlier in the session (#55).
+
+### Changed
+
+- `Ctrl` with any other letter does nothing. It used to act as the letter alone, so `Ctrl+C` sent every agent to the lounge (#55).
+
+### Fixed
+
+- The list of commands and agents no longer covers the approval bar, so a request that comes in while you type is seen (#55).
+
 ## [0.8.1] - 2026-12-23
 
 ### Changed
