@@ -8,7 +8,7 @@ use crossterm::event::{
 use ratatui::layout::Position;
 
 use crate::{
-    app::{App, Overlay},
+    app::{App, List, Overlay},
     config::Station,
     events::WireDecision,
     prompt::Prompt,
@@ -61,6 +61,7 @@ const OFFICE: &[(KeyCode, Act)] = &[
         }
         app.typing = true;
     }),
+    (KeyCode::Char('?'), |app| app.open_list(List::Help)),
     (KeyCode::Up, |app| {
         app.edit(Prompt::older);
         // Nothing was sent yet: a stray key shouldn't turn the shortcuts off.
@@ -148,9 +149,11 @@ const OUTPUT_OVERLAY: &[(KeyCode, Act)] = &[(KeyCode::Char('o'), |app| app.close
 
 const REQUESTS_OVERLAY: &[(KeyCode, Act)] = &[(KeyCode::Char('v'), |app| app.close_overlay())];
 
+const HELP_OVERLAY: &[(KeyCode, Act)] = &[(KeyCode::Char('?'), |app| app.close_overlay())];
+
 /// Does what `event` asks for; `hits` says where things were on the screen it was made on.
 pub fn handle(app: &mut App, event: &Event, hits: &UiHitTargets) -> Vec<Effect> {
-    app.limit_requests_scroll(hits.requests_end);
+    app.limit_list_scroll(hits.list_end);
     match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => return press(app, key),
         Event::Mouse(m) => mouse(app, m, hits),
@@ -222,7 +225,15 @@ fn press_on_overlay(app: &mut App, code: KeyCode) -> Vec<Effect> {
     if act(own_keys(&app.overlay), app, code) || act(OVERLAY, app, code) {
         return Vec::new();
     }
-    let c = code.as_char().filter(|c| app.is_answer_key(*c));
+    // The help says what the answer keys do, and hides the request they would answer.
+    let help = matches!(
+        app.overlay,
+        Overlay::List {
+            list: List::Help,
+            ..
+        }
+    );
+    let c = code.as_char().filter(|c| !help && app.is_answer_key(*c));
     c.map_or_else(Vec::new, |c| answer(app, c))
 }
 
@@ -231,8 +242,15 @@ fn own_keys(overlay: &Overlay) -> &'static [(KeyCode, Act)] {
     match overlay {
         Overlay::Diff { .. } => DIFF_OVERLAY,
         Overlay::Output { .. } => OUTPUT_OVERLAY,
-        Overlay::Requests { .. } => REQUESTS_OVERLAY,
+        Overlay::List { list, .. } => list_keys(*list),
         Overlay::None => &[],
+    }
+}
+
+fn list_keys(list: List) -> &'static [(KeyCode, Act)] {
+    match list {
+        List::Requests => REQUESTS_OVERLAY,
+        List::Help => HELP_OVERLAY,
     }
 }
 
@@ -343,7 +361,14 @@ mod tests {
             &[OFFICE, ALWAYS].concat(),
             WITH_CTRL,
             SHORTCUTS,
-            &[OVERLAY, DIFF_OVERLAY, OUTPUT_OVERLAY, REQUESTS_OVERLAY].concat(),
+            &[
+                OVERLAY,
+                DIFF_OVERLAY,
+                OUTPUT_OVERLAY,
+                REQUESTS_OVERLAY,
+                HELP_OVERLAY,
+            ]
+            .concat(),
         ];
         for table in tables {
             for (i, (key, _)) in table.iter().enumerate() {
@@ -438,12 +463,12 @@ mod tests {
             app.apply_event(event);
         }
         let hits = UiHitTargets {
-            requests_end: 4,
+            list_end: 4,
             ..UiHitTargets::default()
         };
         let press = |app: &mut App, code| handle(app, &Event::Key(KeyEvent::from(code)), &hits);
         let scroll = |app: &App| match app.overlay {
-            Overlay::Requests { scroll } => scroll,
+            Overlay::List { scroll, .. } => scroll,
             _ => panic!("closed"),
         };
         press(&mut app, KeyCode::Char('v'));
@@ -461,6 +486,61 @@ mod tests {
         assert!(app.has_overlay(), "a late key doesn't reach the office");
         press(&mut app, KeyCode::Char('v'));
         assert!(!app.has_overlay());
+    }
+
+    #[test]
+    fn the_help_names_every_key() {
+        let name = |key: &KeyCode| match key {
+            KeyCode::Char(c) => c.to_string(),
+            KeyCode::Up => "↑".into(),
+            KeyCode::Down => "↓".into(),
+            KeyCode::Left => "←".into(),
+            KeyCode::Right => "→".into(),
+            KeyCode::PageUp => "PgUp".into(),
+            KeyCode::PageDown => "PgDn".into(),
+            KeyCode::BackTab => "Shift+Tab".into(),
+            key => format!("{key:?}"),
+        };
+        let ctrl = |key: &KeyCode| format!("Ctrl+{}", name(key).to_uppercase());
+        let names = |tables: &[&[(KeyCode, Act)]]| -> Vec<String> {
+            tables.concat().iter().map(|(key, _)| name(key)).collect()
+        };
+        let mut office = names(&[OFFICE, SHORTCUTS]);
+        office.extend(["Y", "N", "A", "S", "p", "Tab", "Shift+Tab"].map(String::from));
+        // `↑` is with the other keys of the prompt bar.
+        office.retain(|key| !["↑", "[", "]"].contains(&key.as_str()));
+        let mut typing = names(&[COMPLETING, TYPING]);
+        typing.extend(WITH_CTRL.iter().map(|(key, _)| ctrl(key)));
+        let in_order = [
+            office,
+            ["PgUp", "PgDn", "End", "[", "]"].map(String::from).to_vec(),
+            typing,
+            names(&[OVERLAY, &DIFF_OVERLAY[1..]]),
+        ];
+        for ((title, rows), mut keys) in crate::help::SECTIONS.iter().zip(in_order) {
+            let listed = rows.iter().flat_map(|(keys, _)| keys.split(' '));
+            let mut listed: Vec<String> = listed.map(String::from).collect();
+            listed.sort();
+            keys.sort();
+            keys.dedup();
+            assert_eq!(listed, keys, "{title}");
+        }
+    }
+
+    #[test]
+    fn the_help_answers_no_request_it_hides() {
+        let mut app = office();
+        ask(&mut app);
+        keys(&mut app, "?");
+        assert!(app.has_overlay());
+        for c in "yYnNaAsS".chars() {
+            assert_eq!(key(&mut app, KeyCode::Char(c)), []);
+        }
+        assert!(app.current_approval().is_some());
+        keys(&mut app, "?");
+        assert!(!app.has_overlay());
+        keys(&mut app, "i?");
+        assert_eq!(app.input.text(), "?", "typed");
     }
 
     #[test]

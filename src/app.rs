@@ -103,11 +103,20 @@ pub enum Overlay {
         scroll: usize,
         error: Option<String>,
     },
-    /// Everything about the waiting requests, the first one first.
-    Requests {
+    List {
+        list: List,
         /// First visible row from the top.
         scroll: usize,
     },
+}
+
+/// What a [`Overlay::List`] shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum List {
+    /// Everything about the waiting requests, the first one first.
+    Requests,
+    /// Every key and command.
+    Help,
 }
 
 /// Work for the shell, produced by commands such as `/run @dev <prompt>`, by who does it.
@@ -672,25 +681,53 @@ impl App {
                 *scroll = scrolled(*scroll, delta.saturating_neg(), lines.len());
             }
             // How many rows there are is known once they are drawn: see
-            // [`Self::limit_requests_scroll`].
-            Overlay::Requests { scroll } => {
+            // [`Self::limit_list_scroll`].
+            Overlay::List { scroll, .. } => {
                 *scroll = scroll.saturating_add_signed(delta.saturating_neg());
             }
         }
     }
 
-    /// Takes back scrolling past `end`, the last place the drawn requests scroll to.
-    pub fn limit_requests_scroll(&mut self, end: usize) {
-        if let Overlay::Requests { scroll } = &mut self.overlay {
+    /// Takes back scrolling past `end`, the last place the drawn list scrolls to.
+    pub fn limit_list_scroll(&mut self, end: usize) {
+        if let Overlay::List { scroll, .. } = &mut self.overlay {
             *scroll = (*scroll).min(end);
+        }
+    }
+
+    /// Scrolls the list of requests, if it is open, to the one that Y and N answer now.
+    fn show_first_request(&mut self) {
+        if let Overlay::List {
+            list: List::Requests,
+            scroll,
+        } = &mut self.overlay
+        {
+            *scroll = 0;
         }
     }
 
     /// Shows the waiting requests in full, if there are any.
     pub fn open_requests(&mut self) {
         if !self.approvals.is_empty() {
-            self.overlay = Overlay::Requests { scroll: 0 };
+            self.open_list(List::Requests);
         }
+    }
+
+    pub fn open_list(&mut self, list: List) {
+        self.overlay = Overlay::List { list, scroll: 0 };
+    }
+
+    /// Hakoniwa's own commands and the agents', and what they do.
+    pub fn command_help(&self) -> Vec<Completion> {
+        let skill = Completion {
+            text: "/<skill>".to_string(),
+            detail: "[@agent] <prompt> · run a skill".to_string(),
+        };
+        let builtins = BUILTINS.iter().map(|b| self.builtin_completion(b, ""));
+        builtins
+            .chain([skill])
+            .chain(self.agent_commands())
+            .collect()
     }
 
     /// Records activity for an agent so the idle timer starts again.
@@ -1332,21 +1369,24 @@ impl App {
 
     fn command_completions(&self, word: &str) -> Vec<Completion> {
         let builtins = BUILTINS.iter().map(|b| self.builtin_completion(b, word));
-        let commands = self.agents.iter().filter_map(|a| {
-            Some(Completion {
-                text: a.command.clone()?,
-                detail: format!("{}'s command", a.name),
-            })
-        });
         let skills = self.skills.skills.iter().filter(|s| skill_fits(s, word));
         builtins
-            .chain(commands)
+            .chain(self.agent_commands())
             .filter(|c| starts_with_word(&c.text, word))
             .chain(skills.map(|skill| Completion {
                 text: format!("/{}", skill.name),
                 detail: skill.description.clone(),
             }))
             .collect()
+    }
+
+    fn agent_commands(&self) -> impl Iterator<Item = Completion> {
+        self.agents.iter().filter_map(|a| {
+            Some(Completion {
+                text: a.command.clone()?,
+                detail: format!("{}'s command", a.name),
+            })
+        })
     }
 
     /// A built-in as `/name`, or as `/hk:name` where that is typed or a skill has its name.
@@ -1604,7 +1644,7 @@ impl App {
         };
         let req = self.approvals.remove(pos).expect("position is in range");
         if pos == 0 {
-            self.limit_requests_scroll(0);
+            self.show_first_request();
         }
         self.push_log_for(req.agent_idx, format!("[GATE] withdrawn: {}", req.summary));
         if let Some(idx) = req.agent_idx.filter(|&i| !self.waiting_at_gate(i))
@@ -3778,8 +3818,7 @@ impl App {
 
     pub fn approve(&mut self, accepted: bool) -> Option<WireDecision> {
         let req = self.approvals.pop_front()?;
-        // Y and N now answer the next one: show it.
-        self.limit_requests_scroll(0);
+        self.show_first_request();
         let verb = if accepted { "APPROVED" } else { "REJECTED" };
         self.push_log_for(req.agent_idx, format!("[{verb}] {}", req.summary));
         if req.pipeline {
@@ -3846,7 +3885,7 @@ impl App {
 
     /// Approves every waiting request that a rule covers.
     fn approve_covered(&mut self) -> Vec<WireDecision> {
-        self.limit_requests_scroll(0);
+        self.show_first_request();
         let mut decisions = Vec::new();
         let mut released = Vec::new();
         for req in std::mem::take(&mut self.approvals) {

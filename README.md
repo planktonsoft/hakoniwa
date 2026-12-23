@@ -580,6 +580,7 @@ A skill is copied into `.agents/skills/<name>/` (which Gemini reads) and linked 
 
 Keys are shortcuts until you open the prompt bar. While it is open, they type.
 
+- `?`: Help: every key and command
 - `/`, `i`, `:` or `Enter`: Open the prompt bar, `/` with the list of commands. If a line was left there, you go on with it
 - While typing: `Enter` sends the line · `Esc` goes back to the shortcuts and keeps the line, for example to answer a request with `Y`. `Esc` again clears it
 - `1` / `2` / `3` (or custom `hotkey`): Toggle each agent between `station` and `hotkey_station`

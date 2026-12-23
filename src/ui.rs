@@ -10,7 +10,7 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
-    app::{AgentInfo, App, ApprovalRequest, LogEntry, Overlay},
+    app::{AgentInfo, App, ApprovalRequest, List, LogEntry, Overlay},
     config::{StageStatus, Station},
     diff::{DiffLine, DiffLineKind},
     dispatch::{RunRecord, UsageStats},
@@ -22,8 +22,8 @@ use crate::{
 #[derive(Clone, Debug, Default)]
 pub struct UiHitTargets {
     pub team_rows: Vec<(Rect, usize)>,
-    /// How far the open list of requests scrolls.
-    pub requests_end: usize,
+    /// How far the open list scrolls.
+    pub list_end: usize,
 }
 
 impl UiHitTargets {
@@ -153,7 +153,7 @@ pub fn draw_with_hits(
     let mut hits = UiHitTargets::default();
     let p = palette(app);
     draw_screen(f, app, renderer, &mut hits);
-    hits.requests_end = draw_overlay(f, f.area(), app, &p);
+    hits.list_end = draw_overlay(f, f.area(), app, &p);
     // On top of everything but the last 4 rows: the approval bar, where a request may come
     // in while you type, and the prompt bar.
     let area = f.area();
@@ -356,14 +356,15 @@ fn format_usage_summary(u: &UsageStats) -> Option<String> {
 
 /// The hotkeys in the header, `{keys}` standing for the agents' own. The first that fits is
 /// shown.
-const HINTS: [&str; 7] = [
-    "{keys} move  [Tab] inspect  [o] out  [d] diff  [g] gate  [c] coffee  [t] theme  [p] mode  [z] zoom  [q] quit ",
-    "{keys} move  [Tab] inspect  [o] out  [d] diff  [t] theme  [p] mode  [z] zoom  [q] quit ",
-    "{keys} move  [o] out  [d] diff  [g] gate  [t] theme  [z] zoom  [q] quit ",
-    "{keys} move  [g] gate  [t] theme  [z] zoom  [q] quit ",
-    "{keys} [o] [d] [t] theme [z] [q] quit ",
-    "[t] theme [q] quit ",
-    "[q] ",
+const HINTS: [&str; 8] = [
+    "{keys} move  [Tab] inspect  [o] out  [d] diff  [g] gate  [c] coffee  [t] theme  [p] mode  [z] zoom  [q] quit  [?] help ",
+    "{keys} move  [Tab] inspect  [o] out  [d] diff  [t] theme  [p] mode  [z] zoom  [q] quit  [?] help ",
+    "{keys} move  [Tab] inspect  [o] out  [d] diff  [z] zoom  [q] quit  [?] help ",
+    "[Tab] inspect  [z] zoom  [q] quit  [?] help ",
+    "[z] zoom  [q] quit  [?] help ",
+    "[z] zoom  [?] help ",
+    "[?] help ",
+    "[?] ",
 ];
 
 /// The keys in the header while typing.
@@ -381,9 +382,28 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, p: &Palette, mode: LayoutMo
 
     let room = (area.width as usize).saturating_sub(used + 1);
     if let Some(hint) = header_hint(app, mode, room) {
-        let hint = Span::styled(hint, fg(p.dim));
+        let hint = Line::from(lit(&hint, app, p));
         f.render_widget(Paragraph::new(hint).alignment(Alignment::Right), area);
     }
+}
+
+/// The hint with what is switched on lit up, so that you see what to press to get back.
+fn lit(hint: &str, app: &App, p: &Palette) -> Vec<Span<'static>> {
+    let switches = [
+        ("[t] theme", app.midnight_mode),
+        ("[z] zoom", app.hide_sidebar),
+    ];
+    let mut spans = Vec::new();
+    let mut rest = hint;
+    for (name, _) in switches.iter().filter(|(_, on)| *on) {
+        if let Some((before, after)) = rest.split_once(name) {
+            spans.push(Span::styled(before.to_string(), fg(p.dim)));
+            spans.push(Span::styled(*name, bold(p.accent)));
+            rest = after;
+        }
+    }
+    spans.push(Span::styled(rest.to_string(), fg(p.dim)));
+    spans
 }
 
 /// The studio's name, how many agents there are and wait, and what they used.
@@ -422,14 +442,13 @@ fn cost_color(cost: f64, budget: Option<f64>, p: &Palette) -> Color {
 
 /// What the keys do now, in `room` columns.
 fn header_hint(app: &App, mode: LayoutMode, room: usize) -> Option<String> {
-    let fits = |hint: &String| hint.chars().count() <= room;
-    let hint = hints(app).into_iter().find(fits)?;
     let theme = match mode {
         LayoutMode::Mini => "",
         _ if app.midnight_mode => "☾ ",
         _ => "☀ ",
     };
-    Some(format!("{theme}{hint}")).filter(fits)
+    let mut hints = hints(app).into_iter().map(|hint| format!("{theme}{hint}"));
+    hints.find(|hint| hint.chars().count() <= room)
 }
 
 /// What the keys do now, the longest hint first.
@@ -966,6 +985,33 @@ fn draw_log(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
         None => inner,
     };
     draw_log_lines(f, log, app, p);
+    draw_log_hint(f, area, log, app, p);
+}
+
+/// How to scroll, at the right of the title, when there is something to scroll to.
+fn draw_log_hint(f: &mut Frame, area: Rect, log: Rect, app: &App, p: &Palette) {
+    let hint = if app.log_scroll > 0 {
+        " [End] newest "
+    } else if has_older(log, app, p) {
+        " [PgUp] older "
+    } else {
+        return;
+    };
+    // The corners, the title's spaces and a gap.
+    let used = log_title(app).width() + 5;
+    let width = hint.width() as u16;
+    if used as u16 + width <= area.width {
+        let at = Rect::new(area.right() - 1 - width, area.y, width, 1);
+        f.render_widget(Span::styled(hint, fg(p.dim)), at);
+    }
+}
+
+/// Whether the newest lines don't all fit in `log`.
+fn has_older(log: Rect, app: &App, p: &Palette) -> bool {
+    let height = log.height as usize;
+    let entries = app.visible_logs();
+    let rows = log_rows(&entries, &app.agents, app.focus, log.width, height + 1, p);
+    rows.len() > height
 }
 
 fn log_title(app: &App) -> String {
@@ -1123,10 +1169,12 @@ fn asker(app: &App, req: &ApprovalRequest, p: &Palette) -> Vec<Span<'static>> {
 
 /// How long the asker still waits. Nothing when the request doesn't say.
 fn countdown(app: &App, req: &ApprovalRequest) -> Vec<Span<'static>> {
-    let text = app.time_left(req).map(|left| match left.as_secs() {
-        0 => " · timed out".to_string(),
-        s => format!(" · {}:{:02} left", s / 60, s % 60),
-    });
+    let text = app
+        .time_left(req)
+        .map(|left| match left.as_millis().div_ceil(1000) {
+            0 => " · timed out".to_string(),
+            s => format!(" · {}:{:02} left", s / 60, s % 60),
+        });
     let span = text.map(|text| Span::styled(text, fg(Color::Yellow)));
     span.into_iter().collect()
 }
@@ -1223,14 +1271,69 @@ fn open_modal<'a>(app: &'a App, p: &'a Palette) -> Option<Modal<'a>> {
             lines: diff_content(*loading, error.as_deref(), lines, *scroll, p),
             scroll: 0,
         }),
-        Overlay::Requests { scroll } => Some(Modal {
+        Overlay::List { list, scroll } => Some(list_modal(app, *list, *scroll, p)),
+    }
+}
+
+fn list_modal<'a>(app: &'a App, list: List, scroll: usize, p: &'a Palette) -> Modal<'a> {
+    match list {
+        List::Requests => Modal {
             size: (86, 80),
             title: format!(" REQUESTS · {} waiting ", app.approval_count()),
             keys: " ↑↓ scroll · [Y]/[N] answer the first · [v]/[Esc] close ",
             lines: Box::new(|space| request_lines(app, space.width as usize, p)),
-            scroll: *scroll,
-        }),
+            scroll,
+        },
+        List::Help => Modal {
+            size: (86, 88),
+            title: " HELP ".to_string(),
+            keys: " ↑↓/PgUp/PgDn scroll · [?]/[Esc] close ",
+            lines: Box::new(|space| help_lines(app, space.width as usize, p)),
+            scroll,
+        },
     }
+}
+
+/// Every key, then every command, in rows of `width` columns.
+fn help_lines(app: &App, width: usize, p: &Palette) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (title, keys) in crate::help::SECTIONS {
+        lines.push(Line::from(Span::styled(title, bold(p.accent))));
+        lines.extend(
+            keys.iter()
+                .flat_map(|(keys, what)| help_row(keys, what, width, p)),
+        );
+        lines.push(Line::default());
+    }
+    lines.push(Line::from(Span::styled("Agents' keys", bold(p.accent))));
+    let keyed = app.agents.iter().filter_map(|a| Some((a.hotkey?, &a.name)));
+    lines.extend(keyed.flat_map(|(key, name)| {
+        let what = format!("walk {name} to its other station, or back");
+        help_row(&key.to_string(), &what, width, p)
+    }));
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled("Commands", bold(p.accent))));
+    let commands = app.command_help().into_iter();
+    lines.extend(commands.flat_map(|c| help_row(&c.text, &c.detail, width, p)));
+    lines
+}
+
+/// `name`, and beside it what it does, wrapped under itself.
+fn help_row(name: &str, what: &str, width: usize, p: &Palette) -> Vec<Line<'static>> {
+    let column = 15.min(width / 2);
+    let name = truncate(name, column.saturating_sub(1));
+    let gap = " ".repeat(column.saturating_sub(name.width()));
+    let names = std::iter::once(name + &gap).chain(std::iter::repeat(" ".repeat(column)));
+    let whats = wrap_words(what, width - column);
+    names
+        .zip(whats)
+        .map(|(name, what)| {
+            Line::from(vec![
+                Span::styled(name, bold(p.text)),
+                Span::styled(what, fg(p.dim)),
+            ])
+        })
+        .collect()
 }
 
 fn output_modal<'a>(
@@ -1296,7 +1399,7 @@ fn request_facts(
     let mut lines: Vec<Line> = facts
         .flat_map(|fact| rows(wrap_words(&fact, width), fg(p.dim)))
         .collect();
-    let command = req.command.iter().flat_map(|c| c.lines());
+    let command = req.command.iter().flat_map(|c| c.split('\n'));
     lines.extend(command.flat_map(|line| {
         let line = format!("$ {}", crate::sanitize::visible(line));
         rows(cut_rows(&line, width), fg(CYAN))
@@ -2154,6 +2257,85 @@ mod tests {
     }
 
     #[test]
+    fn the_help_lists_the_keys_and_the_commands() {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.open_list(List::Help);
+        let tall = screen(&app, &mut renderer(), 120, 90);
+        for wanted in [
+            "/ i : Enter",
+            "Activity log",
+            "While typing",
+            "walk Mina to its other",
+            "/run",
+            "@agent <prompt> · start an agent's work",
+            "/<skill>",
+            "/tdd",
+        ] {
+            assert!(tall.contains(wanted), "{wanted}: {tall}");
+        }
+        // The last row can be scrolled to on a small screen.
+        app.scroll_overlay(isize::MIN);
+        let small = screen(&app, &mut renderer(), 60, 16);
+        assert!(small.contains("/qa"), "{small}");
+        // However narrow, nothing breaks.
+        for w in 1..40 {
+            screen(&app, &mut renderer(), w, 16);
+        }
+    }
+
+    #[test]
+    fn the_header_always_says_how_to_get_help() {
+        let mut app = App::from_config(&StudioConfig::default());
+        for (night, mode) in [(false, LayoutMode::Wide), (true, LayoutMode::Mini)] {
+            app.midnight_mode = night;
+            for w in 40..200 {
+                let mut term = Terminal::new(TestBackend::new(w, 1)).unwrap();
+                term.draw(|f| draw_header(f, f.area(), &app, &palette(&app), mode))
+                    .unwrap();
+                let cells = term.backend().buffer().content().iter();
+                let header: String = cells.map(|c| c.symbol()).collect();
+                assert!(header.contains("[?]"), "{w}: {header}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_switched_on_is_lit() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let p = palette(&app);
+        let lit_up = |app: &App| -> Vec<String> {
+            let spans = lit(&hints(app)[0], app, &p);
+            let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(text, hints(app)[0], "nothing is lost");
+            let lit = spans.iter().filter(|s| s.style == bold(p.accent));
+            lit.map(|s| s.content.to_string()).collect()
+        };
+        (app.midnight_mode, app.hide_sidebar) = (false, false);
+        assert!(lit_up(&app).is_empty());
+        app.hide_sidebar = true;
+        assert_eq!(lit_up(&app), ["[z] zoom"]);
+        app.midnight_mode = true;
+        assert_eq!(lit_up(&app), ["[t] theme", "[z] zoom"]);
+    }
+
+    #[test]
+    fn the_log_says_how_to_scroll_when_there_is_more() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let s = screen(&app, &mut renderer(), 160, 48);
+        assert!(!s.contains("older") && !s.contains("newest"), "{s}");
+        for n in 0..60 {
+            app.push_log(format!("line {n}"));
+        }
+        assert!(screen(&app, &mut renderer(), 160, 48).contains("[PgUp] older"));
+        app.scroll_log(5);
+        let s = screen(&app, &mut renderer(), 160, 48);
+        assert!(
+            s.contains("ACTIVITY ↑5") && s.contains("[End] newest"),
+            "{s}"
+        );
+    }
+
+    #[test]
     fn the_approval_bar_says_who_asks_and_for_how_long() {
         let mut app = asked(r#"{"request_id":"r1","agent":"mina","approval":"Run cargo test"}"#);
         let bar = |app: &App, w: u16| {
@@ -2182,6 +2364,12 @@ mod tests {
             assert!(bar.contains("[v]") && bar.width() <= w as usize, "{bar}");
         }
         app.approve(true);
+        // The last second still counts.
+        let mut last = expires(1);
+        last.expires = Some(now + std::time::Duration::from_millis(400));
+        app.apply_event(last);
+        assert!(bar(&app, 160).contains("Mina · 0:01 left"));
+        app.approve(true);
         app.apply_event(expires(0));
         assert!(bar(&app, 160).contains("Mina · timed out"));
     }
@@ -2190,7 +2378,7 @@ mod tests {
     fn the_list_of_requests_shows_each_in_full() {
         let long = format!("{} the end", "word ".repeat(120));
         let mut app = asked(&format!(
-            r#"{{"request_id":"r1","agent":"mina","approval":"{long}","branch":"feat/login","tool":"Bash","command":"cargo  test\nrm -rf ~\u202e"}}"#
+            r#"{{"request_id":"r1","agent":"mina","approval":"{long}","branch":"feat/login","tool":"Bash","command":"cargo  test\r\nrm -rf ~\u202e"}}"#
         ));
         for line in [
             r#"{"request_id":"r2","agent":"ren","approval":"Edit .env","branch":"-","protected_or_outside":true}"#,
@@ -2207,7 +2395,7 @@ mod tests {
             "Branch: feat/login",
             "Tool: Bash",
             // Both lines of the command, as they are.
-            "$ cargo  test",
+            "$ cargo  test␍",
             "$ rm -rf ~⟨U+202E⟩",
             "2/3 █ Ren",
             "Edit .env",
@@ -2224,13 +2412,13 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
         let mut end = 0;
         let mut r = renderer();
-        term.draw(|f| end = draw_with_hits(f, &app, &mut r).requests_end)
+        term.draw(|f| end = draw_with_hits(f, &app, &mut r).list_end)
             .unwrap();
         assert!(end > 0);
         app.scroll_overlay(isize::MIN);
         let bottom = screen(&app, &mut renderer(), 60, 16);
         assert!(bottom.contains("$ cargo test"), "{bottom}");
-        app.limit_requests_scroll(end);
+        app.limit_list_scroll(end);
         assert_eq!(screen(&app, &mut renderer(), 60, 16), bottom);
 
         while app.approve(true).is_some() {}

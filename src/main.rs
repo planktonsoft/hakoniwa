@@ -9,6 +9,7 @@ mod dispatch;
 mod events;
 mod flags;
 mod gate;
+mod help;
 mod hook;
 mod keys;
 mod micro_studio;
