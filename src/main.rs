@@ -15,6 +15,7 @@ mod micro_studio;
 mod notify;
 mod pipeline;
 mod policy;
+mod prompt;
 mod sanitize;
 mod scene;
 mod ship;

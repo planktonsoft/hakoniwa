@@ -152,10 +152,11 @@ pub fn draw_with_hits(
     let p = palette(app);
     draw_screen(f, app, renderer, &mut hits);
     draw_overlay(f, f.area(), app, &p);
-    // On top of everything, just above the prompt bar (its last 3 rows).
+    // On top of everything but the last 4 rows: the approval bar, where a request may come
+    // in while you type, and the prompt bar.
     let area = f.area();
     let above = Rect {
-        height: area.height.saturating_sub(3),
+        height: area.height.saturating_sub(4),
         ..area
     };
     if !app.has_overlay() {
@@ -1280,7 +1281,7 @@ fn diff_style(kind: DiffLineKind, p: &Palette) -> Style {
 const COMPLETION_ROWS: usize = 8;
 
 /// The prompt bar's completion list, drawn at the bottom of `above` (the screen over the
-/// prompt bar), as wide as it needs to be.
+/// approval bar), as wide as it needs to be.
 fn draw_completions(f: &mut Frame, above: Rect, app: &App, p: &Palette) {
     let list = app.completions();
     let rows = list
@@ -1344,18 +1345,49 @@ fn draw_completions(f: &mut Frame, above: Rect, app: &App, p: &Palette) {
 fn draw_prompt(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let block = rounded(p.accent);
     let inner = block.inner(area);
-    // Keep the end of long input visible.
+    // Two columns for the `›`, one for the cursor after the text.
     let room = (inner.width as usize).saturating_sub(3);
-    let shown: String = {
-        let n = app.input.chars().count();
-        app.input.chars().skip(n.saturating_sub(room)).collect()
-    };
-    let line = Line::from(vec![
+    let (before, after) = app.input.around_cursor();
+    let before = prompt_start(before, after, room);
+    let blink = app.tick % 30 < 15;
+    let mut spans = vec![
         Span::styled("› ", bold(p.accent)),
-        Span::styled(shown.clone(), fg(p.text)),
-        Span::styled(if app.tick % 30 < 15 { "▏" } else { " " }, fg(p.accent)),
-    ]);
-    f.render_widget(Paragraph::new(line).block(block), area);
+        Span::styled(before, fg(p.text)),
+    ];
+    spans.extend(cursor_and_rest(after, blink, p));
+    f.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
+}
+
+/// The part of `before`, the text before the cursor, that is shown: all of it if the whole
+/// line fits `room` columns. If not, the line's end shows as long as the cursor is in it,
+/// and otherwise the cursor has half the room on either side.
+fn prompt_start<'a>(before: &'a str, after: &str, room: usize) -> &'a str {
+    let end = room.saturating_sub(after.width());
+    last_columns(before, end.max(room / 2))
+}
+
+/// As much of the end of `text` as fits `width` columns.
+fn last_columns(text: &str, width: usize) -> &str {
+    let mut used = 0;
+    let fitting = text.char_indices().rev().take_while(|(_, c)| {
+        used += c.width().unwrap_or(0);
+        used <= width
+    });
+    let start = fitting.last().map_or(text.len(), |(i, _)| i);
+    &text[start..]
+}
+
+/// The cursor is a bar after the text, or lights up the character it is on.
+fn cursor_and_rest<'a>(after: &'a str, blink: bool, p: &Palette) -> [Span<'a>; 2] {
+    let on = after.chars().next().map_or(0, char::len_utf8);
+    let (on, rest) = after.split_at(on);
+    let cursor = match (on, blink) {
+        ("", true) => Span::styled("▏", fg(p.accent)),
+        ("", false) => Span::raw(" "),
+        (on, true) => Span::styled(on, fg(p.accent).add_modifier(Modifier::REVERSED)),
+        (on, false) => Span::styled(on, fg(p.text)),
+    };
+    [cursor, Span::styled(rest, fg(p.text))]
 }
 
 #[cfg(test)]
@@ -1723,17 +1755,19 @@ mod tests {
         };
         let mut r = renderer();
         assert!(!screen(&app, &mut r, 160, 48).contains("Tab complete"));
-        app.input = "/".into();
+        app.input.set("/");
         let s = screen(&app, &mut r, 160, 48);
         assert!(s.contains("Tab complete"), "{s}");
         assert!(s.contains("start an agent's work"));
         let rows: Vec<&str> = s.lines().collect();
-        // The prompt bar is the last 3 rows; the list's bottom border sits right above it.
+        // The approval and prompt bars are the last 4 rows; the list's bottom border sits
+        // right above them.
         let n = rows.len();
-        assert!(rows[n - 4].starts_with('╰'), "{}", rows[n - 4]);
-        assert!(rows[n - 5].starts_with("│/"), "{}", rows[n - 5]);
+        assert!(rows[n - 4].contains("No pending approvals"), "{s}");
+        assert!(rows[n - 5].starts_with('╰'), "{}", rows[n - 5]);
+        assert!(rows[n - 6].starts_with("│/"), "{}", rows[n - 6]);
 
-        app.input = "/gr".into();
+        app.input.set("/gr");
         let s = screen(&app, &mut r, 160, 48);
         assert!(
             s.contains("/grill") && s.contains("Ask hard questions"),
@@ -1741,9 +1775,68 @@ mod tests {
         );
         assert!(s.contains("Tab complete · ↑↓ choose"), "the title fits");
         for (w, h) in [(1, 1), (12, 5), (20, 8), (40, 14), (80, 24)] {
-            app.input = "/".into();
+            app.input.set("/");
             screen(&app, &mut r, w, h);
         }
+    }
+
+    #[test]
+    fn a_request_shows_while_the_completion_list_is_open() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let ask = r#"{"request_id":"r1","agent":"mina","approval":"Push to main"}"#;
+        app.apply_event(crate::events::parse_jsonl_line(ask).unwrap().unwrap());
+        app.input.set("/");
+        for (w, h) in [(60, 14), (80, 24), (160, 48)] {
+            let s = screen(&app, &mut renderer(), w, h);
+            assert!(
+                s.contains("Tab complete") && s.contains("⚠ APPROVAL"),
+                "{s}"
+            );
+        }
+    }
+
+    /// The prompt bar's text at `width`, and the character its cursor lights up.
+    fn prompt_row(app: &App, width: u16) -> (String, String) {
+        let mut term = Terminal::new(TestBackend::new(width, 3)).unwrap();
+        term.draw(|f| draw_prompt(f, f.area(), app, &palette(app)))
+            .unwrap();
+        let buf = term.backend().buffer();
+        // A wide character's second cell is blank, not part of the text.
+        let mut cells = (1..width - 1).map(|x| &buf[(x, 1)]);
+        let text: String = cells.clone().map(|c| c.symbol()).collect();
+        let lit = cells.find(|c| c.modifier.contains(Modifier::REVERSED));
+        let lit = lit.map_or(String::new(), |c| c.symbol().to_string());
+        (text.trim_end().to_string(), lit)
+    }
+
+    #[test]
+    fn the_prompt_shows_the_cursor_wherever_it_is() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let row = |app: &App| prompt_row(app, 15);
+        app.input.set("0123456789");
+        assert_eq!(
+            row(&app),
+            ("› 0123456789▏".into(), "".into()),
+            "it just fits"
+        );
+        app.input.set("0123456789abcdefghij");
+        assert_eq!(row(&app), ("› abcdefghij▏".into(), "".into()));
+        let left = |app: &mut App, n: usize| (0..n).for_each(|_| app.edit(|i| i.left()));
+        // The end stays while the cursor is in its second half.
+        left(&mut app, 3);
+        assert_eq!(row(&app), ("› abcdefghij".into(), "h".into()));
+        // Further left, the text moves and the cursor stays in the middle.
+        left(&mut app, 7);
+        assert_eq!(row(&app), ("› 56789abcdef".into(), "a".into()));
+        left(&mut app, 10);
+        assert_eq!(row(&app), ("› 0123456789a".into(), "0".into()));
+        // Off in the other half of the blink, without moving the text.
+        app.tick = 15;
+        assert_eq!(row(&app), ("› 0123456789a".into(), "".into()));
+        app.tick = 0;
+        // Wide characters count for two columns.
+        app.input.set("日本語日本語日本語");
+        assert!(row(&app).0.ends_with('▏'), "{:?}", row(&app));
     }
 
     #[test]
