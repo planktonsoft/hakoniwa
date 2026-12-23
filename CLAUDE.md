@@ -41,27 +41,23 @@ When reviewing a change, apply the project's `CODING_STANDARDS.md` if it has one
 
 ## Project stack
 
-- Rust (edition 2024), a single crate: a terminal UI for HTTP requests (ratatui, crossterm, tokio, reqwest, sled).
-- Format: `cargo fmt --all`. `make fmt` checks formatting without changing files.
-- Lint: `cargo clippy --all-targets --all-features -- -D warnings` (`make lint`); every warning fails.
-- Complexity gate: `cargo crap` at threshold 8 over `cargo llvm-cov` coverage (`make crap`).
-- Test: `cargo test` (`make test`).
-- The pre-commit hooks (`.pre-commit-config.yaml`) run the format check, clippy, and the crap gate; run them before committing.
+- Rust (edition 2021), a single crate: a terminal UI that shows AI agents at work in a virtual office (ratatui, crossterm, tokio, toml_edit).
+- Format: `cargo fmt --all`. CI runs it with `--check`.
+- Lint: `cargo clippy --locked --all-targets -- -D warnings`; every warning fails.
+- Test: `cargo test --locked`. `opencode_plugin_fails_open` alone takes about 3 minutes.
+- Complexity gate: every function's CRAP score stays below 6. `scripts/crap-baseline.json` lists older functions over the limit; they may only get better. The `crap` job in `.github/workflows/ci.yml` has the commands and tool versions, and `scripts/crap.py` checks the report.
+- CI also checks dependencies (`cargo deny`, rules in `deny.toml`) and the workflows (`zizmor`).
 
 ## Agent skills
 
 ### Issue tracker
 
-Issues are tracked in this repo's GitHub Issues (`planktonsoft/reqtuitui`). See `docs/agents/issue-tracker.md`.
+Issues and specs live as GitHub Issues in `planktonsoft/hakoniwa` via the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
-Uses the five default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+Canonical default labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
 
 ### Domain docs
 
-Single-context: one `CONTEXT.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
-
-### Mutual review
-
-Cross-agent review protocol between Claude Code and Antigravity (PR handoffs and blind audits). See `docs/agents/mutual-review.md`.
+Single-context layout (`GLOSSARY.md` + `docs/adr/` at the repo root). See `docs/agents/domain.md`.

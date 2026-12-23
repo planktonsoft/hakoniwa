@@ -10,4 +10,4 @@ This project shares its core engineering principles, stack checks, and coding st
 
 - **Do not assume `mattpocock/skills` are installed for Antigravity.** Those skills and `docs/agents/triage-labels.md` are configured for Claude Code.
 - **Antigravity uses `pstack`** (loaded from `.agents/skills/` for this repo or `~/.gemini/config/skills/` globally).
-- When interacting with GitHub issues, domain documentation, or cross-agent reviews, follow `docs/agents/issue-tracker.md`, `docs/agents/domain.md`, and `docs/agents/mutual-review.md`.
+- When interacting with GitHub issues or domain documentation, follow `docs/agents/issue-tracker.md` and `docs/agents/domain.md`.
