@@ -129,6 +129,54 @@ fn agents_commands_answer_and_exit_as_promised() {
     assert_eq!(run.status.code(), Some(1));
 }
 
+#[test]
+fn run_waits_for_the_agent_and_exits_as_its_run_did() {
+    let project = Project::new("run");
+    let config = "[[agents]]\nid = \"dev\"\nharness = \"claude\"\n\n\
+                  [[agents]]\nid = \"kim\"\nharness = \"codex\"\n";
+    fs::write(project.0.join("hakoniwa.toml"), config).unwrap();
+    // Stands in for both programs: fails when asked to, and says which session it is.
+    let script = r#"#!/bin/sh
+case "$*" in *fail*) echo "no credit" >&2; exit 7 ;; esac
+echo '{"type":"result","is_error":false,"result":"All green","session_id":"s-1"}'
+"#;
+    let agent = project.0.join("agent.sh");
+    fs::write(&agent, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(&agent, mode).unwrap();
+    let run = |args: &[&str]| {
+        let mut command = project.command(&[&["run", "--agent"], args].concat());
+        command
+            .env("HAKONIWA_CLAUDE_BIN", &agent)
+            .env("HAKONIWA_CODEX_BIN", project.0.join("missing"));
+        command.output().unwrap()
+    };
+
+    let done = run(&["dev", "check it"]);
+    assert_eq!(done.status.code(), Some(0), "{}", stderr(&done));
+    assert_eq!(stdout(&done), "All green\n");
+    let said = stderr(&done);
+    assert!(said.contains("Hakoniwa isn't open"), "{said}");
+    assert!(said.contains("dev started"), "{said}");
+    assert!(said.ends_with("dev finished (session s-1)\n"), "{said}");
+
+    let failed = run(&["dev", "--resume", "last", "fail now"]);
+    assert_eq!(failed.status.code(), Some(7));
+    let said = stderr(&failed);
+    assert!(said.contains("dev resumed session s-1"), "{said}");
+    assert!(said.contains("no credit"), "{said}");
+    assert!(said.ends_with("dev failed (session s-1)\n"), "{said}");
+
+    let missing = run(&["kim", "check it"]);
+    assert_eq!(missing.status.code(), Some(1));
+    let said = stderr(&missing);
+    assert!(said.contains("Codex CLI runs headless"), "{said}");
+    assert!(
+        said.contains("install Codex CLI, or set HAKONIWA_CODEX_BIN"),
+        "{said}"
+    );
+}
+
 /// `hakoniwa` running in a pseudo-terminal.
 struct Session {
     child: Child,
