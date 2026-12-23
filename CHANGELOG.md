@@ -6,6 +6,10 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+### Fixed
+
+- A failed run always says why. Under load, the end of the agent's error output could be lost.
+
 ## [0.8.0] - 2026-12-22
 
 ### Added
