@@ -11,6 +11,7 @@ Each release's section here becomes its notes on the GitHub release.
 - `l` lets the activity log fill the window, as `z` does for the office (#57).
 - TEAM shows each agent's hotkey in its colour, and PIPELINE shows who is on each stage (#59).
 - The office names the agent you inspect: in its title and, in Diorama without a graphics protocol, over its head (#59).
+- The keys in the approval bar can be clicked. A click on the office, or on empty space in TEAM, stops inspecting (#60).
 
 ### Changed
 
@@ -18,6 +19,7 @@ Each release's section here becomes its notes on the GitHub release.
 
 ### Fixed
 
+- The office shows at once in a terminal that doesn't say what it can draw. The screen used to stay blank for 2 seconds. With `HAKONIWA_GRAPHICS=halfblocks` the terminal isn't asked (#60).
 - The activity log always has room for some lines when it is under the team list. In a 60×24 terminal it had none (#57).
 - A big team no longer pushes the office off a short, narrow screen (#57).
 

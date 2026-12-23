@@ -8,6 +8,8 @@ use std::{
     error::Error,
     io::{self, Stdout, Write},
     path::PathBuf,
+    sync::mpsc::{self, RecvTimeoutError},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -18,6 +20,7 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
+use ratatui_image::picker::Picker;
 
 use crate::{
     allow::AllowFile,
@@ -32,7 +35,7 @@ use crate::{
     notify, pipeline,
     ship::{Shipper, Tools},
     skills::SkillIndex,
-    studio_renderer::IsometricStudioRenderer,
+    studio_renderer::{self, IsometricStudioRenderer},
     tickets::{self, Lister},
     ui::{self, UiHitTargets},
     worktrees::Worktrees,
@@ -42,7 +45,10 @@ use crate::{
 const SKILL_RESCAN: Duration = Duration::from_secs(15);
 /// How often it says that it is running (see [`gate::ALIVE_FOR`]).
 const HEARTBEAT: Duration = Duration::from_secs(1);
-/// How long a frame waits for a key.
+/// How long the first frame waits for the terminal to say what it can draw. Most answer well
+/// within this, and don't get a picture first that changes at once.
+const QUICK_ANSWER: Duration = Duration::from_millis(150);
+/// How long a frame waits for a key, or for that answer.
 const FRAME: Duration = Duration::from_millis(33);
 
 pub struct Options {
@@ -187,9 +193,30 @@ impl Office {
     }
 
     fn run(&mut self, screen: &mut Screen) -> io::Result<()> {
+        self.learn_graphics(screen)?;
+        // Only now: the terminal's answer comes in where keys and the mouse do.
+        screen.listen()?;
         while !self.app.should_quit {
             self.frame(screen)?;
         }
+        Ok(())
+    }
+
+    /// Waits for the terminal to say what it can draw. If that takes long, the office is
+    /// shown, and says that it is there, meanwhile.
+    fn learn_graphics(&mut self, screen: &mut Screen) -> io::Result<()> {
+        let Some(answer) = ask_terminal() else {
+            return Ok(());
+        };
+        let mut heard = answer.recv_timeout(QUICK_ANSWER);
+        while matches!(heard, Err(RecvTimeoutError::Timeout)) {
+            self.take_events(Instant::now());
+            screen.draw(&self.app)?;
+            self.app.on_tick();
+            heard = answer.recv_timeout(FRAME);
+        }
+        // An asker that stopped without a word knows no more than one that couldn't ask.
+        screen.renderer.use_terminal(heard.ok().flatten());
         Ok(())
     }
 
@@ -405,6 +432,16 @@ impl Workers {
     }
 }
 
+/// Asks the terminal in the background what it can draw. `None` when that isn't needed.
+fn ask_terminal() -> Option<mpsc::Receiver<Option<Picker>>> {
+    let graphics = std::env::var("HAKONIWA_GRAPHICS").unwrap_or_default();
+    studio_renderer::needs_query(&graphics).then(|| {
+        let (tx, answer) = mpsc::channel();
+        thread::spawn(move || tx.send(Picker::from_query_stdio().ok()));
+        answer
+    })
+}
+
 struct Screen {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     renderer: IsometricStudioRenderer,
@@ -415,15 +452,18 @@ struct Screen {
 impl Screen {
     fn open(cfg: &StudioConfig) -> io::Result<Self> {
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-        // Asks the terminal what it can draw, before raw mode.
-        let renderer = IsometricStudioRenderer::from_config(cfg);
-        enable_raw_mode()?;
+        execute!(stdout, EnterAlternateScreen)?;
         Ok(Self {
             terminal: Terminal::new(CrosstermBackend::new(stdout))?,
-            renderer,
+            renderer: IsometricStudioRenderer::from_config(cfg),
             notify: notify::Terminal::from_tmux_env(std::env::var_os("TMUX").as_deref()),
         })
+    }
+
+    /// Lets keys and the mouse in.
+    fn listen(&mut self) -> io::Result<()> {
+        enable_raw_mode()?;
+        execute!(self.terminal.backend_mut(), EnableMouseCapture)
     }
 
     fn draw(&mut self, app: &App) -> io::Result<UiHitTargets> {
