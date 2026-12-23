@@ -16,6 +16,7 @@ Each release's section here becomes its notes on the GitHub release.
 ### Changed
 
 - Inspecting an agent no longer hides its log on a small screen: where the log is short, the agent's card is a single line (#57).
+- When a `per_ticket` stage can't list its tickets (GitHub's rate limit, no network), the pipeline waits at that stage and asks: `Y` lists again, `N` stops it. It used to end, and the stages before it had to run again.
 
 ### Fixed
 
