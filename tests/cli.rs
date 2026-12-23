@@ -1,0 +1,252 @@
+//! Runs the real `hakoniwa`: its commands, and the office itself in a terminal of its own.
+#![cfg(unix)]
+
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    os::{
+        fd::{FromRawFd, OwnedFd},
+        unix::process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+/// Long enough for a slow, busy CI machine.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// An empty project folder, which is also `HOME`.
+struct Project(PathBuf);
+
+impl Project {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("hakoniwa-cli-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hakoniwa"));
+        command.args(args).current_dir(&self.0).env("HOME", &self.0);
+        // These tests may themselves run inside an agent that Hakoniwa started.
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy().into_owned();
+            if name.starts_with("HAKONIWA_") || name.starts_with("XDG_") || name == "TMUX" {
+                command.env_remove(name);
+            }
+        }
+        command
+    }
+
+    fn run(&self, args: &[&str], stdin: &str) -> Output {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A command that doesn't read its input may be gone already.
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        child.wait_with_output().unwrap()
+    }
+
+    fn read(&self, file: &str) -> String {
+        fs::read_to_string(self.0.join(file)).unwrap_or_default()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn help_and_mistakes() {
+    let project = Project::new("help");
+    let help = project.run(&["--help"], "");
+    assert!(help.status.success() && stdout(&help).contains("USAGE:"));
+    let wrong = project.run(&["--nonsense"], "");
+    assert_eq!(wrong.status.code(), Some(1));
+    assert!(stderr(&wrong).starts_with("hakoniwa: "));
+    // A config that doesn't load is reported before the terminal is touched.
+    let config = project.run(&["--config", "missing.toml"], "");
+    assert_eq!(config.status.code(), Some(1));
+    assert_eq!(stdout(&config), "");
+}
+
+#[test]
+fn setup_commands_print_what_they_did() {
+    let project = Project::new("setup");
+    let connect = project.run(&["connect", "claude"], "");
+    assert!(connect.status.success(), "{}", stderr(&connect));
+    assert!(!stdout(&connect).is_empty());
+    assert!(project.0.join(".claude").is_dir());
+    let skills = project.run(&["skills", "list"], "");
+    assert!(skills.status.success(), "{}", stderr(&skills));
+    assert!(
+        !project
+            .run(&["skills", "remove", "nope"], "")
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn agents_commands_answer_and_exit_as_promised() {
+    let project = Project::new("agents");
+    let emit = project.run(&["emit", "--agent", "mina", "--log", "hi"], "");
+    assert!(emit.status.success(), "{}", stderr(&emit));
+    assert!(project.read(".hakoniwa/events.jsonl").contains("mina"));
+
+    // Whatever a hook is given, it answers with JSON and success.
+    let tool =
+        r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+    for stdin in [tool, "not json"] {
+        let hook = project.run(&["hook", "--agent", "ren"], stdin);
+        assert!(hook.status.success());
+        assert_eq!(stdout(&hook), "{}\n");
+    }
+    assert!(project.read(".hakoniwa/events.jsonl").contains("ren"));
+
+    let gate = project.run(&["gate", "--agent", "mina", "--summary", "Deploy"], "");
+    assert_eq!(gate.status.code(), Some(3), "no office is open");
+    assert!(stderr(&gate).starts_with("hakoniwa gate: no answer"));
+
+    let run = project.run(&["run", "--agent", "nobody", "hello"], "");
+    assert_eq!(run.status.code(), Some(1));
+}
+
+/// `hakoniwa` running in a pseudo-terminal.
+struct Session {
+    child: Child,
+    keyboard: File,
+    screen: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Session {
+    fn start(project: &Project, args: &[&str]) -> Self {
+        let mut size = libc::winsize {
+            ws_row: 40,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // Linux takes a const pointer here, macOS a mutable one.
+        let size = &raw mut size;
+        let (mut outer, mut inner) = (0, 0);
+        let null = std::ptr::null_mut();
+        // SAFETY: the pointers are to locals, or null where openpty allows it.
+        let made = unsafe { libc::openpty(&mut outer, &mut inner, null, null.cast(), size) };
+        assert_eq!(made, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: openpty just made both, and nothing else owns them.
+        let (keyboard, inner) = unsafe { (File::from_raw_fd(outer), OwnedFd::from_raw_fd(inner)) };
+
+        let mut command = project.command(args);
+        command
+            .env("TERM", "xterm-256color")
+            .stdin(inner.try_clone().unwrap())
+            .stdout(inner.try_clone().unwrap())
+            .stderr(inner);
+        // SAFETY: both calls are allowed between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                // The pseudo-terminal becomes the terminal of a session of its own.
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+
+        let screen = Arc::new(Mutex::new(Vec::new()));
+        let (seen, mut output) = (Arc::clone(&screen), keyboard.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let mut chunk = [0; 4096];
+            while let Ok(n @ 1..) = output.read(&mut chunk) {
+                seen.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        });
+        Self {
+            child,
+            keyboard,
+            screen,
+        }
+    }
+
+    fn wait_for(&mut self, what: &str, done: impl Fn(&[u8]) -> bool) {
+        let start = Instant::now();
+        while !done(&self.screen.lock().unwrap()) {
+            let gone = self.child.try_wait().unwrap();
+            assert!(gone.is_none(), "stopped before {what}: {gone:?}");
+            assert!(start.elapsed() < PATIENCE, "no {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Presses `q` until it quits: asking the terminal what it can do may take the first one.
+    fn quit(mut self) -> (ExitStatus, Vec<u8>) {
+        let start = Instant::now();
+        loop {
+            let _ = self.keyboard.write_all(b"q");
+            std::thread::sleep(Duration::from_millis(200));
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return (status, self.screen.lock().unwrap().clone());
+            }
+            assert!(start.elapsed() < PATIENCE, "q didn't quit");
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Already gone, unless a check failed.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn shows(screen: &[u8], text: &str) -> bool {
+    screen.windows(text.len()).any(|w| w == text.as_bytes())
+}
+
+const LEAVE_ALTERNATE_SCREEN: &str = "\x1b[?1049l";
+
+fn exists(project: &Project, file: &str) -> bool {
+    Path::new(&project.0).join(file).exists()
+}
+
+#[test]
+fn the_office_opens_says_it_is_there_and_gives_the_terminal_back() {
+    let project = Project::new("office");
+    let mut office = Session::start(&project, &["--events", "log/events.jsonl"]);
+    office.wait_for("office", |screen| shows(screen, "HAKONIWA"));
+    assert!(exists(&project, "log/tui.alive"));
+    let (status, screen) = office.quit();
+    assert!(status.success());
+    assert!(shows(&screen, LEAVE_ALTERNATE_SCREEN));
+    assert!(!exists(&project, "log/tui.alive"));
+}
+
+#[test]
+fn the_demo_opens_and_writes_nothing() {
+    let project = Project::new("demo");
+    let mut demo = Session::start(&project, &["--demo"]);
+    demo.wait_for("demo", |screen| shows(screen, "DEMO"));
+    let (status, _) = demo.quit();
+    assert!(status.success());
+    assert_eq!(fs::read_dir(&project.0).unwrap().count(), 0);
+}

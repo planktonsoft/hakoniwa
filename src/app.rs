@@ -97,9 +97,21 @@ pub enum Overlay {
     },
 }
 
-/// Work for the agent dispatcher, produced by commands such as `/run @dev <prompt>`.
+/// Work for the shell, produced by commands such as `/run @dev <prompt>`, by who does it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunAction {
+    Agent(AgentAction),
+    Ticket(TicketAction),
+    Worktree(WorktreeAction),
+    /// Don't get the worktree asked for with `tag` ready, if that hasn't started.
+    CancelWorktree {
+        tag: String,
+    },
+}
+
+/// Work for the agent dispatcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentAction {
     /// Start `prompt` on the agent; `resume` continues its last session.
     Run {
         agent: String,
@@ -116,45 +128,51 @@ pub enum RunAction {
     Cancel { agent: String },
     /// Stop the chain's run tagged `tag`, running or queued, and nothing else.
     CancelRun { tag: String },
+}
+
+/// Work with a stage's tickets and their pull requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TicketAction {
     /// List the open `ready-for-agent` issues for a `per_ticket` stage, and hand the list
     /// back with [`App::apply_ticket_list`] and this tag.
-    ListTickets { tag: String },
+    List { tag: String },
     /// Get `agent`'s folder ready for a `ship` stage's first ticket. The answer comes back
     /// with [`App::apply_ship_answer`] and this tag.
-    PrepareTickets { tag: String, agent: String },
+    Prepare { tag: String, agent: String },
     /// Commit, push and open the pull request for a `ship` stage's ticket, in `agent`'s
     /// folder. The answer comes back with [`App::apply_ship_answer`] and this tag.
-    ShipTicket {
+    Ship {
         tag: String,
         agent: String,
         request: crate::ship::ShipRequest,
         /// The ticket's own worktree, when it has one, in place of `agent`'s folder.
         folder: Option<PathBuf>,
     },
-    /// Get a ticket's worktree ready (`[worktrees]`). The answer comes back with
-    /// [`App::apply_worktree_answer`] and this tag.
-    PrepareWorktree {
+}
+
+/// Work with the tickets' worktrees (`[worktrees]`). Every answer comes back with
+/// [`App::apply_worktree_answer`] and the action's tag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeAction {
+    /// Get a ticket's worktree ready.
+    Prepare {
         tag: String,
         request: crate::worktrees::WorktreeRequest,
     },
-    /// Don't get the worktree asked for with `tag` ready, if that hasn't started.
-    CancelWorktree { tag: String },
-    /// `/pipeline clean`: remove every Hakoniwa worktree. The answer comes back with
-    /// [`App::apply_worktree_answer`].
-    CleanWorktrees {
-        tag: String,
-        request: crate::worktrees::CleanRequest,
-    },
-    /// Merge a parallel stage's tickets in order and run the suite. The answer comes back
-    /// with [`App::apply_worktree_answer`] and this tag.
+    /// Merge a parallel stage's tickets in order and run the suite.
     Integrate {
         tag: String,
         request: crate::worktrees::IntegrateRequest,
     },
-    /// Remove a shipped ticket's worktree. The answer comes back the same way.
-    RemoveWorktree {
+    /// Remove a shipped ticket's worktree.
+    Remove {
         tag: String,
         removal: crate::worktrees::Removal,
+    },
+    /// `/pipeline clean`: remove every Hakoniwa worktree.
+    Clean {
+        tag: String,
+        request: crate::worktrees::CleanRequest,
     },
 }
 
@@ -964,7 +982,8 @@ impl App {
             ["/cancel", agent_q] => match self.resolve_agent(agent_q) {
                 Ok(idx) => {
                     let agent = self.agents[idx].id.clone();
-                    self.run_actions.push(RunAction::Cancel { agent });
+                    self.run_actions
+                        .push(RunAction::Agent(AgentAction::Cancel { agent }));
                 }
                 Err(msg) => self.push_log(msg),
             },
@@ -1207,14 +1226,14 @@ impl App {
     ) {
         self.touch(idx);
         let agent = self.agents[idx].id.clone();
-        self.run_actions.push(RunAction::Run {
+        self.run_actions.push(RunAction::Agent(AgentAction::Run {
             agent,
             prompt,
             resume,
             tag,
             folder,
             env,
-        });
+        }));
     }
 
     /// The folder agent `idx`'s runs work in: its worktree, or the project.
@@ -1694,7 +1713,8 @@ impl App {
             // The tickets are listed now, so ones an earlier stage just filed are in.
             let tag = chain.next_tag();
             chain.listing = Some(tag.clone());
-            self.run_actions.push(RunAction::ListTickets { tag });
+            self.run_actions
+                .push(RunAction::Ticket(TicketAction::List { tag }));
             return self.pipeline_log(
                 Some(idx),
                 format!(
@@ -1797,7 +1817,7 @@ impl App {
                 let tag = chain.next_tag();
                 chain.shipping = Some(tag.clone());
                 self.run_actions
-                    .push(RunAction::PrepareTickets { tag, agent });
+                    .push(RunAction::Ticket(TicketAction::Prepare { tag, agent }));
             }
             return self.pipeline_log(
                 Some(idx),
@@ -1986,7 +2006,11 @@ impl App {
         chain.integration = Some(ig);
         chain.phase = Phase::Integrate;
         self.chain_changed = true;
-        self.run_actions.push(RunAction::Integrate { tag, request });
+        self.run_actions
+            .push(RunAction::Worktree(WorktreeAction::Integrate {
+                tag,
+                request,
+            }));
         let list = tickets
             .iter()
             .map(|(n, _)| format!("#{n}"))
@@ -2157,12 +2181,12 @@ impl App {
         let tag = chain.next_tag();
         chain.shipping = Some(tag.clone());
         self.chain_changed = true;
-        self.run_actions.push(RunAction::ShipTicket {
+        self.run_actions.push(RunAction::Ticket(TicketAction::Ship {
             tag,
             agent,
             request,
             folder: t.worktree.clone(),
-        });
+        }));
         self.pipeline_log(
             idx,
             format!(
@@ -2193,7 +2217,7 @@ impl App {
         if let Some(chain) = &mut self.chain {
             let tag = chain.next_tag();
             self.run_actions
-                .push(RunAction::RemoveWorktree { tag, removal });
+                .push(RunAction::Worktree(WorktreeAction::Remove { tag, removal }));
         }
     }
 
@@ -2219,10 +2243,11 @@ impl App {
             force,
         };
         let shown = wt.dir.display().to_string();
-        self.run_actions.push(RunAction::CleanWorktrees {
-            tag: "pipeline-clean".into(),
-            request,
-        });
+        self.run_actions
+            .push(RunAction::Worktree(WorktreeAction::Clean {
+                tag: "pipeline-clean".into(),
+                request,
+            }));
         let how = if force { ", --force" } else { "" };
         self.pipeline_log(
             None,
@@ -2456,7 +2481,10 @@ impl App {
         };
         self.chain_changed = true;
         self.run_actions
-            .push(RunAction::PrepareWorktree { tag, request });
+            .push(RunAction::Worktree(WorktreeAction::Prepare {
+                tag,
+                request,
+            }));
         let agent = self.stage_agent(i).ok();
         self.pipeline_log(
             agent,
@@ -3055,12 +3083,12 @@ impl App {
         chain.shipping = Some(tag.clone());
         self.chain_changed = true;
         let agent = self.agents[idx].id.clone();
-        self.run_actions.push(RunAction::ShipTicket {
+        self.run_actions.push(RunAction::Ticket(TicketAction::Ship {
             tag,
             agent,
             request,
             folder: ticket.worktree.clone(),
-        });
+        }));
         self.pipeline_log(
             Some(idx),
             format!(
@@ -3501,7 +3529,8 @@ impl App {
         // By tag, so an agent's own `/run` prompts are left alone.
         let tags: Vec<String> = chain.waiting.drain(..).map(|p| p.tag).collect();
         for tag in tags {
-            self.run_actions.push(RunAction::CancelRun { tag });
+            self.run_actions
+                .push(RunAction::Agent(AgentAction::CancelRun { tag }));
         }
     }
 
@@ -4012,14 +4041,14 @@ role = "reviewer"
     }
 
     fn run(agent: &str, prompt: &str, resume: bool) -> RunAction {
-        RunAction::Run {
+        RunAction::Agent(AgentAction::Run {
             agent: agent.into(),
             prompt: prompt.into(),
             resume,
             tag: None,
             folder: None,
             env: Vec::new(),
-        }
+        })
     }
 
     fn texts(app: &App) -> Vec<&str> {
@@ -4434,19 +4463,19 @@ role = "Ren"
         app.take_run_actions()
             .into_iter()
             .filter_map(|a| match a {
-                RunAction::Run {
+                RunAction::Agent(AgentAction::Run {
                     agent, prompt, tag, ..
-                } => Some((agent, prompt, tag?)),
-                RunAction::Cancel { .. }
-                | RunAction::CancelRun { .. }
-                | RunAction::ListTickets { .. }
-                | RunAction::PrepareTickets { .. }
-                | RunAction::ShipTicket { .. }
-                | RunAction::PrepareWorktree { .. }
+                }) => Some((agent, prompt, tag?)),
+                RunAction::Agent(AgentAction::Cancel { .. })
+                | RunAction::Agent(AgentAction::CancelRun { .. })
+                | RunAction::Ticket(TicketAction::List { .. })
+                | RunAction::Ticket(TicketAction::Prepare { .. })
+                | RunAction::Ticket(TicketAction::Ship { .. })
+                | RunAction::Worktree(WorktreeAction::Prepare { .. })
                 | RunAction::CancelWorktree { .. }
-                | RunAction::RemoveWorktree { .. }
-                | RunAction::Integrate { .. }
-                | RunAction::CleanWorktrees { .. } => None,
+                | RunAction::Worktree(WorktreeAction::Remove { .. })
+                | RunAction::Worktree(WorktreeAction::Integrate { .. })
+                | RunAction::Worktree(WorktreeAction::Clean { .. }) => None,
             })
             .collect()
     }
@@ -4676,9 +4705,9 @@ role = "Ren"
         command(&mut app, "/pipeline stop");
         assert_eq!(
             app.take_run_actions(),
-            [RunAction::CancelRun {
+            [RunAction::Agent(AgentAction::CancelRun {
                 tag: "pipeline:0:1".into()
-            }]
+            })]
         );
         assert!(app.chain.is_none());
         assert_eq!(statuses(&app), [Pending, Pending, Pending]);
@@ -4813,7 +4842,7 @@ role = "qa"
     fn list_asked(app: &mut App) -> Option<String> {
         let actions = app.take_run_actions();
         let mut tags = actions.iter().filter_map(|a| match a {
-            RunAction::ListTickets { tag } => Some(tag.clone()),
+            RunAction::Ticket(TicketAction::List { tag }) => Some(tag.clone()),
             _ => None,
         });
         let tag = tags.next();
@@ -4821,7 +4850,7 @@ role = "qa"
         // Put back the runs asked for meanwhile, for `runs_asked`.
         app.run_actions = actions
             .into_iter()
-            .filter(|a| !matches!(a, RunAction::ListTickets { .. }))
+            .filter(|a| !matches!(a, RunAction::Ticket(TicketAction::List { .. })))
             .collect();
         tag
     }
@@ -4838,7 +4867,8 @@ role = "qa"
         let (git, rest): (Vec<_>, Vec<_>) = app.take_run_actions().into_iter().partition(|a| {
             matches!(
                 a,
-                RunAction::PrepareTickets { .. } | RunAction::ShipTicket { .. }
+                RunAction::Ticket(TicketAction::Prepare { .. })
+                    | RunAction::Ticket(TicketAction::Ship { .. })
             )
         });
         app.run_actions = rest;
@@ -4847,7 +4877,7 @@ role = "qa"
 
     fn prepare_tag(app: &mut App) -> String {
         match git_asked(app).as_slice() {
-            [RunAction::PrepareTickets { tag, agent }] => {
+            [RunAction::Ticket(TicketAction::Prepare { tag, agent })] => {
                 assert_eq!(agent, "dev");
                 tag.clone()
             }
@@ -4858,12 +4888,12 @@ role = "qa"
     fn ship_asked(app: &mut App) -> (String, crate::ship::ShipRequest) {
         match git_asked(app).as_slice() {
             [
-                RunAction::ShipTicket {
+                RunAction::Ticket(TicketAction::Ship {
                     tag,
                     agent,
                     request,
                     folder: None,
-                },
+                }),
             ] => {
                 assert_eq!(agent, "dev");
                 (tag.clone(), request.clone())
@@ -5172,12 +5202,14 @@ role = "qa"
         let (asked, rest): (Vec<_>, Vec<_>) = app
             .take_run_actions()
             .into_iter()
-            .partition(|a| matches!(a, RunAction::PrepareWorktree { .. }));
+            .partition(|a| matches!(a, RunAction::Worktree(WorktreeAction::Prepare { .. })));
         app.run_actions = rest;
         asked
             .into_iter()
             .filter_map(|a| match a {
-                RunAction::PrepareWorktree { tag, request } => Some((tag, request)),
+                RunAction::Worktree(WorktreeAction::Prepare { tag, request }) => {
+                    Some((tag, request))
+                }
                 _ => None,
             })
             .collect()
@@ -5261,9 +5293,9 @@ role = "qa"
         app.take_run_actions()
             .into_iter()
             .filter_map(|a| match a {
-                RunAction::Run {
+                RunAction::Agent(AgentAction::Run {
                     agent, tag, env, ..
-                } => Some((agent, tag?, env)),
+                }) => Some((agent, tag?, env)),
                 _ => None,
             })
             .collect()
@@ -5440,9 +5472,9 @@ role = "rev"
             .collect();
         assert_eq!(slots, ["0", "1"]);
         app.run_actions.extend(
-            asked
-                .into_iter()
-                .map(|(tag, request)| RunAction::PrepareWorktree { tag, request }),
+            asked.into_iter().map(|(tag, request)| {
+                RunAction::Worktree(WorktreeAction::Prepare { tag, request })
+            }),
         );
         assert_eq!(ready_all(&mut app), [1, 2]);
         let runs = runs_with_folders(&mut app);
@@ -5536,12 +5568,14 @@ role = "rev"
         let (asked, rest): (Vec<_>, Vec<_>) = app
             .take_run_actions()
             .into_iter()
-            .partition(|a| matches!(a, RunAction::Integrate { .. }));
+            .partition(|a| matches!(a, RunAction::Worktree(WorktreeAction::Integrate { .. })));
         app.run_actions = rest;
         asked
             .into_iter()
             .filter_map(|a| match a {
-                RunAction::Integrate { tag, request } => Some((tag, request)),
+                RunAction::Worktree(WorktreeAction::Integrate { tag, request }) => {
+                    Some((tag, request))
+                }
                 _ => None,
             })
             .collect()
@@ -5690,7 +5724,9 @@ role = "rev"
         let removed: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
-                RunAction::RemoveWorktree { removal, .. } => Some(removal.path.clone()),
+                RunAction::Worktree(WorktreeAction::Remove { removal, .. }) => {
+                    Some(removal.path.clone())
+                }
                 _ => None,
             })
             .collect();
@@ -5698,13 +5734,13 @@ role = "rev"
         let runs: Vec<_> = actions
             .into_iter()
             .filter_map(|a| match a {
-                RunAction::Run {
+                RunAction::Agent(AgentAction::Run {
                     agent,
                     prompt,
                     folder,
                     env,
                     ..
-                } => Some((agent, prompt, folder, env)),
+                }) => Some((agent, prompt, folder, env)),
                 _ => None,
             })
             .collect();
@@ -5761,7 +5797,7 @@ role = "rev"
             .take_run_actions()
             .into_iter()
             .find_map(|a| match a {
-                RunAction::Run { prompt, .. } => Some(prompt),
+                RunAction::Agent(AgentAction::Run { prompt, .. }) => Some(prompt),
                 _ => None,
             })
             .unwrap();
@@ -5777,12 +5813,12 @@ role = "rev"
         git_asked(app)
             .into_iter()
             .filter_map(|a| match a {
-                RunAction::ShipTicket {
+                RunAction::Ticket(TicketAction::Ship {
                     tag,
                     request,
                     folder,
                     ..
-                } => Some((
+                }) => Some((
                     tag,
                     request.ticket,
                     request.base_branch,
@@ -5838,7 +5874,7 @@ role = "rev"
         let removed = app
             .take_run_actions()
             .iter()
-            .filter(|a| matches!(a, RunAction::RemoveWorktree { removal, .. } if removal.path == wt_of(1)))
+            .filter(|a| matches!(a, RunAction::Worktree(WorktreeAction::Remove { removal, .. }) if removal.path == wt_of(1)))
             .count();
         assert_eq!(
             removed, 1,
@@ -5920,7 +5956,7 @@ role = "rev"
             .take_run_actions()
             .into_iter()
             .filter_map(|a| match a {
-                RunAction::CleanWorktrees { request, .. } => Some(request),
+                RunAction::Worktree(WorktreeAction::Clean { request, .. }) => Some(request),
                 _ => None,
             })
             .collect();
@@ -5954,7 +5990,7 @@ role = "rev"
         command(&mut app, "/pipeline clean -f");
         assert!(matches!(
             app.take_run_actions().as_slice(),
-            [RunAction::CleanWorktrees { request, .. }] if request.force
+            [RunAction::Worktree(WorktreeAction::Clean { request, .. })] if request.force
         ));
         command(&mut app, "/pipeline clean --forse");
         assert!(app.chain.is_none() && app.take_run_actions().is_empty());
@@ -6019,7 +6055,8 @@ role = "rev"
         assert!(app.chain.is_none());
         assert!(app.take_run_actions().iter().all(|a| !matches!(
             a,
-            RunAction::RemoveWorktree { .. } | RunAction::Integrate { .. }
+            RunAction::Worktree(WorktreeAction::Remove { .. })
+                | RunAction::Worktree(WorktreeAction::Integrate { .. })
         )));
     }
 
@@ -6196,9 +6233,9 @@ role = "rev"
         assert_eq!(tickets, [1, 2]);
         assert!(asked.iter().all(|(_, r)| r.setup_completed));
         app.run_actions.extend(
-            asked
-                .into_iter()
-                .map(|(tag, request)| RunAction::PrepareWorktree { tag, request }),
+            asked.into_iter().map(|(tag, request)| {
+                RunAction::Worktree(WorktreeAction::Prepare { tag, request })
+            }),
         );
         ready_all(&mut app);
         let runs = runs_with_folders(&mut app);
@@ -6301,12 +6338,12 @@ role = "rev"
         finish(&mut app, "dev", &work[0].1, true, "Fixed.");
         let ship = match git_asked(&mut app).as_slice() {
             [
-                RunAction::ShipTicket {
+                RunAction::Ticket(TicketAction::Ship {
                     tag,
                     request,
                     folder,
                     ..
-                },
+                }),
             ] => {
                 assert_eq!(request.base_branch, "main", "from the worktree's answer");
                 assert_eq!(
@@ -6328,7 +6365,7 @@ role = "rev"
         let actions = app.take_run_actions();
         assert!(actions.iter().any(|a| matches!(
             a,
-            RunAction::RemoveWorktree { removal, .. }
+            RunAction::Worktree(WorktreeAction::Remove { removal, .. })
                 if removal.path == std::path::Path::new("/work/.worktrees/issue-9")
                     && removal.teardown.as_deref() == Some("docker compose down")
                     && env_of(&removal.env, "HAKONIWA_TICKET") == Some("9")
@@ -6336,7 +6373,7 @@ role = "rev"
         let next: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
-                RunAction::PrepareWorktree { request, .. } => Some(request),
+                RunAction::Worktree(WorktreeAction::Prepare { request, .. }) => Some(request),
                 _ => None,
             })
             .collect();
@@ -6489,9 +6526,9 @@ role = "rev"
         // The other ticket's run is cancelled, and only it: by its tag.
         assert_eq!(
             app.take_run_actions(),
-            [RunAction::CancelRun {
+            [RunAction::Agent(AgentAction::CancelRun {
                 tag: runs[1].2.clone()
-            }]
+            })]
         );
     }
 
@@ -6520,12 +6557,12 @@ role = "rev"
         assert_eq!(
             app.take_run_actions(),
             [
-                RunAction::CancelRun {
+                RunAction::Agent(AgentAction::CancelRun {
                     tag: runs[0].2.clone()
-                },
-                RunAction::CancelRun {
+                }),
+                RunAction::Agent(AgentAction::CancelRun {
                     tag: runs[1].2.clone()
-                }
+                })
             ]
         );
         finish(&mut app, "dev", &runs[0].2, true, "Late.");
@@ -6628,9 +6665,9 @@ role = "qa"
         app.take_run_actions()
             .into_iter()
             .filter_map(|a| match a {
-                RunAction::Run {
+                RunAction::Agent(AgentAction::Run {
                     agent, tag, folder, ..
-                } => Some((agent, tag?, folder)),
+                }) => Some((agent, tag?, folder)),
                 _ => None,
             })
             .collect()
@@ -6964,9 +7001,9 @@ reviewers = ["security", "qa"]
             [
                 run("dev-claude", "fix the build", false),
                 run("dev-claude", "now add a test", true),
-                RunAction::Cancel {
+                RunAction::Agent(AgentAction::Cancel {
                     agent: "dev-claude".into()
-                },
+                }),
             ]
         );
         assert!(app.take_run_actions().is_empty());

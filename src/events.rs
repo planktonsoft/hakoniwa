@@ -364,22 +364,34 @@ pub enum CliCommand {
         /// `--demo`: the built-in team acts out a story; no files are read or written.
         demo: bool,
     },
+    Setup(SetupCommand),
+    Agent(AgentCommand),
+    Help,
+}
+
+/// Commands that change what is installed for the agents.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SetupCommand {
+    /// `hakoniwa connect` / `hakoniwa disconnect`.
+    Connect(crate::connect::ConnectOptions),
+    /// `hakoniwa skills add|list|remove`.
+    Skills(crate::skills::SkillsOptions),
+}
+
+/// Commands that agents, their hooks and scripts call.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AgentCommand {
     Emit {
         config_path: Option<PathBuf>,
         events_path: Option<PathBuf>,
-        wire: WireEvent,
+        wire: Box<WireEvent>,
     },
     /// `hakoniwa hook`: read one coding-agent hook payload from stdin.
     Hook(crate::hook::HookOptions),
-    /// `hakoniwa connect` / `hakoniwa disconnect`.
-    Connect(crate::connect::ConnectOptions),
     /// `hakoniwa gate`: ask for approval in the TUI and wait for Y/N.
     Gate(crate::gate::GateOptions),
     /// `hakoniwa run`: start an agent on a prompt and wait for it.
     Run(crate::dispatch::RunOptions),
-    /// `hakoniwa skills add|list|remove`.
-    Skills(crate::skills::SkillsOptions),
-    Help,
 }
 
 pub fn cli_usage() -> &'static str {
@@ -461,19 +473,19 @@ const SUBCOMMANDS: &[(&str, Subcommand)] = &[
     ("help", |_| Ok(CliCommand::Help)),
     ("emit", parse_emit_args),
     ("connect", |args| {
-        crate::connect::parse_args(false, args).map(CliCommand::Connect)
+        crate::connect::parse_args(false, args).map(|o| CliCommand::Setup(SetupCommand::Connect(o)))
     }),
     ("disconnect", |args| {
-        crate::connect::parse_args(true, args).map(CliCommand::Connect)
+        crate::connect::parse_args(true, args).map(|o| CliCommand::Setup(SetupCommand::Connect(o)))
     }),
     ("run", |args| {
-        crate::dispatch::parse_args(args).map(CliCommand::Run)
+        crate::dispatch::parse_args(args).map(|o| CliCommand::Agent(AgentCommand::Run(o)))
     }),
     ("skills", |args| {
-        crate::skills::parse_args(args).map(CliCommand::Skills)
+        crate::skills::parse_args(args).map(|o| CliCommand::Setup(SetupCommand::Skills(o)))
     }),
     ("gate", |args| {
-        crate::gate::parse_args(args).map(CliCommand::Gate)
+        crate::gate::parse_args(args).map(|o| CliCommand::Agent(AgentCommand::Gate(o)))
     }),
     ("hook", |args| Ok(parse_hook_args(args))),
 ];
@@ -596,11 +608,11 @@ const EMIT_FLAGS: Table<EmitArgs> = Table {
 fn parse_emit_args(args: &[String]) -> Result<CliCommand, ConfigError> {
     let mut opts = EmitArgs::default();
     EMIT_FLAGS.parse(args, &mut opts)?;
-    Ok(CliCommand::Emit {
+    Ok(CliCommand::Agent(AgentCommand::Emit {
         config_path: opts.config_path,
         events_path: opts.events_path,
-        wire: opts.wire,
-    })
+        wire: Box::new(opts.wire),
+    }))
 }
 
 const HOOK_FLAGS: Table<crate::hook::HookOptions> = Table {
@@ -664,7 +676,7 @@ fn parse_hook_args(args: &[String]) -> CliCommand {
     };
     let problems = HOOK_FLAGS.parse_all(args, &mut opts);
     opts.problems = problems.iter().map(ConfigError::to_string).collect();
-    CliCommand::Hook(opts)
+    CliCommand::Agent(AgentCommand::Hook(opts))
 }
 
 /// The first value whose words hold `raw`, whatever its case.
@@ -902,7 +914,7 @@ mod tests {
                 "--dry-run"
             ])
             .unwrap(),
-            CliCommand::Connect(ConnectOptions {
+            CliCommand::Setup(SetupCommand::Connect(ConnectOptions {
                 remove: false,
                 targets: vec![Target::Claude],
                 agent: Some("mina".to_string()),
@@ -911,11 +923,11 @@ mod tests {
                 gate: false,
                 dry_run: true,
                 config_path: None,
-            })
+            }))
         );
         assert_eq!(
             parse(&["hakoniwa", "disconnect", "all", "--global"]).unwrap(),
-            CliCommand::Connect(ConnectOptions {
+            CliCommand::Setup(SetupCommand::Connect(ConnectOptions {
                 remove: true,
                 targets: vec![
                     Target::Claude,
@@ -930,11 +942,11 @@ mod tests {
                 gate: false,
                 dry_run: false,
                 config_path: None,
-            })
+            }))
         );
         assert_eq!(
             parse(&["hakoniwa", "connect", "claude", "--local"]).unwrap(),
-            CliCommand::Connect(ConnectOptions {
+            CliCommand::Setup(SetupCommand::Connect(ConnectOptions {
                 remove: false,
                 targets: vec![Target::Claude],
                 agent: None,
@@ -943,23 +955,23 @@ mod tests {
                 gate: false,
                 dry_run: false,
                 config_path: None,
-            })
+            }))
         );
 
         let err = |v: &[&str]| parse(v).unwrap_err().to_string();
         assert!(err(&["hakoniwa", "connect"]).contains("opencode, or all"));
         assert!(matches!(
             parse(&["hakoniwa", "connect", "antigravity", "--local"]).unwrap(),
-            CliCommand::Connect(ConnectOptions { local: true, ref targets, .. })
+            CliCommand::Setup(SetupCommand::Connect(ConnectOptions { local: true, ref targets, .. }))
                 if targets == &[Target::Antigravity]
         ));
         assert!(matches!(
             parse(&["hakoniwa", "connect", "antigravity", "--gate"]).unwrap(),
-            CliCommand::Connect(ConnectOptions { gate: true, .. })
+            CliCommand::Setup(SetupCommand::Connect(ConnectOptions { gate: true, .. }))
         ));
         assert!(matches!(
             parse(&["hakoniwa", "skills", "list"]).unwrap(),
-            CliCommand::Skills(_)
+            CliCommand::Setup(SetupCommand::Skills(_))
         ));
         assert!(matches!(
             parse(&["hakoniwa", "skills", "--help"]).unwrap(),
@@ -973,11 +985,11 @@ mod tests {
         assert!(err(&["hakoniwa", "connect", "claude", "-l", "-g"]).contains("--global"));
         assert!(matches!(
             parse(&["hakoniwa", "connect", "claude", "--gate"]).unwrap(),
-            CliCommand::Connect(ConnectOptions { gate: true, .. })
+            CliCommand::Setup(SetupCommand::Connect(ConnectOptions { gate: true, .. }))
         ));
         assert!(matches!(
             parse(&["hakoniwa", "connect", "all", "--gate"]).unwrap(),
-            CliCommand::Connect(ConnectOptions { gate: true, ref targets, .. }) if targets.len() == 5
+            CliCommand::Setup(SetupCommand::Connect(ConnectOptions { gate: true, ref targets, .. })) if targets.len() == 5
         ));
         assert!(
             err(&["hakoniwa", "disconnect", "claude", "--gate"]).contains("--gate is for connect")
@@ -1005,7 +1017,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             cmd,
-            CliCommand::Hook(HookOptions {
+            CliCommand::Agent(AgentCommand::Hook(HookOptions {
                 agent: Some("sora".to_string()),
                 env_agent: None,
                 harness: Harness::Gemini,
@@ -1019,16 +1031,16 @@ mod tests {
                 from_run: false,
                 env_run: false,
                 state_dir: None,
-            })
+            }))
         );
         match parse_cli_args(args(&["hakoniwa", "hook", "--run"])).unwrap() {
-            CliCommand::Hook(o) => assert!(o.from_run),
+            CliCommand::Agent(AgentCommand::Hook(o)) => assert!(o.from_run),
             other => panic!("unexpected {other:?}"),
         }
 
         // Bare `hakoniwa hook` is valid: the agent comes from the env or the harness name.
         match parse_cli_args(args(&["hakoniwa", "hook"])).unwrap() {
-            CliCommand::Hook(o) => {
+            CliCommand::Agent(AgentCommand::Hook(o)) => {
                 assert_eq!(o.harness, Harness::Auto);
                 assert_eq!(o.agent, None);
             }
@@ -1036,21 +1048,25 @@ mod tests {
         }
 
         match parse_cli_args(args(&["hakoniwa", "gate", "-a", "mina", "-s", "Deploy"])).unwrap() {
-            CliCommand::Gate(o) => assert_eq!(o.summary, "Deploy"),
+            CliCommand::Agent(AgentCommand::Gate(o)) => assert_eq!(o.summary, "Deploy"),
             other => panic!("expected Gate, got {other:?}"),
         }
         match parse_cli_args(args(&["hakoniwa", "hook", "--gate"])).unwrap() {
-            CliCommand::Hook(o) => assert_eq!(o.gate, Some(std::time::Duration::from_secs(120))),
+            CliCommand::Agent(AgentCommand::Hook(o)) => {
+                assert_eq!(o.gate, Some(std::time::Duration::from_secs(120)))
+            }
             other => panic!("expected Hook, got {other:?}"),
         }
         match parse_cli_args(args(&["hakoniwa", "hook", "--gate-timeout", "45"])).unwrap() {
-            CliCommand::Hook(o) => assert_eq!(o.gate, Some(std::time::Duration::from_secs(45))),
+            CliCommand::Agent(AgentCommand::Hook(o)) => {
+                assert_eq!(o.gate, Some(std::time::Duration::from_secs(45)))
+            }
             other => panic!("expected Hook, got {other:?}"),
         }
 
         // A bad flag never stops the hook: it is noted, and the rest still counts.
         let hook = |v: &[&str]| match parse_cli_args(args(v)).unwrap() {
-            CliCommand::Hook(o) => o,
+            CliCommand::Agent(AgentCommand::Hook(o)) => o,
             other => panic!("expected Hook, got {other:?}"),
         };
         let o = hook(&[
@@ -1095,7 +1111,7 @@ mod tests {
         .unwrap();
 
         match cmd {
-            CliCommand::Emit { wire, .. } => {
+            CliCommand::Agent(AgentCommand::Emit { wire, .. }) => {
                 assert_eq!(wire.v, 1);
                 assert_eq!(wire.agent.as_deref(), Some("mina"));
                 assert_eq!(wire.approval.as_deref(), Some("Ship v1"));

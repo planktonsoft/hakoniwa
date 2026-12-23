@@ -2166,7 +2166,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
         input: &str,
         answer: bool,
     ) -> (crate::app::App, Vec<String>) {
-        use crate::app::{App, RunAction};
+        use crate::app::{AgentAction, App, RunAction, TicketAction, WorktreeAction};
         let cfg = StudioConfig::parse_toml(toml).unwrap();
         let mut app = App::from_config(&cfg);
         app.set_project_dir(dir.to_path_buf());
@@ -2181,14 +2181,14 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
         loop {
             for action in app.take_run_actions() {
                 match action {
-                    RunAction::Run {
+                    RunAction::Agent(AgentAction::Run {
                         agent,
                         prompt,
                         resume: _,
                         tag,
                         folder,
                         env,
-                    } => {
+                    }) => {
                         prompts.push(prompt.clone());
                         let mut spec = spec_for(&cfg, &agent, prompt, Resume::New);
                         spec.tag = tag;
@@ -2196,56 +2196,56 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
                         spec.env = env;
                         d.submit(spec);
                     }
-                    RunAction::Cancel { agent } => {
+                    RunAction::Agent(AgentAction::Cancel { agent }) => {
                         d.cancel(&agent);
                     }
-                    RunAction::CancelRun { tag } => {
+                    RunAction::Agent(AgentAction::CancelRun { tag }) => {
                         d.cancel_tag(&tag);
                     }
                     // Each worktree is made at once here, so nothing is left to cancel.
                     RunAction::CancelWorktree { .. } => {}
-                    RunAction::ListTickets { tag } => {
+                    RunAction::Ticket(TicketAction::List { tag }) => {
                         let list = crate::tickets::list_ready(&dir.join("fake-gh"), dir);
                         app.apply_ticket_list(&tag, list);
                     }
-                    RunAction::PrepareTickets { tag, agent } => {
+                    RunAction::Ticket(TicketAction::Prepare { tag, agent }) => {
                         let answer = agent_folder(&cfg, dir, &agent)
                             .and_then(|f| crate::ship::prepare(&ship_tools(dir), &f));
                         app.apply_ship_answer(&tag, crate::ship::ShipAnswer::Prepared(answer));
                     }
-                    RunAction::ShipTicket {
+                    RunAction::Ticket(TicketAction::Ship {
                         tag,
                         agent,
                         request,
                         folder,
-                    } => {
+                    }) => {
                         let answer = folder
                             .map_or_else(|| agent_folder(&cfg, dir, &agent), Ok)
                             .and_then(|f| crate::ship::ship(&ship_tools(dir), &f, &request));
                         app.apply_ship_answer(&tag, crate::ship::ShipAnswer::Shipped(answer));
                     }
-                    RunAction::PrepareWorktree { tag, request } => {
+                    RunAction::Worktree(WorktreeAction::Prepare { tag, request }) => {
                         let answer = crate::worktrees::ensure(&ship_tools(dir), &request);
                         app.apply_worktree_answer(
                             &tag,
                             crate::worktrees::WorktreeAnswer::Ready(answer),
                         );
                     }
-                    RunAction::Integrate { tag, request } => {
+                    RunAction::Worktree(WorktreeAction::Integrate { tag, request }) => {
                         let answer = crate::worktrees::integrate(&ship_tools(dir), &request);
                         app.apply_worktree_answer(
                             &tag,
                             crate::worktrees::WorktreeAnswer::Integrated(answer),
                         );
                     }
-                    RunAction::CleanWorktrees { tag, request } => {
+                    RunAction::Worktree(WorktreeAction::Clean { tag, request }) => {
                         let answer = crate::worktrees::clean_now(&ship_tools(dir), &request);
                         app.apply_worktree_answer(
                             &tag,
                             crate::worktrees::WorktreeAnswer::Cleaned(answer),
                         );
                     }
-                    RunAction::RemoveWorktree { tag, removal } => {
+                    RunAction::Worktree(WorktreeAction::Remove { tag, removal }) => {
                         let answer = crate::worktrees::remove(&ship_tools(dir), &removal);
                         app.apply_worktree_answer(
                             &tag,
@@ -2931,7 +2931,11 @@ esac"#,
         app.input = "/pipeline clean".into();
         app.submit_command();
         for action in app.take_run_actions() {
-            if let crate::app::RunAction::CleanWorktrees { tag, request } = action {
+            if let crate::app::RunAction::Worktree(crate::app::WorktreeAction::Clean {
+                tag,
+                request,
+            }) = action
+            {
                 let answer = crate::worktrees::clean_now(&ship_tools(&dir), &request);
                 app.apply_worktree_answer(&tag, crate::worktrees::WorktreeAnswer::Cleaned(answer));
             }

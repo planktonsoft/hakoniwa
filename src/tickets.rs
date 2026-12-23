@@ -2,7 +2,7 @@
 //! GitHub issues labelled `ready-for-agent`, through `gh`.
 //!
 //! The app core never runs `gh`. It asks for a list with
-//! [`crate::app::RunAction::ListTickets`]; the shell calls [`Lister::request`], and hands
+//! [`crate::app::TicketAction::List`]; the shell calls [`Lister::request`], and hands
 //! each answer back with [`crate::app::App::apply_ticket_list`].
 
 use std::path::{Path, PathBuf};

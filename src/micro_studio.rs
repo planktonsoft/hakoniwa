@@ -13,7 +13,7 @@ use ratatui::{
 };
 
 use crate::{
-    config::{AgentStyle, Station, WorkProp},
+    config::{AgentStyle, WorkProp},
     studio_renderer::{AnimState, Facing, IsometricAgent},
 };
 
@@ -631,11 +631,7 @@ impl Window {
         let height = at.z - self.z0;
         let odd_floor = (height / self.s) % 2 == 1;
         if self.is_tower(at.v, height) {
-            return if odd_floor {
-                [245, 228, 210]
-            } else {
-                [235, 84, 76]
-            };
+            return tower_color(odd_floor);
         }
         if height <= self.building_height(at.v) {
             return building_color(odd_floor && (at.i / self.s) % 2 == 0);
@@ -671,6 +667,14 @@ impl Window {
             (28.0 + (1.0 - t) * 24.0) as u8,
             (58.0 + (1.0 - t) * 32.0) as u8,
         ]
+    }
+}
+
+fn tower_color(white_band: bool) -> Rgb {
+    if white_band {
+        [245, 228, 210]
+    } else {
+        [235, 84, 76]
     }
 }
 
@@ -1006,7 +1010,7 @@ fn draw_torii_gate(grid: &mut PixelGrid, room: &IsoRoom, now: Moment) {
 
 /// The light of the floor ring and the badge of an agent being inspected.
 const FOCUS_LIGHT: Rgb = [255, 231, 168];
-/// The badge icon at each station, in the order of [`Station`].
+/// The badge icon at each station, in the order of [`crate::config::Station`].
 const STATION_ICONS: [&str; 5] = ["✎", "⌨", "⚡", "⚑", "☕"];
 const SKIN: Rgb = [252, 220, 196];
 
@@ -1301,6 +1305,7 @@ fn cell_in(buf: &mut Buffer, area: Rect, col: i32, row: i32) -> Option<&mut Cell
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Station;
 
     fn save_scaled_png(grid: &PixelGrid, scale: u32, path: &std::path::Path) {
         let mut img = image::RgbaImage::new(grid.w as u32 * scale, grid.h as u32 * scale);

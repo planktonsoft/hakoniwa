@@ -1,7 +1,7 @@
 //! Takes a `ship` stage's tickets to pull requests: the git and `gh` work around each one.
 //!
-//! The app core never runs them. It asks with [`crate::app::RunAction::PrepareTickets`] and
-//! [`crate::app::RunAction::ShipTicket`]; the shell calls [`Shipper`], and hands each answer
+//! The app core never runs them. It asks with [`crate::app::TicketAction::Prepare`] and
+//! [`crate::app::TicketAction::Ship`]; the shell calls [`Shipper`], and hands each answer
 //! back with [`crate::app::App::apply_ship_answer`].
 //!
 //! - **Prepare**, before the first ticket: whatever the folder holds that isn't committed
