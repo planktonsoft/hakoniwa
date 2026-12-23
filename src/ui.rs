@@ -1169,10 +1169,12 @@ fn asker(app: &App, req: &ApprovalRequest, p: &Palette) -> Vec<Span<'static>> {
 
 /// How long the asker still waits. Nothing when the request doesn't say.
 fn countdown(app: &App, req: &ApprovalRequest) -> Vec<Span<'static>> {
-    let text = app.time_left(req).map(|left| match left.as_secs() {
-        0 => " · timed out".to_string(),
-        s => format!(" · {}:{:02} left", s / 60, s % 60),
-    });
+    let text = app
+        .time_left(req)
+        .map(|left| match left.as_millis().div_ceil(1000) {
+            0 => " · timed out".to_string(),
+            s => format!(" · {}:{:02} left", s / 60, s % 60),
+        });
     let span = text.map(|text| Span::styled(text, fg(Color::Yellow)));
     span.into_iter().collect()
 }
@@ -1397,7 +1399,7 @@ fn request_facts(
     let mut lines: Vec<Line> = facts
         .flat_map(|fact| rows(wrap_words(&fact, width), fg(p.dim)))
         .collect();
-    let command = req.command.iter().flat_map(|c| c.lines());
+    let command = req.command.iter().flat_map(|c| c.split('\n'));
     lines.extend(command.flat_map(|line| {
         let line = format!("$ {}", crate::sanitize::visible(line));
         rows(cut_rows(&line, width), fg(CYAN))
@@ -2362,6 +2364,12 @@ mod tests {
             assert!(bar.contains("[v]") && bar.width() <= w as usize, "{bar}");
         }
         app.approve(true);
+        // The last second still counts.
+        let mut last = expires(1);
+        last.expires = Some(now + std::time::Duration::from_millis(400));
+        app.apply_event(last);
+        assert!(bar(&app, 160).contains("Mina · 0:01 left"));
+        app.approve(true);
         app.apply_event(expires(0));
         assert!(bar(&app, 160).contains("Mina · timed out"));
     }
@@ -2370,7 +2378,7 @@ mod tests {
     fn the_list_of_requests_shows_each_in_full() {
         let long = format!("{} the end", "word ".repeat(120));
         let mut app = asked(&format!(
-            r#"{{"request_id":"r1","agent":"mina","approval":"{long}","branch":"feat/login","tool":"Bash","command":"cargo  test\nrm -rf ~\u202e"}}"#
+            r#"{{"request_id":"r1","agent":"mina","approval":"{long}","branch":"feat/login","tool":"Bash","command":"cargo  test\r\nrm -rf ~\u202e"}}"#
         ));
         for line in [
             r#"{"request_id":"r2","agent":"ren","approval":"Edit .env","branch":"-","protected_or_outside":true}"#,
@@ -2387,7 +2395,7 @@ mod tests {
             "Branch: feat/login",
             "Tool: Bash",
             // Both lines of the command, as they are.
-            "$ cargo  test",
+            "$ cargo  test␍",
             "$ rm -rf ~⟨U+202E⟩",
             "2/3 █ Ren",
             "Edit .env",
