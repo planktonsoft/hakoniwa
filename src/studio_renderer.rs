@@ -273,6 +273,18 @@ const PROTOCOL_NAMES: [(&str, ProtocolType); 7] = [
     ("blocks", ProtocolType::Halfblocks),
 ];
 
+fn named_protocol(name: &str) -> Option<ProtocolType> {
+    let wanted = name.trim().to_ascii_lowercase();
+    let found = PROTOCOL_NAMES.iter().find(|(name, _)| *name == wanted);
+    found.map(|(_, protocol)| *protocol)
+}
+
+/// Whether to ask the terminal what it can draw. Not when `HAKONIWA_GRAPHICS` wants
+/// half-blocks, which every terminal has: one that never answers is waited for for seconds.
+pub fn needs_query(override_: &str) -> bool {
+    named_protocol(override_) != Some(ProtocolType::Halfblocks)
+}
+
 /// Picks the image protocol to draw with.
 ///
 /// `override_` is `HAKONIWA_GRAPHICS` (kitty, sixel, iterm2 or halfblocks); anything else
@@ -285,9 +297,8 @@ pub fn choose_protocol(
     lc_terminal: &str,
     override_: &str,
 ) -> ProtocolType {
-    let wanted = override_.trim().to_ascii_lowercase();
-    if let Some((_, protocol)) = PROTOCOL_NAMES.iter().find(|(name, _)| *name == wanted) {
-        return *protocol;
+    if let Some(protocol) = named_protocol(override_) {
+        return protocol;
     }
     let in_iterm = term_program.contains("iTerm") || lc_terminal.contains("iTerm");
     if in_iterm && detected == ProtocolType::Iterm2 {
@@ -379,12 +390,32 @@ pub fn fixed_picker(width: u16, height: u16) -> Picker {
     Picker::from_fontsize(ratatui_image::FontSize::new(width, height))
 }
 
+/// Half-blocks always map one cell to 1x2 pixels, whatever the real font size.
+fn half_blocks() -> Picker {
+    let mut picker = fixed_picker(1, 2);
+    picker.set_protocol_type(ProtocolType::Halfblocks);
+    picker
+}
+
+fn for_diorama(picker: Picker) -> Picker {
+    if picker.protocol_type() == ProtocolType::Halfblocks {
+        half_blocks()
+    } else {
+        picker
+    }
+}
+
 impl IsometricStudioRenderer {
-    /// Asks the terminal which image protocol and font size it has, then starts in the
-    /// diorama. The query itself shows nothing; the protocol choice keeps iTerm2 off its
-    /// per-image "Allow Terminal-Initiated Display?" prompt (see [`choose_protocol`]).
+    /// Starts in the diorama, drawn with half-blocks until [`Self::use_terminal`] says what
+    /// the terminal can do.
     pub fn from_config(cfg: &StudioConfig) -> Self {
-        let queried = Picker::from_query_stdio().ok();
+        Self::with_picker(cfg, half_blocks())
+    }
+
+    /// Draws with what the terminal answered it can do; `None` when it couldn't be asked. The
+    /// protocol choice keeps iTerm2 off its per-image "Allow Terminal-Initiated Display?"
+    /// prompt (see [`choose_protocol`]).
+    pub fn use_terminal(&mut self, queried: Option<Picker>) {
         let mut diorama_picker = queried.clone().unwrap_or_else(|| fixed_picker(8, 16));
         let env = |k: &str| std::env::var(k).unwrap_or_default();
         diorama_picker.set_protocol_type(choose_protocol(
@@ -393,12 +424,12 @@ impl IsometricStudioRenderer {
             &env("LC_TERMINAL"),
             &env("HAKONIWA_GRAPHICS"),
         ));
-        let mut renderer = Self::with_picker(cfg, diorama_picker);
+        self.diorama_picker = for_diorama(diorama_picker);
+        self.cache = None;
         if let Some(q) = queried {
-            renderer.picker = q;
-            renderer.picker_queried = true;
+            self.picker = q;
+            self.picker_queried = true;
         }
-        renderer
     }
 
     /// Builds the renderer without asking the terminal anything (used by tests).
@@ -406,14 +437,7 @@ impl IsometricStudioRenderer {
         // The native and HD asset modes pick their protocol when `p` selects them.
         let mut picker = fixed_picker(8, 16);
         picker.set_protocol_type(ProtocolType::Halfblocks);
-        // Half-blocks always map one cell to 1x2 pixels, whatever the real font size.
-        let diorama_picker = if diorama_picker.protocol_type() == ProtocolType::Halfblocks {
-            let mut p = fixed_picker(1, 2);
-            p.set_protocol_type(ProtocolType::Halfblocks);
-            p
-        } else {
-            diorama_picker
-        };
+        let diorama_picker = for_diorama(diorama_picker);
         let theme = if cfg.midnight_mode {
             Theme::Night
         } else {
@@ -903,6 +927,32 @@ mod tests {
                 ),
             ],
         }
+    }
+
+    #[test]
+    fn the_terminal_is_asked_unless_half_blocks_are_wanted() {
+        for name in ["halfblocks", " HalfBlock ", "blocks"] {
+            assert!(!needs_query(name), "{name}");
+        }
+        for name in ["", "kitty", "sixel", "iterm2", "nonsense"] {
+            assert!(needs_query(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_office_starts_in_half_blocks_and_changes_to_what_the_terminal_can_do() {
+        let cfg = StudioConfig::default();
+        let mut r = IsometricStudioRenderer::from_config(&cfg);
+        assert_eq!(r.cell_px(), (1, 2));
+        let agents = [IsometricAgent::from_config(&cfg.agents[0], 0)];
+        let mut term = Terminal::new(TestBackend::new(110, 40)).unwrap();
+        term.draw(|f| r.render(f, f.area(), &agents, 0, false, false))
+            .unwrap();
+        let mut answer = fixed_picker(10, 20);
+        answer.set_protocol_type(ProtocolType::Kitty);
+        r.use_terminal(Some(answer));
+        assert_eq!(r.cell_px(), (10, 20));
+        assert!(r.cache.is_none(), "the old picture goes");
     }
 
     #[test]

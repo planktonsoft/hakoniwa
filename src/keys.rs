@@ -153,7 +153,7 @@ pub fn handle(app: &mut App, event: &Event, hits: &UiHitTargets) -> Vec<Effect> 
     app.limit_list_scroll(hits.list_end);
     match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => return press(app, key),
-        Event::Mouse(m) => mouse(app, m, hits),
+        Event::Mouse(m) => return mouse(app, m, hits),
         _ => {}
     }
     Vec::new()
@@ -270,15 +270,16 @@ fn answer(app: &mut App, c: char) -> Vec<Effect> {
     app.answer_key(c).into_iter().map(Effect::Record).collect()
 }
 
-fn mouse(app: &mut App, m: &MouseEvent, hits: &UiHitTargets) {
+fn mouse(app: &mut App, m: &MouseEvent, hits: &UiHitTargets) -> Vec<Effect> {
     match m.kind {
         MouseEventKind::ScrollUp => scroll(app, WHEEL),
         MouseEventKind::ScrollDown => scroll(app, -WHEEL),
         MouseEventKind::Down(MouseButton::Left) => {
-            click(app, Position::new(m.column, m.row), hits);
+            return click(app, Position::new(m.column, m.row), hits);
         }
         _ => {}
     }
+    Vec::new()
 }
 
 fn scroll(app: &mut App, lines: isize) {
@@ -289,14 +290,28 @@ fn scroll(app: &mut App, lines: isize) {
     }
 }
 
-/// A click on an agent's row in the team list focuses it, or stops focusing it.
-fn click(app: &mut App, at: Position, hits: &UiHitTargets) {
+/// A click on a key on the screen presses it, so it does what the key does and no more. One
+/// elsewhere may change who is inspected. A window covers all of that.
+fn click(app: &mut App, at: Position, hits: &UiHitTargets) -> Vec<Effect> {
     if app.has_overlay() {
-        return;
+        return Vec::new();
     }
+    let key = hits.keys.iter().find(|(rect, _)| rect.contains(at));
+    if let Some(&(_, c)) = key {
+        return press(app, &KeyEvent::from(KeyCode::Char(c)));
+    }
+    inspect_at(app, at, hits);
+    Vec::new()
+}
+
+/// An agent's row in the team list focuses it, or stops focusing it. So does empty space.
+fn inspect_at(app: &mut App, at: Position, hits: &UiHitTargets) {
     let row = hits.team_rows.iter().find(|(rect, _)| rect.contains(at));
     if let Some(&(_, idx)) = row {
         app.set_focus((app.focus != Some(idx)).then_some(idx));
+    } else if app.focus.is_some() && hits.empty.iter().any(|rect| rect.contains(at)) {
+        // Only then: it also takes the log back to its newest line.
+        app.set_focus(None);
     }
 }
 
@@ -822,6 +837,55 @@ mod tests {
             mouse_at(&mut app, left, at);
             assert_eq!(app.focus, focus, "{at:?}");
         }
+    }
+
+    #[test]
+    fn a_click_on_empty_space_stops_inspecting_and_otherwise_does_nothing() {
+        let mut app = office();
+        let hits = UiHitTargets {
+            empty: vec![Rect::new(0, 0, 5, 5)],
+            ..UiHitTargets::default()
+        };
+        app.push_log("one".into());
+        app.scroll_log(1);
+        assert_eq!(click(&mut app, Position::new(1, 1), &hits), []);
+        assert_eq!(app.log_scroll, 1, "the log stays where it is");
+        app.set_focus(Some(0));
+        click(&mut app, Position::new(5, 5), &hits);
+        assert_eq!(app.focus, Some(0));
+        click(&mut app, Position::new(4, 4), &hits);
+        assert_eq!(app.focus, None);
+    }
+
+    #[test]
+    fn a_click_on_a_key_does_what_the_key_does() {
+        let hits = UiHitTargets {
+            keys: "YNASvd"
+                .chars()
+                .map(|c| (Rect::new(c as u16, 0, 1, 1), c))
+                .collect(),
+            ..UiHitTargets::default()
+        };
+        let state = |app: &App| {
+            let windows = format!("{:?}", app.overlay);
+            (app.approval_count(), app.logs.len(), windows)
+        };
+        for (_, c) in &hits.keys {
+            let (mut by_key, mut by_click) = (office(), office());
+            ask(&mut by_key);
+            ask(&mut by_click);
+            let pressed = key(&mut by_key, KeyCode::Char(*c));
+            let clicked = click(&mut by_click, Position::new(*c as u16, 0), &hits);
+            assert_eq!(clicked.len(), pressed.len(), "{c}");
+            assert_eq!(state(&by_click), state(&by_key), "{c}");
+        }
+
+        // A window covers the bar.
+        let mut app = office();
+        ask(&mut app);
+        app.open_requests();
+        assert_eq!(click(&mut app, Position::new('Y' as u16, 0), &hits), []);
+        assert_eq!(app.approval_count(), 1);
     }
 
     #[test]

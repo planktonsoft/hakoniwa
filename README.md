@@ -587,6 +587,7 @@ Keys are shortcuts until you open the prompt bar. While it is open, they type.
 - `g`: Walk agent to the Sign-Off Gate · `c`: Send all agents to the Coffee Lounge
 - `Y` / `N`: Approve or reject the oldest pending gate request · `v`: show every waiting request in full
 - `Tab` / `Shift+Tab`: Inspect the next or previous agent · `Esc`: back to everyone (see below)
+- Mouse: Click an agent's TEAM row to inspect it, and the row again, the office or empty space in TEAM to stop · click a key in the approval bar, such as `[Y]` or `[N]`, to press it · the wheel scrolls the activity log, or the open window
 - `PgUp` / `PgDn` (or `[` / `]`): Scroll the activity log · `End`: back to the newest line
 - `/run @agent <prompt>`, `/resume @agent <prompt>`, `/cancel @agent`: start, continue or stop an agent's work (see below)
 - `/move <agent> <station>`, `/gate [agent]`, `/coffee`, `/quit` (plus custom agent `command`s); each also as `/hk:name`
@@ -617,7 +618,7 @@ Where that would leave fewer than 6 lines of log, only the last line of the card
 
 A hand-built isometric room: whiteboard, desk with monitors, server racks, torii approval gate, sofa lounge, day and night lighting. Agents take their hair and outfit colours from `hakoniwa.toml` (`style = "ponytail"` gives long hair) and walk around the furniture to their station. Each station has five spots: an agent arriving takes the first free one and keeps it until it leaves, so agents sharing a station stand side by side and nobody already there moves.
 
-- **Image protocol**: Hakoniwa asks the terminal what it supports. Kitty, WezTerm and other graphics terminals get real pixels; others get half-block characters. In iTerm2 it uses Sixel, because iTerm2 asks "Allow Terminal-Initiated Display?" for every iTerm2-protocol image. Force one with `HAKONIWA_GRAPHICS=sixel|kitty|iterm2|halfblocks`.
+- **Image protocol**: Hakoniwa asks the terminal what it supports. Kitty, WezTerm and other graphics terminals get real pixels; others get half-block characters. In iTerm2 it uses Sixel, because iTerm2 asks "Allow Terminal-Initiated Display?" for every iTerm2-protocol image. Force one with `HAKONIWA_GRAPHICS=sixel|kitty|iterm2|halfblocks`. With `halfblocks` it doesn't ask, so it starts at once in a terminal that never answers; otherwise the office shows at once, too, but takes keys only when the terminal has answered, or after about 2 seconds.
 - **Detail**: with room for 2× or more on a graphics terminal, the room is drawn at HD detail (faces, wood grain, monitor code). Force it with `HAKONIWA_DETAIL=native|hd`.
 - **Sharp pixels**: the art is never smoothed. When the office is smaller than the room, you see a sharp crop of the floor if at least half of it fits, otherwise hard-edged shrinking. Press `z` for more room.
 - **Layout**: `Wide` and `Standard` put the office beside a sidebar sized so the room fits at 1× or more, `Stacked` puts it above the panels, and `Mini` is text only.

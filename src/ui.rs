@@ -22,6 +22,10 @@ use crate::{
 #[derive(Clone, Debug, Default)]
 pub struct UiHitTargets {
     pub team_rows: Vec<(Rect, usize)>,
+    /// Keys written out on the screen, such as `[Y] approve`.
+    pub keys: Vec<(Rect, char)>,
+    /// Where there is nothing to click.
+    pub empty: Vec<Rect>,
     /// How far the open list scrolls.
     pub list_end: usize,
 }
@@ -31,7 +35,36 @@ impl UiHitTargets {
     fn add_team(&mut self, area: Rect, agents: usize) {
         let rows = area.rows().take(agents);
         self.team_rows.extend(rows.zip(0..));
+        self.empty.extend(area.rows().skip(agents));
     }
+
+    /// Records the keys in `text`, which starts at `x` in the one row `area`.
+    fn add_keys(&mut self, area: Rect, x: u16, text: &str) {
+        let keys = keys_in(text).map(|(at, width, key)| {
+            let left = x.saturating_add(at as u16);
+            (
+                Rect::new(left, area.y, width as u16, 1).intersection(area),
+                key,
+            )
+        });
+        self.keys.extend(keys);
+    }
+}
+
+/// The one-character keys in `text`, each with the column it starts in and its width. What it
+/// does belongs to it, too: all of `[Y] approve` can be clicked.
+fn keys_in(text: &str) -> impl Iterator<Item = (usize, usize, char)> {
+    text.match_indices('[').filter_map(|(at, _)| {
+        let (key, label) = text[at + 1..].split_once(']')?;
+        let mut chars = key.chars();
+        let (Some(key), None) = (chars.next(), chars.next()) else {
+            return None;
+        };
+        let end = ["  ", "/", "["].iter().filter_map(|end| label.find(end));
+        let label = &label[..end.min().unwrap_or(label.len())];
+        let width = 2 + key.width().unwrap_or(0) + label.trim_end().width();
+        Some((text[..at].width(), width, key))
+    })
 }
 
 /// Responsive layout tiers, chosen from the terminal size and how big the office can be drawn.
@@ -195,7 +228,7 @@ fn draw_screen(
     .areas(f.area());
 
     draw_header(f, header, app, p, mode);
-    draw_approval(f, approval, app, p);
+    draw_approval(f, approval, app, p, hits);
     draw_prompt(f, prompt, app, p);
     let mut body = Body {
         f,
@@ -334,6 +367,7 @@ impl Body<'_, '_> {
     }
 
     fn office(&mut self, area: Rect) {
+        self.hits.empty.push(area);
         draw_office(self.f, area, self.app, self.renderer, self.p);
     }
 
@@ -1203,21 +1237,32 @@ fn scope_keys(app: &App, req: &ApprovalRequest, w: usize) -> String {
     }
 }
 
-fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
+fn draw_approval(f: &mut Frame, area: Rect, app: &App, p: &Palette, hits: &mut UiHitTargets) {
     let w = area.width as usize;
     let line = match app.current_approval() {
-        Some(req) => approval_line(app, req, w, p),
+        Some(req) => {
+            let keys = approval_keys(app, req, w);
+            let line = approval_line(app, req, w, &keys, p);
+            let before = line.width() - keys.width();
+            hits.add_keys(area, area.x + before as u16, &keys);
+            line
+        }
         None => no_approval_line(app, w, p),
     };
     f.render_widget(Paragraph::new(line), area);
 }
 
-fn approval_line(app: &App, req: &ApprovalRequest, w: usize, p: &Palette) -> Line<'static> {
+fn approval_line(
+    app: &App,
+    req: &ApprovalRequest,
+    w: usize,
+    keys: &str,
+    p: &Palette,
+) -> Line<'static> {
     let badge = match app.approval_count() {
         1 => " ⚠ APPROVAL ".to_string(),
         n => format!(" ⚠ APPROVAL 1/{n} "),
     };
-    let keys = approval_keys(app, req, w);
     let mut room = w.saturating_sub(badge.width() + keys.width() + 1);
     let mut spans = vec![Span::styled(badge, bold(Color::Black).bg(Color::Yellow))];
     // What doesn't fit is in the list that `[v]` opens.
@@ -1229,7 +1274,7 @@ fn approval_line(app: &App, req: &ApprovalRequest, w: usize, p: &Palette) -> Lin
         }
     }
     spans.push(Span::styled(asked_for(req, room), fg(p.text)));
-    spans.push(Span::styled(keys, fg(Color::Yellow)));
+    spans.push(Span::styled(keys.to_string(), fg(Color::Yellow)));
     Line::from(spans)
 }
 
@@ -1836,6 +1881,42 @@ mod tests {
             assert!(row.contains("▐█▌"), "{row}");
             assert_eq!(row.width(), keyed.width());
         }
+    }
+
+    #[test]
+    fn every_key_in_the_approval_bar_can_be_clicked_where_it_is_written() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let hits = |app: &App, w, h| {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut hits = UiHitTargets::default();
+            term.draw(|f| hits = draw_with_hits(f, app, &mut renderer()))
+                .unwrap();
+            (hits, term.backend().buffer().clone())
+        };
+        assert!(hits(&app, 160, 48).0.keys.is_empty(), "nothing to answer");
+        app = asked(r#"{"request_id":"r1","agent":"mina","approval":"Run cargo test"}"#);
+        for (w, h) in [(20, 10), (60, 30), (95, 30), (160, 48)] {
+            let (found, buf) = hits(&app, w, h);
+            let keys: String = found.keys.iter().map(|(_, c)| *c).collect();
+            assert!(keys.starts_with("YN") && keys.ends_with('v'), "{w}: {keys}");
+            for (rect, c) in &found.keys {
+                let text: String = rect.positions().map(|at| buf[at].symbol()).collect();
+                let shown = rect.width < 3 || text.starts_with(&format!("[{c}]"));
+                assert!(shown, "{w}: {c} at {rect:?} is {text:?}");
+                assert!(!text.ends_with(' ') && !text.contains("  "), "{text:?}");
+            }
+        }
+        app.typing = true;
+        assert!(hits(&app, 160, 48).0.keys.is_empty(), "the keys type");
+    }
+
+    #[test]
+    fn a_key_is_found_with_its_label() {
+        let found: Vec<_> = keys_in("  [Y] approve  [N]/[é] x [A] 漢 (a/b) [Esc] no [").collect();
+        assert_eq!(
+            found,
+            [(2, 11, 'Y'), (15, 3, 'N'), (19, 5, 'é'), (25, 9, 'A')]
+        );
     }
 
     #[test]
