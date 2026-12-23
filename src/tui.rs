@@ -12,6 +12,7 @@ use std::{
 };
 
 use crossterm::{
+    cursor::Show,
     event::{self, DisableMouseCapture, EnableMouseCapture, Event},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -57,10 +58,11 @@ pub struct Options {
 pub fn run(opts: Options) -> Result<(), Box<dyn Error>> {
     let paths = RunPaths::from_config(&opts.cfg)?;
     let mut office = Office::open(opts, paths);
-    let mut screen = Screen::open(&office.workers.cfg)?;
-    let result = office.run(&mut screen);
+    let screen = Screen::open(&office.workers.cfg);
+    let result = screen.and_then(|mut screen| office.run(&mut screen));
+    // Also when the screen didn't open: it may have got halfway.
     office.close();
-    screen.close();
+    give_terminal_back();
     Ok(result?)
 }
 
@@ -443,17 +445,17 @@ impl Screen {
             write_notification(self.terminal.backend_mut(), note, self.notify);
         }
     }
+}
 
-    /// Gives the terminal back. What fails here can't be shown any more.
-    fn close(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            self.terminal.backend_mut(),
-            LeaveAlternateScreen,
-            DisableMouseCapture
-        );
-        let _ = self.terminal.show_cursor();
-    }
+/// What fails here can't be shown any more.
+fn give_terminal_back() {
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        io::stdout(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        Show
+    );
 }
 
 /// Writes a desktop notification and a bell, wrapped for tmux when inside it.

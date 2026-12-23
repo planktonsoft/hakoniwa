@@ -242,6 +242,26 @@ fn the_office_opens_says_it_is_there_and_gives_the_terminal_back() {
 }
 
 #[test]
+fn an_office_that_cant_open_gives_the_terminal_back_and_doesnt_say_it_is_there() {
+    let project = Project::new("no-terminal");
+    let mut command = project.command(&["--events", "log/events.jsonl"]);
+    command.stdin(Stdio::null());
+    // SAFETY: setsid is allowed between fork and exec.
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            // Without the terminal these tests may have been started from.
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    let out = command.output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).starts_with("hakoniwa: "), "{}", stderr(&out));
+    assert!(stdout(&out).contains(LEAVE_ALTERNATE_SCREEN));
+    assert!(!exists(&project, "log/tui.alive"));
+}
+
+#[test]
 fn the_demo_opens_and_writes_nothing() {
     let project = Project::new("demo");
     let mut demo = Session::start(&project, &["--demo"]);
