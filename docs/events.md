@@ -33,6 +33,7 @@ Every field is optional, but an event needs at least one *action*: `station`, `r
 | `withdraw` | bool | With `request_id`: the asker stopped waiting, so drop that request. |
 | `run_id` | string | With `approval`: the Hakoniwa run that asks (`HAKONIWA_RUN_ID`). When that run ends, its requests are dropped. |
 | `protected_or_outside` | bool | With `approval`: the edit is of a protected file or one outside the project, or the command runs in a folder outside it, so `A` approves this request only. |
+| `expires_at` | number | With `approval`: when the asker stops waiting, in seconds since 1970. The approval bar counts down to it. The asker still has to `withdraw` the request. |
 | `resolve` | bool | Answer the oldest request: `true` approves, `false` rejects, as `Y` / `N` would. |
 
 Blank lines and lines starting with `#` are skipped. A line that isn't valid is logged as a

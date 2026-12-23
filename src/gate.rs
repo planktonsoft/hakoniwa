@@ -208,6 +208,7 @@ pub fn request_with_tool(
             tool: tool.name.map(str::to_string),
             command: tool.command.map(str::to_string),
             protected_or_outside: tool.protected_or_outside,
+            expires_at: Some(unix_secs().saturating_add(timeout.as_secs())),
             ..WireEvent::default()
         },
     )?;

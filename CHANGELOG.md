@@ -9,6 +9,9 @@ Each release's section here becomes its notes on the GitHub release.
 ### Added
 
 - The prompt bar can be edited: `←`/`→` move the cursor, `Ctrl+W` deletes a word and `Ctrl+U` everything before the cursor. `↑`/`↓` bring back what you sent earlier in the session (#55).
+- The approval bar names the agent that asks, and counts down to when it stops waiting (#56).
+- `v` shows every waiting request in full: the whole summary and command, the branch, the tool, and what `A` would allow (#56).
+- Events can say when a request gives up, with `expires_at` (#56).
 
 ### Changed
 

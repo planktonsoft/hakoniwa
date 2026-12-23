@@ -106,6 +106,7 @@ const SHORTCUTS: &[(KeyCode, Act)] = &[
             app.open_output_for(idx);
         }
     }),
+    (KeyCode::Char('v'), |app| app.open_requests()),
     (KeyCode::Char('g'), |app| {
         app.send_agent_to(app.default_gate_agent(), Station::ApprovalGate);
     }),
@@ -145,8 +146,11 @@ const DIFF_OVERLAY: &[(KeyCode, Act)] = &[
 
 const OUTPUT_OVERLAY: &[(KeyCode, Act)] = &[(KeyCode::Char('o'), |app| app.close_overlay())];
 
+const REQUESTS_OVERLAY: &[(KeyCode, Act)] = &[(KeyCode::Char('v'), |app| app.close_overlay())];
+
 /// Does what `event` asks for; `hits` says where things were on the screen it was made on.
 pub fn handle(app: &mut App, event: &Event, hits: &UiHitTargets) -> Vec<Effect> {
+    app.limit_requests_scroll(hits.requests_end);
     match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => return press(app, key),
         Event::Mouse(m) => mouse(app, m, hits),
@@ -227,6 +231,7 @@ fn own_keys(overlay: &Overlay) -> &'static [(KeyCode, Act)] {
     match overlay {
         Overlay::Diff { .. } => DIFF_OVERLAY,
         Overlay::Output { .. } => OUTPUT_OVERLAY,
+        Overlay::Requests { .. } => REQUESTS_OVERLAY,
         Overlay::None => &[],
     }
 }
@@ -309,6 +314,7 @@ mod tests {
     fn mouse_at(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16)) {
         let hits = UiHitTargets {
             team_rows: vec![(Rect::new(10, 5, 4, 1), 0), (Rect::new(10, 6, 4, 1), 1)],
+            ..UiHitTargets::default()
         };
         let modifiers = KeyModifiers::NONE;
         let event = MouseEvent {
@@ -337,7 +343,7 @@ mod tests {
             &[OFFICE, ALWAYS].concat(),
             WITH_CTRL,
             SHORTCUTS,
-            &[OVERLAY, DIFF_OVERLAY, OUTPUT_OVERLAY].concat(),
+            &[OVERLAY, DIFF_OVERLAY, OUTPUT_OVERLAY, REQUESTS_OVERLAY].concat(),
         ];
         for table in tables {
             for (i, (key, _)) in table.iter().enumerate() {
@@ -418,6 +424,43 @@ mod tests {
         assert_eq!(app.input.text(), "check y!");
         key(&mut app, KeyCode::Enter);
         assert!(!app.typing && app.input.is_empty());
+    }
+
+    #[test]
+    fn v_shows_the_requests_and_answering_goes_to_the_next() {
+        let mut app = office();
+        keys(&mut app, "v");
+        assert!(!app.has_overlay(), "nothing waits");
+
+        for id in ["r1", "r2"] {
+            let line = format!(r#"{{"request_id":"{id}","agent":"mina","approval":"{id}"}}"#);
+            let event = crate::events::parse_jsonl_line(&line).unwrap().unwrap();
+            app.apply_event(event);
+        }
+        let hits = UiHitTargets {
+            requests_end: 4,
+            ..UiHitTargets::default()
+        };
+        let press = |app: &mut App, code| handle(app, &Event::Key(KeyEvent::from(code)), &hits);
+        let scroll = |app: &App| match app.overlay {
+            Overlay::Requests { scroll } => scroll,
+            _ => panic!("closed"),
+        };
+        press(&mut app, KeyCode::Char('v'));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(scroll(&app), 1);
+        // Past the end, one step up is one step up.
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(scroll(&app), 3);
+
+        assert_eq!(press(&mut app, KeyCode::Char('y')).len(), 1);
+        assert_eq!(app.current_approval().unwrap().summary, "r2");
+        assert_eq!(scroll(&app), 0, "at the one that Y answers now");
+        press(&mut app, KeyCode::Char('n'));
+        assert!(app.has_overlay(), "a late key doesn't reach the office");
+        press(&mut app, KeyCode::Char('v'));
+        assert!(!app.has_overlay());
     }
 
     #[test]
