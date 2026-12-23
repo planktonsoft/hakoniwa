@@ -6,10 +6,12 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-23
+
 ### Added
 
 - The prompt bar can be edited: `←`/`→` move the cursor, `Ctrl+W` deletes a word and `Ctrl+U` everything before the cursor. `↑`/`↓` bring back what you sent earlier in the session (#55).
-- `?` opens a help window with every key and command, and the header always says so (#58).
+- `?` opens a help window with every key and command, and the header says so at any width (#58).
 - The header lights up `[z] zoom` and `[t] theme` while they are on, and the activity log says which key scrolls when there is more to see (#58).
 - The approval bar names the agent that asks, and counts down to when it stops waiting (#56).
 - `v` shows every waiting request in full: the whole summary and command, the branch, the tool, and what `A` would allow (#56).
@@ -25,6 +27,7 @@ Each release's section here becomes its notes on the GitHub release.
 ### Fixed
 
 - The list of commands and agents no longer covers the approval bar, so a request that comes in while you type is seen (#55).
+- The header shows its key hints at every width. At some, it showed none (#58).
 
 ## [0.8.1] - 2026-12-23
 
@@ -172,7 +175,8 @@ Each release's section here becomes its notes on the GitHub release.
 - `hakoniwa connect` and `hakoniwa disconnect` for Claude Code and Gemini CLI.
 - Install with Homebrew: `brew install planktonsoft/tap/hakoniwa`.
 
-[Unreleased]: https://github.com/planktonsoft/hakoniwa/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/planktonsoft/hakoniwa/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/planktonsoft/hakoniwa/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.6.0...v0.7.0

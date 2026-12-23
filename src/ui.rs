@@ -1001,7 +1001,7 @@ fn draw_log_hint(f: &mut Frame, area: Rect, log: Rect, app: &App, p: &Palette) {
     let used = log_title(app).width() + 5;
     let width = hint.width() as u16;
     if used as u16 + width <= area.width {
-        let at = Rect::new(area.right() - 1 - width, area.y, width, 1);
+        let at = Rect::new(area.right() - 1 - width, area.y, width, area.height.min(1));
         f.render_widget(Span::styled(hint, fg(p.dim)), at);
     }
 }
@@ -1305,13 +1305,16 @@ fn help_lines(app: &App, width: usize, p: &Palette) -> Vec<Line<'static>> {
         );
         lines.push(Line::default());
     }
-    lines.push(Line::from(Span::styled("Agents' keys", bold(p.accent))));
     let keyed = app.agents.iter().filter_map(|a| Some((a.hotkey?, &a.name)));
-    lines.extend(keyed.flat_map(|(key, name)| {
-        let what = format!("walk {name} to its other station, or back");
-        help_row(&key.to_string(), &what, width, p)
-    }));
-    lines.push(Line::default());
+    let mut keyed = keyed.peekable();
+    if keyed.peek().is_some() {
+        lines.push(Line::from(Span::styled("Agents' keys", bold(p.accent))));
+        lines.extend(keyed.flat_map(|(key, name)| {
+            let what = format!("walk {name} to its other station, or back");
+            help_row(&key.to_string(), &what, width, p)
+        }));
+        lines.push(Line::default());
+    }
     lines.push(Line::from(Span::styled("Commands", bold(p.accent))));
     let commands = app.command_help().into_iter();
     lines.extend(commands.flat_map(|c| help_row(&c.text, &c.detail, width, p)));
@@ -2273,6 +2276,11 @@ mod tests {
         ] {
             assert!(tall.contains(wanted), "{wanted}: {tall}");
         }
+        assert!(tall.contains("Agents' keys"), "{tall}");
+        app.agents.iter_mut().for_each(|a| a.hotkey = None);
+        let s = screen(&app, &mut renderer(), 120, 90);
+        assert!(!s.contains("Agents' keys"), "nothing to list: {s}");
+
         // The last row can be scrolled to on a small screen.
         app.scroll_overlay(isize::MIN);
         let small = screen(&app, &mut renderer(), 60, 16);
@@ -2333,6 +2341,18 @@ mod tests {
             s.contains("ACTIVITY ↑5") && s.contains("[End] newest"),
             "{s}"
         );
+    }
+
+    #[test]
+    fn the_scroll_hint_stays_in_a_log_without_height() {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.push_log("one".into());
+        app.scroll_log(1);
+        let mut term = Terminal::new(TestBackend::new(60, 2)).unwrap();
+        term.draw(|f| draw_log_hint(f, Rect::new(0, 0, 60, 0), Rect::ZERO, &app, &palette(&app)))
+            .unwrap();
+        let cells = term.backend().buffer().content();
+        assert!(cells.iter().all(|c| c.symbol() == " "));
     }
 
     #[test]
