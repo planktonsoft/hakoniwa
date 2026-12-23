@@ -85,6 +85,9 @@ impl ApprovalRequest {
 pub struct SpeechBubble {
     pub text: String,
     pub expires_at: Instant,
+    /// A digest of a review or fix reply: it outlasts its agent's walk to the Lounge, which
+    /// can come just before or after the run ends.
+    pub keep_in_lounge: bool,
 }
 
 /// Interactive full-screen modal overlay.
@@ -242,6 +245,13 @@ pub struct AgentInfo {
 }
 
 impl AgentInfo {
+    /// The agent went to rest: what it was saying goes, unless it is a digest.
+    fn rest_bubble(&mut self) {
+        if !self.bubble.as_ref().is_some_and(|b| b.keep_in_lounge) {
+            self.bubble = None;
+        }
+    }
+
     fn on_tick(&mut self, station: Station, now: Instant) {
         if self.station_since.is_none_or(|(st, _)| st != station) {
             self.station_since = Some((station, now));
@@ -552,7 +562,7 @@ impl App {
             if self.is_idle(idx, timeout) {
                 let name = self.agents[idx].name.clone();
                 self.walk_agent(idx, Station::Lounge);
-                self.info[idx].bubble = None;
+                self.info[idx].rest_bubble();
                 self.push_log(format!("[{name}] Idle, resting in the Lounge"));
             }
         }
@@ -587,6 +597,10 @@ impl App {
     }
 
     fn set_bubble(&mut self, idx: usize, raw: &str) {
+        self.put_bubble(idx, raw, false);
+    }
+
+    fn put_bubble(&mut self, idx: usize, raw: &str, keep_in_lounge: bool) {
         let snippet = crate::sanitize::display(&short_bubble_text(raw));
         if snippet.is_empty() {
             return;
@@ -595,8 +609,30 @@ impl App {
             info.bubble = Some(SpeechBubble {
                 text: snippet,
                 expires_at: self.clock + SPEECH_BUBBLE_TTL,
+                keep_in_lounge,
             });
         }
+    }
+
+    /// The bubbles the office shows, by agent, at most two: digests first, then in roster
+    /// order. An agent in the Lounge shows only a digest.
+    pub fn shown_bubbles(&self) -> Vec<(usize, &str)> {
+        let shows = |(a, b): (&IsometricAgent, &SpeechBubble)| {
+            b.keep_in_lounge || a.station != Station::Lounge
+        };
+        let bubbles = self.agents.iter().zip(&self.info).enumerate();
+        let mut shown: Vec<(usize, &SpeechBubble)> = bubbles
+            .filter_map(|(i, (a, info))| Some((i, (a, info.bubble.as_ref()?))))
+            .filter(|&(_, ab)| shows(ab))
+            .map(|(i, (_, b))| (i, b))
+            .collect();
+        // Stable: the roster order stays within each kind.
+        shown.sort_by_key(|(_, b)| !b.keep_in_lounge);
+        shown.truncate(2);
+        shown
+            .into_iter()
+            .map(|(i, b)| (i, b.text.as_str()))
+            .collect()
     }
 
     pub fn has_overlay(&self) -> bool {
@@ -1054,7 +1090,7 @@ impl App {
         self.agents[idx].is_alert = alert.unwrap_or(station == Station::ApprovalGate);
         self.walk_agent(idx, station);
         if station == Station::Lounge {
-            self.info[idx].bubble = None;
+            self.info[idx].rest_bubble();
         }
     }
 
@@ -1589,7 +1625,13 @@ impl App {
             self.touch(i);
             self.record_run(i, update);
         }
-        for note in run_notes(update) {
+        // A review or fix reply gets a digest instead of its `✓` line (see `log_digest`).
+        let notes = if self.digested(update) {
+            Vec::new()
+        } else {
+            run_notes(update)
+        };
+        for note in notes {
             self.push_log_for(idx, format!("[{name}] {note}"));
         }
         if let Some((tag, ok, text)) = tagged_end(update) {
@@ -1598,6 +1640,17 @@ impl App {
         if let RunUpdate::Finished(rec) = update {
             self.drop_requests_of(rec.run_id.as_deref());
         }
+    }
+
+    /// Whether a run that ended well is a review or fix run of the chain.
+    fn digested(&self, update: &RunUpdate) -> bool {
+        let RunUpdate::Finished(rec) = update else {
+            return false;
+        };
+        let tag = rec.tag.as_deref().filter(|_| rec.ok);
+        let chain = self.chain.as_ref();
+        let run = chain.and_then(|c| c.waiting.iter().find(|p| Some(p.tag.as_str()) == tag));
+        run.is_some_and(|run| self.run_role(run).0 != RunKind::Work)
     }
 
     /// Shows a run of agent `i` in the inspector.
@@ -3084,6 +3137,8 @@ impl App {
     }
 
     fn stage_run_done(&mut self, kind: RunKind, ticket: Option<u64>, by: Speaker, text: String) {
+        // Before what the reply leads to (the next round, a hold) is logged.
+        self.log_digest(kind, ticket, &by, &text);
         let known = match kind {
             RunKind::Work => self.work_in(ticket, by, text),
             RunKind::Fix => self.fix_in(ticket, by, &text),
@@ -3092,6 +3147,31 @@ impl App {
         if known.is_some() {
             // Its agent may be free for the next ticket now.
             self.fill_pool();
+        }
+    }
+
+    /// Says what a review or fix reply comes to, under the tag of the agent who wrote it and
+    /// in its bubble. The stage's own work has no digest: its `✓` line says it.
+    fn log_digest(&mut self, kind: RunKind, ticket: Option<u64>, by: &Speaker, text: &str) {
+        let round = self.review_of(ticket).map_or(0, |r| r.rounds);
+        let max = self.stage().map_or(0, |s| s.max_fix_rounds);
+        let Some(gist) = digest(kind, text, (round, max)) else {
+            return;
+        };
+        // Its `✓` line is gone: log it even for an agent no longer in the roster.
+        let idx = by.id.as_deref().and_then(|id| self.find_agent_index(id));
+        let label = self.unit_label(ticket);
+        self.push_log_for(idx, format!("[{}] {label}: {gist}", by.name));
+        if let Some(idx) = idx {
+            self.put_bubble(idx, &gist, true);
+        }
+    }
+
+    /// The review of a piece of the stage's work: the ticket's, or the stage's own.
+    fn review_of(&self, ticket: Option<u64>) -> Option<&crate::pipeline::Review> {
+        match ticket {
+            Some(n) => self.ticket(n).map(|t| &t.review),
+            None => self.chain.as_ref().map(|c| &c.review),
         }
     }
 
@@ -3551,38 +3631,22 @@ impl App {
     fn held_question(&mut self) -> String {
         let stage = self.unit_label(None);
         let held = self.chain.as_ref().map_or(Vec::new(), |c| c.held());
-        let held: Vec<(Option<u64>, String)> = held
+        let items: Vec<String> = held
             .into_iter()
             .map(|(t, why)| {
                 let label = t.map_or(stage.clone(), Ticket::heading);
-                (t.map(|t| t.number), format!("{label}: {why}"))
+                format!("{label}: {why}")
             })
             .collect();
-        for (ticket, item) in &held {
+        for item in &items {
             self.pipeline_log(None, format!("held: {item}"));
-            for line in self.finding_lines(*ticket) {
-                self.pipeline_log(None, line);
-            }
         }
-        let items: Vec<String> = held.into_iter().map(|(_, item)| item).collect();
         let items = items.join("; ");
         if self.some_failed() {
             format!("Pipeline: {stage} needs you. {items}. Go on without what failed?")
         } else {
             format!("Pipeline: the {stage} review needs you. {items}. Go on anyway?")
         }
-    }
-
-    /// Each reviewer's first finding on a piece of the stage's work.
-    fn finding_lines(&self, ticket: Option<u64>) -> Vec<String> {
-        let review = match ticket {
-            Some(n) => self.ticket(n).map(|t| &t.review),
-            None => self.chain.as_ref().map(|c| &c.review),
-        };
-        let findings = review.into_iter().flat_map(|r| &r.findings);
-        findings
-            .map(|(who, reply)| format!("  {who}: {}", first_line(first_finding(reply))))
-            .collect()
     }
 
     fn open_gate(&mut self) {
@@ -4322,13 +4386,37 @@ fn wall_clock() -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// A review's first line worth showing: not blank, and not its verdict.
-fn first_finding(reply: &str) -> &str {
-    reply
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && crate::pipeline::verdict(l).is_none())
-        .unwrap_or("(no findings)")
+/// What a review or fix reply comes to, its outcome first so a bubble shows it: the verdict
+/// (`passed`, `blocked`, `no verdict`) or the fix round (`fix 1/2`), then its first point.
+/// `round` is the fix round the reply answers and the stage's most. `None` for other runs.
+fn digest(kind: RunKind, reply: &str, (round, max): (u32, u32)) -> Option<String> {
+    let outcome = match kind {
+        RunKind::Review => verdict_word(crate::pipeline::verdict(reply)).to_string(),
+        RunKind::Fix => format!("fix {round}/{max}"),
+        RunKind::Work => return None,
+    };
+    let point = first_point(reply).unwrap_or("(nothing said)");
+    Some(format!("{outcome} · {}", first_line(point)))
+}
+
+fn verdict_word(verdict: Option<crate::pipeline::Verdict>) -> &'static str {
+    match verdict {
+        Some(crate::pipeline::Verdict::Pass) => "passed",
+        Some(crate::pipeline::Verdict::Block) => "blocked",
+        None => "no verdict",
+    }
+}
+
+/// A reply's first line that says something: not blank, a heading or its `Verdict:` line.
+fn first_point(reply: &str) -> Option<&str> {
+    let says = |l: &&str| !l.is_empty() && !is_heading(l) && crate::pipeline::verdict(l).is_none();
+    reply.lines().map(str::trim).find(says)
+}
+
+/// A markdown heading: `#` to `######`, then a space or nothing.
+fn is_heading(line: &str) -> bool {
+    let rest = line.trim_start_matches('#');
+    rest.len() < line.len() && (rest.is_empty() || rest.starts_with(' '))
 }
 
 /// The first line of `text`, cut to fit one activity-log line.
@@ -7860,7 +7948,13 @@ reviewers = ["security", "qa"]
             gate.summary,
             "Pipeline: the build review needs you. build: still blocked by Kai after 1 fix round. Go on anyway?"
         );
-        assert!(has_log(&app, "[Pipeline]   Kai: Passwords are logged."));
+        // Each reply once: its digest, not again under the hold.
+        let said = |l: &&LogEntry| l.text.contains("Passwords are logged.");
+        assert_eq!(app.logs.iter().filter(said).count(), 2, "two rounds");
+        assert!(has_log(
+            &app,
+            "[Pipeline] held: build: still blocked by Kai after 1 fix round"
+        ));
         assert!(app.agents[0].is_alert, "Mina waits at the gate");
         command(&mut app, "/pipeline");
         assert!(app.last_log().contains("waiting for you on its review"));
@@ -7895,6 +7989,181 @@ reviewers = ["security", "qa"]
         );
     }
 
+    /// The log lines about agent `idx`, in order.
+    fn logs_of(app: &App, idx: usize) -> Vec<&str> {
+        let of = |l: &&LogEntry| l.agent == Some(idx);
+        app.logs
+            .iter()
+            .filter(of)
+            .map(|l| l.text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_review_logs_its_verdict_and_first_finding_once_under_the_reviewer() {
+        let mut app = loop_app(r#"["security"]"#, "");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        step(
+            &mut app,
+            "sec",
+            "## Review\n\nPasswords are logged.\nAnd more.\n\nVerdict: block",
+        );
+        assert_eq!(
+            logs_of(&app, 1),
+            [
+                "[Kai] Ready at DevDesk (security)",
+                "[Pipeline] build review → Kai",
+                "[Kai] build: blocked · Passwords are logged.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fix_round_logs_its_round_and_first_line_once_under_the_worker() {
+        let mut app = loop_app(r#"["security"]"#, "");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        step(&mut app, "sec", "Passwords are logged.\nVerdict: block");
+        step(
+            &mut app,
+            "dev",
+            "# Fix\n\nThey aren't: that line logs the user name.",
+        );
+        step(&mut app, "sec", "**Verdict:** pass");
+        let mina = logs_of(&app, 0);
+        let sent = mina
+            .iter()
+            .position(|l| l.contains("back to Mina"))
+            .unwrap();
+        assert_eq!(
+            mina[sent..sent + 2],
+            [
+                "[Pipeline] build: blocked by Kai; back to Mina (fix round 1/2)",
+                "[Mina] build: fix 1/2 · They aren't: that line logs the user name.",
+            ]
+        );
+        assert_eq!(
+            app.logs.iter().filter(|l| l.text.contains('✓')).count(),
+            1,
+            "only Mina's first work"
+        );
+        assert_eq!(
+            logs_of(&app, 1).last(),
+            Some(&"[Kai] build: passed · (nothing said)")
+        );
+
+        // A review with no verdict, on a ticket.
+        let mut app = ticket_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login")]));
+        step(&mut app, "dev", "Login fixed.");
+        step(&mut app, "sec", "Hmm, not sure.");
+        assert_eq!(
+            logs_of(&app, 1).last(),
+            Some(&"[Kai] #9 Fix login: no verdict · Hmm, not sure.")
+        );
+    }
+
+    /// Kai's review blocks at `t0`. `stop`: when Kai's `Stop` event walks it to the Lounge,
+    /// before its run ends or after; `None`: it has no hook and rests once idle.
+    fn kai_blocks(stop: Option<bool>, t0: Instant) -> App {
+        let mut app = loop_app(r#"["security"]"#, "");
+        app.idle_timeout = Some(Duration::from_secs(1));
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        let review = runs_asked(&mut app);
+        let stop_event = || event(r#"{"agent":"sec","station":"Lounge"}"#);
+        settle(&mut app, t0);
+        if stop == Some(true) {
+            app.apply_event(stop_event());
+        }
+        let blocks = "## Review\nPasswords are logged.\nVerdict: block";
+        finish(&mut app, "sec", &review[0].2, true, blocks);
+        if stop == Some(false) {
+            settle(&mut app, t0);
+            app.apply_event(stop_event());
+        }
+        app
+    }
+
+    #[test]
+    fn a_digest_bubble_shows_in_the_lounge_for_the_usual_time() {
+        let t0 = Instant::now();
+        for stop in [Some(true), Some(false), None] {
+            let mut app = kai_blocks(stop, t0);
+            settle(&mut app, secs(t0, 3));
+            assert_eq!(app.agents[1].station, Station::Lounge, "{stop:?}");
+            let kai = |app: &App| {
+                let mut shown = app.shown_bubbles().into_iter();
+                shown.find(|(i, _)| *i == 1).map(|(_, t)| t.to_string())
+            };
+            assert_eq!(
+                kai(&app).as_deref(),
+                Some("blocked · Passwords are logged."),
+                "{stop:?}"
+            );
+            settle(&mut app, secs(t0, 7));
+            assert_eq!(kai(&app), None, "{stop:?}");
+        }
+    }
+
+    #[test]
+    fn a_digest_bubble_comes_before_what_others_say() {
+        use crate::dispatch::RunUpdate;
+        let mut app = loop_app(r#"["qa"]"#, "");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        for agent in ["dev", "sec"] {
+            app.apply_run_update(&RunUpdate::Output {
+                agent: agent.into(),
+                line: "[tool] Bash: cargo test".into(),
+            });
+        }
+        assert_eq!(
+            app.shown_bubbles(),
+            [(0, "Bash: cargo test"), (1, "Bash: cargo test")]
+        );
+        step(&mut app, "qa", PASS);
+        assert_eq!(
+            app.shown_bubbles(),
+            [(2, "passed · Fine."), (0, "Bash: cargo test")]
+        );
+    }
+
+    #[test]
+    fn focusing_an_agent_shows_its_digests_and_drawn_clean() {
+        let mut app = loop_app(r#"["security"]"#, "");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        step(
+            &mut app,
+            "sec",
+            "\x1b[2J\x1b]52;c;cm0=\x07Logs \u{202e}drowssap\nVerdict: block",
+        );
+        step(&mut app, "dev", "Stopped \u{2066}logging\u{2069} them.");
+        let digests = |app: &App| -> Vec<String> {
+            let shown = app.visible_logs().into_iter();
+            let shown = shown.filter(|l| l.text.contains(" · "));
+            shown.map(|l| l.text.clone()).collect()
+        };
+        app.focus = Some(1);
+        assert_eq!(
+            digests(&app),
+            ["[Kai] build: blocked · Logs ⟨U+202E⟩drowssap"]
+        );
+        app.focus = Some(0);
+        assert_eq!(
+            digests(&app),
+            ["[Mina] build: fix 1/2 · Stopped ⟨U+2066⟩logging⟨U+2069⟩ them."]
+        );
+        let bubbles = app.info.iter().filter_map(|i| i.bubble.as_ref());
+        for text in bubbles.map(|b| &b.text) {
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+            assert!(!text.contains('\u{202e}'), "{text:?}");
+        }
+    }
+
     #[test]
     fn a_review_without_a_verdict_waits_for_you_at_once() {
         let mut app = loop_app(r#"["security"]"#, "");
@@ -7911,7 +8180,8 @@ reviewers = ["security", "qa"]
                 .summary
                 .contains("build: no verdict from Kai.")
         );
-        assert!(has_log(&app, "[Pipeline]   Kai: Hmm, not sure."));
+        let said = |l: &&LogEntry| l.text.contains("Hmm, not sure.");
+        assert_eq!(app.logs.iter().filter(said).count(), 1, "the digest only");
     }
 
     #[test]
