@@ -98,6 +98,8 @@ gate = true   # you approve the spec before any code is written
 name = "tickets"
 role = "sora"
 skill = "to-tickets"
+# A run can't wait for an answer: if Sora asks first, the stage ends with nothing published.
+prompt = "Publish the tickets now, blockers first, labelled ready-for-agent. Don't ask for approval: nobody can answer during this run. Decide open questions yourself and say what you chose. If the spec's tickets already exist, create no duplicates: list them."
 
 [[pipeline]]
 name = "tdd"
