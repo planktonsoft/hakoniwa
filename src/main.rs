@@ -37,13 +37,13 @@ use crossterm::{
         MouseEventKind,
     },
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use events::{
-    append_decision, append_wire_event, cli_usage, parse_cli_args, resolve_events_path, CliCommand,
-    EventTailer,
+    CliCommand, EventTailer, append_decision, append_wire_event, cli_usage, parse_cli_args,
+    resolve_events_path,
 };
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::{Terminal, backend::CrosstermBackend};
 use studio_renderer::IsometricStudioRenderer;
 
 /// Log entries one `PgUp`/`PgDn` (or `[`/`]`) scrolls.
@@ -190,10 +190,10 @@ fn run_tui(
     let diff_worker = diff::DiffWorker::new();
     let decisions_file = cfg.decisions_file.clone();
     let record = |app: &mut App, decision: Option<events::WireDecision>| {
-        if let (true, Some(decision)) = (live, decision) {
-            if let Err(e) = append_decision(&decisions_file, &decision) {
-                app.push_log(format!("[warn] {e}"));
-            }
+        if let (true, Some(decision)) = (live, decision)
+            && let Err(e) = append_decision(&decisions_file, &decision)
+        {
+            app.push_log(format!("[warn] {e}"));
         }
     };
 
@@ -349,10 +349,10 @@ fn run_tui(
                 let _ = app.take_notifications();
             }
 
-            if let Some(state) = app.take_chain_change().filter(|_| live) {
-                if let Err(e) = pipeline::save(&chain_file, state.as_ref()) {
-                    app.push_log(format!("[warn] {e}"));
-                }
+            if let Some(state) = app.take_chain_change().filter(|_| live)
+                && let Err(e) = pipeline::save(&chain_file, state.as_ref())
+            {
+                app.push_log(format!("[warn] {e}"));
             }
 
             let mut hit_targets = ui::UiHitTargets::default();

@@ -15,11 +15,7 @@ pub enum PolicyDecision {
 
 impl PolicyDecision {
     fn allow_if(ok: bool) -> Self {
-        if ok {
-            Self::Allow
-        } else {
-            Self::Ask
-        }
+        if ok { Self::Allow } else { Self::Ask }
     }
 }
 

@@ -837,10 +837,12 @@ mod tests {
 
         // Future incompatible version must fail explicitly
         let v2 = r#"{"v":2,"agent":"mina","log":"hi"}"#;
-        assert!(parse_jsonl_line(v2)
-            .unwrap_err()
-            .to_string()
-            .contains("unsupported event schema version"));
+        assert!(
+            parse_jsonl_line(v2)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported event schema version")
+        );
     }
 
     #[test]

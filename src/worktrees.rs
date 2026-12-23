@@ -26,7 +26,7 @@ use std::sync::mpsc;
 
 use crate::config::WorktreesConfig;
 use crate::pipeline::Conflict;
-use crate::ship::{branch_name, run, Tools};
+use crate::ship::{Tools, branch_name, run};
 
 /// Lines of a failed setup's output kept for the log.
 const SETUP_TAIL: usize = 5;
@@ -210,10 +210,10 @@ impl Gate<'_> {
     /// Waits for a place. Fails when the job was cancelled meanwhile: its chain stopped.
     fn enter(&self) -> Result<Option<crate::dispatch::CapGuard>, String> {
         let place = self.cap.map(|c| c.take());
-        if let Some((set, tag)) = self.cancelled {
-            if set.lock().unwrap_or_else(|e| e.into_inner()).contains(tag) {
-                return Err("cancelled: its chain stopped".into());
-            }
+        if let Some((set, tag)) = self.cancelled
+            && set.lock().unwrap_or_else(|e| e.into_inner()).contains(tag)
+        {
+            return Err("cancelled: its chain stopped".into());
         }
         Ok(place)
     }
@@ -1841,9 +1841,11 @@ mod tests {
             "not the new slot"
         );
         let env = project.join(".worktrees/issue-9").join(TICKET_ENV_FILE);
-        assert!(fs::read_to_string(env)
-            .unwrap()
-            .contains("HAKONIWA_SLOT='3'"));
+        assert!(
+            fs::read_to_string(env)
+                .unwrap()
+                .contains("HAKONIWA_SLOT='3'")
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1999,8 +2001,8 @@ mod tests {
     }
 
     #[test]
-    fn a_job_cancelled_while_waiting_for_a_place_runs_no_setup_and_one_without_commands_doesnt_wait(
-    ) {
+    fn a_job_cancelled_while_waiting_for_a_place_runs_no_setup_and_one_without_commands_doesnt_wait()
+     {
         let (dir, project) = project("cap-cancel");
         let cap = crate::dispatch::RunCap::new(1);
         let place = cap.take();

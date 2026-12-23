@@ -1704,7 +1704,9 @@ mod tests {
         let studio = format!("[studio]\npermission_mode = \"auto\"\n{agents}");
         assert_eq!(modes(&studio), (PermissionMode::Auto, own));
         // The default asks nothing of a harness.
-        modes("[studio]\npermission_mode = \"default\"\n[[agents]]\nid = \"a\"\nharness = \"codex\"\n");
+        modes(
+            "[studio]\npermission_mode = \"default\"\n[[agents]]\nid = \"a\"\nharness = \"codex\"\n",
+        );
     }
 
     #[test]
@@ -2001,21 +2003,29 @@ per_ticket = true
 
         let err = |rest: &str| parse(rest).unwrap_err().to_string();
         let stage = |extra: &str| format!("[worktrees]\n[[pipeline]]\nname = \"tdd\"\n{extra}\n");
-        assert!(err(&stage("role = [\"mina\", \"kai\"]"))
-            .contains("pipeline[0].role is a list: a pool needs per_ticket = true"));
+        assert!(
+            err(&stage("role = [\"mina\", \"kai\"]"))
+                .contains("pipeline[0].role is a list: a pool needs per_ticket = true")
+        );
         assert!(err(&stage("role = []\nper_ticket = true")).contains("pipeline[0].role must be"));
-        assert!(err(&stage("role = [\"mina\", 3]\nper_ticket = true"))
-            .contains("pipeline[0].role must be"));
+        assert!(
+            err(&stage("role = [\"mina\", 3]\nper_ticket = true"))
+                .contains("pipeline[0].role must be")
+        );
         assert!(
             err(&stage("role = [\"mina\", \"Mina\"]\nper_ticket = true"))
                 .contains("pipeline[0].role lists Mina twice")
         );
-        assert!(err(&stage("role = \"mina\"\nmax_parallel = 2"))
-            .contains("pipeline[0].max_parallel is for a per_ticket stage"));
-        assert!(err(&stage(
-            "role = \"mina\"\nper_ticket = true\nmax_parallel = 0"
-        ))
-        .contains("pipeline[0].max_parallel must be a number of tickets (1 or more)"));
+        assert!(
+            err(&stage("role = \"mina\"\nmax_parallel = 2"))
+                .contains("pipeline[0].max_parallel is for a per_ticket stage")
+        );
+        assert!(
+            err(&stage(
+                "role = \"mina\"\nper_ticket = true\nmax_parallel = 0"
+            ))
+            .contains("pipeline[0].max_parallel must be a number of tickets (1 or more)")
+        );
         let ship = "[[pipeline]]\nname = \"tdd\"\nrole = [\"mina\", \"kai\"]\nper_ticket = true\nship = true\n";
         assert!(err(&format!("[worktrees]\n{ship}")).contains(
             "pipeline[0] ships tickets worked in parallel, which needs [worktrees] test"
@@ -2099,10 +2109,12 @@ APP_PORT = "{port_base}"
         assert!(err("[worktrees.env]\nURL = \"{tiket}\"").contains("unknown {tiket}"));
         assert!(err("[worktrees.env]\nURL = \"{port_base\"").contains("has no closing }"));
         assert!(err("[worktrees.env]\nURL = \"a}b\"").contains("a lone }"));
-        assert!(StudioConfig::parse_toml(
-            "[worktrees.env]\nJ = '{{\"a\":1}}'\nH = '${{HOME}}/{ticket}'\n"
-        )
-        .is_ok());
+        assert!(
+            StudioConfig::parse_toml(
+                "[worktrees.env]\nJ = '{{\"a\":1}}'\nH = '${{HOME}}/{ticket}'\n"
+            )
+            .is_ok()
+        );
         let known = |n: &str| (n == "ticket").then(|| "7".to_string());
         assert_eq!(
             fill_placeholders(r#"{{"t":{ticket}}} ${{HOME}}"#, known).unwrap(),
@@ -2223,10 +2235,11 @@ APP_PORT = "{port_base}"
         let qa = &cfg.pipeline[3];
         assert!(qa.gate, "you read the QA report before merging");
         assert_eq!(qa.role.as_deref(), Some("ren"));
-        assert!(qa
-            .prompt
-            .as_deref()
-            .is_some_and(|p| p.contains("Don't change the code")));
+        assert!(
+            qa.prompt
+                .as_deref()
+                .is_some_and(|p| p.contains("Don't change the code"))
+        );
     }
 
     #[test]
@@ -2275,10 +2288,12 @@ APP_PORT = "{port_base}"
             [[agents]]
             id = "MINA"
         "#;
-        assert!(StudioConfig::parse_toml(dup)
-            .unwrap_err()
-            .to_string()
-            .contains("duplicate agent id"));
+        assert!(
+            StudioConfig::parse_toml(dup)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate agent id")
+        );
 
         // Invalid station
         let bad_station = r#"
@@ -2286,10 +2301,12 @@ APP_PORT = "{port_base}"
             id = "mina"
             station = "RoofTop"
         "#;
-        assert!(StudioConfig::parse_toml(bad_station)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid station"));
+        assert!(
+            StudioConfig::parse_toml(bad_station)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid station")
+        );
 
         // Invalid hex color
         let bad_hex = r##"
@@ -2297,9 +2314,11 @@ APP_PORT = "{port_base}"
             id = "mina"
             outfit = "#12345"
         "##;
-        assert!(StudioConfig::parse_toml(bad_hex)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid hex color"));
+        assert!(
+            StudioConfig::parse_toml(bad_hex)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid hex color")
+        );
     }
 }

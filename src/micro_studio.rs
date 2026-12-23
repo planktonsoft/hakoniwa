@@ -1092,14 +1092,16 @@ fn overlay_badges(buf: &mut Buffer, area: Rect, badges: &[FloatingBadge]) {
 
         for (i, ch) in badge.label.chars().enumerate() {
             let cx = badge.start_col + i as i32;
-            if cx >= 0 && cx < area.width as i32 && badge.row >= 0 && badge.row < area.height as i32
+            if cx >= 0
+                && cx < area.width as i32
+                && badge.row >= 0
+                && badge.row < area.height as i32
+                && let Some(cell) = buf.cell_mut((area.x + cx as u16, area.y + badge.row as u16))
             {
-                if let Some(cell) = buf.cell_mut((area.x + cx as u16, area.y + badge.row as u16)) {
-                    let mut tmp = [0u8; 4];
-                    cell.set_symbol(ch.encode_utf8(&mut tmp));
-                    cell.set_style(style);
-                    cell.set_diff_option(CellDiffOption::None);
-                }
+                let mut tmp = [0u8; 4];
+                cell.set_symbol(ch.encode_utf8(&mut tmp));
+                cell.set_style(style);
+                cell.set_diff_option(CellDiffOption::None);
             }
         }
     }
@@ -1199,9 +1201,11 @@ mod tests {
             if area_w < 32 {
                 assert!(badges.iter().all(|b| b.label.chars().count() <= 2));
             } else if area_w < 64 {
-                assert!(badges
-                    .iter()
-                    .all(|b| b.label.starts_with(['S', 'M', 'R', 'K'])));
+                assert!(
+                    badges
+                        .iter()
+                        .all(|b| b.label.starts_with(['S', 'M', 'R', 'K']))
+                );
                 assert!(badges.iter().all(|b| !b.label.contains("Sora")));
             } else {
                 assert!(badges.iter().any(|b| b.label.contains("Sora")));

@@ -10,10 +10,10 @@ use image::RgbaImage;
 /// when `path` names one of the bundled images.
 pub fn load_rgba(base: &Path, path: &Path) -> Option<RgbaImage> {
     let on_disk = base.join(path);
-    if on_disk.is_file() {
-        if let Ok(img) = image::open(&on_disk) {
-            return Some(img.to_rgba8());
-        }
+    if on_disk.is_file()
+        && let Ok(img) = image::open(&on_disk)
+    {
+        return Some(img.to_rgba8());
     }
     let bytes = bundled(path)?;
     image::load_from_memory(bytes)

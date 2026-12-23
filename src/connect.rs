@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::config::{AgentConfig, ConfigError, HexColor, StudioConfig};
 use crate::flags::{Flag, Table};
@@ -1062,10 +1062,12 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(keys, ["hakoniwa", "notify"]);
-        assert!(out["hakoniwa"]["Stop"][0]["command"]
-            .as_str()
-            .unwrap()
-            .contains("--agent ren"));
+        assert!(
+            out["hakoniwa"]["Stop"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("--agent ren")
+        );
 
         // Disconnect takes our group out and leaves the rest exactly as it was.
         let back = remove_antigravity(&once).unwrap().unwrap();
@@ -1357,16 +1359,20 @@ outfit = "#FF86B4"
             "{report}"
         );
         assert!(!shared.exists(), "the shared settings file is left alone");
-        assert!(fs::read_to_string(&local)
-            .unwrap()
-            .contains("hakoniwa hook"));
+        assert!(
+            fs::read_to_string(&local)
+                .unwrap()
+                .contains("hakoniwa hook")
+        );
 
         o.remove = true;
         let report = run(&o, &dir, None).unwrap();
         assert!(report.contains(".claude/settings.local.json"), "{report}");
-        assert!(!fs::read_to_string(&local)
-            .unwrap()
-            .contains("hakoniwa hook"));
+        assert!(
+            !fs::read_to_string(&local)
+                .unwrap()
+                .contains("hakoniwa hook")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

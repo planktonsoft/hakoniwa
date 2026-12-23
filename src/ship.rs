@@ -592,9 +592,11 @@ mod tests {
         };
         let err = prepare(&tools, &dir).unwrap_err();
         assert!(err.contains("stashing them failed"), "{err}");
-        assert!(fs::read_to_string(dir.join("a.txt"))
-            .unwrap()
-            .contains("<<<<<<<"));
+        assert!(
+            fs::read_to_string(dir.join("a.txt"))
+                .unwrap()
+                .contains("<<<<<<<")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

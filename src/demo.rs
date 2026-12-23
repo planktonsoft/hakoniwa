@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::events::{parse_jsonl_line, StudioEvent};
+use crate::events::{StudioEvent, parse_jsonl_line};
 
 /// `(seconds after the previous step, event)`. The approval waits for `Y`/`N` for a while,
 /// then the story answers it itself.

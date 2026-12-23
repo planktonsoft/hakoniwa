@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::allow::AllowPattern;
 use crate::config::ConfigError;
-use crate::events::{append_wire_event, WireEvent};
+use crate::events::{WireEvent, append_wire_event};
 use crate::flags::{Flag, Table};
 
 /// How the human answered one request.

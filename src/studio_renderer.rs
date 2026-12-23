@@ -1,15 +1,15 @@
 use std::{cmp::Ordering, collections::VecDeque, path::Path};
 
-use image::{imageops, DynamicImage, Rgba, RgbaImage};
-use ratatui::{layout::Rect, Frame};
+use image::{DynamicImage, Rgba, RgbaImage, imageops};
+use ratatui::{Frame, layout::Rect};
 use ratatui_image::{
+    Image, Resize, StatefulImage,
     picker::{Picker, ProtocolType},
     protocol::{Protocol, StatefulProtocol},
-    Image, Resize, StatefulImage,
 };
 
 use crate::config::{AgentConfig, AgentStyle, Harness, HexColor, Station, StudioConfig, WorkProp};
-use crate::scene::{self, AgentLook, AgentSprite, Pose, Scene, Theme, BASE_H, BASE_W, MAX_DETAIL};
+use crate::scene::{self, AgentLook, AgentSprite, BASE_H, BASE_W, MAX_DETAIL, Pose, Scene, Theme};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Facing {
@@ -596,11 +596,7 @@ impl IsometricStudioRenderer {
             return k;
         }
         let whole = k.floor();
-        if (k - whole) / k < 0.2 {
-            whole
-        } else {
-            k
-        }
+        if (k - whole) / k < 0.2 { whole } else { k }
     }
 
     /// Detail level for an area: HD on graphics terminals with room for at least 2x,
@@ -615,11 +611,7 @@ impl IsometricStudioRenderer {
         let (cw, ch) = self.cell_px();
         let k =
             (cols as f32 * cw as f32 / BASE_W as f32).min(rows as f32 * ch as f32 / BASE_H as f32);
-        if k >= 2.0 {
-            MAX_DETAIL
-        } else {
-            1
-        }
+        if k >= 2.0 { MAX_DETAIL } else { 1 }
     }
 
     fn render_diorama(
@@ -742,11 +734,7 @@ impl IsometricStudioRenderer {
                 let ox = col * 64;
                 let oy = row * 96;
                 let bob = if row == 1 || row == 2 {
-                    if col % 2 == 0 {
-                        0
-                    } else {
-                        3
-                    }
+                    if col % 2 == 0 { 0 } else { 3 }
                 } else if col == 2 {
                     1
                 } else {
@@ -793,7 +781,7 @@ impl IsometricStudioRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{backend::TestBackend, Terminal};
+    use ratatui::{Terminal, backend::TestBackend};
 
     fn test_renderer(mode: RenderMode) -> IsometricStudioRenderer {
         let mut picker = fixed_picker(8, 16);

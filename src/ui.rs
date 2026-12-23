@@ -1,9 +1,9 @@
 use ratatui::{
+    Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
-    Frame,
 };
 
 use crate::{
@@ -334,8 +334,12 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, p: &Palette, mode: LayoutMo
     let room = (area.width as usize).saturating_sub(used + 1);
     let keys = hotkey_hint(app);
     let hints = [
-        format!("{keys} move  [Tab] inspect  [o] out  [d] diff  [g] gate  [c] coffee  [t] theme  [p] mode  [z] zoom  [q] quit "),
-        format!("{keys} move  [Tab] inspect  [o] out  [d] diff  [t] theme  [p] mode  [z] zoom  [q] quit "),
+        format!(
+            "{keys} move  [Tab] inspect  [o] out  [d] diff  [g] gate  [c] coffee  [t] theme  [p] mode  [z] zoom  [q] quit "
+        ),
+        format!(
+            "{keys} move  [Tab] inspect  [o] out  [d] diff  [t] theme  [p] mode  [z] zoom  [q] quit "
+        ),
         format!("{keys} move  [o] out  [d] diff  [g] gate  [t] theme  [z] zoom  [q] quit "),
         format!("{keys} move  [g] gate  [t] theme  [z] zoom  [q] quit "),
         format!("{keys} [o] [d] [t] theme [z] [q] quit "),
@@ -1325,7 +1329,7 @@ fn draw_prompt(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
 mod tests {
     use super::*;
     use crate::config::StudioConfig;
-    use ratatui::{backend::TestBackend, Terminal};
+    use ratatui::{Terminal, backend::TestBackend};
     use unicode_width::UnicodeWidthStr;
 
     fn renderer() -> IsometricStudioRenderer {
@@ -1943,8 +1947,8 @@ mod tests {
 mod snapshots {
     use super::*;
     use crate::config::StudioConfig;
-    use crate::scene::{AgentLook, AgentSprite, Pose, Scene, BASE_H, BASE_W};
-    use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
+    use crate::scene::{AgentLook, AgentSprite, BASE_H, BASE_W, Pose, Scene};
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
     use std::fmt::Write as _;
 
     fn color_css(c: Color, default: &str) -> String {
