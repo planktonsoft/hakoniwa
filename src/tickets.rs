@@ -11,6 +11,7 @@ use std::sync::mpsc;
 
 use serde::Deserialize;
 
+use crate::issues::parents_in;
 use crate::pipeline::Ticket;
 
 /// Overrides the `gh` program Hakoniwa lists tickets with.
@@ -26,8 +27,13 @@ pub fn gh_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("gh"))
 }
 
-/// The arguments for listing the ready tickets.
-pub fn gh_args() -> Vec<&'static str> {
+/// What to ask `gh` about each issue.
+const FIELDS: &str = "number,title,body,parent";
+/// The same for a `gh` older than sub-issues, which refuses a field it doesn't know.
+const OLD_FIELDS: &str = "number,title,body";
+
+/// The arguments for listing the ready tickets, with these JSON `fields`.
+fn gh_args(fields: &str) -> Vec<&str> {
     vec![
         "issue",
         "list",
@@ -36,7 +42,7 @@ pub fn gh_args() -> Vec<&'static str> {
         "--label",
         READY_LABEL,
         "--json",
-        "number,title",
+        fields,
         "--limit",
         "200",
     ]
@@ -45,8 +51,17 @@ pub fn gh_args() -> Vec<&'static str> {
 /// Lists the open `ready-for-agent` issues of the repo in `project`. An error carries
 /// `gh`'s own message (not installed, not logged in, not a GitHub repo, …).
 pub fn list_ready(gh: &Path, project: &Path) -> Result<Vec<Ticket>, String> {
+    let json = match run_gh(gh, project, FIELDS) {
+        Err(e) if e.contains("Unknown JSON field") => run_gh(gh, project, OLD_FIELDS),
+        listed => listed,
+    }?;
+    parse_list(&json)
+}
+
+/// `gh`'s issue list, as JSON with `fields`.
+fn run_gh(gh: &Path, project: &Path, fields: &str) -> Result<String, String> {
     let out = Command::new(gh)
-        .args(gh_args())
+        .args(gh_args(fields))
         .current_dir(project)
         .output()
         .map_err(|e| {
@@ -67,15 +82,23 @@ pub fn list_ready(gh: &Path, project: &Path) -> Result<Vec<Ticket>, String> {
             stderr
         });
     }
-    parse_list(&String::from_utf8_lossy(&out.stdout))
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// `gh issue list --json number,title` output.
+/// `gh issue list --json` output, with [`FIELDS`] or [`OLD_FIELDS`].
 fn parse_list(json: &str) -> Result<Vec<Ticket>, String> {
+    #[derive(Deserialize)]
+    struct Parent {
+        number: u64,
+    }
     #[derive(Deserialize)]
     struct Issue {
         number: u64,
         title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        parent: Option<Parent>,
     }
     let issues: Vec<Issue> =
         serde_json::from_str(json).map_err(|e| format!("couldn't read gh's issue list: {e}"))?;
@@ -84,6 +107,12 @@ fn parse_list(json: &str) -> Result<Vec<Ticket>, String> {
         .map(|i| Ticket {
             number: i.number,
             title: i.title,
+            parents: i
+                .parent
+                .map(|p| p.number)
+                .into_iter()
+                .chain(parents_in(&i.body))
+                .collect(),
         })
         .collect())
 }
@@ -174,22 +203,63 @@ pub(crate) mod tests {
             [
                 Ticket {
                     number: 12,
-                    title: "Add a parser".into()
+                    title: "Add a parser".into(),
+                    parents: vec![],
                 },
                 Ticket {
                     number: 9,
-                    title: "Fix login".into()
+                    title: "Fix login".into(),
+                    parents: vec![],
                 },
             ]
         );
         let log = fs::read_to_string(dir.join("gh.log")).unwrap();
         let args: Vec<&str> = log.lines().filter_map(|l| l.strip_prefix("arg=")).collect();
-        assert_eq!(args, gh_args());
+        assert_eq!(args, gh_args(FIELDS));
         // `pwd` resolves symlinks (macOS temp folders live under /private/var).
         assert!(
             log.starts_with(&format!("cwd={}", dir.canonicalize().unwrap().display())),
             "{log}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tickets_parents_come_from_its_sub_issue_link_and_its_body() {
+        let parents = |issue: &str| {
+            parse_list(&format!("[{issue}]")).unwrap()[0]
+                .parents
+                .clone()
+        };
+        let with_body = |body: &str| {
+            parents(&serde_json::json!({"number": 1, "title": "T", "body": body}).to_string())
+        };
+        assert_eq!(
+            parents(r#"{"number":1,"title":"T","body":"","parent":{"number":67}}"#),
+            [67]
+        );
+        assert!(parents(r#"{"number":1,"title":"T","parent":null}"#).is_empty());
+        assert_eq!(
+            with_body("## Parent\r\n\r\n#67. Spec: #150.\r\n\r\n## What to build\r\n\r\nLike #9."),
+            [67, 150]
+        );
+        // What blocks it isn't its parent.
+        assert_eq!(
+            with_body("\nPart of #102 (Piece d of 4). Blocked by #105."),
+            [102]
+        );
+        assert!(with_body("## What to build\nIt is part of #3.\n\n## Blocked by\n- #4").is_empty());
+    }
+
+    #[test]
+    fn a_gh_too_old_to_know_parents_still_lists() {
+        let dir = temp_dir("old-gh");
+        let gh = fake_gh(
+            &dir,
+            r##"case "$*" in *parent*) echo 'Unknown JSON field: "parent"' >&2; exit 1;; esac
+echo '[{"number":12,"title":"T","body":"Part of #7"}]'"##,
+        );
+        assert_eq!(list_ready(&gh, &dir).unwrap()[0].parents, [7]);
         let _ = fs::remove_dir_all(&dir);
     }
 

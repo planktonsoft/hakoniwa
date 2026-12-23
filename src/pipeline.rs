@@ -4,6 +4,7 @@
 //! runs the stage's reviewers, asks for a Y/N at gates, and moves on. The state is saved
 //! after every step, so a restart picks up at the stage it stopped at.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -30,7 +31,8 @@ pub enum Phase {
     Gate,
     /// Waiting for Y/N on work the review loop couldn't settle.
     Hold,
-    /// Waiting for Y/N on listing the stage's tickets again: the list failed.
+    /// Waiting for Y/N on listing the stage's tickets again: the list failed, or had none
+    /// for the issues the input names.
     Unlisted,
     /// A parallel stage's tickets are being merged and tested together.
     Integrate,
@@ -278,6 +280,9 @@ impl Review {
 pub struct Ticket {
     pub number: u64,
     pub title: String,
+    /// The issues it was filed under.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<u64>,
 }
 
 impl Ticket {
@@ -285,6 +290,25 @@ impl Ticket {
     pub fn heading(&self) -> String {
         format!("#{} {}", self.number, self.title.trim())
     }
+
+    /// Whether it is issue `n`, or was filed under it.
+    pub fn belongs_to(&self, n: u64) -> bool {
+        self.number == n || self.parents.contains(&n)
+    }
+}
+
+/// The `ready` tickets a chain works: when its input named issues, those issues and the
+/// tickets filed directly under them; when it named none, the whole backlog.
+pub fn choose_tickets(ready: Vec<Ticket>, named: &BTreeSet<u64>) -> Vec<Ticket> {
+    let whole_backlog = named.is_empty();
+    let chosen = |t: &Ticket| whole_backlog || named.iter().any(|&n| t.belongs_to(n));
+    ready.into_iter().filter(chosen).collect()
+}
+
+/// The `named` issues that none of the `chosen` tickets belongs to.
+pub fn without_tickets(named: &BTreeSet<u64>, chosen: &[Ticket]) -> Vec<u64> {
+    let missing = |n: &u64| !chosen.iter().any(|t| t.belongs_to(*n));
+    named.iter().copied().filter(missing).collect()
 }
 
 /// A `per_ticket` stage's ticket and how far it got.
@@ -409,7 +433,7 @@ pub struct PipelineState {
     /// The tag of the ticket list a `per_ticket` stage is waiting for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<String>,
-    /// Why the ticket list failed, while you decide whether to try again.
+    /// Why the ticket list was no use, while you decide whether to try again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_error: Option<String>,
     /// On a `ship` stage: the tag of the git work it is waiting for.
@@ -469,7 +493,7 @@ impl PipelineState {
         }
     }
 
-    /// Why the ticket list failed, for the question and the log.
+    /// Why the ticket list was no use, for the question and the log.
     pub fn list_failure(&self) -> String {
         let why = self.list_error.as_deref();
         why.unwrap_or("couldn't list tickets").to_string()
@@ -956,6 +980,31 @@ mod tests {
     }
 
     #[test]
+    fn choosing_tickets_keeps_exactly_the_named_and_their_children() {
+        // Every set of named issues below 6, on tickets 1..6 whose parent is n / 2.
+        let ready: Vec<Ticket> = (1..6)
+            .map(|number| Ticket {
+                number,
+                title: String::new(),
+                parents: vec![number / 2],
+            })
+            .collect();
+        for bits in 0..32u64 {
+            let named: BTreeSet<u64> = (0..5)
+                .filter(|b| bits >> b & 1 == 1)
+                .map(|b| b + 1)
+                .collect();
+            let chosen = choose_tickets(ready.clone(), &named);
+            for t in &ready {
+                let wanted = named.is_empty()
+                    || named.contains(&t.number)
+                    || named.contains(&(t.number / 2));
+                assert_eq!(chosen.contains(t), wanted, "#{} of {named:?}", t.number);
+            }
+        }
+    }
+
+    #[test]
     fn a_stage_prompt_runs_its_skill_on_the_input_and_passes_the_last_result_on() {
         let skills = SkillIndex::default();
         let tdd = stage("tdd", Some("tdd"), None);
@@ -1146,6 +1195,7 @@ mod tests {
                 ticket: Ticket {
                     number: 9,
                     title: "Fix login".into(),
+                    parents: vec![],
                 },
                 tag: None,
                 result: Some("Done.".into()),
@@ -1170,6 +1220,7 @@ mod tests {
                 ..TicketRun::new(Ticket {
                     number: 10,
                     title: "Fix logout".into(),
+                    parents: vec![],
                 })
             },
             TicketRun {
@@ -1177,6 +1228,7 @@ mod tests {
                 ..TicketRun::new(Ticket {
                     number: 12,
                     title: "Add a parser".into(),
+                    parents: vec![],
                 })
             },
         ]);
@@ -1217,5 +1269,267 @@ mod tests {
         let t = &load(&path).unwrap().unwrap().tickets.unwrap()[0];
         assert_eq!((&t.worktree, t.setup_completed), (&None, false));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn without_tickets_names_every_input_issue_missing_from_chosen() {
+        let ready: Vec<Ticket> = (1..6)
+            .map(|number| Ticket {
+                number,
+                title: String::new(),
+                parents: vec![number / 2],
+            })
+            .collect();
+        // Named issues include 6, which is neither a ticket nor a parent of any ready ticket.
+        for bits in 0..64u64 {
+            let named: BTreeSet<u64> = (0..6)
+                .filter(|b| bits >> b & 1 == 1)
+                .map(|b| b + 1)
+                .collect();
+            let chosen = choose_tickets(ready.clone(), &named);
+            let missing = without_tickets(&named, &chosen);
+            let expected: Vec<u64> = named
+                .iter()
+                .copied()
+                .filter(|n| !chosen.iter().any(|t| t.belongs_to(*n)))
+                .collect();
+            assert_eq!(missing, expected, "named={named:?}");
+        }
+    }
+
+    #[test]
+    fn a_reviews_next_step_respects_rounds_and_budget() {
+        let with_findings = |findings: &[(&str, &str)], rounds: u32| Review {
+            findings: findings
+                .iter()
+                .map(|(w, r)| (w.to_string(), r.to_string()))
+                .collect(),
+            rounds,
+            ..Review::default()
+        };
+
+        assert_eq!(
+            with_findings(&[("Kai", "Verdict: pass")], 0).next_step(2, true),
+            NextStep::Pass
+        );
+        assert_eq!(
+            with_findings(&[("Kai", "no call"), ("Ren", "Verdict: block")], 0).next_step(2, false),
+            NextStep::Hold("no verdict from Kai".into())
+        );
+
+        let blocked = with_findings(&[("Ren", "fix it\nVerdict: block")], 0);
+        assert_eq!(
+            blocked.next_step(2, false),
+            NextStep::Fix(vec![("Ren".into(), "fix it\nVerdict: block".into())])
+        );
+        assert_eq!(
+            blocked.next_step(2, true),
+            NextStep::Hold("blocked by Ren; no fix round, the budget is spent".into())
+        );
+        assert_eq!(
+            blocked.next_step(0, false),
+            NextStep::Hold("blocked by Ren".into())
+        );
+        assert_eq!(
+            with_findings(&[("Ren", "Verdict: block")], 1).next_step(1, false),
+            NextStep::Hold("still blocked by Ren after 1 fix round".into())
+        );
+        assert_eq!(
+            with_findings(&[("Ren", "Verdict: block")], 2).next_step(2, false),
+            NextStep::Hold("still blocked by Ren after 2 fix rounds".into())
+        );
+    }
+
+    #[test]
+    fn slot_for_reuses_a_tickets_slot_and_skips_held_and_busy_slots() {
+        let mut s = PipelineState::new("work");
+        let mut t1 = TicketRun::new(Ticket {
+            number: 1,
+            title: "One".into(),
+            parents: vec![],
+        });
+        t1.slot = Some(0);
+        let t2 = TicketRun::new(Ticket {
+            number: 2,
+            title: "Two".into(),
+            parents: vec![],
+        });
+        s.tickets = Some(vec![t1, t2]);
+        s.busy_slots = vec![1];
+        s.integration = Some(Integration {
+            slot: Some(2),
+            ..Integration::default()
+        });
+
+        assert_eq!(s.slot_for(99), None);
+        assert_eq!(s.slot_for(1), Some(0));
+        assert_eq!(s.slot_for(2), Some(3));
+    }
+
+    #[test]
+    fn taking_parked_and_waiting_runs_clears_preparing_state() {
+        let mut s = PipelineState::new("work");
+        let mut t1 = TicketRun::new(Ticket {
+            number: 1,
+            title: "One".into(),
+            parents: vec![],
+        });
+        t1.preparing = Some("prep-1".into());
+        s.tickets = Some(vec![t1]);
+        s.waiting.push(Pending {
+            tag: "w1".into(),
+            agent: "dev".into(),
+            prompt: "go".into(),
+            kind: Some(RunKind::Work),
+            ticket: Some(1),
+            folder: None,
+        });
+        s.parked.push(Pending {
+            tag: "p1".into(),
+            agent: "dev".into(),
+            prompt: "p1".into(),
+            kind: Some(RunKind::Work),
+            ticket: Some(1),
+            folder: None,
+        });
+        s.parked.push(Pending {
+            tag: "p2".into(),
+            agent: "dev".into(),
+            prompt: "p2".into(),
+            kind: Some(RunKind::Work),
+            ticket: Some(2),
+            folder: None,
+        });
+
+        let for_1 = s.take_parked(1);
+        assert_eq!(for_1.len(), 1);
+        assert_eq!(for_1[0].tag, "p1");
+        assert_eq!(s.parked.len(), 1);
+
+        let all = s.take_runs();
+        assert_eq!(all.len(), 2);
+        assert!(!s.is_out());
+        assert_eq!(s.ticket(1).unwrap().preparing, None);
+    }
+
+    #[test]
+    fn is_working_counts_active_work_and_fix_runs_but_not_reviews() {
+        let mut s = PipelineState::new("work");
+        let mut assigned = TicketRun::new(Ticket {
+            number: 1,
+            title: "One".into(),
+            parents: vec![],
+        });
+        assigned.agent = Some("mina".into());
+        let mut finished = TicketRun::new(Ticket {
+            number: 2,
+            title: "Two".into(),
+            parents: vec![],
+        });
+        finished.agent = Some("kai".into());
+        finished.result = Some("done".into());
+        s.tickets = Some(vec![assigned, finished]);
+        s.waiting.push(Pending {
+            tag: "r1".into(),
+            agent: "ren".into(),
+            prompt: "review".into(),
+            kind: Some(RunKind::Review),
+            ticket: Some(2),
+            folder: None,
+        });
+        s.parked.push(Pending {
+            tag: "f1".into(),
+            agent: "sol".into(),
+            prompt: "fix".into(),
+            kind: Some(RunKind::Fix),
+            ticket: Some(1),
+            folder: None,
+        });
+
+        assert!(s.is_working("mina"));
+        assert!(!s.is_working("kai"));
+        assert!(!s.is_working("ren"));
+        assert!(s.is_working("sol"));
+    }
+
+    #[test]
+    fn shipping_tracks_current_ticket_base_branch_and_held_items() {
+        let mut s = PipelineState::new("ship it");
+        s.default_branch = Some("main".into());
+        let mut shipped = TicketRun::new(Ticket {
+            number: 1,
+            title: "First".into(),
+            parents: vec![],
+        });
+        shipped.branch = Some("hakoniwa/issue-1".into());
+        shipped.pr = Some("https://github.com/o/r/pull/1".into());
+        let mut next = TicketRun::new(Ticket {
+            number: 2,
+            title: "Second".into(),
+            parents: vec![],
+        });
+        next.review.held = Some("blocked by Ren".into());
+        s.tickets = Some(vec![shipped, next]);
+        s.review.held = Some("stage held".into());
+
+        assert_eq!(s.current_ticket().unwrap().ticket.number, 2);
+        assert_eq!(s.last_shipped().unwrap().ticket.number, 1);
+        assert_eq!(s.base_branch().as_deref(), Some("hakoniwa/issue-1"));
+        assert_eq!(
+            s.held(),
+            vec![
+                (None, "stage held"),
+                (Some(&s.ticket(2).unwrap().ticket), "blocked by Ren"),
+            ]
+        );
+    }
+
+    #[test]
+    fn integration_and_pr_bodies_summarize_merges_skips_and_suite_status() {
+        let mut ig = Integration {
+            merged: vec![1, 2],
+            skipped: vec![3],
+            test: Some("failed: 1 test failed\nmore".into()),
+            sha: Some("0123456789abcdef".into()),
+            ..Integration::default()
+        };
+        assert!(ig.test_failed());
+        assert!(ig.needs_you());
+
+        let mut s = PipelineState::new("ship it");
+        s.integration = Some(ig.clone());
+        let note = s.integration_note().unwrap();
+        assert!(note.contains("0123456789ab"), "{note}");
+        assert!(note.contains("merged #1, #2 in that order."), "{note}");
+        assert!(note.contains("Left out, as they conflicted: #3."), "{note}");
+        assert!(note.contains("The suite failed: 1 test failed"), "{note}");
+
+        let mut t1 = TicketRun::new(Ticket {
+            number: 1,
+            title: "First".into(),
+            parents: vec![],
+        });
+        t1.branch = Some("hakoniwa/issue-1".into());
+        t1.pr = Some("https://github.com/o/r/pull/1".into());
+        t1.result = Some("Implemented it.".into());
+
+        let t2 = TicketRun::new(Ticket {
+            number: 2,
+            title: "Second".into(),
+            parents: vec![],
+        });
+        let stacked = pr_body(&t2, "goal", Some(&t1));
+        assert!(stacked.contains("Closes #2."));
+        assert!(stacked.contains("Stacked on https://github.com/o/r/pull/1 (`hakoniwa/issue-1`)"));
+
+        let integrated = integrated_pr_body(&t1, "goal", &ig);
+        assert!(integrated.contains("Merge in this order: #1, #2."));
+        assert!(
+            integrated.contains("The full suite failed on all of them together (1 test failed)")
+        );
+
+        ig.test = Some("passed".into());
+        assert!(!ig.test_failed());
+        assert!(!ig.needs_you());
     }
 }
