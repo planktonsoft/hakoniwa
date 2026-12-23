@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{ConfigError, Harness, PipelineStageConfig};
 use crate::skills::{Skill, SkillIndex, Source};
 
-/// Version 2 added ticket worktrees; a version 1 file still loads.
-pub const STATE_VERSION: u32 = 2;
+/// Version 2 added ticket worktrees, version 3 review threads; a version 1 file still loads.
+pub const STATE_VERSION: u32 = 3;
 
 /// Runs a pipeline starts carry a tag with this prefix.
 pub const TAG_PREFIX: &str = "pipeline:";
@@ -203,12 +203,53 @@ fn is_finished(result: &Option<String>, review: &Review, reviewed: bool) -> bool
     result.is_some() && (!reviewed || review.settled())
 }
 
+/// Who said something in a review thread. Filters and colours go by `id`, as names repeat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Speaker {
+    /// `None` in a state saved before version 3, which kept only reviewers' names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+}
+
+/// A reviewer's reply in a review round. Its verdict is [`verdict`] of its text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reply {
+    pub by: Speaker,
+    pub text: String,
+}
+
+/// A turn of a review thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Exchange {
+    /// The worker's first result. `by` is `None` for a result saved before version 3.
+    Work {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<Speaker>,
+        text: String,
+    },
+    /// Review round `round` (from 1): the replies in so far, in the order they came.
+    Review { round: u32, replies: Vec<Reply> },
+    /// Fix round `round` (from 1): what the worker changed, or why a finding doesn't apply.
+    Fix {
+        round: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<Speaker>,
+        text: String,
+    },
+}
+
 /// How a reviewed piece of work (the whole stage's, or one ticket's) stands.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Review {
     /// This round's reviews: `(reviewer, reply)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<(String, String)>,
+    /// Every turn of its review, in order. Not `rounds`: that name is the count below, and
+    /// `Review` is flattened into structs whose own fields it mustn't share names with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exchanges: Vec<Exchange>,
     /// Fix rounds done.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rounds: u32,
@@ -218,6 +259,9 @@ pub struct Review {
     /// Every reviewer passed it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub passed: bool,
+    /// It was held, and your Y let it go on: not passed, but settled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub accepted: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -229,9 +273,52 @@ fn is_false(b: &bool) -> bool {
 }
 
 impl Review {
+    /// Takes in a reviewer's reply: into the findings, and into the round under way, which the
+    /// first reply opens. A round is `rounds + 1`: the one after the fix rounds done.
+    pub fn reply_in(&mut self, by: Speaker, text: String) {
+        self.findings.push((by.name.clone(), text.clone()));
+        let round = self.rounds + 1;
+        let reply = Reply { by, text };
+        match self.exchanges.last_mut() {
+            Some(Exchange::Review { round: r, replies }) if *r == round => replies.push(reply),
+            _ => self.exchanges.push(Exchange::Review {
+                round,
+                replies: vec![reply],
+            }),
+        }
+    }
+
+    /// The thread of work saved before version 3, which kept only `result` (the first result
+    /// and each fix reply, merged) and the last round's findings: the merged result as one
+    /// turn, then those findings as round `rounds + 1`, or `rounds` while a fix runs (it was
+    /// counted as it started). The merged text isn't split, as its parts can't be told apart
+    /// for sure. Work no reviewer answered for has no thread.
+    fn thread_before_v3(&mut self, result: Option<&String>, fixing: bool) {
+        let Some(result) = result.filter(|_| !self.findings.is_empty()) else {
+            return;
+        };
+        let replies = self.findings.iter().map(|(name, text)| Reply {
+            by: Speaker {
+                id: None,
+                name: name.clone(),
+            },
+            text: text.clone(),
+        });
+        self.exchanges = vec![
+            Exchange::Work {
+                by: None,
+                text: result.clone(),
+            },
+            Exchange::Review {
+                round: self.rounds + u32::from(!fixing),
+                replies: replies.collect(),
+            },
+        ];
+    }
+
     /// No reviewer still has to answer for it.
     pub fn settled(&self) -> bool {
-        self.passed || self.held.is_some()
+        self.passed || self.accepted || self.held.is_some()
     }
 
     /// What follows this round. While the budget is spent, no fix round starts.
@@ -271,6 +358,24 @@ impl Review {
             Judgement::Block(blocking)
         }
     }
+}
+
+/// A reviewed piece of a stage's work and its whole review: the stage's own, or a ticket's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thread {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<Ticket>,
+    pub review: Review,
+    /// Why the ticket is out of the stage, as on [`TicketRun::failed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+}
+
+/// A stage's review threads, under the stage's name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageThreads {
+    pub stage: String,
+    pub threads: Vec<Thread>,
 }
 
 /// An open issue labelled `ready-for-agent`, for a `per_ticket` stage.
@@ -422,6 +527,9 @@ pub struct PipelineState {
     /// work tickets run in its worktree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration: Option<Integration>,
+    /// The review threads of the stages finished, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archive: Vec<StageThreads>,
     /// Makes each run's tag unique.
     pub serial: u64,
 }
@@ -445,6 +553,7 @@ impl PipelineState {
             shipping: None,
             default_branch: None,
             integration: None,
+            archive: Vec::new(),
             serial: 0,
         }
     }
@@ -629,6 +738,70 @@ impl PipelineState {
         match ticket {
             None => Some((&mut self.result, &mut self.review)),
             Some(n) => self.ticket_mut(n).map(|t| (&mut t.result, &mut t.review)),
+        }
+    }
+
+    /// The current stage's review threads: its own, then its tickets', in order. Only work
+    /// handed in on a reviewed stage has one.
+    pub fn threads(&self) -> Vec<Thread> {
+        let own = Thread {
+            ticket: None,
+            review: self.review.clone(),
+            failed: None,
+        };
+        let tickets = self.tickets.iter().flatten().map(|t| Thread {
+            ticket: Some(t.ticket.clone()),
+            review: t.review.clone(),
+            failed: t.failed.clone(),
+        });
+        std::iter::once(own)
+            .chain(tickets)
+            .filter(|t| !t.review.exchanges.is_empty())
+            .collect()
+    }
+
+    /// Gives the work of a state saved before version 3 its threads.
+    fn threads_before_v3(&mut self) {
+        let fixing = |ticket: Option<u64>| {
+            let fix = |p: &Pending| p.kind == Some(RunKind::Fix) && p.ticket == ticket;
+            self.waiting.iter().chain(&self.parked).any(fix)
+        };
+        let own = fixing(None);
+        let tickets: Vec<bool> = self
+            .tickets
+            .iter()
+            .flatten()
+            .map(|t| fixing(Some(t.ticket.number)))
+            .collect();
+        self.review.thread_before_v3(self.result.as_ref(), own);
+        for (t, fixing) in self.tickets.iter_mut().flatten().zip(tickets) {
+            t.review.thread_before_v3(t.result.as_ref(), fixing);
+        }
+    }
+
+    /// Keeps the current stage's review threads, under its name `stage`, before the next
+    /// stage forgets its work.
+    pub fn archive_stage(&mut self, stage: &str) {
+        let threads = self.threads();
+        if !threads.is_empty() {
+            self.archive.push(StageThreads {
+                stage: stage.to_string(),
+                threads,
+            });
+        }
+    }
+
+    /// Your Y on held work: each held piece of it reads accepted, and none is held any more. A
+    /// failed ticket stays failed.
+    pub fn accept_held(&mut self) {
+        let tickets = self.tickets.iter_mut().flatten();
+        let reviews = tickets
+            .filter(|t| t.failed.is_none())
+            .map(|t| &mut t.review);
+        for review in std::iter::once(&mut self.review).chain(reviews) {
+            if review.held.take().is_some() {
+                review.accepted = true;
+            }
         }
     }
 
@@ -873,8 +1046,12 @@ pub fn fix_prompt(
         what.trim()
     );
     push_reviews(&mut prompt, blocking);
+    // A reviewer can be wrong: the worker may push back, and the reviewers' next round
+    // gets that reply with the result.
     prompt.push_str(
-        "\n\nFix what they block and keep the tests passing; the nits can wait. Reply with what you changed.",
+        "\n\nFix what they block and keep the tests passing; the nits can wait. Where a finding \
+         doesn't apply, don't change the work for it: say why instead. Reply with what you \
+         changed, and why for each finding you didn't act on.",
     );
     prompt
 }
@@ -938,6 +1115,9 @@ fn parse_state(text: &str) -> Result<PipelineState, String> {
             "version {} (this Hakoniwa reads up to {STATE_VERSION})",
             state.v
         ));
+    }
+    if state.v < 3 {
+        state.threads_before_v3();
     }
     state.v = STATE_VERSION;
     Ok(state)
@@ -1082,7 +1262,9 @@ mod tests {
             p,
             "The review of your tdd work on #9 Fix login (part of: auth) found problems that must be \
              fixed before it goes on (fix round 1 of 2).\n\nReview by Ren:\nOff by one.\nVerdict: block\n\n\
-             Fix what they block and keep the tests passing; the nits can wait. Reply with what you changed."
+             Fix what they block and keep the tests passing; the nits can wait. Where a finding \
+             doesn't apply, don't change the work for it: say why instead. Reply with what you \
+             changed, and why for each finding you didn't act on."
         );
         assert!(review_prompt("tdd", "x", "r", 2).contains("sent back 2 times"));
         assert!(!review_prompt("tdd", "x", "r", 0).contains("sent back"));
@@ -1154,6 +1336,7 @@ mod tests {
                     rounds: 1,
                     held: None,
                     passed: true,
+                    ..Review::default()
                 },
                 branch: Some("hakoniwa/issue-9".into()),
                 pr: Some("https://github.com/o/r/pull/1".into()),
@@ -1217,5 +1400,80 @@ mod tests {
         let t = &load(&path).unwrap().unwrap().tickets.unwrap()[0];
         assert_eq!((&t.worktree, t.setup_completed), (&None, false));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_state_saved_before_threads_shows_its_merged_result_then_its_last_round() {
+        let dir = std::env::temp_dir().join(format!("hakoniwa-pipeline-x-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = state_file(&dir.join(".hakoniwa/events.jsonl"));
+        let merged = "Done.\n\nAfter fix round 1:\nFixed.";
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"v":2,"input":"x","stage":0,"phase":"hold","outputs":[],"serial":4,
+                "result":"Done.\n\nAfter fix round 1:\nFixed.",
+                "findings":[["Kai","Still logged.\nVerdict: block"]],
+                "rounds":1,"held":"still blocked by Kai after 1 fix round",
+                "tickets":[
+                  {"number":4,"title":"T","result":"Parsed.","rounds":0,
+                   "findings":[["Kai","Fine.\nVerdict: pass"]],"passed":true},
+                  {"number":5,"title":"U"}]}"#,
+        )
+        .unwrap();
+        let s = load(&path).unwrap().unwrap();
+        let _ = fs::remove_dir_all(dir);
+
+        // Its result and findings are as they were.
+        assert_eq!(s.result.as_deref(), Some(merged));
+        assert_eq!(s.review.findings.len(), 1);
+        let legacy = |who: &str, text: &str| Reply {
+            by: Speaker {
+                id: None,
+                name: who.into(),
+            },
+            text: text.into(),
+        };
+        let threads = s.threads();
+        let exchanges: Vec<_> = threads.iter().map(|t| &t.review.exchanges).collect();
+        assert_eq!(
+            exchanges,
+            [
+                &vec![
+                    Exchange::Work {
+                        by: None,
+                        text: merged.into()
+                    },
+                    Exchange::Review {
+                        round: 2,
+                        replies: vec![legacy("Kai", "Still logged.\nVerdict: block")]
+                    },
+                ],
+                &vec![
+                    Exchange::Work {
+                        by: None,
+                        text: "Parsed.".into()
+                    },
+                    Exchange::Review {
+                        round: 1,
+                        replies: vec![legacy("Kai", "Fine.\nVerdict: pass")]
+                    },
+                ],
+            ],
+            "ticket 5, not started, has none"
+        );
+
+        // Saved while a fix ran: that round is counted already, its findings are of the one before.
+        let fixing = parse_state(
+            r#"{"v":2,"input":"x","stage":0,"phase":"main","outputs":[],"serial":3,
+                "result":"Done.","findings":[["Kai","Logged.\nVerdict: block"]],"rounds":1,
+                "waiting":[{"tag":"t","agent":"dev","prompt":"p","kind":"fix"}]}"#,
+        )
+        .unwrap();
+        let round = match &fixing.review.exchanges[1] {
+            Exchange::Review { round, .. } => *round,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(round, 1);
     }
 }

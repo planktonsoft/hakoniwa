@@ -13,7 +13,10 @@ use crate::{
     diff::{DiffLine, DiffResult},
     dispatch::{RunRecord, RunUpdate, UsageStats},
     events::{StudioEvent, WIRE_VERSION, WireDecision},
-    pipeline::{NextStep, Pending, Phase, PipelineState, RunKind, Ticket, TicketRun},
+    pipeline::{
+        Exchange, NextStep, Pending, Phase, PipelineState, RunKind, Speaker, StageThreads, Ticket,
+        TicketRun,
+    },
     prompt::Prompt,
     ship::{Prepared, ShipAnswer, Shipped},
     skills::{Skill, SkillIndex},
@@ -333,6 +336,8 @@ pub struct App {
     pub chain: Option<PipelineState>,
     /// The chain changed since [`App::take_chain_change`].
     chain_changed: bool,
+    /// The last chain's review threads, once it ended, until the next starts.
+    ended_threads: Vec<StageThreads>,
 }
 
 /// Does a typed command, given as its words. `false`: it isn't one this can do.
@@ -508,6 +513,7 @@ impl App {
             completion_sel: 0,
             stages: cfg.pipeline.clone(),
             chain: None,
+            ended_threads: Vec::new(),
             chain_changed: false,
             run_status: Vec::new(),
         };
@@ -1858,6 +1864,23 @@ impl App {
         Ok(())
     }
 
+    /// The running pipeline's review threads, stage by stage: those of the stages it finished,
+    /// then the current one's.
+    pub fn review_threads(&self) -> Vec<StageThreads> {
+        let Some(chain) = &self.chain else {
+            return self.ended_threads.clone();
+        };
+        let mut stages = chain.archive.clone();
+        let threads = chain.threads();
+        if !threads.is_empty() {
+            stages.push(StageThreads {
+                stage: self.stages[chain.stage].name.clone(),
+                threads,
+            });
+        }
+        stages
+    }
+
     pub fn start_pipeline(&mut self, input: &str) {
         if let Some(chain) = &self.chain {
             let name = self.stages[chain.stage].name.clone();
@@ -1875,6 +1898,7 @@ impl App {
         let n = self.stages.len();
         self.pipeline_log(None, format!("started ({n} stages): {}", input.trim()));
         self.chain = Some(PipelineState::new(input));
+        self.ended_threads.clear();
         self.begin_stage();
     }
 
@@ -3026,22 +3050,27 @@ impl App {
         let run = chain.waiting.remove(pos);
         self.chain_changed = true;
         let (kind, ticket) = self.run_role(&run);
-        let who = self
+        let name = self
             .find_agent_index(&run.agent)
             .map_or(run.agent.clone(), |i| self.agents[i].name.clone());
+        let by = Speaker {
+            id: Some(run.agent),
+            name,
+        };
         if ok {
-            self.stage_run_done(kind, ticket, who, text.unwrap_or_default());
+            self.stage_run_done(kind, ticket, by, text.unwrap_or_default());
         } else {
             let why = text.as_deref().map_or("no reason given", first_line);
-            self.stage_run_failed(kind, ticket, who, why);
+            self.stage_run_failed(kind, ticket, by, why);
         }
     }
 
-    fn stage_run_failed(&mut self, kind: RunKind, ticket: Option<u64>, who: String, why: &str) {
+    fn stage_run_failed(&mut self, kind: RunKind, ticket: Option<u64>, by: Speaker, why: &str) {
+        let who = by.name.clone();
         match ticket.filter(|_| self.parallel()) {
             Some(_) if kind == RunKind::Review => {
                 // A review that failed gave no verdict: you decide on the ticket.
-                self.review_in(ticket, who, format!("(the review run failed: {why})"));
+                self.review_in(ticket, by, format!("(the review run failed: {why})"));
                 // The ticket may have been the last in flight: the next one starts.
                 self.fill_pool();
             }
@@ -3054,11 +3083,11 @@ impl App {
         }
     }
 
-    fn stage_run_done(&mut self, kind: RunKind, ticket: Option<u64>, who: String, text: String) {
+    fn stage_run_done(&mut self, kind: RunKind, ticket: Option<u64>, by: Speaker, text: String) {
         let known = match kind {
-            RunKind::Work => self.work_in(ticket, text),
-            RunKind::Fix => self.fix_in(ticket, &text),
-            RunKind::Review => self.review_in(ticket, who, text),
+            RunKind::Work => self.work_in(ticket, by, text),
+            RunKind::Fix => self.fix_in(ticket, by, &text),
+            RunKind::Review => self.review_in(ticket, by, text),
         };
         if known.is_some() {
             // Its agent may be free for the next ticket now.
@@ -3069,16 +3098,28 @@ impl App {
     // `work_in`, `fix_in` and `review_in` take in what a run handed back. `None`: the chain
     // has no such piece of work.
 
-    fn work_in(&mut self, ticket: Option<u64>, text: String) -> Option<()> {
-        let (result, _) = self.chain.as_mut()?.unit_mut(ticket)?;
+    fn work_in(&mut self, ticket: Option<u64>, by: Speaker, text: String) -> Option<()> {
+        let reviewed = self.reviewed();
+        let (result, review) = self.chain.as_mut()?.unit_mut(ticket)?;
+        if reviewed {
+            review.exchanges.push(Exchange::Work {
+                by: Some(by),
+                text: text.clone(),
+            });
+        }
         *result = Some(text);
         self.set_ticket_tag(ticket, None);
         self.work_done(ticket);
         Some(())
     }
 
-    fn fix_in(&mut self, ticket: Option<u64>, text: &str) -> Option<()> {
+    fn fix_in(&mut self, ticket: Option<u64>, by: Speaker, text: &str) -> Option<()> {
         let (result, review) = self.chain.as_mut()?.unit_mut(ticket)?;
+        review.exchanges.push(Exchange::Fix {
+            round: review.rounds,
+            by: Some(by),
+            text: text.to_string(),
+        });
         let done = result.take().unwrap_or_default();
         *result = Some(format!(
             "{}\n\nAfter fix round {}:\n{}",
@@ -3090,10 +3131,10 @@ impl App {
         Some(())
     }
 
-    fn review_in(&mut self, ticket: Option<u64>, who: String, text: String) -> Option<()> {
+    fn review_in(&mut self, ticket: Option<u64>, by: Speaker, text: String) -> Option<()> {
         let chain = self.chain.as_mut()?;
         let (_, review) = chain.unit_mut(ticket)?;
-        review.findings.push((who, text));
+        review.reply_in(by, text);
         let another = |p: &Pending| p.kind == Some(RunKind::Review) && p.ticket == ticket;
         if !chain.waiting.iter().any(another) {
             self.review_done(ticket);
@@ -3655,7 +3696,7 @@ impl App {
         let current = chain.current_ticket().map(|t| t.ticket.number);
         if let Some(t) = self.ticket_mut(current) {
             t.review.held = None;
-            t.review.passed = true;
+            t.review.accepted = true;
         }
         self.chain_changed = true;
         self.pipeline_log(None, format!("{name}: shipping the held ticket anyway"));
@@ -3691,6 +3732,10 @@ impl App {
             "with the held review"
         };
         self.pipeline_log(None, format!("{name}: going on {how}"));
+        if let Some(chain) = &mut self.chain {
+            chain.accept_held();
+            self.chain_changed = true;
+        }
         if self.parallel() && self.worktrees.is_some() {
             // The rest are integrated first.
             return self.start_integration();
@@ -3712,6 +3757,8 @@ impl App {
             return self.end_chain();
         }
         if let Some(chain) = &mut self.chain {
+            // `begin_stage` forgets the stage's review, so it is kept first.
+            chain.archive_stage(&self.stages[done].name);
             chain.stage = done + 1;
         }
         self.begin_stage();
@@ -3814,7 +3861,9 @@ impl App {
         }
     }
 
+    /// Ends the chain, keeping its review threads for the session.
     fn end_chain(&mut self) {
+        self.ended_threads = self.review_threads();
         self.chain = None;
         self.chain_changed = true;
     }
@@ -5084,6 +5133,7 @@ role = "Ren"
         app.pipeline.iter().map(|s| s.status).collect()
     }
 
+    use crate::pipeline::Verdict;
     use StageStatus::{Active, Done, Failed, Pending};
 
     #[test]
@@ -5676,6 +5726,26 @@ role = "qa"
         }
     }
 
+    #[test]
+    fn a_held_ticket_you_ship_reads_accepted_not_passed() {
+        let mut app = ship_app();
+        let first = up_to_first_ticket(&mut app);
+        finish(&mut app, "dev", &first.2, true, "Login fixed.");
+        let review = runs_asked(&mut app);
+        finish(&mut app, "sec", &review[0].2, true, "Looks odd.");
+        app.approve(true);
+        let (_, req) = ship_asked(&mut app);
+        assert_eq!(req.ticket, 9);
+        assert_eq!(app.approval_count(), 0, "not asked again");
+
+        let stages = app.review_threads();
+        let review = &stages[0].threads[0].review;
+        assert_eq!(
+            (review.accepted, review.passed, &review.held),
+            (true, false, &None)
+        );
+    }
+
     fn prepared_on(branch: &str) -> crate::ship::Prepared {
         crate::ship::Prepared {
             default_branch: branch.into(),
@@ -6185,6 +6255,45 @@ role = "rev"
             "{}",
             test[0].1
         );
+    }
+
+    #[test]
+    fn in_a_pool_your_y_accepts_the_held_ticket_and_leaves_the_failed_one_failed() {
+        let mut app = pool_app("");
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        ready_all(&mut app);
+        let runs = runs_with_folders(&mut app);
+        finish(&mut app, "dev", &run_of(&runs, "dev").0, true, "Did A.");
+        finish(&mut app, "kai", &run_of(&runs, "kai").0, true, "Did B.");
+        let in_folder = |runs: &[(String, String, Option<PathBuf>)], n: u64| {
+            let wt = Some(PathBuf::from(wt_of(n)));
+            runs.iter().find(|r| r.2 == wt).unwrap().1.clone()
+        };
+        let reviews = runs_with_folders(&mut app);
+        finish(&mut app, "rev", &in_folder(&reviews, 1), true, "Looks odd.");
+        let block = "Missing a test.\nVerdict: block";
+        finish(&mut app, "rev", &in_folder(&reviews, 2), true, block);
+        let fix = runs_with_folders(&mut app);
+        finish(&mut app, "kai", &run_of(&fix, "kai").0, false, "boom");
+        assert_eq!(app.approval_count(), 1);
+        app.approve(true);
+
+        let stages = app.review_threads();
+        let outcome: Vec<_> = stages[0]
+            .threads
+            .iter()
+            .map(|t| {
+                let r = &t.review;
+                (
+                    t.ticket.as_ref().unwrap().number,
+                    r.accepted,
+                    r.held.is_some(),
+                    t.failed.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(outcome, [(1, true, false, false), (2, false, false, true)]);
     }
 
     const IG: &str = "/work/.worktrees/integration";
@@ -7536,6 +7645,202 @@ reviewers = ["security", "qa"]
             ),
             "{}",
             test[0].1
+        );
+    }
+
+    /// A review thread, one line per turn: `who: text`, a review with its verdict.
+    fn transcript(thread: &crate::pipeline::Thread) -> Vec<String> {
+        use crate::pipeline::Exchange;
+        let by = |s: &Option<crate::pipeline::Speaker>| {
+            s.as_ref().map_or("?".into(), |s| s.name.clone())
+        };
+        thread
+            .review
+            .exchanges
+            .iter()
+            .flat_map(|e| match e {
+                Exchange::Work { by: who, text } => vec![format!("work {}: {text}", by(who))],
+                Exchange::Fix {
+                    round,
+                    by: who,
+                    text,
+                } => {
+                    vec![format!("fix {round} {}: {text}", by(who))]
+                }
+                Exchange::Review { round, replies } => replies
+                    .iter()
+                    .map(|r| {
+                        let verdict = match crate::pipeline::verdict(&r.text) {
+                            Some(Verdict::Pass) => "pass",
+                            Some(Verdict::Block) => "block",
+                            None => "no verdict",
+                        };
+                        let first = r.text.lines().next().unwrap_or("");
+                        format!("round {round} {} {verdict}: {first}", r.by.name)
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// The threads of the stage `name`, as transcripts.
+    fn threads_of(app: &App, name: &str) -> Vec<Vec<String>> {
+        let stages = app.review_threads();
+        let stage = stages.iter().find(|s| s.stage == name);
+        stage.map_or(Vec::new(), |s| s.threads.iter().map(transcript).collect())
+    }
+
+    #[test]
+    fn every_review_and_fix_round_is_kept_in_order() {
+        let mut app = loop_app(r#"["security"]"#, "");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Login added.");
+        step(&mut app, "sec", "Passwords are logged.\nVerdict: block");
+        step(&mut app, "dev", "That log line is redacted already.");
+        step(&mut app, "sec", "Right, fine.\nVerdict: pass");
+        assert_eq!(
+            threads_of(&app, "build"),
+            [[
+                "work Mina: Login added.",
+                "round 1 Kai block: Passwords are logged.",
+                "fix 1 Mina: That log line is redacted already.",
+                "round 2 Kai pass: Right, fine.",
+            ]]
+        );
+        let thread = &app.review_threads()[0].threads[0];
+        let Exchange::Review { replies, .. } = &thread.review.exchanges[1] else {
+            panic!("{thread:?}")
+        };
+        assert_eq!(
+            replies[0].by.id.as_deref(),
+            Some("sec"),
+            "by id: names repeat"
+        );
+    }
+
+    #[test]
+    fn each_ticket_keeps_its_own_review_thread_under_its_stage() {
+        let mut app = ticket_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(
+            &list,
+            Ok(vec![ticket(9, "Fix login"), ticket(12, "Add a parser")]),
+        );
+        let runs = runs_asked(&mut app);
+        finish(&mut app, "dev", &runs[0].2, true, "Login fixed.");
+        finish(&mut app, "dev", &runs[1].2, true, "Parser added.");
+        let reviews = runs_asked(&mut app);
+        finish(
+            &mut app,
+            "sec",
+            &reviews[0].2,
+            true,
+            "Session leaks.\nVerdict: block",
+        );
+        finish(&mut app, "sec", &reviews[1].2, true, PASS);
+        step(&mut app, "dev", "Closed the session.");
+        step(&mut app, "sec", PASS);
+        app.approve(true);
+
+        let stages = app.review_threads();
+        assert_eq!(stages.len(), 1, "{stages:?}");
+        assert_eq!(
+            stages[0].stage, "tdd",
+            "kept under its own stage on to test"
+        );
+        let numbers: Vec<_> = stages[0]
+            .threads
+            .iter()
+            .map(|t| t.ticket.as_ref().map(|t| t.number))
+            .collect();
+        assert_eq!(numbers, [Some(9), Some(12)]);
+        assert_eq!(
+            threads_of(&app, "tdd"),
+            [
+                vec![
+                    "work Mina: Login fixed.",
+                    "round 1 Kai block: Session leaks.",
+                    "fix 1 Mina: Closed the session.",
+                    "round 2 Kai pass: Fine.",
+                ],
+                vec!["work Mina: Parser added.", "round 1 Kai pass: Fine."],
+            ]
+        );
+    }
+
+    #[test]
+    fn the_last_pipelines_threads_stay_until_a_new_one_starts() {
+        let reviewed = || {
+            let mut app = loop_app(r#"["security"]"#, "max_fix_rounds = 0");
+            command(&mut app, "/pipeline add login");
+            step(&mut app, "dev", "Done.");
+            app
+        };
+        let block = "Passwords are logged.\nVerdict: block";
+        let kept = [
+            "work Mina: Done.",
+            "round 1 Kai block: Passwords are logged.",
+        ];
+
+        // Rejected at the hold.
+        let mut app = reviewed();
+        step(&mut app, "sec", block);
+        app.approve(false);
+        assert!(app.chain.is_none());
+        assert_eq!(threads_of(&app, "build"), [kept]);
+
+        // Stopped, and failed, in the stage it ended on.
+        let mut app = reviewed();
+        command(&mut app, "/pipeline stop");
+        assert_eq!(threads_of(&app, "build"), [&kept[..1]]);
+        let mut app = reviewed();
+        let review = runs_asked(&mut app);
+        finish(&mut app, "sec", &review[0].2, false, "boom");
+        assert!(app.chain.is_none());
+        assert_eq!(threads_of(&app, "build"), [&kept[..1]]);
+
+        // Finished: the last stage's are kept too, and the next pipeline's replace them.
+        let mut app = reviewed();
+        step(&mut app, "sec", block);
+        app.approve(true);
+        step(&mut app, "qa", "Tested.");
+        assert!(app.chain.is_none());
+        assert_eq!(threads_of(&app, "build"), [kept]);
+        command(&mut app, "/pipeline add logout");
+        assert_eq!(app.review_threads(), []);
+    }
+
+    #[test]
+    fn a_restart_mid_round_keeps_every_reply_that_was_in() {
+        let mut app = loop_app(r#"["security", "qa"]"#, "");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        let reviews = runs_asked(&mut app);
+        finish(
+            &mut app,
+            "sec",
+            &reviews[0].2,
+            true,
+            "Passwords are logged.\nVerdict: block",
+        );
+
+        let dir = std::env::temp_dir().join(format!("hakoniwa-threads-{}", std::process::id()));
+        let path = crate::pipeline::state_file(&dir.join(".hakoniwa/events.jsonl"));
+        let saved = app.take_chain_change().unwrap();
+        crate::pipeline::save(&path, saved.as_ref()).unwrap();
+        let loaded = crate::pipeline::load(&path).unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+
+        let mut app = loop_app(r#"["security", "qa"]"#, "");
+        app.resume_pipeline(loaded);
+        step(&mut app, "qa", PASS);
+        assert_eq!(
+            threads_of(&app, "build"),
+            [[
+                "work Mina: Done.",
+                "round 1 Kai block: Passwords are logged.",
+                "round 1 Ren pass: Fine.",
+            ]]
         );
     }
 
