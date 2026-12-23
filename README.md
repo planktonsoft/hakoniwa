@@ -145,7 +145,7 @@ When you press `Y` or `N` on a pending approval in the TUI, Hakoniwa appends the
 {"v":1,"accepted":true,"summary":"Apply patch to src/auth.rs (+12/-3)","branch":"feat/auth"}
 ```
 
-Several approvals wait in a queue (the bar shows `APPROVAL 1/3`); `Y` / `N` answers the oldest. A request sent with `hakoniwa gate` (below) also has a `request_id`, and its decision carries the same id.
+Several approvals wait in a queue (the bar shows `APPROVAL 1/3`); `Y` / `N` answers the oldest. The bar names the agent and, when the request says when it gives up, counts down to it. `v` shows every waiting request in full, with its whole command. A request sent with `hakoniwa gate` (below) also has a `request_id`, and its decision carries the same id.
 
 ## Connect Claude Code, Gemini CLI and Antigravity (`hakoniwa hook`)
 
@@ -584,7 +584,7 @@ Keys are shortcuts until you open the prompt bar. While it is open, they type.
 - While typing: `Enter` sends the line · `Esc` goes back to the shortcuts and keeps the line, for example to answer a request with `Y`. `Esc` again clears it
 - `1` / `2` / `3` (or custom `hotkey`): Toggle each agent between `station` and `hotkey_station`
 - `g`: Walk agent to the Sign-Off Gate · `c`: Send all agents to the Coffee Lounge
-- `Y` / `N`: Approve or reject the oldest pending gate request
+- `Y` / `N`: Approve or reject the oldest pending gate request · `v`: show every waiting request in full
 - `Tab` / `Shift+Tab`: Inspect the next or previous agent · `Esc`: back to everyone (see below)
 - `PgUp` / `PgDn` (or `[` / `]`): Scroll the activity log · `End`: back to the newest line
 - `/run @agent <prompt>`, `/resume @agent <prompt>`, `/cancel @agent`: start, continue or stop an agent's work (see below)

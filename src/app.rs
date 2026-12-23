@@ -45,6 +45,8 @@ pub struct ApprovalRequest {
     pub command: Option<String>,
     /// An edit no `[A]` rule covers: a protected file, or one outside the workspace.
     pub protected_or_outside: bool,
+    /// When the asker stops waiting, if it said so.
+    pub expires: Option<Instant>,
     /// A `/pipeline` gate: answered inside Hakoniwa, not written to the decisions file.
     pub pipeline: bool,
     /// Which of the rules it can make `[A]` makes, as chosen with `[S]`.
@@ -80,7 +82,7 @@ pub struct SpeechBubble {
     pub expires_at: Instant,
 }
 
-/// Interactive full-screen modal overlay (Output drawer or Worktree Diff viewer).
+/// Interactive full-screen modal overlay.
 #[derive(Clone, Debug, Default)]
 pub enum Overlay {
     #[default]
@@ -100,6 +102,11 @@ pub enum Overlay {
         /// First visible line index from the top.
         scroll: usize,
         error: Option<String>,
+    },
+    /// Everything about the waiting requests, the first one first.
+    Requests {
+        /// First visible row from the top.
+        scroll: usize,
     },
 }
 
@@ -664,6 +671,25 @@ impl App {
             Overlay::Diff { lines, scroll, .. } => {
                 *scroll = scrolled(*scroll, delta.saturating_neg(), lines.len());
             }
+            // How many rows there are is known once they are drawn: see
+            // [`Self::limit_requests_scroll`].
+            Overlay::Requests { scroll } => {
+                *scroll = scroll.saturating_add_signed(delta.saturating_neg());
+            }
+        }
+    }
+
+    /// Takes back scrolling past `end`, the last place the drawn requests scroll to.
+    pub fn limit_requests_scroll(&mut self, end: usize) {
+        if let Overlay::Requests { scroll } = &mut self.overlay {
+            *scroll = (*scroll).min(end);
+        }
+    }
+
+    /// Shows the waiting requests in full, if there are any.
+    pub fn open_requests(&mut self) {
+        if !self.approvals.is_empty() {
+            self.overlay = Overlay::Requests { scroll: 0 };
         }
     }
 
@@ -935,6 +961,7 @@ impl App {
             tool: ev.tool.clone(),
             command: ev.command.clone(),
             protected_or_outside: ev.protected_or_outside,
+            expires: ev.expires,
             pipeline: false,
             scope: 0,
         };
@@ -1544,6 +1571,17 @@ impl App {
         self.approvals.front()
     }
 
+    /// The waiting requests, the current one first.
+    pub fn waiting_requests(&self) -> impl Iterator<Item = &ApprovalRequest> {
+        self.approvals.iter()
+    }
+
+    /// How long the request's asker still waits. `None` when it didn't say.
+    pub fn time_left(&self, req: &ApprovalRequest) -> Option<Duration> {
+        req.expires
+            .map(|at| at.saturating_duration_since(self.clock))
+    }
+
     /// How many requests are waiting, the current one included.
     pub fn approval_count(&self) -> usize {
         self.approvals.len()
@@ -1565,6 +1603,9 @@ impl App {
             return;
         };
         let req = self.approvals.remove(pos).expect("position is in range");
+        if pos == 0 {
+            self.limit_requests_scroll(0);
+        }
         self.push_log_for(req.agent_idx, format!("[GATE] withdrawn: {}", req.summary));
         if let Some(idx) = req.agent_idx.filter(|&i| !self.waiting_at_gate(i))
             && idx < self.agents.len()
@@ -3419,6 +3460,7 @@ impl App {
             tool: None,
             command: None,
             protected_or_outside: false,
+            expires: None,
             pipeline: true,
             scope: 0,
         });
@@ -3736,6 +3778,8 @@ impl App {
 
     pub fn approve(&mut self, accepted: bool) -> Option<WireDecision> {
         let req = self.approvals.pop_front()?;
+        // Y and N now answer the next one: show it.
+        self.limit_requests_scroll(0);
         let verb = if accepted { "APPROVED" } else { "REJECTED" };
         self.push_log_for(req.agent_idx, format!("[{verb}] {}", req.summary));
         if req.pipeline {
@@ -3802,6 +3846,7 @@ impl App {
 
     /// Approves every waiting request that a rule covers.
     fn approve_covered(&mut self) -> Vec<WireDecision> {
+        self.limit_requests_scroll(0);
         let mut decisions = Vec::new();
         let mut released = Vec::new();
         for req in std::mem::take(&mut self.approvals) {

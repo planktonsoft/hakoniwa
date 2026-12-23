@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use ratatui::{
     Frame,
-    layout::{Alignment, Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Rect, Size},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
@@ -22,6 +22,8 @@ use crate::{
 #[derive(Clone, Debug, Default)]
 pub struct UiHitTargets {
     pub team_rows: Vec<(Rect, usize)>,
+    /// How far the open list of requests scrolls.
+    pub requests_end: usize,
 }
 
 impl UiHitTargets {
@@ -151,7 +153,7 @@ pub fn draw_with_hits(
     let mut hits = UiHitTargets::default();
     let p = palette(app);
     draw_screen(f, app, renderer, &mut hits);
-    draw_overlay(f, f.area(), app, &p);
+    hits.requests_end = draw_overlay(f, f.area(), app, &p);
     // On top of everything but the last 4 rows: the approval bar, where a request may come
     // in while you type, and the prompt bar.
     let area = f.area();
@@ -675,6 +677,16 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     wrap.finish()
 }
 
+/// `text` exactly, spaces too, in rows of `width` columns.
+fn cut_rows(text: &str, width: usize) -> Vec<String> {
+    let mut wrap = Wrap {
+        width: width.max(1),
+        ..Wrap::default()
+    };
+    text.chars().for_each(|c| wrap.letter(c));
+    wrap.finish()
+}
+
 /// Rows being filled from left to right.
 #[derive(Default)]
 struct Wrap {
@@ -1017,7 +1029,7 @@ fn truncate(s: &str, max: usize) -> String {
 /// The keys that answer `req`, as wide as fits. `[A]` is there only if it can make a rule, and
 /// `[S]` if there is more than one to choose from.
 fn approval_keys(app: &App, req: &ApprovalRequest, w: usize) -> String {
-    let widest = |all: [(usize, &str); 3]| {
+    let widest = |all: &[(usize, &str)]| {
         let fits = all.iter().find(|(min, _)| w >= *min);
         fits.map_or(String::new(), |(_, keys)| keys.to_string())
     };
@@ -1028,16 +1040,19 @@ fn approval_keys(app: &App, req: &ApprovalRequest, w: usize) -> String {
         return scope_keys(app, req, w);
     }
     if app.can_always_allow(req) {
-        return widest([
-            (86, "  [Y] approve  [N] reject  [A] always  [d] diff "),
-            (68, "  [Y] ok  [N] no  [A] always  [d] diff "),
-            (0, " [Y]/[N]/[A]/[d] "),
+        return widest(&[
+            (
+                125,
+                "  [Y] approve  [N] reject  [A] always  [d] diff  [v] view ",
+            ),
+            (100, "  [Y] ok  [N] no  [A] always  [v] view "),
+            (0, " [Y]/[N]/[A]/[v] "),
         ]);
     }
-    widest([
-        (70, "  [Y] approve  [N] reject  [d] diff "),
-        (0, " [Y]/[N]/[d] "),
-        (0, ""),
+    widest(&[
+        (110, "  [Y] approve  [N] reject  [d] diff  [v] view "),
+        (90, "  [Y] ok  [N] no  [v] view "),
+        (0, " [Y]/[N]/[v] "),
     ])
 }
 
@@ -1047,12 +1062,12 @@ fn scope_keys(app: &App, req: &ApprovalRequest, w: usize) -> String {
         Ok(rule @ crate::allow::AllowPattern::ShellPrefix(_)) => truncate(&rule.scope(), 32),
         _ => "exact".to_string(),
     };
-    if w >= 110 {
-        format!("  [Y] approve  [N] reject  [A] always ({scope})  [S] scope  [d] diff ")
-    } else if w >= 68 {
-        format!("  [Y]/[N]  [A] always ({scope})  [S] scope ")
+    if w >= 140 {
+        format!("  [Y] approve  [N] reject  [A] always ({scope})  [S] scope  [d] diff  [v] view ")
+    } else if w >= 100 {
+        format!("  [Y]/[N]  [A] always ({scope})  [S] scope  [v] view ")
     } else {
-        format!(" [Y]/[N] [A] {scope} [S] ")
+        format!(" [Y]/[N] [A] {scope} [S] [v] ")
     }
 }
 
@@ -1071,17 +1086,49 @@ fn approval_line(app: &App, req: &ApprovalRequest, w: usize, p: &Palette) -> Lin
         n => format!(" ⚠ APPROVAL 1/{n} "),
     };
     let keys = approval_keys(app, req, w);
-    let budget = w.saturating_sub(badge.chars().count() + keys.chars().count() + 1);
-    let detail = if budget > req.summary.chars().count() + req.branch.chars().count() + 4 {
+    let mut room = w.saturating_sub(badge.width() + keys.width() + 1);
+    let mut spans = vec![Span::styled(badge, bold(Color::Black).bg(Color::Yellow))];
+    // What doesn't fit is in the list that `[v]` opens.
+    for part in [asker(app, req, p), countdown(app, req)] {
+        let wide: usize = part.iter().map(Span::width).sum();
+        if wide <= room {
+            room -= wide;
+            spans.extend(part);
+        }
+    }
+    spans.push(Span::styled(asked_for(req, room), fg(p.text)));
+    spans.push(Span::styled(keys, fg(Color::Yellow)));
+    Line::from(spans)
+}
+
+/// What the request is for, in `room` columns: the branch, too, if it fits.
+fn asked_for(req: &ApprovalRequest, room: usize) -> String {
+    if room > req.summary.chars().count() + req.branch.chars().count() + 4 {
         format!(" {} ({})", req.summary, req.branch)
     } else {
-        format!(" {}", truncate(&req.summary, budget.saturating_sub(1)))
-    };
-    Line::from(vec![
-        Span::styled(badge, bold(Color::Black).bg(Color::Yellow)),
-        Span::styled(detail, fg(p.text)),
-        Span::styled(keys, fg(Color::Yellow)),
-    ])
+        format!(" {}", truncate(&req.summary, room.saturating_sub(1)))
+    }
+}
+
+/// Who asks, in its TEAM colour. Nothing when the request doesn't say.
+fn asker(app: &App, req: &ApprovalRequest, p: &Palette) -> Vec<Span<'static>> {
+    let agent = req.agent_idx.and_then(|i| app.agents.get(i));
+    agent.map_or_else(Vec::new, |a| {
+        vec![
+            Span::styled(" █ ", fg(swatch(a))),
+            Span::styled(truncate(&a.name, 14), bold(p.text)),
+        ]
+    })
+}
+
+/// How long the asker still waits. Nothing when the request doesn't say.
+fn countdown(app: &App, req: &ApprovalRequest) -> Vec<Span<'static>> {
+    let text = app.time_left(req).map(|left| match left.as_secs() {
+        0 => " · timed out".to_string(),
+        s => format!(" · {}:{:02} left", s / 60, s % 60),
+    });
+    let span = text.map(|text| Span::styled(text, fg(Color::Yellow)));
+    span.into_iter().collect()
 }
 
 /// Commands to try: the agents' configured ones, then the built-ins.
@@ -1113,10 +1160,9 @@ fn centered_modal(area: Rect, pct_w: u16, pct_h: u16) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-fn draw_overlay(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
-    if let Some(modal) = open_modal(app, p) {
-        modal.draw(f, area, p);
-    }
+/// Draws what is open. Returns how far its rows scroll, for one that has all of them drawn.
+fn draw_overlay(f: &mut Frame, area: Rect, app: &App, p: &Palette) -> usize {
+    open_modal(app, p).map_or(0, |modal| modal.draw(f, area, p))
 }
 
 /// A window over the office.
@@ -1126,16 +1172,17 @@ struct Modal<'a> {
     title: String,
     /// The keys, on the bottom border.
     keys: &'static str,
-    /// Its lines for a height, in rows.
+    /// Its lines for the space inside. Those that don't fit are cut off, after `scroll`.
     lines: Lines<'a>,
+    scroll: usize,
 }
 
-type Lines<'a> = Box<dyn FnOnce(usize) -> Vec<Line<'a>> + 'a>;
+type Lines<'a> = Box<dyn FnOnce(Size) -> Vec<Line<'a>> + 'a>;
 
 impl Modal<'_> {
-    fn draw(self, f: &mut Frame, area: Rect, p: &Palette) {
+    fn draw(self, f: &mut Frame, area: Rect, p: &Palette) -> usize {
         if area.width < 12 || area.height < 6 {
-            return;
+            return 0;
         }
         let modal = centered_modal(area, self.size.0, self.size.1);
         let keys = Line::from(Span::styled(self.keys, fg(p.dim)));
@@ -1145,8 +1192,11 @@ impl Modal<'_> {
         let inner = block.inner(modal);
         f.render_widget(Clear, modal);
         f.render_widget(block, modal);
-        let lines = (self.lines)(inner.height as usize);
+        let mut lines = (self.lines)(inner.as_size());
+        let end = lines.len().saturating_sub(inner.height as usize);
+        lines.drain(..self.scroll.min(end));
         f.render_widget(Paragraph::new(lines), inner);
+        end
     }
 }
 
@@ -1157,16 +1207,7 @@ fn open_modal<'a>(app: &'a App, p: &'a Palette) -> Option<Modal<'a>> {
             agent_idx,
             scroll,
             follow,
-        } => {
-            let agent = app.agents.get(*agent_idx)?;
-            let output = &app.info[*agent_idx].output;
-            Some(Modal {
-                size: (86, 80),
-                title: output_title(&agent.name, output.len(), *scroll, *follow),
-                keys: " ↑↓/PgUp/PgDn scroll · End live · [o]/[Esc] close ",
-                lines: Box::new(|height| output_lines(agent, output, *scroll, height, p)),
-            })
-        }
+        } => output_modal(app, *agent_idx, *scroll, *follow, p),
         Overlay::Diff {
             title,
             loading,
@@ -1180,8 +1221,93 @@ fn open_modal<'a>(app: &'a App, p: &'a Palette) -> Option<Modal<'a>> {
             title: diff_title(title, *loading, branch),
             keys: diff_keys(app),
             lines: diff_content(*loading, error.as_deref(), lines, *scroll, p),
+            scroll: 0,
+        }),
+        Overlay::Requests { scroll } => Some(Modal {
+            size: (86, 80),
+            title: format!(" REQUESTS · {} waiting ", app.approval_count()),
+            keys: " ↑↓ scroll · [Y]/[N] answer the first · [v]/[Esc] close ",
+            lines: Box::new(|space| request_lines(app, space.width as usize, p)),
+            scroll: *scroll,
         }),
     }
+}
+
+fn output_modal<'a>(
+    app: &'a App,
+    agent_idx: usize,
+    scroll: usize,
+    follow: bool,
+    p: &'a Palette,
+) -> Option<Modal<'a>> {
+    let agent = app.agents.get(agent_idx)?;
+    let output = &app.info[agent_idx].output;
+    Some(Modal {
+        size: (86, 80),
+        title: output_title(&agent.name, output.len(), scroll, follow),
+        keys: " ↑↓/PgUp/PgDn scroll · End live · [o]/[Esc] close ",
+        lines: Box::new(move |space| output_lines(agent, output, scroll, space.height as usize, p)),
+        scroll: 0,
+    })
+}
+
+/// Everything about each waiting request, in rows of `width` columns.
+fn request_lines(app: &App, width: usize, p: &Palette) -> Vec<Line<'static>> {
+    let count = app.approval_count();
+    if count == 0 {
+        let none = "No requests are waiting.";
+        return vec![Line::from(Span::styled(none, fg(p.dim)))];
+    }
+    let requests = app.waiting_requests().enumerate();
+    requests
+        .flat_map(|(i, req)| {
+            let mut head = vec![Span::styled(format!("{}/{count}", i + 1), bold(p.accent))];
+            head.extend(asker(app, req, p));
+            head.extend(countdown(app, req));
+            let mut lines = vec![Line::from(head)];
+            lines.extend(rows(wrap_words(&req.summary, width), fg(p.text)));
+            lines.extend(request_facts(app, req, width, p));
+            lines.push(Line::default());
+            lines
+        })
+        .collect()
+}
+
+/// What the approval bar has no room for.
+fn request_facts(
+    app: &App,
+    req: &ApprovalRequest,
+    width: usize,
+    p: &Palette,
+) -> Vec<Line<'static>> {
+    let outside = "Touches a protected file, or something outside the project";
+    let always = app.chosen_rule(req).ok().map(|rule| {
+        let what = rule.describe(req.tool.as_deref().unwrap_or_default());
+        format!("[A] always allows {what}")
+    });
+    let facts = [
+        // `-` is an unknown one.
+        (req.branch != "-").then(|| format!("Branch: {}", req.branch)),
+        req.tool.as_ref().map(|tool| format!("Tool: {tool}")),
+        req.protected_or_outside.then(|| outside.to_string()),
+        always,
+    ];
+    let facts = facts.into_iter().flatten();
+    let mut lines: Vec<Line> = facts
+        .flat_map(|fact| rows(wrap_words(&fact, width), fg(p.dim)))
+        .collect();
+    let command = req.command.iter().flat_map(|c| c.lines());
+    lines.extend(command.flat_map(|line| {
+        let line = format!("$ {}", crate::sanitize::visible(line));
+        rows(cut_rows(&line, width), fg(CYAN))
+    }));
+    lines
+}
+
+fn rows(texts: Vec<String>, style: Style) -> impl Iterator<Item = Line<'static>> {
+    texts
+        .into_iter()
+        .map(move |text| Line::from(Span::styled(text, style)))
 }
 
 /// The diff from line `scroll` on, or why there is none (yet).
@@ -1197,7 +1323,7 @@ fn diff_content<'a>(
     }
     match error {
         Some(error) => note(error, LIGHT_RED),
-        None => Box::new(move |height| diff_lines(lines, scroll, height, p)),
+        None => Box::new(move |space| diff_lines(lines, scroll, space.height as usize, p)),
     }
 }
 
@@ -2019,6 +2145,96 @@ mod tests {
             app.current_approval().unwrap().command.as_deref(),
             Some("cargo test\nrm -rf ~")
         );
+    }
+
+    fn asked(line: &str) -> App {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.apply_event(crate::events::parse_jsonl_line(line).unwrap().unwrap());
+        app
+    }
+
+    #[test]
+    fn the_approval_bar_says_who_asks_and_for_how_long() {
+        let mut app = asked(r#"{"request_id":"r1","agent":"mina","approval":"Run cargo test"}"#);
+        let bar = |app: &App, w: u16| {
+            let s = screen(app, &mut renderer(), w, 36);
+            let row = s.lines().find(|l| l.contains("APPROVAL"));
+            row.unwrap().trim_end().to_string()
+        };
+        assert!(bar(&app, 160).contains("█ Mina Run cargo test (main)"));
+
+        let now = std::time::Instant::now();
+        app.on_tick_at(now);
+        let expires = |secs| {
+            let mut ev = crate::events::parse_jsonl_line(
+                r#"{"request_id":"r2","agent":"mina","approval":"Run cargo test"}"#,
+            )
+            .unwrap()
+            .unwrap();
+            ev.expires = Some(now + std::time::Duration::from_secs(secs));
+            ev
+        };
+        app.approve(true);
+        app.apply_event(expires(102));
+        for w in [60, 80, 100, 160] {
+            let bar = bar(&app, w);
+            assert!(bar.contains("█ Mina · 1:42 left Run"), "{w}: {bar}");
+            assert!(bar.contains("[v]") && bar.width() <= w as usize, "{bar}");
+        }
+        app.approve(true);
+        app.apply_event(expires(0));
+        assert!(bar(&app, 160).contains("Mina · timed out"));
+    }
+
+    #[test]
+    fn the_list_of_requests_shows_each_in_full() {
+        let long = format!("{} the end", "word ".repeat(120));
+        let mut app = asked(&format!(
+            r#"{{"request_id":"r1","agent":"mina","approval":"{long}","branch":"feat/login","tool":"Bash","command":"cargo  test\nrm -rf ~\u202e"}}"#
+        ));
+        for line in [
+            r#"{"request_id":"r2","agent":"ren","approval":"Edit .env","branch":"-","protected_or_outside":true}"#,
+            r#"{"request_id":"r3","agent":"ren","approval":"Test","tool":"Bash","command":"cargo test"}"#,
+        ] {
+            app.apply_event(crate::events::parse_jsonl_line(line).unwrap().unwrap());
+        }
+        app.open_requests();
+        let s = screen(&app, &mut renderer(), 120, 48);
+        for wanted in [
+            "3 waiting",
+            "1/3 █ Mina",
+            "the end",
+            "Branch: feat/login",
+            "Tool: Bash",
+            // Both lines of the command, as they are.
+            "$ cargo  test",
+            "$ rm -rf ~⟨U+202E⟩",
+            "2/3 █ Ren",
+            "Edit .env",
+            "protected file",
+            "3/3 █ Ren",
+            "[A] always allows Bash: cargo test",
+        ] {
+            assert!(s.contains(wanted), "{wanted}: {s}");
+        }
+
+        assert!(!s.contains("Branch: -"), "{s}");
+
+        // On a small screen, the last row can be scrolled to and no further.
+        let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        let mut end = 0;
+        let mut r = renderer();
+        term.draw(|f| end = draw_with_hits(f, &app, &mut r).requests_end)
+            .unwrap();
+        assert!(end > 0);
+        app.scroll_overlay(isize::MIN);
+        let bottom = screen(&app, &mut renderer(), 60, 16);
+        assert!(bottom.contains("$ cargo test"), "{bottom}");
+        app.limit_requests_scroll(end);
+        assert_eq!(screen(&app, &mut renderer(), 60, 16), bottom);
+
+        while app.approve(true).is_some() {}
+        assert!(screen(&app, &mut renderer(), 120, 48).contains("No requests are waiting"));
     }
 
     fn screen_of(app: &App, r: &mut IsometricStudioRenderer, w: u16, h: u16) -> String {

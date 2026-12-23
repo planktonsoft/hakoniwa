@@ -7,6 +7,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -67,6 +68,9 @@ pub struct WireEvent {
     /// `policy`), or can't be told, so no `[A]` Always Allow rule covers it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_or_outside: Option<bool>,
+    /// With `approval`: when the asker stops waiting, in seconds since 1970, for the countdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 impl Default for WireEvent {
@@ -89,6 +93,7 @@ impl Default for WireEvent {
             tool: None,
             command: None,
             protected_or_outside: None,
+            expires_at: None,
         }
     }
 }
@@ -111,6 +116,7 @@ pub struct StudioEvent {
     pub tool: Option<String>,
     pub command: Option<String>,
     pub protected_or_outside: bool,
+    pub expires: Option<Instant>,
 }
 
 /// Versioned human sign-off decision written to `.hakoniwa/decisions.jsonl`.
@@ -151,11 +157,18 @@ impl StudioEvent {
             run_id: not_blank(wire.run_id),
             tool: not_blank(wire.tool).map(|s| visible(&s)),
             // Kept as sent: Always Allow matches the command the hook will ask about again.
-            // It is never drawn as it is; the summary shows it, made visible.
+            // It is made visible wherever it is drawn.
             command: not_blank(wire.command),
             protected_or_outside: wire.protected_or_outside.unwrap_or(false),
+            expires: wire.expires_at.and_then(instant_of),
         })
     }
+}
+
+/// The moment `unix` seconds after 1970, if this clock can tell it. One in the past is now.
+fn instant_of(unix: u64) -> Option<Instant> {
+    let left = unix.saturating_sub(crate::gate::unix_secs());
+    Instant::now().checked_add(Duration::from_secs(left))
 }
 
 fn not_blank(text: Option<String>) -> Option<String> {
@@ -768,6 +781,24 @@ mod tests {
     }
 
     #[test]
+    fn a_request_says_when_its_asker_gives_up() {
+        let left = |expires_at: u64| {
+            let wire = WireEvent {
+                approval: Some("Push".into()),
+                expires_at: Some(expires_at),
+                ..WireEvent::default()
+            };
+            let expires = StudioEvent::from_wire(wire).unwrap().expires;
+            expires.map(|e| e.saturating_duration_since(Instant::now()).as_secs())
+        };
+        let soon = left(crate::gate::unix_secs() + 90).unwrap();
+        assert!((88..=90).contains(&soon), "{soon}");
+        assert_eq!(left(5), Some(0), "long ago");
+        // Anyone can write the file: a time no clock reaches is no reason to crash.
+        assert_eq!(left(u64::MAX), None);
+    }
+
+    #[test]
     fn every_wire_field_survives_a_round_trip() {
         let full = WireEvent {
             v: WIRE_VERSION,
@@ -787,6 +818,7 @@ mod tests {
             tool: Some("Bash".into()),
             command: Some("git push origin main".into()),
             protected_or_outside: Some(true),
+            expires_at: Some(1_800_000_000),
         };
         let line = serde_json::to_string(&full).unwrap();
         assert_eq!(serde_json::from_str::<WireEvent>(&line).unwrap(), full);
