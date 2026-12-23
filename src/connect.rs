@@ -1,11 +1,14 @@
 //! `hakoniwa connect` / `disconnect`: install or remove `hakoniwa hook` entries in a coding
 //! agent's settings file, and make sure the agent has a profile in `hakoniwa.toml`.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde_json::{Map, Value, json};
 
-use crate::config::{ConfigError, HexColor, StudioConfig};
+use crate::config::{AgentConfig, ConfigError, HexColor, StudioConfig};
 use crate::flags::{Flag, Table};
 
 /// A coding agent whose settings file `connect` can edit.
@@ -18,77 +21,81 @@ pub enum Target {
     OpenCode,
 }
 
-impl Target {
-    /// The settings file, relative to the project, or to home with `--global`.
-    fn settings_file(self, global: bool) -> &'static str {
-        match (self, global) {
-            (Self::Claude, _) => ".claude/settings.json",
-            (Self::Gemini, _) => ".gemini/settings.json",
-            // Antigravity reads workspace hooks from `.agents/`, and user hooks from the
-            // config it shares between its app and CLI (not `~/.gemini/antigravity-cli/`).
-            (Self::Antigravity, false) => ".agents/hooks.json",
-            (Self::Antigravity, true) => ".gemini/config/hooks.json",
-            (Self::Codex, _) => ".codex/hooks.json",
-            (Self::OpenCode, false) => ".opencode/plugins/hakoniwa.js",
-            (Self::OpenCode, true) => ".config/opencode/plugins/hakoniwa.js",
-        }
-    }
-
-    /// The `harness` value for the agent's `[[agents]]` entry.
-    fn harness(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Gemini => "gemini",
-            Self::Antigravity => "antigravity",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
-        }
-    }
-
-    /// Agent id used when `--agent` is not given.
-    fn default_agent(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Gemini => "gemini",
-            Self::Antigravity => "antigravity",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
-        }
-    }
-
+/// What `connect` knows about one coding agent.
+struct Spec {
+    /// The `harness` value for its `[[agents]]` entry, and its agent id without `--agent`.
+    name: &'static str,
+    /// The settings file, relative to the project.
+    file: &'static str,
+    /// The settings file with `--global`, relative to home.
+    global_file: &'static str,
     /// Hook events to register, with the tool matcher for tool events.
-    fn events(self) -> &'static [(&'static str, Option<&'static str>)] {
-        match self {
-            Self::Claude => &[
-                ("PreToolUse", Some("*")),
-                ("PermissionRequest", Some("*")),
-                ("Notification", None),
-                ("UserPromptSubmit", None),
-                ("Stop", None),
-            ],
-            Self::Gemini => &[
-                ("BeforeTool", Some(".*")),
-                ("Notification", None),
-                ("BeforeAgent", None),
-                ("AfterAgent", None),
-            ],
-            // No PostToolUse / PostInvocation: a process per call, and no station change.
-            Self::Antigravity => &[
-                ("SessionStart", None),
-                ("PreInvocation", None),
-                ("PreToolUse", Some(".*")),
-                ("Stop", None),
-            ],
-            Self::Codex => &[
-                ("SessionStart", None),
-                ("UserPromptSubmit", None),
-                ("PreToolUse", Some("*")),
-                ("PermissionRequest", Some("*")),
-                ("Stop", None),
-            ],
-            // OpenCode uses a managed JavaScript plugin rather than JSON hook entries.
-            Self::OpenCode => &[],
-        }
+    events: &'static [(&'static str, Option<&'static str>)],
+}
+
+/// One for each [`Target`], in its order.
+const SPECS: [Spec; 5] = [
+    Spec {
+        name: "claude",
+        file: ".claude/settings.json",
+        global_file: ".claude/settings.json",
+        events: &[
+            ("PreToolUse", Some("*")),
+            ("PermissionRequest", Some("*")),
+            ("Notification", None),
+            ("UserPromptSubmit", None),
+            ("Stop", None),
+        ],
+    },
+    Spec {
+        name: "gemini",
+        file: ".gemini/settings.json",
+        global_file: ".gemini/settings.json",
+        events: &[
+            ("BeforeTool", Some(".*")),
+            ("Notification", None),
+            ("BeforeAgent", None),
+            ("AfterAgent", None),
+        ],
+    },
+    // Antigravity reads workspace hooks from `.agents/`, and user hooks from the config it
+    // shares between its app and CLI (not `~/.gemini/antigravity-cli/`).
+    Spec {
+        name: "antigravity",
+        file: ".agents/hooks.json",
+        global_file: ".gemini/config/hooks.json",
+        // No PostToolUse / PostInvocation: a process per call, and no station change.
+        events: &[
+            ("SessionStart", None),
+            ("PreInvocation", None),
+            ("PreToolUse", Some(".*")),
+            ("Stop", None),
+        ],
+    },
+    Spec {
+        name: "codex",
+        file: ".codex/hooks.json",
+        global_file: ".codex/hooks.json",
+        events: &[
+            ("SessionStart", None),
+            ("UserPromptSubmit", None),
+            ("PreToolUse", Some("*")),
+            ("PermissionRequest", Some("*")),
+            ("Stop", None),
+        ],
+    },
+    Spec {
+        name: "opencode",
+        file: ".opencode/plugins/hakoniwa.js",
+        global_file: ".config/opencode/plugins/hakoniwa.js",
+        // OpenCode uses a managed JavaScript plugin rather than JSON hook entries.
+        events: &[],
+    },
+];
+
+impl Target {
+    fn spec(self) -> &'static Spec {
+        &SPECS[self as usize]
     }
 }
 
@@ -97,15 +104,8 @@ const OPENCODE_MARKER: &str = "// hakoniwa-managed";
 
 /// Builds the zero-dependency OpenCode plugin that forwards tool and session lifecycle
 /// events to `hakoniwa hook --harness opencode`.
-fn install_opencode(
-    existing: Option<&str>,
-    agent: &str,
-    gate: bool,
-) -> Result<String, ConfigError> {
-    if let Some(text) = existing
-        && !text.trim().is_empty()
-        && !text.starts_with(OPENCODE_MARKER)
-    {
+fn install_opencode(existing: &str, agent: &str, gate: bool) -> Result<String, ConfigError> {
+    if !existing.trim().is_empty() && !is_managed_opencode(existing) {
         return Err(ConfigError::new(
             "opencode plugin already exists and isn't managed by Hakoniwa; move it aside first",
         ));
@@ -146,21 +146,11 @@ const ANTIGRAVITY_HOOK_TIMEOUT_SECS: u64 = 10;
 fn install_antigravity(existing: &str, agent: &str, gate: bool) -> Result<String, ConfigError> {
     let mut root = parse_settings(existing)?;
     let mut group = Map::new();
-    for (event, matcher) in Target::Antigravity.events() {
-        let base = format!("hakoniwa hook --harness antigravity --agent {agent} --event {event}");
-        let hook = if gate && *event == "PreToolUse" {
-            json!({
-                "type": "command",
-                "command": format!("{base} --gate"),
-                "timeout": GATE_HOOK_TIMEOUT_SECS,
-            })
-        } else {
-            json!({
-                "type": "command",
-                "command": base,
-                "timeout": ANTIGRAVITY_HOOK_TIMEOUT_SECS,
-            })
-        };
+    for (event, matcher) in Target::Antigravity.spec().events {
+        let command =
+            format!("hakoniwa hook --harness antigravity --agent {agent} --event {event}");
+        let hook = gated_hook(Target::Antigravity, event, &command, gate)
+            .unwrap_or_else(|| hook_entry(&command, ANTIGRAVITY_HOOK_TIMEOUT_SECS));
         // Tool events take matcher groups; the others a flat list of handlers.
         let handlers = match matcher {
             Some(m) => json!([{ "matcher": m, "hooks": [hook] }]),
@@ -170,6 +160,23 @@ fn install_antigravity(existing: &str, agent: &str, gate: bool) -> Result<String
     }
     root.insert(ANTIGRAVITY_GROUP.to_string(), Value::Object(group));
     write_settings(&root)
+}
+
+fn hook_entry(command: &str, timeout: u64) -> Value {
+    json!({ "type": "command", "command": command, "timeout": timeout })
+}
+
+/// The entry of a hook that waits for Y/N in Hakoniwa, if `gate` asks for one and `event`
+/// is the one `target` asks permission with.
+fn gated_hook(target: Target, event: &str, command: &str, gate: bool) -> Option<Value> {
+    let timeout = match (target, event) {
+        (Target::Claude | Target::Codex, "PermissionRequest") => GATE_HOOK_TIMEOUT_SECS,
+        (Target::Antigravity, "PreToolUse") => GATE_HOOK_TIMEOUT_SECS,
+        // Gemini CLI takes milliseconds.
+        (Target::Gemini, "BeforeTool") => GATE_HOOK_TIMEOUT_SECS * 1000,
+        _ => return None,
+    };
+    gate.then(|| hook_entry(&format!("{command} --gate"), timeout))
 }
 
 /// Returns an Antigravity `hooks.json` without Hakoniwa's group, or `None` when that group
@@ -203,43 +210,36 @@ pub fn install_hooks(
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or_else(|| ConfigError::new("settings 'hooks' is not a JSON object"))?;
-    for (event, matcher) in target.events() {
+    for (event, matcher) in target.spec().events {
         let groups = hooks
             .entry(event.to_string())
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or_else(|| ConfigError::new(format!("settings hook '{event}' is not a list")))?;
         strip_managed(groups);
-        let mut group = Map::new();
-        if let Some(m) = matcher {
-            group.insert("matcher".into(), json!(m));
-        }
-        let base_cmd = match target {
-            Target::Codex => format!("hakoniwa hook --harness codex --agent {agent}"),
-            _ => format!("hakoniwa hook --agent {agent}"),
-        };
-        let hook = if gate
-            && matches!(target, Target::Claude | Target::Codex)
-            && *event == "PermissionRequest"
-        {
-            json!({
-                "type": "command",
-                "command": format!("{base_cmd} --gate"),
-                "timeout": GATE_HOOK_TIMEOUT_SECS,
-            })
-        } else if gate && target == Target::Gemini && *event == "BeforeTool" {
-            json!({
-                "type": "command",
-                "command": format!("{base_cmd} --gate"),
-                "timeout": GATE_HOOK_TIMEOUT_SECS * 1000,
-            })
-        } else {
-            json!({ "type": "command", "command": base_cmd })
-        };
-        group.insert("hooks".into(), json!([hook]));
-        groups.push(Value::Object(group));
+        groups.push(hook_group(target, event, *matcher, agent, gate));
     }
     write_settings(&root)
+}
+
+/// Our entry in an event's list of matcher groups.
+fn hook_group(
+    target: Target,
+    event: &str,
+    matcher: Option<&str>,
+    agent: &str,
+    gate: bool,
+) -> Value {
+    let command = match target {
+        Target::Codex => format!("hakoniwa hook --harness codex --agent {agent}"),
+        _ => format!("hakoniwa hook --agent {agent}"),
+    };
+    let hook = gated_hook(target, event, &command, gate)
+        .unwrap_or_else(|| json!({ "type": "command", "command": command }));
+    match matcher {
+        Some(m) => json!({ "matcher": m, "hooks": [hook] }),
+        None => json!({ "hooks": [hook] }),
+    }
 }
 
 /// Returns `existing` settings JSON with every Hakoniwa hook entry removed. Events and the
@@ -282,6 +282,18 @@ pub struct ConnectOptions {
     pub config_path: Option<std::path::PathBuf>,
 }
 
+/// The folder a command works in: `home` with `--global`, else the project.
+pub(crate) fn base_folder<'a>(
+    global: bool,
+    project: &'a Path,
+    home: Option<&'a Path>,
+) -> Result<&'a Path, ConfigError> {
+    if !global {
+        return Ok(project);
+    }
+    home.ok_or_else(|| ConfigError::new("--global needs $HOME to be set"))
+}
+
 /// Applies `opts` in `project` (or under `home` with `--global`) and returns a report of
 /// what changed, file by file. With `dry_run` it writes nothing and shows each new file.
 pub fn run(
@@ -289,86 +301,178 @@ pub fn run(
     project: &Path,
     home: Option<&Path>,
 ) -> Result<String, ConfigError> {
-    let (base, prefix) = if opts.global {
-        let home = home.ok_or_else(|| ConfigError::new("--global needs $HOME to be set"))?;
-        (home, "~/")
-    } else {
-        (project, "")
-    };
-
+    let base = base_folder(opts.global, project, home)?;
     let mut report = String::new();
-    for target in &opts.targets {
-        let rel = if opts.local && *target == Target::Claude {
-            ".claude/settings.local.json"
-        } else {
-            target.settings_file(opts.global)
-        };
-        let path = base.join(rel);
-        let label = format!("{prefix}{rel}");
-        let current = read_optional(&path)?;
-        let agent = opts.agent.as_deref().unwrap_or(target.default_agent());
-        let next = match (opts.remove, &current, target) {
-            (true, None, _) => {
-                report.push_str(&format!("unchanged {label} (no file)\n"));
-                continue;
-            }
-            (true, Some(text), Target::Antigravity) => match remove_antigravity(text)? {
-                Some(next) => next,
-                None => {
-                    remove_file(&mut report, &path, &label, opts.dry_run)?;
-                    continue;
-                }
-            },
-            (true, Some(text), Target::OpenCode) => {
-                if is_managed_opencode(text) {
-                    remove_file(&mut report, &path, &label, opts.dry_run)?;
-                } else {
-                    report.push_str(&format!("unchanged {label} (not managed by Hakoniwa)\n"));
-                }
-                continue;
-            }
-            (true, Some(text), _) => remove_hooks(text)?,
-            (false, text, Target::Antigravity) => {
-                install_antigravity(text.as_deref().unwrap_or(""), agent, opts.gate)?
-            }
-            (false, text, Target::OpenCode) => install_opencode(text.as_deref(), agent, opts.gate)?,
-            (false, text, _) => {
-                install_hooks(*target, text.as_deref().unwrap_or(""), agent, opts.gate)?
-            }
-        };
-        apply(&mut report, &path, &label, current, next, opts.dry_run)?;
-        if *target == Target::Antigravity && !opts.remove && !opts.global {
-            report.push_str(
-                "note: Antigravity reads .agents/hooks.json only in a folder you trust in Antigravity\n",
-            );
-        }
-    }
-
+    opts.targets
+        .iter()
+        .try_for_each(|target| change_hooks(&mut report, opts, *target, base))?;
     if !opts.remove {
-        let path = opts
-            .config_path
-            .clone()
-            .unwrap_or_else(|| project.join("hakoniwa.toml"));
-        let current = read_optional(&path)?;
-        let mut next = current.clone().unwrap_or_default();
-        for target in &opts.targets {
-            next = ensure_agent(
-                &next,
-                opts.agent.as_deref().unwrap_or(target.default_agent()),
-                target.harness(),
-            )?;
-        }
-        if let (None, Some(first)) = (&current, opts.targets.first()) {
-            let role = opts.agent.as_deref().unwrap_or(first.default_agent());
-            next.push_str(&pipeline_example(role));
-        }
-        let label = match &opts.config_path {
-            Some(p) => p.display().to_string(),
-            None => "hakoniwa.toml".to_string(),
-        };
-        apply(&mut report, &path, &label, current, next, opts.dry_run)?;
+        add_to_roster(&mut report, opts, project)?;
     }
     Ok(report)
+}
+
+/// A file `connect` may change.
+struct Edited {
+    path: PathBuf,
+    /// How the report names it.
+    label: String,
+    current: Option<String>,
+}
+
+impl Edited {
+    fn read(path: PathBuf, label: String) -> Result<Self, ConfigError> {
+        let current = read_optional(&path)?;
+        Ok(Self {
+            path,
+            label,
+            current,
+        })
+    }
+
+    fn text(&self) -> &str {
+        self.current.as_deref().unwrap_or("")
+    }
+}
+
+/// What to do with a settings file.
+enum Change {
+    /// Nothing, for this reason.
+    Keep(&'static str),
+    /// Delete it: only our hooks were in it.
+    Remove,
+    Write(String),
+}
+
+/// Adds our hooks to `target`'s settings file below `base`, or takes them out.
+fn change_hooks(
+    report: &mut String,
+    opts: &ConnectOptions,
+    target: Target,
+    base: &Path,
+) -> Result<(), ConfigError> {
+    let (rel, label) = settings_file(opts, target);
+    let file = Edited::read(base.join(rel), label)?;
+    let change = if opts.remove {
+        removal(target, file.current.as_deref())?
+    } else {
+        Change::Write(install(
+            target,
+            file.text(),
+            agent_id(opts, target),
+            opts.gate,
+        )?)
+    };
+    carry_out(report, opts, target, &file, change)
+}
+
+fn carry_out(
+    report: &mut String,
+    opts: &ConnectOptions,
+    target: Target,
+    file: &Edited,
+    change: Change,
+) -> Result<(), ConfigError> {
+    match change {
+        Change::Keep(why) => {
+            report.push_str(&format!("unchanged {} ({why})\n", file.label));
+            Ok(())
+        }
+        Change::Remove => remove_file(report, file, opts.dry_run),
+        Change::Write(next) => write_hooks(report, opts, target, file, next),
+    }
+}
+
+fn write_hooks(
+    report: &mut String,
+    opts: &ConnectOptions,
+    target: Target,
+    file: &Edited,
+    next: String,
+) -> Result<(), ConfigError> {
+    apply(report, file, next, opts.dry_run)?;
+    if target == Target::Antigravity && !opts.remove && !opts.global {
+        report.push_str(
+            "note: Antigravity reads .agents/hooks.json only in a folder you trust in Antigravity\n",
+        );
+    }
+    Ok(())
+}
+
+/// `target`'s settings file, relative to the base folder, and how the report names it.
+fn settings_file(opts: &ConnectOptions, target: Target) -> (&'static str, String) {
+    if opts.global {
+        let file = target.spec().global_file;
+        return (file, format!("~/{file}"));
+    }
+    let file = if opts.local && target == Target::Claude {
+        ".claude/settings.local.json"
+    } else {
+        target.spec().file
+    };
+    (file, file.to_string())
+}
+
+fn agent_id(opts: &ConnectOptions, target: Target) -> &str {
+    opts.agent.as_deref().unwrap_or(target.spec().name)
+}
+
+/// The settings file's text with our hooks in it.
+fn install(target: Target, existing: &str, agent: &str, gate: bool) -> Result<String, ConfigError> {
+    match target {
+        Target::Antigravity => install_antigravity(existing, agent, gate),
+        Target::OpenCode => install_opencode(existing, agent, gate),
+        _ => install_hooks(target, existing, agent, gate),
+    }
+}
+
+/// What takes our hooks out of a settings file.
+fn removal(target: Target, current: Option<&str>) -> Result<Change, ConfigError> {
+    let Some(text) = current else {
+        return Ok(Change::Keep("no file"));
+    };
+    match target {
+        Target::Antigravity => {
+            remove_antigravity(text).map(|left| left.map_or(Change::Remove, Change::Write))
+        }
+        Target::OpenCode => Ok(remove_opencode(text)),
+        _ => remove_hooks(text).map(Change::Write),
+    }
+}
+
+fn remove_opencode(existing: &str) -> Change {
+    if is_managed_opencode(existing) {
+        Change::Remove
+    } else {
+        Change::Keep("not managed by Hakoniwa")
+    }
+}
+
+/// The `hakoniwa.toml` to add agents to, and how the report names it.
+fn roster_file(opts: &ConnectOptions, project: &Path) -> (PathBuf, String) {
+    match &opts.config_path {
+        Some(p) => (p.clone(), p.display().to_string()),
+        None => (project.join("hakoniwa.toml"), "hakoniwa.toml".to_string()),
+    }
+}
+
+/// Gives every connected agent an `[[agents]]` entry in `hakoniwa.toml`.
+fn add_to_roster(
+    report: &mut String,
+    opts: &ConnectOptions,
+    project: &Path,
+) -> Result<(), ConfigError> {
+    let (path, label) = roster_file(opts, project);
+    let file = Edited::read(path, label)?;
+    let mut next = file.text().to_string();
+    for target in &opts.targets {
+        next = ensure_agent(&next, agent_id(opts, *target), target.spec().name)?;
+    }
+    if file.current.is_none() {
+        let first = opts.targets.first().map(|t| agent_id(opts, *t));
+        next.push_str(&first.map(pipeline_example).unwrap_or_default());
+    }
+    apply(report, &file, next, opts.dry_run)
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> {
@@ -384,12 +488,8 @@ fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> {
 
 /// Deletes a settings file that held only Hakoniwa's hooks, and its folder if that is left
 /// empty.
-fn remove_file(
-    report: &mut String,
-    path: &Path,
-    label: &str,
-    dry_run: bool,
-) -> Result<(), ConfigError> {
+fn remove_file(report: &mut String, file: &Edited, dry_run: bool) -> Result<(), ConfigError> {
+    let Edited { path, label, .. } = file;
     if dry_run {
         report.push_str(&format!(
             "would remove {label} (only Hakoniwa's hooks were in it)\n"
@@ -409,39 +509,37 @@ fn remove_file(
     Ok(())
 }
 
-/// Writes `next` to `path` when it differs from `current`, and says what happened.
+/// Writes `next` to `file` when it differs from what is there, and says what happened.
 fn apply(
     report: &mut String,
-    path: &Path,
-    label: &str,
-    current: Option<String>,
+    file: &Edited,
     next: String,
     dry_run: bool,
 ) -> Result<(), ConfigError> {
-    let verb = match &current {
-        Some(text) if *text == next => {
-            report.push_str(&format!("unchanged {label}\n"));
-            return Ok(());
-        }
-        Some(_) => "update",
-        None => "create",
-    };
-    if dry_run {
-        report.push_str(&format!("would {verb} {label}:\n"));
-        for line in next.lines() {
-            report.push_str(&format!("    {line}\n"));
-        }
+    let label = &file.label;
+    if file.current.as_ref() == Some(&next) {
+        report.push_str(&format!("unchanged {label}\n"));
         return Ok(());
     }
+    let verb = file.current.as_ref().map_or("create", |_| "update");
+    if dry_run {
+        let lines: String = next.lines().map(|l| format!("    {l}\n")).collect();
+        report.push_str(&format!("would {verb} {label}:\n{lines}"));
+        return Ok(());
+    }
+    write_file(&file.path, &next)?;
+    report.push_str(&format!("{verb}d {label}\n"));
+    Ok(())
+}
+
+fn write_file(path: &Path, text: &str) -> Result<(), ConfigError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| {
             ConfigError::with_cause(format!("failed to create '{}'", parent.display()), e)
         })?;
     }
-    fs::write(path, &next)
-        .map_err(|e| ConfigError::with_cause(format!("failed to write '{}'", path.display()), e))?;
-    report.push_str(&format!("{verb}d {label}\n"));
-    Ok(())
+    fs::write(path, text)
+        .map_err(|e| ConfigError::with_cause(format!("failed to write '{}'", path.display()), e))
 }
 
 const FLAGS: Table<ConnectOptions> = Table {
@@ -594,51 +692,61 @@ fn pipeline_example(role: &str) -> String {
 /// appended, unless the roster already has that id (compared without case). Existing text
 /// is kept byte for byte. An empty `existing` gives a new roster holding just this agent.
 pub fn ensure_agent(existing: &str, id: &str, harness: &str) -> Result<String, ConfigError> {
-    let roster = if existing.trim().is_empty() {
-        Vec::new()
-    } else {
-        let doc: toml_edit::DocumentMut = existing
-            .parse()
-            .map_err(|e| ConfigError::with_cause("hakoniwa.toml is not valid TOML", e))?;
-        let cfg = StudioConfig::parse_toml(existing)?;
-        // Without [[agents]] the loader falls back to the demo roster; that isn't the file's.
-        if doc.contains_key("agents") {
-            cfg.agents
-        } else {
-            Vec::new()
-        }
-    };
+    let roster = read_roster(existing)?;
     if roster.iter().any(|a| a.id.eq_ignore_ascii_case(id)) {
         return Ok(existing.to_string());
     }
+    let gap = gap_after(existing);
+    let entry = roster_entry(&roster, id, harness);
+    Ok(format!("{existing}{gap}{entry}"))
+}
 
-    let hotkey = ('1'..='9').find(|k| roster.iter().all(|a| a.hotkey != Some(*k)));
+/// What puts an empty line between `text` and what is added to it.
+fn gap_after(text: &str) -> &'static str {
+    match text {
+        "" => "",
+        _ if text.ends_with('\n') => "\n",
+        _ => "\n\n",
+    }
+}
+
+/// The agents `hakoniwa.toml` lists itself. Without `[[agents]]` the loader falls back to the
+/// demo roster; that isn't the file's.
+fn read_roster(text: &str) -> Result<Vec<AgentConfig>, ConfigError> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| ConfigError::with_cause("hakoniwa.toml is not valid TOML", e))?;
+    let cfg = StudioConfig::parse_toml(text)?;
+    Ok(if doc.contains_key("agents") {
+        cfg.agents
+    } else {
+        Vec::new()
+    })
+}
+
+/// An `[[agents]]` entry with a hotkey and an outfit nobody in `roster` has.
+fn roster_entry(roster: &[AgentConfig], id: &str, harness: &str) -> String {
+    let hotkey = ('1'..='9')
+        .find(|k| roster.iter().all(|a| a.hotkey != Some(*k)))
+        .map(|k| format!("hotkey = \"{k}\"\n"))
+        .unwrap_or_default();
     let outfit = OUTFITS
         .iter()
         .find(|c| roster.iter().all(|a| a.outfit != **c))
-        .copied()
-        .unwrap_or(OUTFITS[roster.len() % OUTFITS.len()]);
+        .unwrap_or(&OUTFITS[roster.len() % OUTFITS.len()]);
     let [r, g, b] = outfit.0;
     let mut name: String = id.chars().take(1).flat_map(char::to_uppercase).collect();
     name.extend(id.chars().skip(1));
-
-    let mut text = existing.to_string();
-    if !text.is_empty() {
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push('\n');
-    }
-    text.push_str("[[agents]]\n");
-    text.push_str(&format!("id = {}\n", toml_string(id)));
-    text.push_str(&format!("name = {}\n", toml_string(&name)));
-    text.push_str("station = \"Lounge\"\n");
-    text.push_str(&format!("harness = {}\n", toml_string(harness)));
-    if let Some(k) = hotkey {
-        text.push_str(&format!("hotkey = \"{k}\"\n"));
-    }
-    text.push_str(&format!("outfit = \"#{r:02X}{g:02X}{b:02X}\"\n"));
-    Ok(text)
+    format!(
+        "[[agents]]\nid = {}\nname = {}\nstation = \"Lounge\"\nharness = {}\n{hotkey}\
+         outfit = \"#{r:02X}{g:02X}{b:02X}\"\n",
+        toml_string(id),
+        toml_string(&name),
+        toml_string(harness),
+    )
 }
 
 /// A TOML basic string literal.
@@ -705,6 +813,37 @@ mod tests {
 
     fn parse(s: &str) -> Value {
         serde_json::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn every_target_has_its_spec() {
+        for (i, target) in parse_targets("all").unwrap().into_iter().enumerate() {
+            // Doesn't compile until a new target is added here, a reminder that it needs a
+            // spec, and a place in `TARGET_NAMES`, too.
+            let name = match target {
+                Target::Claude => "claude",
+                Target::Gemini => "gemini",
+                Target::Antigravity => "antigravity",
+                Target::Codex => "codex",
+                Target::OpenCode => "opencode",
+            };
+            assert_eq!(target.spec().name, name);
+            assert_eq!(target as usize, i, "{name}");
+        }
+        assert_eq!(parse_targets("all").unwrap().len(), SPECS.len());
+    }
+
+    #[test]
+    fn settings_that_arent_a_json_object_are_left_alone() {
+        let err = |text: &str| {
+            install_hooks(Target::Claude, text, "mina", false)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(err("{oops").contains("not valid JSON"));
+        assert!(err("[1]").contains("not a JSON object"));
+        assert!(err(r#"{"hooks": 1}"#).contains("'hooks' is not a JSON object"));
+        assert!(err(r#"{"hooks": {"Stop": 1}}"#).contains("'Stop' is not a list"));
     }
 
     #[test]
