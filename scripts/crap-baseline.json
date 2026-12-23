@@ -1,12 +1,1 @@
-{
-  "src/studio_renderer.rs IsometricAgent::tick_walk": 10.0,
-  "src/studio_renderer.rs IsometricStudioRenderer::cycle_protocol": 10.9,
-  "src/studio_renderer.rs IsometricStudioRenderer::extract_frame": 6.4,
-  "src/studio_renderer.rs IsometricStudioRenderer::procedural_office_bg": 6.0,
-  "src/studio_renderer.rs IsometricStudioRenderer::procedural_sprite_sheet": 9.0,
-  "src/studio_renderer.rs IsometricStudioRenderer::render": 12.0,
-  "src/studio_renderer.rs IsometricStudioRenderer::render_diorama": 7.1,
-  "src/studio_renderer.rs RenderMode::label": 7.0,
-  "src/studio_renderer.rs RenderMode::next": 7.0,
-  "src/studio_renderer.rs choose_protocol": 9.1
-}
+{}
