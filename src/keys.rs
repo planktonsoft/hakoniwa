@@ -40,10 +40,31 @@ const COMPLETING: &[(KeyCode, Act)] = &[
     (KeyCode::Down, |app| app.move_completion(1)),
 ];
 
-/// The keys that aren't characters: they work while you type, too.
-const CONTROLS: &[(KeyCode, Act)] = &[
-    (KeyCode::Tab, |app| app.cycle_focus(false)),
-    (KeyCode::BackTab, |app| app.cycle_focus(true)),
+/// While typing. Every other character is typed.
+const TYPING: &[(KeyCode, Act)] = &[
+    (KeyCode::Enter, |app| app.submit_command()),
+    (KeyCode::Esc, |app| app.typing = false),
+    (KeyCode::Backspace, |app| app.edit(Prompt::backspace)),
+    (KeyCode::Left, |app| app.edit(Prompt::left)),
+    (KeyCode::Right, |app| app.edit(Prompt::right)),
+    (KeyCode::Up, |app| app.edit(Prompt::older)),
+    (KeyCode::Down, |app| app.edit(Prompt::newer)),
+];
+
+/// While not typing. These come before an agent's own key.
+const OFFICE: &[(KeyCode, Act)] = &[
+    (KeyCode::Enter, |app| app.typing = true),
+    (KeyCode::Char('/'), |app| {
+        // What was typed before isn't lost or added to.
+        if app.input.is_empty() {
+            app.type_char('/');
+        }
+        app.typing = true;
+    }),
+    (KeyCode::Up, |app| {
+        app.edit(Prompt::older);
+        app.typing = true;
+    }),
     (KeyCode::Esc, |app| {
         if app.input.is_empty() {
             app.set_focus(None);
@@ -51,15 +72,15 @@ const CONTROLS: &[(KeyCode, Act)] = &[
             app.edit(Prompt::clear);
         }
     }),
+];
+
+/// While typing or not.
+const ALWAYS: &[(KeyCode, Act)] = &[
+    (KeyCode::Tab, |app| app.cycle_focus(false)),
+    (KeyCode::BackTab, |app| app.cycle_focus(true)),
     (KeyCode::PageUp, |app| app.scroll_log(LOG_PAGE)),
     (KeyCode::PageDown, |app| app.scroll_log(-LOG_PAGE)),
     (KeyCode::End, |app| app.scroll_log(isize::MIN)),
-    (KeyCode::Enter, |app| app.submit_command()),
-    (KeyCode::Backspace, |app| app.edit(Prompt::backspace)),
-    (KeyCode::Left, |app| app.edit(Prompt::left)),
-    (KeyCode::Right, |app| app.edit(Prompt::right)),
-    (KeyCode::Up, |app| app.edit(Prompt::older)),
-    (KeyCode::Down, |app| app.edit(Prompt::newer)),
 ];
 
 /// Characters with `Ctrl`, as in a shell.
@@ -68,9 +89,11 @@ const WITH_CTRL: &[(KeyCode, Act)] = &[
     (KeyCode::Char('w'), |app| app.edit(Prompt::delete_word)),
 ];
 
-/// Characters that do something while the prompt is empty. `p` is in [`shortcut`]. None may be
+/// Characters that do something while not typing. `p` is in [`shortcut`]. None may be
 /// an answer key ([`App::is_answer_key`]).
 const SHORTCUTS: &[(KeyCode, Act)] = &[
+    (KeyCode::Char('i'), |app| app.typing = true),
+    (KeyCode::Char(':'), |app| app.typing = true),
     (KeyCode::Char('['), |app| app.scroll_log(LOG_PAGE)),
     (KeyCode::Char(']'), |app| app.scroll_log(-LOG_PAGE)),
     (KeyCode::Char('d'), |app| {
@@ -95,7 +118,7 @@ const SHORTCUTS: &[(KeyCode, Act)] = &[
     (KeyCode::Char('t'), |app| {
         app.midnight_mode = !app.midnight_mode
     }),
-    (KeyCode::Char('q'), |app| app.should_quit = true),
+    (KeyCode::Char('q'), |app| app.ask_to_quit()),
 ];
 
 /// With an overlay open, whichever it is.
@@ -142,15 +165,24 @@ fn act(table: &[(KeyCode, Act)], app: &mut App, code: KeyCode) -> bool {
 
 fn press(app: &mut App, key: &KeyEvent) -> Vec<Effect> {
     let code = key.code;
-    match (app.has_overlay(), is_ctrl_char(key)) {
-        // The prompt is hidden behind the overlay.
-        (true, true) => Vec::new(),
-        (true, false) => press_on_overlay(app, code),
-        (false, true) => {
-            act(WITH_CTRL, app, code);
-            Vec::new()
-        }
-        (false, false) => press_in_office(app, code),
+    // Any other key takes a `q` that waits for a second one back.
+    app.quit_asked &= code == KeyCode::Char('q');
+    if is_ctrl_char(key) {
+        press_ctrl(app, code);
+    } else if app.has_overlay() {
+        return press_on_overlay(app, code);
+    } else if app.typing {
+        press_typing(app, code);
+    } else {
+        return press_in_office(app, code);
+    }
+    Vec::new()
+}
+
+fn press_ctrl(app: &mut App, code: KeyCode) {
+    // An overlay hides the prompt.
+    if app.typing && !app.has_overlay() {
+        act(WITH_CTRL, app, code);
     }
 }
 
@@ -160,12 +192,25 @@ fn is_ctrl_char(key: &KeyEvent) -> bool {
     key.code.as_char().is_some() && key.modifiers & ctrl_alt == KeyModifiers::CONTROL
 }
 
+fn press_typing(app: &mut App, code: KeyCode) {
+    if act_on_list(app, code) || act(TYPING, app, code) || act(ALWAYS, app, code) {
+        return;
+    }
+    if let Some(c) = code.as_char() {
+        app.type_char(c);
+    }
+}
+
+/// Does what `code` stands for in the completion list. `false` when none is open.
+fn act_on_list(app: &mut App, code: KeyCode) -> bool {
+    !app.completions().is_empty() && act(COMPLETING, app, code)
+}
+
 fn press_in_office(app: &mut App, code: KeyCode) -> Vec<Effect> {
-    let completing = !app.completions().is_empty() && act(COMPLETING, app, code);
-    if completing || act(CONTROLS, app, code) {
+    if act(OFFICE, app, code) || act(ALWAYS, app, code) {
         return Vec::new();
     }
-    code.as_char().map_or_else(Vec::new, |c| press_char(app, c))
+    code.as_char().map_or_else(Vec::new, |c| shortcut(app, c))
 }
 
 fn press_on_overlay(app: &mut App, code: KeyCode) -> Vec<Effect> {
@@ -185,28 +230,18 @@ fn own_keys(overlay: &Overlay) -> &'static [(KeyCode, Act)] {
     }
 }
 
-fn press_char(app: &mut App, c: char) -> Vec<Effect> {
-    if !app.input.is_empty() || c == '/' {
-        app.type_char(c);
-        return Vec::new();
-    }
+fn shortcut(app: &mut App, c: char) -> Vec<Effect> {
     // An agent's own key goes before the office's.
     if app.trigger_hotkey(c) {
         return Vec::new();
     }
-    shortcut(app, c)
-}
-
-fn shortcut(app: &mut App, c: char) -> Vec<Effect> {
     if app.is_answer_key(c) {
         return answer(app, c);
     }
     if c == 'p' {
         return vec![Effect::NextProtocol];
     }
-    if !act(SHORTCUTS, app, KeyCode::Char(c)) {
-        app.type_char(c);
-    }
+    act(SHORTCUTS, app, KeyCode::Char(c));
     Vec::new()
 }
 
@@ -297,7 +332,8 @@ mod tests {
     fn a_key_is_in_a_table_once_and_no_shortcut_is_an_answer() {
         let tables = [
             COMPLETING,
-            CONTROLS,
+            &[TYPING, ALWAYS].concat(),
+            &[OFFICE, ALWAYS].concat(),
             WITH_CTRL,
             SHORTCUTS,
             &[OVERLAY, DIFF_OVERLAY, OUTPUT_OVERLAY].concat(),
@@ -315,22 +351,94 @@ mod tests {
     }
 
     #[test]
-    fn characters_are_shortcuts_until_you_type() {
+    fn characters_are_shortcuts_until_the_prompt_is_opened() {
         let mut app = office();
         keys(&mut app, "btz");
         assert!(!app.hide_sidebar && app.midnight_mode != office().midnight_mode);
         assert_eq!(key(&mut app, KeyCode::Char('p')), [Effect::NextProtocol]);
-        assert!(app.input.is_empty());
+        // One that is no shortcut does nothing.
+        keys(&mut app, "x");
+        assert!(app.input.is_empty() && !app.typing);
 
-        keys(&mut app, "x/ qp");
+        keys(&mut app, "ix/ qp");
         assert_eq!(app.input.text(), "x/ qp");
         assert!(!app.should_quit);
         key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.input.text(), "x/ q");
+        // Esc keeps the line, and again clears it.
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.typing);
         assert_eq!(app.input.text(), "x/ q");
         key(&mut app, KeyCode::Esc);
         assert_eq!(app.input.text(), "");
         keys(&mut app, "q");
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn each_opening_key_starts_typing_and_goes_on_with_what_was_there() {
+        for (code, empty, draft) in [
+            (KeyCode::Char('/'), "/", "fix it"),
+            (KeyCode::Char('i'), "", "fix it"),
+            (KeyCode::Char(':'), "", "fix it"),
+            (KeyCode::Enter, "", "fix it"),
+            (KeyCode::Up, "sent", "sent"),
+        ] {
+            for (before, after) in [("", empty), ("fix it", draft)] {
+                let mut app = office();
+                app.input.set("sent");
+                app.submit_command();
+                app.input.set(before);
+                key(&mut app, code);
+                assert!(app.typing, "{code}");
+                assert_eq!(app.input.text(), after, "{code} on {before:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_can_be_answered_in_the_middle_of_a_line() {
+        let mut app = office();
+        keys(&mut app, "icheck ");
+        ask(&mut app);
+        keys(&mut app, "y");
+        assert!(app.current_approval().is_some(), "typed, not answered");
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(key(&mut app, KeyCode::Char('y')).len(), 1);
+        assert!(app.current_approval().is_none());
+        keys(&mut app, "i!");
+        assert_eq!(app.input.text(), "check y!");
+        key(&mut app, KeyCode::Enter);
+        assert!(!app.typing && app.input.is_empty());
+    }
+
+    #[test]
+    fn q_asks_again_while_there_is_work() {
+        let busy = |status: Vec<(bool, usize)>| {
+            let mut app = office();
+            app.run_status = status;
+            app
+        };
+        let mut idle = busy(vec![(false, 0)]);
+        keys(&mut idle, "q");
+        assert!(idle.should_quit);
+
+        for status in [vec![(true, 0)], vec![(false, 0), (false, 2)]] {
+            let mut app = busy(status);
+            keys(&mut app, "q");
+            assert!(app.quit_asked && !app.should_quit);
+            // Another key takes it back.
+            keys(&mut app, "tq");
+            assert!(!app.should_quit);
+            keys(&mut app, "q");
+            assert!(app.should_quit);
+        }
+        // Nothing else that has a `q` counts as the first one.
+        let mut app = busy(vec![(true, 0)]);
+        keys(&mut app, "iq");
+        key(&mut app, KeyCode::Esc);
+        keys(&mut app, "oqq");
+        assert!(app.quit_asked && !app.should_quit);
     }
 
     #[test]
@@ -352,6 +460,11 @@ mod tests {
         key(&mut app, KeyCode::Tab);
         assert_eq!(app.input.text(), format!("{} ", list[1].text));
         assert_eq!(app.focus, None);
+        // Left with Esc, the list is closed.
+        key(&mut app, KeyCode::Esc);
+        app.input.set("/");
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Some(0));
     }
 
     #[test]
@@ -374,10 +487,14 @@ mod tests {
     #[test]
     fn ctrl_with_another_character_neither_types_nor_acts() {
         let mut app = office();
-        for c in ('a'..='z').chain('4'..='7') {
-            ctrl(&mut app, c);
+        for typing in [false, true] {
+            app.typing = typing;
+            for c in ('a'..='z').chain('4'..='7') {
+                ctrl(&mut app, c);
+            }
+            assert!(app.input.is_empty() && !app.should_quit && !app.has_overlay());
+            assert_eq!(app.typing, typing);
         }
-        assert!(app.input.is_empty() && !app.should_quit && !app.has_overlay());
         // AltGr is Ctrl and Alt on some systems, and types.
         let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
         let event = Event::Key(KeyEvent::new(KeyCode::Char('@'), altgr));
@@ -391,6 +508,7 @@ mod tests {
             let mut app = office();
             ask(&mut app);
             app.input.set("half typed");
+            app.typing = true;
             app.open_diff_for(None);
             if open == "o" {
                 app.open_output_for(0);
@@ -408,7 +526,7 @@ mod tests {
     #[test]
     fn up_and_down_go_through_the_history_unless_a_list_is_open() {
         let mut app = office();
-        for line in ["/coffee", "hello"] {
+        for line in ["/coffee", "ihello"] {
             keys(&mut app, line);
             key(&mut app, KeyCode::Enter);
         }
@@ -416,6 +534,7 @@ mod tests {
         assert!(!app.completions().is_empty());
         key(&mut app, KeyCode::Up);
         assert_eq!(app.input.text(), "/", "the list has the keys");
+        key(&mut app, KeyCode::Esc);
         key(&mut app, KeyCode::Esc);
 
         // A recalled command opens no list, so the keys go on through the history.
@@ -566,7 +685,7 @@ mod tests {
         assert_eq!(key(&mut app, KeyCode::F(5)), []);
         assert!(!app.should_quit);
         // Enter submits what was typed.
-        keys(&mut app, "hello");
+        keys(&mut app, "ihello");
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.input.text(), "");
     }

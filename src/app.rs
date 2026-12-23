@@ -263,6 +263,10 @@ pub struct App {
     /// Per agent (same order as `agents`): what the inspector card shows.
     pub info: Vec<AgentInfo>,
     pub input: Prompt,
+    /// Keys go into the prompt. If not, they are shortcuts, and what was typed waits.
+    pub typing: bool,
+    /// `q` was pressed while there is work, and quits if it is pressed again.
+    pub quit_asked: bool,
     pub midnight_mode: bool,
     pub hide_sidebar: bool,
     /// Optional studio session cost budget in USD (warns in header at 80% / 100%).
@@ -455,6 +459,8 @@ impl App {
             focus: None,
             info,
             input: Prompt::default(),
+            typing: false,
+            quit_asked: false,
             midnight_mode: cfg.midnight_mode,
             hide_sidebar: false,
             budget_usd: cfg.budget_usd,
@@ -982,7 +988,9 @@ impl App {
         self.push_log(format!("[{}] {msg}", self.agents[idx].name));
     }
 
+    /// Does what the prompt says, and goes back to the shortcuts.
     pub fn submit_command(&mut self) {
+        self.typing = false;
         let cmd = self.input.send();
         if cmd.is_empty() {
             return;
@@ -1177,6 +1185,23 @@ impl App {
             self.open_output_for(idx);
         }
         true
+    }
+
+    /// Quits, but asks for a second time if that would stop work.
+    pub fn ask_to_quit(&mut self) {
+        self.should_quit = self.quit_asked || self.work_to_stop().is_none();
+        self.quit_asked = true;
+    }
+
+    /// What quitting now would stop.
+    pub fn work_to_stop(&self) -> Option<String> {
+        let busy = |&&(running, queued): &&(bool, usize)| running || queued > 0;
+        match (self.run_status.iter().filter(busy).count(), &self.chain) {
+            (0, None) => None,
+            (0, Some(_)) => Some("the pipeline waits until you start Hakoniwa again".into()),
+            (1, _) => Some("an agent is working and will be stopped".into()),
+            (n, _) => Some(format!("{n} agents are working and will be stopped")),
+        }
     }
 
     fn quit_command(&mut self, words: &[&str]) -> bool {
@@ -4864,6 +4889,24 @@ role = "Ren"
     }
 
     use StageStatus::{Active, Done, Failed, Pending};
+
+    #[test]
+    fn quitting_a_pipeline_asks_even_when_no_agent_works() {
+        let mut app = chain_app();
+        assert_eq!(app.work_to_stop(), None);
+        command(&mut app, "/pipeline fix login");
+        let waits = app.work_to_stop().unwrap();
+        assert!(waits.contains("pipeline waits"), "{waits}");
+        app.ask_to_quit();
+        assert!(!app.should_quit);
+        app.ask_to_quit();
+        assert!(app.should_quit);
+
+        // Its agent at work is what quitting stops.
+        app.run_status = vec![(true, 0)];
+        let stops = app.work_to_stop().unwrap();
+        assert!(stops.contains("an agent"), "{stops}");
+    }
 
     #[test]
     fn a_pipeline_runs_each_stage_with_reviews_a_gate_and_the_last_result() {

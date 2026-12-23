@@ -159,7 +159,7 @@ pub fn draw_with_hits(
         height: area.height.saturating_sub(4),
         ..area
     };
-    if !app.has_overlay() {
+    if app.typing && !app.has_overlay() {
         draw_completions(f, above, app, &p);
     }
     hits
@@ -364,6 +364,14 @@ const HINTS: [&str; 7] = [
     "[q] ",
 ];
 
+/// The keys in the header while typing.
+const TYPING_HINTS: [&str; 4] = [
+    "[Enter] send  [Tab] complete  [↑] earlier  [Esc] shortcuts ",
+    "[Enter] send  [Esc] shortcuts ",
+    "[Esc] shortcuts ",
+    "[Esc] ",
+];
+
 fn draw_header(f: &mut Frame, area: Rect, app: &App, p: &Palette, mode: LayoutMode) {
     let status = header_status(app, p);
     let used: usize = status.iter().map(|s| s.content.chars().count()).sum();
@@ -410,18 +418,25 @@ fn cost_color(cost: f64, budget: Option<f64>, p: &Palette) -> Color {
     }
 }
 
-/// The hotkeys that fit in `room` columns.
+/// What the keys do now, in `room` columns.
 fn header_hint(app: &App, mode: LayoutMode, room: usize) -> Option<String> {
     let fits = |hint: &String| hint.chars().count() <= room;
-    let keys = hotkey_hint(app);
-    let mut hints = HINTS.iter().map(|hint| hint.replace("{keys}", &keys));
-    let hint = hints.find(fits)?;
+    let hint = hints(app).into_iter().find(fits)?;
     let theme = match mode {
         LayoutMode::Mini => "",
         _ if app.midnight_mode => "☾ ",
         _ => "☀ ",
     };
     Some(format!("{theme}{hint}")).filter(fits)
+}
+
+/// What the keys do now, the longest hint first.
+fn hints(app: &App) -> Vec<String> {
+    if app.typing {
+        return TYPING_HINTS.map(str::to_string).to_vec();
+    }
+    let keys = hotkey_hint(app);
+    HINTS.map(|hint| hint.replace("{keys}", &keys)).to_vec()
 }
 
 /// The agents' hotkeys for the header, e.g. `[1-3]`, or `[1..n]` when there are none.
@@ -1006,6 +1021,9 @@ fn approval_keys(app: &App, req: &ApprovalRequest, w: usize) -> String {
         let fits = all.iter().find(|(min, _)| w >= *min);
         fits.map_or(String::new(), |(_, keys)| keys.to_string())
     };
+    if app.typing {
+        return "  [Esc] to answer ".to_string();
+    }
     if app.can_change_scope(req) {
         return scope_keys(app, req, w);
     }
@@ -1343,6 +1361,34 @@ fn draw_completions(f: &mut Frame, above: Rect, app: &App, p: &Palette) {
 }
 
 fn draw_prompt(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    if app.typing {
+        draw_open_prompt(f, area, app, p);
+    } else {
+        draw_closed_prompt(f, area, app, p);
+    }
+}
+
+/// While the keys are shortcuts: how to type, or the line that waits.
+fn draw_closed_prompt(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let mut block = rounded(p.border);
+    let room = (block.inner(area).width as usize).saturating_sub(2);
+    let (before, after) = app.input.around_cursor();
+    let draft = format!("{before}{after}");
+    let stopping = app.work_to_stop().filter(|_| app.quit_asked);
+    let line = if let Some(work) = stopping {
+        Span::styled(format!("Press q again to quit: {work}"), fg(Color::Yellow))
+    } else if draft.is_empty() {
+        Span::styled("Press / for commands and skills", fg(p.dim))
+    } else {
+        let keys = Line::from(Span::styled(" [i] edit · [Esc] clear ", fg(p.dim)));
+        block = block.title_bottom(keys.right_aligned());
+        Span::styled(last_columns(&draft, room).to_string(), fg(p.dim))
+    };
+    let line = Line::from(vec![Span::styled("› ", fg(p.dim)), line]);
+    f.render_widget(Paragraph::new(line).block(block), area);
+}
+
+fn draw_open_prompt(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let block = rounded(p.accent);
     let inner = block.inner(area);
     // Two columns for the `›`, one for the cursor after the text.
@@ -1754,8 +1800,9 @@ mod tests {
             }],
         };
         let mut r = renderer();
-        assert!(!screen(&app, &mut r, 160, 48).contains("Tab complete"));
         app.input.set("/");
+        assert!(!screen(&app, &mut r, 160, 48).contains("Tab complete"));
+        app.typing = true;
         let s = screen(&app, &mut r, 160, 48);
         assert!(s.contains("Tab complete"), "{s}");
         assert!(s.contains("start an agent's work"));
@@ -1786,13 +1833,18 @@ mod tests {
         let ask = r#"{"request_id":"r1","agent":"mina","approval":"Push to main"}"#;
         app.apply_event(crate::events::parse_jsonl_line(ask).unwrap().unwrap());
         app.input.set("/");
+        app.typing = true;
         for (w, h) in [(60, 14), (80, 24), (160, 48)] {
             let s = screen(&app, &mut renderer(), w, h);
             assert!(
                 s.contains("Tab complete") && s.contains("⚠ APPROVAL"),
                 "{s}"
             );
+            // Y would be typed.
+            assert!(s.contains("[Esc] to answer") && !s.contains("[Y]"), "{s}");
         }
+        app.typing = false;
+        assert!(screen(&app, &mut renderer(), 160, 48).contains("[Y] approve"));
     }
 
     /// The prompt bar's text at `width`, and the character its cursor lights up.
@@ -1812,6 +1864,7 @@ mod tests {
     #[test]
     fn the_prompt_shows_the_cursor_wherever_it_is() {
         let mut app = App::from_config(&StudioConfig::default());
+        app.typing = true;
         let row = |app: &App| prompt_row(app, 15);
         app.input.set("0123456789");
         assert_eq!(
@@ -1837,6 +1890,34 @@ mod tests {
         // Wide characters count for two columns.
         app.input.set("日本語日本語日本語");
         assert!(row(&app).0.ends_with('▏'), "{:?}", row(&app));
+    }
+
+    #[test]
+    fn the_prompt_and_header_say_whether_keys_type() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let mut r = renderer();
+        let mut shows = |app: &App, wanted: &[&str], not: &[&str]| {
+            let s = screen(app, &mut r, 160, 48);
+            assert!(wanted.iter().all(|w| s.contains(w)), "{wanted:?}: {s}");
+            assert!(!not.iter().any(|w| s.contains(w)), "{not:?}: {s}");
+        };
+        shows(&app, &["Press / for", "[q] quit"], &["▏", "[Enter] send"]);
+        app.typing = true;
+        shows(&app, &["▏", "[Enter] send"], &["Press / for", "[q] quit"]);
+        app.input.set("half a line");
+        app.typing = false;
+        shows(&app, &["› half a line", "[Esc] clear"], &["▏", "Press"]);
+
+        // Asked once, `q` says what quitting stops.
+        app.quit_asked = true;
+        shows(&app, &["half a line"], &["Press q again"]);
+        for (status, work) in [
+            (vec![(true, 1), (false, 0)], "an agent is working"),
+            (vec![(true, 0), (false, 1)], "2 agents are working"),
+        ] {
+            app.run_status = status;
+            shows(&app, &["Press q again to quit", work], &["half a line"]);
+        }
     }
 
     #[test]
