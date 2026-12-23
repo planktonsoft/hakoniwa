@@ -12,7 +12,7 @@ idle_lounge_secs = 120     # seconds without events before an agent rests in the
 # max_parallel_runs = 4    # most agent runs, setups, teardowns and suites at once (default: half the cores)
 # What the runs Hakoniwa starts may do without asking: "default" (Claude asks here before an
 # edit, Gemini is denied it), "accept-edits" or "auto". An agent can have its own.
-permission_mode = "accept-edits"
+permission_mode = "auto"
 
 # What `connect --gate` lets Gemini CLI, Antigravity and OpenCode do without asking here.
 # Protected files (.env, .git, this file, ...) always ask. See the README.
