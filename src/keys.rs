@@ -63,7 +63,8 @@ const OFFICE: &[(KeyCode, Act)] = &[
     }),
     (KeyCode::Up, |app| {
         app.edit(Prompt::older);
-        app.typing = true;
+        // Nothing was sent yet: a stray key shouldn't turn the shortcuts off.
+        app.typing = app.input.is_recalled();
     }),
     (KeyCode::Esc, |app| {
         if app.input.is_empty() {
@@ -166,7 +167,7 @@ fn act(table: &[(KeyCode, Act)], app: &mut App, code: KeyCode) -> bool {
 fn press(app: &mut App, key: &KeyEvent) -> Vec<Effect> {
     let code = key.code;
     // Any other key takes a `q` that waits for a second one back.
-    app.quit_asked &= code == KeyCode::Char('q');
+    app.quit_asked &= code == KeyCode::Char('q') && !is_ctrl_char(key);
     if is_ctrl_char(key) {
         press_ctrl(app, code);
     } else if app.has_overlay() {
@@ -397,6 +398,13 @@ mod tests {
     }
 
     #[test]
+    fn up_opens_nothing_before_a_line_was_sent() {
+        let mut app = office();
+        key(&mut app, KeyCode::Up);
+        assert!(!app.typing);
+    }
+
+    #[test]
     fn a_request_can_be_answered_in_the_middle_of_a_line() {
         let mut app = office();
         keys(&mut app, "icheck ");
@@ -429,6 +437,10 @@ mod tests {
             assert!(app.quit_asked && !app.should_quit);
             // Another key takes it back.
             keys(&mut app, "tq");
+            assert!(!app.should_quit);
+            ctrl(&mut app, 'q');
+            assert!(!app.quit_asked);
+            keys(&mut app, "q");
             assert!(!app.should_quit);
             keys(&mut app, "q");
             assert!(app.should_quit);
