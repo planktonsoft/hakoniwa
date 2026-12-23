@@ -102,12 +102,13 @@ fn install_opencode(
     agent: &str,
     gate: bool,
 ) -> Result<String, ConfigError> {
-    if let Some(text) = existing {
-        if !text.trim().is_empty() && !text.starts_with(OPENCODE_MARKER) {
-            return Err(ConfigError::new(
-                "opencode plugin already exists and isn't managed by Hakoniwa; move it aside first",
-            ));
-        }
+    if let Some(text) = existing
+        && !text.trim().is_empty()
+        && !text.starts_with(OPENCODE_MARKER)
+    {
+        return Err(ConfigError::new(
+            "opencode plugin already exists and isn't managed by Hakoniwa; move it aside first",
+        ));
     }
     let agent_json = serde_json::to_string(agent)
         .map_err(|e| ConfigError::with_cause("failed to encode agent id", e))?;

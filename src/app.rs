@@ -511,14 +511,13 @@ impl App {
             error,
             ..
         } = &mut self.overlay
+            && *worktree == res.worktree
         {
-            if *worktree == res.worktree {
-                *loading = false;
-                *branch = res.branch;
-                *lines = res.lines;
-                *error = res.error;
-                *scroll = (*scroll).min(lines.len().saturating_sub(1));
-            }
+            *loading = false;
+            *branch = res.branch;
+            *lines = res.lines;
+            *error = res.error;
+            *scroll = (*scroll).min(lines.len().saturating_sub(1));
         }
     }
 
@@ -744,13 +743,13 @@ impl App {
     pub fn apply_event(&mut self, ev: StudioEvent) -> Option<WireDecision> {
         let mut agent_idx = ev.agent.as_deref().and_then(|q| self.find_agent_index(q));
 
-        if let Some(ref query) = ev.agent {
-            if agent_idx.is_none() {
-                if self.auto_spawn_agents && !query.trim().is_empty() {
-                    agent_idx = Some(self.spawn_agent(query.trim()));
-                } else {
-                    self.push_log(format!("[warn] Unknown agent '{query}' in event"));
-                }
+        if let Some(ref query) = ev.agent
+            && agent_idx.is_none()
+        {
+            if self.auto_spawn_agents && !query.trim().is_empty() {
+                agent_idx = Some(self.spawn_agent(query.trim()));
+            } else {
+                self.push_log(format!("[warn] Unknown agent '{query}' in event"));
             }
         }
 
@@ -788,10 +787,10 @@ impl App {
             }
         }
 
-        if ev.withdraw {
-            if let Some(id) = ev.request_id.as_deref() {
-                self.withdraw_approval(id);
-            }
+        if ev.withdraw
+            && let Some(id) = ev.request_id.as_deref()
+        {
+            self.withdraw_approval(id);
         }
 
         let mut auto_decision: Option<WireDecision> = None;
@@ -832,17 +831,17 @@ impl App {
                 let name = self.agents[idx].name.clone();
                 self.push_log(format!("[{name}] -> {}", station.as_str()));
             }
-        } else if let (Some(idx), Some(alert)) = (agent_idx, ev.alert) {
-            if auto_decision.is_none() {
-                self.agents[idx].is_alert = alert;
-            }
+        } else if let (Some(idx), Some(alert)) = (agent_idx, ev.alert)
+            && auto_decision.is_none()
+        {
+            self.agents[idx].is_alert = alert;
         }
 
         if let Some(msg) = ev.log {
-            if let Some(idx) = agent_idx {
-                if self.agents[idx].station != Station::Lounge {
-                    self.set_bubble(idx, &msg);
-                }
+            if let Some(idx) = agent_idx
+                && self.agents[idx].station != Station::Lounge
+            {
+                self.set_bubble(idx, &msg);
             }
             let formatted = match agent_idx {
                 Some(idx) => format!("[{}] {msg}", self.agents[idx].name),
@@ -1254,13 +1253,12 @@ impl App {
                         scroll,
                         follow,
                     } = &mut self.overlay
+                        && *agent_idx == i
                     {
-                        if *agent_idx == i {
-                            if *follow {
-                                *scroll = 0;
-                            } else {
-                                *scroll = (*scroll + 1).min(out.len().saturating_sub(1));
-                            }
+                        if *follow {
+                            *scroll = 0;
+                        } else {
+                            *scroll = (*scroll + 1).min(out.len().saturating_sub(1));
                         }
                     }
                     if self.agents[i].station != Station::Lounge {
@@ -1346,13 +1344,13 @@ impl App {
                 }
                 RunUpdate::Finished(rec) => {
                     self.info[i].last_run = Some(rec.clone());
-                    if let Some(cost) = rec.cost_usd.filter(|&c| c > 0.0) {
-                        if self.info[i].usage.cost_usd <= 0.0 {
-                            self.info[i].usage.add(UsageStats {
-                                cost_usd: cost,
-                                ..UsageStats::default()
-                            });
-                        }
+                    if let Some(cost) = rec.cost_usd.filter(|&c| c > 0.0)
+                        && self.info[i].usage.cost_usd <= 0.0
+                    {
+                        self.info[i].usage.add(UsageStats {
+                            cost_usd: cost,
+                            ..UsageStats::default()
+                        });
                     }
                 }
                 _ => {}
@@ -1429,12 +1427,12 @@ impl App {
         };
         let req = self.approvals.remove(pos).expect("position is in range");
         self.push_log_for(req.agent_idx, format!("[GATE] withdrawn: {}", req.summary));
-        if let Some(idx) = req.agent_idx.filter(|&i| !self.waiting_at_gate(i)) {
-            if idx < self.agents.len() {
-                self.agents[idx].is_alert = false;
-                let home = self.agents[idx].home_station;
-                self.walk_agent(idx, home);
-            }
+        if let Some(idx) = req.agent_idx.filter(|&i| !self.waiting_at_gate(i))
+            && idx < self.agents.len()
+        {
+            self.agents[idx].is_alert = false;
+            let home = self.agents[idx].home_station;
+            self.walk_agent(idx, home);
         }
     }
 
@@ -1655,10 +1653,10 @@ impl App {
                         Err(e) => return self.fail_stage(e.trim_start_matches("[warn] ").into()),
                     };
                     // A ticket's own run gets a new tag; the ticket follows it.
-                    if kind == RunKind::Work {
-                        if let Some(t) = self.ticket_mut(ticket) {
-                            t.tag = tag;
-                        }
+                    if kind == RunKind::Work
+                        && let Some(t) = self.ticket_mut(ticket)
+                    {
+                        t.tag = tag;
                     }
                 }
                 // Then the tickets not started yet, up to the caps.

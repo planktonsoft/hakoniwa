@@ -210,10 +210,10 @@ impl Gate<'_> {
     /// Waits for a place. Fails when the job was cancelled meanwhile: its chain stopped.
     fn enter(&self) -> Result<Option<crate::dispatch::CapGuard>, String> {
         let place = self.cap.map(|c| c.take());
-        if let Some((set, tag)) = self.cancelled {
-            if set.lock().unwrap_or_else(|e| e.into_inner()).contains(tag) {
-                return Err("cancelled: its chain stopped".into());
-            }
+        if let Some((set, tag)) = self.cancelled
+            && set.lock().unwrap_or_else(|e| e.into_inner()).contains(tag)
+        {
+            return Err("cancelled: its chain stopped".into());
         }
         Ok(place)
     }
@@ -383,10 +383,10 @@ fn ensure_gated(tools: &Tools, req: &WorktreeRequest, gate: &Gate) -> Result<Rea
     }
 
     // A new slot's ports are checked before git is touched, so a busy one costs nothing.
-    if let Some((first, count)) = req.probe {
-        if let Some(port) = busy_port(first, count) {
-            return Err(Failure::PortBusy(port));
-        }
+    if let Some((first, count)) = req.probe
+        && let Some(port) = busy_port(first, count)
+    {
+        return Err(Failure::PortBusy(port));
     }
     if let Some(parent) = req.path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;

@@ -481,15 +481,14 @@ fn parse_claude_line(line: &str) -> Option<StreamItem> {
             let content = v.get("message")?.get("content")?.as_array()?;
             let mut out = String::new();
             for block in content {
-                if block.get("type").and_then(Value::as_str) == Some("text") {
-                    if let Some(t) = block.get("text").and_then(Value::as_str) {
-                        if !t.is_empty() {
-                            if !out.is_empty() {
-                                out.push('\n');
-                            }
-                            out.push_str(t);
-                        }
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(t) = block.get("text").and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    if !out.is_empty() {
+                        out.push('\n');
                     }
+                    out.push_str(t);
                 }
             }
             (!out.is_empty()).then_some(StreamItem::Text(out))
@@ -1339,12 +1338,12 @@ impl Dispatcher {
                             if r.text.is_none() && !answer.is_empty() {
                                 r.text = Some(answer.to_string());
                             }
-                            if !a.emitted_text {
-                                if let Some(text) = &r.text {
-                                    for l in text.lines() {
-                                        if !l.trim().is_empty() {
-                                            out_lines.push(l.to_string());
-                                        }
+                            if !a.emitted_text
+                                && let Some(text) = &r.text
+                            {
+                                for l in text.lines() {
+                                    if !l.trim().is_empty() {
+                                        out_lines.push(l.to_string());
                                     }
                                 }
                             }

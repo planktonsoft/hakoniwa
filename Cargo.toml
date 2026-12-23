@@ -1,7 +1,7 @@
 [package]
 name = "hakoniwa"
 version = "0.8.0"
-edition = "2021"
+edition = "2024"
 # ratatui 0.30 needs Rust 1.88
 rust-version = "1.88"
 repository = "https://github.com/planktonsoft/hakoniwa"
