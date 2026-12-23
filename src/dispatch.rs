@@ -51,6 +51,9 @@ pub const OPENCODE_BIN_ENV: &str = "HAKONIWA_OPENCODE_BIN";
 const RUN_VERSION: u32 = 1;
 /// How long a cancelled run gets to exit after SIGTERM before it is killed.
 const KILL_GRACE: Duration = Duration::from_secs(3);
+/// How long a failed run waits for the rest of its stderr. Something it left running can hold
+/// it open for much longer.
+const STDERR_GRACE: Duration = Duration::from_secs(1);
 /// Lines of stderr kept to explain a failed run.
 const STDERR_TAIL: usize = 20;
 
@@ -1198,7 +1201,7 @@ struct Active {
     emitted_text: bool,
     /// Whether a terminal Stop/Turn wire event was already written for stream-driven harnesses.
     emitted_stop: bool,
-    stderr: Arc<Mutex<VecDeque<String>>>,
+    stderr: ErrorTail,
     cancelled_at: Option<Instant>,
     killed: bool,
 }
@@ -1295,7 +1298,7 @@ impl Active {
 
     /// The end of what the run wrote to stderr, if anything.
     fn last_errors(&self) -> Option<String> {
-        let tail = self.stderr.lock().map(|t| t.clone()).unwrap_or_default();
+        let tail = self.stderr.read_out();
         let skipped = tail.len().saturating_sub(5);
         let lines: Vec<String> = tail.into_iter().skip(skipped).collect();
         Some(lines.join("\n")).filter(|s| !s.trim().is_empty())
@@ -1668,9 +1671,7 @@ impl Dispatcher {
 
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
-        let tail = Arc::new(Mutex::new(VecDeque::new()));
         read_stdout(stdout, serial, self.tx.clone());
-        read_stderr(stderr, Arc::clone(&tail));
         Ok(Active {
             serial,
             run_id,
@@ -1682,7 +1683,7 @@ impl Dispatcher {
             usage: UsageStats::default(),
             emitted_text: false,
             emitted_stop: false,
-            stderr: tail,
+            stderr: ErrorTail::of(stderr),
             cancelled_at: None,
             killed: false,
         })
@@ -1778,13 +1779,14 @@ fn skill_notes(done: &RunSkills) -> Vec<String> {
 }
 
 /// The record of a run that ended with `status`.
-fn record(a: Active, status: Option<ExitStatus>) -> RunRecord {
+fn record(mut a: Active, status: Option<ExitStatus>) -> RunRecord {
     let exit_code = status.and_then(|s| s.code());
     let cancelled = a.cancelled_at.is_some();
     let answer = a.answer();
-    let errors = a.last_errors();
-    let result = a.result.unwrap_or_default();
+    let result = a.result.take().unwrap_or_default();
     let ok = !cancelled && exit_code == Some(0) && !result.is_error;
+    let failed = !ok && !cancelled;
+    let error = failed.then(|| a.last_errors()).flatten();
     let cost = Some(a.usage.cost_usd).filter(|&c| c > 0.0);
     RunRecord {
         v: RUN_VERSION,
@@ -1797,7 +1799,7 @@ fn record(a: Active, status: Option<ExitStatus>) -> RunRecord {
         exit_code,
         result: result.text.or(answer),
         cost_usd: result.cost_usd.or(cost),
-        error: errors.filter(|_| !ok && !cancelled),
+        error,
         tag: a.spec.tag,
     }
 }
@@ -1829,27 +1831,53 @@ fn read_stdout(stdout: ChildStdout, serial: u64, tx: mpsc::Sender<Msg>) {
     });
 }
 
-/// Keeps the last lines of stderr, to explain a failure.
-fn read_stderr(stderr: ChildStderr, tail: Arc<Mutex<VecDeque<String>>>) {
-    std::thread::spawn(move || {
-        let mut reader = BufReader::new(stderr);
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf).trim_end().to_string();
-                    if let Ok(mut t) = tail.lock() {
-                        t.push_back(line);
-                        while t.len() > STDERR_TAIL {
-                            t.pop_front();
-                        }
-                    }
-                }
-            }
+/// The last lines of a run's stderr, to explain a failure.
+struct ErrorTail {
+    lines: Arc<Mutex<VecDeque<String>>>,
+    /// Closes once stderr has been read to its end.
+    end: mpsc::Receiver<()>,
+}
+
+impl ErrorTail {
+    fn of(stderr: ChildStderr) -> Self {
+        let lines = Arc::new(Mutex::new(VecDeque::new()));
+        let (open, end) = mpsc::channel();
+        let tail = Arc::clone(&lines);
+        std::thread::spawn(move || {
+            read_stderr(stderr, &tail);
+            drop(open);
+        });
+        Self { lines, end }
+    }
+
+    /// The lines, once the run is over. It ends when its stdout does, and stderr may be a
+    /// moment behind.
+    fn read_out(&self) -> VecDeque<String> {
+        // Either way there is nothing more to wait for: it was all read, or time is up.
+        let _ = self.end.recv_timeout(STDERR_GRACE);
+        self.lines.lock().map(|t| t.clone()).unwrap_or_default()
+    }
+}
+
+fn read_stderr(stderr: ChildStderr, tail: &Mutex<VecDeque<String>>) {
+    let mut reader = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => keep_line(tail, String::from_utf8_lossy(&buf).trim_end()),
         }
-    });
+    }
+}
+
+fn keep_line(tail: &Mutex<VecDeque<String>>, line: &str) {
+    if let Ok(mut t) = tail.lock() {
+        t.push_back(line.to_string());
+        while t.len() > STDERR_TAIL {
+            t.pop_front();
+        }
+    }
 }
 
 /// Sends SIGTERM (or SIGKILL with `kill`) to the run, and to everything it started when it
@@ -3865,6 +3893,22 @@ prompt = "Run the tests."
         let log = fs::read_to_string(dir.join(".hakoniwa/runs.jsonl")).unwrap();
         let rec: RunRecord = serde_json::from_str(log.lines().next().unwrap()).unwrap();
         assert!(rec.cancelled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failure_says_why_even_when_stderr_comes_after_the_end() {
+        let dir = temp_dir("late-stderr");
+        let mut paths = paths(&dir);
+        // The run is over once its stdout closes; what it left behind explains the failure.
+        let script = "#!/bin/sh\n(sleep 0.2; echo 'no credit' >&2) >/dev/null &\nexit 7\n";
+        paths.claude_bin = fake_bin(&dir, "late-claude", script);
+        let mut d = Dispatcher::new(paths, true);
+        d.submit(spec("mina", "check it"));
+        let updates = settle(&mut d, 1);
+        let rec = finished(&updates)[0];
+        assert_eq!(rec.exit_code, Some(7));
+        assert_eq!(rec.error.as_deref(), Some("no credit"));
         let _ = fs::remove_dir_all(&dir);
     }
 
