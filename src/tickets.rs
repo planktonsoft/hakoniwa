@@ -1,5 +1,6 @@
 //! Lists the tickets a `per_ticket` pipeline stage works through (#33): the project's open
-//! GitHub issues labelled `ready-for-agent`, through `gh`.
+//! GitHub issues labelled `ready-for-agent`, and named issues that could be worked without
+//! the label (#166), through `gh`.
 //!
 //! The app core never runs `gh`. It asks for a list with
 //! [`crate::app::TicketAction::List`]; the shell calls [`Lister::request`], and hands
@@ -70,41 +71,45 @@ fn with_old_fields<'a>(
     }
 }
 
-/// Lists the ready tickets, and says why each of the `named` issues that has no ready ticket
-/// of its own, neither itself nor a child, can't be worked. Only such an issue costs extra
-/// calls, and a failed one refuses only the issues it concerns.
+/// Lists the ready tickets, plus each of the `named` issues that has no ready ticket of its
+/// own, neither itself nor a child: as an unlabelled ticket when it could be worked on its
+/// own, else with why not. Only such an issue costs extra calls, and a failed one refuses
+/// only the issues it concerns.
 pub fn list_tickets(
     gh: &Path,
     project: &Path,
     named: &BTreeSet<u64>,
 ) -> Result<TicketList, String> {
-    let tickets = list_ready(gh, project)?;
+    let mut tickets = list_ready(gh, project)?;
     let missing = without_tickets(named, &choose_tickets(tickets.clone(), named));
-    let skips = if missing.is_empty() {
-        Vec::new()
-    } else {
-        why_not(gh, project, &missing)
-    };
+    if missing.is_empty() {
+        return Ok(tickets.into());
+    }
+    let (unlabelled, skips) = look_into(gh, project, &missing);
+    tickets.extend(unlabelled);
     Ok(TicketList { tickets, skips })
 }
 
-/// Why each `missing` named issue can't be worked. One that could be on its own still lacks
-/// the label, and this version never works an issue without it.
-fn why_not(gh: &Path, project: &Path, missing: &[u64]) -> Vec<Skip> {
+/// Each `missing` named issue as an unlabelled ticket, or why it can't be worked.
+fn look_into(gh: &Path, project: &Path, missing: &[u64]) -> (Vec<Ticket>, Vec<Skip>) {
     let open = list_open(gh, project);
     let look_up = |n: u64| (n, look_up(gh, project, n));
     let records = to_look_up(missing, &open)
         .into_iter()
         .map(look_up)
         .collect();
-    let only_unlabelled = |ticket: Ticket| Skip {
-        number: ticket.number,
-        reason: format!("#{} only lacks the {READY_LABEL} label", ticket.number),
-    };
-    let decided = decide(missing, &open, &records).into_iter();
-    decided
-        .map(|d| d.map_or_else(|skip| skip, only_unlabelled))
-        .collect()
+    let mut unlabelled = Vec::new();
+    let mut skips = Vec::new();
+    for decided in decide(missing, &open, &records) {
+        match decided {
+            Ok(ticket) => unlabelled.push(Ticket {
+                unlabelled: true,
+                ..ticket
+            }),
+            Err(skip) => skips.push(skip),
+        }
+    }
+    (unlabelled, skips)
 }
 
 /// What to ask `gh` about every open issue, and the same for a `gh` older than sub-issues.
@@ -245,6 +250,7 @@ fn parse_list(json: &str) -> Result<Vec<Ticket>, String> {
                 .into_iter()
                 .chain(parents_in(&i.body))
                 .collect(),
+            unlabelled: false,
         })
         .collect())
 }
@@ -337,11 +343,13 @@ pub(crate) mod tests {
                     number: 12,
                     title: "Add a parser".into(),
                     parents: vec![],
+                    unlabelled: false,
                 },
                 Ticket {
                     number: 9,
                     title: "Fix login".into(),
                     parents: vec![],
+                    unlabelled: false,
                 },
             ]
         );
@@ -479,20 +487,26 @@ esac"#,
     }
 
     #[test]
-    fn a_named_issue_without_a_ready_ticket_is_looked_up_and_refused() {
+    fn a_named_issue_without_a_ready_ticket_is_looked_up_and_offered_or_refused() {
         let dir = temp_dir("lookup");
         let ready = r#"[{"number":9,"title":"A"}]"#;
         let open = r#"[{"number":9,"title":"A","labels":[{"name":"ready-for-agent"}]},{"number":42,"title":"Fix the login","body":"","labels":[{"name":"needs-triage"}]},{"number":43,"title":"T","labels":[{"name":"wontfix"}]}]"#;
         let gh = stand_in_gh(&dir, ready, open, STANDALONE);
         let list = list_tickets(&gh, &dir, &named(&[9, 42, 43, 44])).unwrap();
-        assert_eq!(list.tickets.len(), 1);
+        let tickets: Vec<_> = list
+            .tickets
+            .iter()
+            .map(|t| (t.number, t.unlabelled))
+            .collect();
+        assert_eq!(
+            tickets,
+            [(9, false), (42, true)],
+            "#42 only lacks the label"
+        );
+        assert_eq!(list.tickets[1].title, "Fix the login");
         assert_eq!(
             list.skips,
             [
-                Skip {
-                    number: 42,
-                    reason: "#42 only lacks the ready-for-agent label".into()
-                },
                 Skip {
                     number: 43,
                     reason: "#43 is labelled wontfix".into()

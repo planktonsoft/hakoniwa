@@ -739,6 +739,7 @@ mod tests {
                     title: "One".into(),
                     body: String::new(),
                     base_branch: "main".into(),
+                    remove_label: true,
                 },
                 folder,
             })

@@ -14,7 +14,8 @@
 //!   pull request into the ticket before's branch (or the default branch for the first).
 //!   The folder stays at that commit, detached, so the next ticket builds on it without
 //!   moving a branch that is already shipped. The issue loses its
-//!   `ready-for-agent` label: it isn't waiting for an agent any more.
+//!   `ready-for-agent` label: it isn't waiting for an agent any more. One picked up without
+//!   it keeps its labels.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,6 +40,9 @@ pub struct ShipRequest {
     /// The branch the pull request goes into: the ticket before's, or the default branch.
     /// The ticket's commits are counted from its copy on `origin`.
     pub base_branch: String,
+    /// Whether to take the issue's `ready-for-agent` label off once its pull request is
+    /// open: not for a ticket picked up without it.
+    pub remove_label: bool,
 }
 
 /// A ticket's pull request, opened (or found already open).
@@ -233,18 +237,24 @@ pub fn ship(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<Shipped, Str
     commit_ticket(tools, dir, req, &branch)?;
     push_branch(tools, dir, req, &branch)?;
     let url = pull_request(tools, dir, req, &branch)?;
-    let warning = run(
-        &tools.gh,
-        dir,
-        &["issue", "edit", &n, "--remove-label", READY_LABEL],
-    )
-    .err()
-    .map(|e| format!("#{n} kept its {READY_LABEL} label: {e}"));
+    let warning = if req.remove_label {
+        remove_label(tools, dir, &n)
+    } else {
+        None
+    };
     Ok(Shipped {
         branch,
         url,
         warning,
     })
+}
+
+/// Takes `ready-for-agent` off issue `n`; a failure is only a warning, as the pull request
+/// is open.
+fn remove_label(tools: &Tools, dir: &Path, n: &str) -> Option<String> {
+    let edit = ["issue", "edit", n, "--remove-label", READY_LABEL];
+    let failed = run(&tools.gh, dir, &edit).err();
+    failed.map(|e| format!("#{n} kept its {READY_LABEL} label: {e}"))
 }
 
 /// Moves to the ticket's branch and commits what is in the folder, if anything.
@@ -428,6 +438,7 @@ mod tests {
             title: format!("Ticket {ticket}"),
             body: format!("Closes #{ticket}"),
             base_branch: base.into(),
+            remove_label: true,
         }
     }
 
@@ -483,6 +494,27 @@ mod tests {
                 "pr list --head hakoniwa/issue-13 --state open --json url --jq .[0].url // empty",
                 "pr create --base hakoniwa/issue-12 --head hakoniwa/issue-13 --title Ticket 13 --body Closes #13",
                 "issue edit 13 --remove-label ready-for-agent",
+            ]
+        );
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn a_ticket_picked_up_without_the_label_keeps_its_labels() {
+        let (work, tools) = repo("unlabelled", "");
+        prepare(&tools, &work).unwrap();
+        fs::write(work.join("a.txt"), "a\n").unwrap();
+        let req = ShipRequest {
+            remove_label: false,
+            ..request(42, "main")
+        };
+        let shipped = ship(&tools, &work, &req).unwrap();
+        assert_eq!(shipped.warning, None);
+        assert_eq!(
+            gh_calls(&work),
+            [
+                "pr list --head hakoniwa/issue-42 --state open --json url --jq .[0].url // empty",
+                "pr create --base main --head hakoniwa/issue-42 --title Ticket 42 --body Closes #42",
             ]
         );
         let _ = fs::remove_dir_all(work.parent().unwrap());

@@ -6,9 +6,13 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+### Added
+
+- `/pipeline` can work a named issue that isn't labelled `ready-for-agent`, once you say so. When the issue passes every check (open, not a pull request, never split into sub-issues, nothing open filed under it, not blocked, not labelled `wontfix`, `needs-info` or `ready-for-human`), the approval bar asks, naming each such issue by number and title. `Y` works them with the ready tickets; `N` leaves them out and works only the ready ones, or fails the stage when none is left. Auto mode and Always Allow rules never answer it, and `A` counts as one `Y`. A restart asks again without starting work, and shipping such an issue leaves its labels alone (#166).
+
 ### Changed
 
-- When `/pipeline` names an issue that has no `ready-for-agent` ticket, Hakoniwa looks it up and says why it can't be worked: closed or not found, open sub-issues, a `wontfix`, `needs-info` or `ready-for-human` label, a pull request, sub-issues it has or had, an open blocker, or only the missing label. When it can't tell, it refuses and says why. The reasons show in the approval bar when nothing can be worked, and as warnings in the log when other named issues are worked (#165).
+- When `/pipeline` names an issue that has no `ready-for-agent` ticket, Hakoniwa looks it up and says why it can't be worked: closed or not found, open sub-issues, a `wontfix`, `needs-info` or `ready-for-human` label, a pull request, sub-issues it has or had, or an open blocker. When it can't tell, it refuses and says why. The reasons show in the approval bar when nothing can be worked, and as warnings in the log when other named issues are worked (#165).
 
 ## [0.10.0] - 2026-12-24
 

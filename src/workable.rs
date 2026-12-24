@@ -40,6 +40,7 @@ impl OpenIssue {
             number: self.number,
             title: self.title.clone(),
             parents: self.parents(),
+            unlabelled: false,
         }
     }
 }
@@ -358,6 +359,7 @@ mod tests {
                 number: 42,
                 title: "Issue 42".into(),
                 parents: vec![3, 9],
+                unlabelled: false,
             })]
         );
     }

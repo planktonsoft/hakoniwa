@@ -436,7 +436,13 @@ A `per_ticket` stage can work your `ready-for-agent` issues in four ways:
 | + `[worktrees]` | one at a time | its own worktree | a branch per ticket, or stacked pull requests with `ship` |
 | + `[worktrees]` and a pool (`role = ["mina", "kai"]`) | several at once | its own worktree | the tickets merged and tested on `hakoniwa/integration`, plus a separate pull request each with `ship` |
 
-To work one issue rather than the whole backlog, name it: `/pipeline #67`, `/pipeline start issue 67`, `/pipeline issues 12 and 14`, or a link to it. The stage then runs the named issues that are labelled `ready-for-agent`, and the labelled issues filed directly under them: GitHub sub-issues, or issues whose body has the parent under a `## Parent` heading or in a line starting `Part of #67`. A named issue with no ready ticket of its own is looked up (one list of all open issues, then one `gh api` call per issue still in question), and Hakoniwa says why it can't be worked, using the first reason that applies:
+To work one issue rather than the whole backlog, name it: `/pipeline #67`, `/pipeline start issue 67`, `/pipeline issues 12 and 14`, or a link to it. The stage then runs the named issues that are labelled `ready-for-agent`, and the labelled issues filed directly under them: GitHub sub-issues, or issues whose body has the parent under a `## Parent` heading or in a line starting `Part of #67`. A named issue with no ready ticket of its own is looked up (one list of all open issues, then one `gh api` call per issue still in question). If it could be worked on its own, Hakoniwa asks before working it, in the approval bar:
+
+> Pipeline: tdd: #42 Fix the login isn't labelled ready-for-agent. Work it anyway? N works only #67.
+
+The question names only the unlabelled issues, by number and title, so a number from a passing mention or another repository's link is easy to spot. `Y` works them along with the ready tickets. `N` leaves them out, says so in the log, and works only the ready ones; with none left, `N` fails the stage and ends the pipeline. The question is never answered for you: `permission_mode = "auto"` and Always Allow rules cover what an agent may do during its run, not whether an issue is worked, so it waits with no time limit. `A` counts as one `Y` and saves no rule. For an unattended run, label the issues first. A restart asks the same question again without starting anything, `/pipeline` says the chain is `asking about unlabelled tickets`, and `/pipeline stop` withdraws it. An issue worked this way keeps its labels: shipping it doesn't try to remove a `ready-for-agent` label it never had.
+
+Otherwise Hakoniwa says why the issue can't be worked, using the first reason that applies:
 
 - `#n is closed, a pull request, or not found`
 - `#n has open sub-issues, none labelled ready-for-agent`: an open issue names it as its parent, natively or in its text. Label those tickets instead.
@@ -444,11 +450,10 @@ To work one issue rather than the whole backlog, name it: `/pipeline #67`, `/pip
 - `#n is a pull request`
 - `#n has or had sub-issues (k total)`: also when they are all done, so a finished spec isn't built again as one ticket.
 - `#n is blocked by k open issues`
-- `#n only lacks the ready-for-agent label`: label it, and it is worked.
 
-When Hakoniwa can't tell, it refuses and says so: a failed `gh` call (`couldn't look up #n: …`), an open list of 1000 issues or more, or a GitHub that sends no sub-issue or blocker counts (`couldn't tell whether #n is blocked`). It never works an issue without the label. A closed child linked only in an issue's text is found neither way, so such a finished spec reads as only lacking the label.
+When Hakoniwa can't tell, it refuses and says so: a failed `gh` call (`couldn't look up #n: …`), an open list of 1000 issues or more, or a GitHub that sends no sub-issue or blocker counts (`couldn't tell whether #n is blocked`). A closed child linked only in an issue's text is found neither way, so such a finished spec is offered as an unlabelled issue: check the title before you press `Y`.
 
-When other named issues have tickets, those are worked and the log warns with each reason. When none has, the approval bar asks with the reasons: fix the cause, then `Y` lists again, or `N` fails the stage. An input that names no issue works the whole backlog, with no extra `gh` calls, as does one whose every named issue has a ready ticket.
+When other named issues have tickets, those are worked and the log warns with each reason. When none has, the approval bar asks with the reasons: fix the cause, then `Y` lists again, or `N` fails the stage. An input that names no issue works only the `ready-for-agent` backlog, with no extra `gh` calls, as does one whose every named issue has a ready ticket.
 
 The next three sections cover `ship`, `[worktrees]` and pools. Without `ship`, Hakoniwa opens no pull requests and leaves the issues open and labelled, so the next `/pipeline` would work them again: merge the work and close them, or take the label off, first.
 

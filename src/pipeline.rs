@@ -34,6 +34,9 @@ pub enum Phase {
     /// Waiting for Y/N on listing the stage's tickets again: the list failed, or had none
     /// for the issues the input names.
     Unlisted,
+    /// Waiting for Y/N before working named issues that lack `ready-for-agent`: the
+    /// chain's [`PipelineState::awaiting`] tickets.
+    Unlabelled,
     /// A parallel stage's tickets are being merged and tested together.
     Integrate,
 }
@@ -458,7 +461,8 @@ pub struct StageThreads {
     pub threads: Vec<Thread>,
 }
 
-/// An open issue labelled `ready-for-agent`, for a `per_ticket` stage.
+/// An open issue a `per_ticket` stage works: labelled `ready-for-agent`, or named and
+/// [`Ticket::unlabelled`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ticket {
     pub number: u64,
@@ -466,6 +470,11 @@ pub struct Ticket {
     /// The issues it was filed under.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parents: Vec<u64>,
+    /// A named issue picked up without the `ready-for-agent` label, once you said to work
+    /// it: shipping it leaves its labels alone. Left out of the file when false, so a state
+    /// saved before it loads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlabelled: bool,
 }
 
 impl Ticket {
@@ -494,8 +503,9 @@ pub fn without_tickets(named: &BTreeSet<u64>, chosen: &[Ticket]) -> Vec<u64> {
     named.iter().copied().filter(missing).collect()
 }
 
-/// What listing a `per_ticket` stage's tickets found: the `ready-for-agent` tickets, and
-/// each named issue with no ready ticket of its own, with why it can't be worked.
+/// What listing a `per_ticket` stage's tickets found: the `ready-for-agent` tickets and the
+/// [`Ticket::unlabelled`] named issues that could be worked on their own, and each other
+/// named issue with no ready ticket of its own, with why it can't be worked.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TicketList {
     pub tickets: Vec<Ticket>,
@@ -648,6 +658,11 @@ pub struct PipelineState {
     /// A `per_ticket` stage's tickets, once listed (oldest first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tickets: Option<Vec<TicketRun>>,
+    /// The tickets chosen for the stage while you're asked whether to work the unlabelled
+    /// ones among them. Kept apart from [`PipelineState::tickets`]: a chain with tickets
+    /// counts as working them, and these aren't started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting: Vec<Ticket>,
     /// The tag of the ticket list a `per_ticket` stage is waiting for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<String>,
@@ -685,6 +700,7 @@ impl PipelineState {
             parked: Vec::new(),
             busy_slots: Vec::new(),
             tickets: None,
+            awaiting: Vec::new(),
             listing: None,
             list_error: None,
             shipping: None,
@@ -708,6 +724,7 @@ impl PipelineState {
         self.result = None;
         self.review = Review::default();
         self.tickets = None;
+        self.awaiting = Vec::new();
         self.listing = None;
         self.list_error = None;
         if per_ticket {
@@ -1040,6 +1057,42 @@ fn body_with(t: &TicketRun, goal: &str, note: Option<String>) -> String {
     out
 }
 
+/// The question before working the `chosen` tickets, some of them unlabelled: names only
+/// those, by number and title, and says which ready ones your N would still work.
+pub fn unlabelled_question(chosen: &[Ticket]) -> String {
+    let (unlabelled, ready): (Vec<&Ticket>, Vec<&Ticket>) =
+        chosen.iter().partition(|t| t.unlabelled);
+    let headings: Vec<String> = unlabelled.iter().map(|t| t.heading()).collect();
+    let (is, it) = if headings.len() == 1 {
+        ("isn't", "it")
+    } else {
+        ("aren't", "them")
+    };
+    let label = crate::tickets::READY_LABEL;
+    let question = format!(
+        "{} {is} labelled {label}. Work {it} anyway?",
+        headings.join(", ")
+    );
+    if ready.is_empty() {
+        return question;
+    }
+    let ready: Vec<u64> = ready.iter().map(|t| t.number).collect();
+    format!("{question} N works only {}.", ticket_list(&ready))
+}
+
+/// How many `tickets` a stage starts on, for the log; `whose` says which issues they are
+/// for. Never calls an unlabelled ticket `ready-for-agent`.
+pub fn tickets_found(tickets: &[Ticket], whose: &str) -> String {
+    let label = crate::tickets::READY_LABEL;
+    let n = tickets.len();
+    let s = if n == 1 { "" } else { "s" };
+    match tickets.iter().filter(|t| t.unlabelled).count() {
+        0 => format!("{n} {label} ticket{s}{whose}"),
+        k if k == n => format!("{n} ticket{s}{whose} (not labelled {label})"),
+        k => format!("{n} ticket{s}{whose} ({k} not labelled {label})"),
+    }
+}
+
 /// `#1, #2`.
 pub fn ticket_list(tickets: &[u64]) -> String {
     let numbers: Vec<String> = tickets.iter().map(|n| format!("#{n}")).collect();
@@ -1280,6 +1333,7 @@ mod tests {
                 number,
                 title: String::new(),
                 parents: vec![number / 2],
+                unlabelled: false,
             })
             .collect();
         for bits in 0..32u64 {
@@ -1491,6 +1545,7 @@ mod tests {
                     number: 9,
                     title: "Fix login".into(),
                     parents: vec![],
+                    unlabelled: false,
                 },
                 tag: None,
                 result: Some("Done.".into()),
@@ -1517,6 +1572,7 @@ mod tests {
                     number: 10,
                     title: "Fix logout".into(),
                     parents: vec![],
+                    unlabelled: false,
                 })
             },
             TicketRun {
@@ -1525,6 +1581,7 @@ mod tests {
                     number: 12,
                     title: "Add a parser".into(),
                     parents: vec![],
+                    unlabelled: false,
                 })
             },
         ]);
@@ -1565,6 +1622,19 @@ mod tests {
         let t = &load(&path).unwrap().unwrap().tickets.unwrap()[0];
         assert_eq!((&t.worktree, t.setup_completed), (&None, false));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_state_from_0_10_0_loads_and_is_saved_without_the_new_fields() {
+        let json = r##"{"v":3,"input":"#9","stage":1,"phase":"main","outputs":["x"],
+            "serial":2,"tickets":[{"number":9,"title":"Fix login","parents":[3]}]}"##;
+        let state: PipelineState = serde_json::from_str(json).unwrap();
+        let tickets = state.tickets.as_ref().unwrap();
+        assert!(!tickets[0].ticket.unlabelled);
+        assert!(state.awaiting.is_empty());
+        let saved = serde_json::to_string(&state).unwrap();
+        assert!(!saved.contains("unlabelled"), "{saved}");
+        assert!(!saved.contains("awaiting"), "{saved}");
     }
 
     #[test]
@@ -1649,6 +1719,7 @@ mod tests {
                 number,
                 title: String::new(),
                 parents: vec![number / 2],
+                unlabelled: false,
             })
             .collect();
         // Named issues include 6, which is neither a ticket nor a parent of any ready ticket.
@@ -1718,12 +1789,14 @@ mod tests {
             number: 1,
             title: "One".into(),
             parents: vec![],
+            unlabelled: false,
         });
         t1.slot = Some(0);
         let t2 = TicketRun::new(Ticket {
             number: 2,
             title: "Two".into(),
             parents: vec![],
+            unlabelled: false,
         });
         s.tickets = Some(vec![t1, t2]);
         s.busy_slots = vec![1];
@@ -1744,6 +1817,7 @@ mod tests {
             number: 1,
             title: "One".into(),
             parents: vec![],
+            unlabelled: false,
         });
         t1.preparing = Some("prep-1".into());
         s.tickets = Some(vec![t1]);
@@ -1790,12 +1864,14 @@ mod tests {
             number: 1,
             title: "One".into(),
             parents: vec![],
+            unlabelled: false,
         });
         assigned.agent = Some("mina".into());
         let mut finished = TicketRun::new(Ticket {
             number: 2,
             title: "Two".into(),
             parents: vec![],
+            unlabelled: false,
         });
         finished.agent = Some("kai".into());
         finished.result = Some("done".into());
@@ -1831,6 +1907,7 @@ mod tests {
             number: 1,
             title: "First".into(),
             parents: vec![],
+            unlabelled: false,
         });
         shipped.branch = Some("hakoniwa/issue-1".into());
         shipped.pr = Some("https://github.com/o/r/pull/1".into());
@@ -1838,6 +1915,7 @@ mod tests {
             number: 2,
             title: "Second".into(),
             parents: vec![],
+            unlabelled: false,
         });
         next.review.held = Some("blocked by Ren".into());
         s.tickets = Some(vec![shipped, next]);
@@ -1879,6 +1957,7 @@ mod tests {
             number: 1,
             title: "First".into(),
             parents: vec![],
+            unlabelled: false,
         });
         t1.branch = Some("hakoniwa/issue-1".into());
         t1.pr = Some("https://github.com/o/r/pull/1".into());
@@ -1888,6 +1967,7 @@ mod tests {
             number: 2,
             title: "Second".into(),
             parents: vec![],
+            unlabelled: false,
         });
         let stacked = pr_body(&t2, "goal", Some(&t1));
         assert!(stacked.contains("Closes #2."));
