@@ -14,8 +14,8 @@ use crate::{
     dispatch::{RunRecord, RunUpdate, UsageStats},
     events::{StudioEvent, WIRE_VERSION, WireDecision},
     pipeline::{
-        Exchange, NextStep, Pending, Phase, PipelineState, RunKind, Speaker, StageThreads, Ticket,
-        TicketRun,
+        Exchange, NextStep, Pending, Phase, PipelineState, RunKind, Speaker, StageThreads,
+        Standing, Thread, Ticket, TicketRun,
     },
     prompt::Prompt,
     ship::{Prepared, ShipAnswer, Shipped},
@@ -113,8 +113,9 @@ pub enum Overlay {
     },
     List {
         list: List,
-        /// First visible row from the top.
-        scroll: usize,
+        /// First visible row from the top. `None` until it is drawn, as only then it is known
+        /// where the list starts: see [`Self::place_list`].
+        scroll: Option<usize>,
     },
 }
 
@@ -132,6 +133,33 @@ pub enum List {
     Requests,
     /// Every key and command.
     Help,
+    /// The pipeline's reviews and fix rounds: the inspected agent's, or everyone's.
+    Reviews,
+}
+
+/// A reviewed piece of a pipeline's work, with what the REVIEWS window says about it.
+#[derive(Clone, Debug)]
+pub struct ReviewThread {
+    /// The name of its stage.
+    pub stage: String,
+    /// The most fix rounds it can get; `None` when its stage isn't configured any more.
+    pub max_rounds: Option<u32>,
+    pub standing: Standing,
+    pub worker: Option<Speaker>,
+    /// Who reviews or fixes it now.
+    pub busy: Vec<Speaker>,
+    pub thread: Thread,
+}
+
+impl ReviewThread {
+    /// Whether the agent worked on it, reviewed it, or is about to have.
+    fn involves(&self, id: &str, name: &str) -> bool {
+        let others = self.worker.iter().chain(&self.busy);
+        self.thread
+            .speakers()
+            .chain(others)
+            .any(|who| who.is(id, name))
+    }
 }
 
 /// Work for the shell, produced by commands such as `/run @dev <prompt>`, by who does it.
@@ -372,7 +400,7 @@ struct Builtin {
     run: Command,
 }
 
-const BUILTINS: [Builtin; 10] = [
+const BUILTINS: [Builtin; 11] = [
     Builtin {
         name: "run",
         args: "@agent <prompt>",
@@ -408,6 +436,12 @@ const BUILTINS: [Builtin; 10] = [
         args: "[@agent]",
         what: "open the agent's live output stream",
         run: App::output_command,
+    },
+    Builtin {
+        name: "reviews",
+        args: "[@agent]",
+        what: "show reviewer feedback and fix-round replies",
+        run: App::reviews_command,
     },
     Builtin {
         name: "move",
@@ -733,17 +767,20 @@ impl App {
                 *scroll = scrolled(*scroll, delta.saturating_neg(), lines.len());
             }
             // How many rows there are is known once they are drawn: see
-            // [`Self::limit_list_scroll`].
+            // [`Self::place_list`].
             Overlay::List { scroll, .. } => {
-                *scroll = scroll.saturating_add_signed(delta.saturating_neg());
+                let row = scroll.unwrap_or(0);
+                *scroll = Some(row.saturating_add_signed(delta.saturating_neg()));
             }
         }
     }
 
-    /// Takes back scrolling past `end`, the last place the drawn list scrolls to.
-    pub fn limit_list_scroll(&mut self, end: usize) {
+    /// Fixes where the open list is, once it was drawn: at its row `start` when it was just
+    /// opened, so that what comes in later doesn't move it, and never past `end`, the last
+    /// place it scrolls to.
+    pub fn place_list(&mut self, start: usize, end: usize) {
         if let Overlay::List { scroll, .. } = &mut self.overlay {
-            *scroll = (*scroll).min(end);
+            *scroll = Some(scroll.unwrap_or(start).min(end));
         }
     }
 
@@ -754,7 +791,7 @@ impl App {
             scroll,
         } = &mut self.overlay
         {
-            *scroll = 0;
+            *scroll = Some(0);
         }
     }
 
@@ -766,7 +803,7 @@ impl App {
     }
 
     pub fn open_list(&mut self, list: List) {
-        self.overlay = Overlay::List { list, scroll: 0 };
+        self.overlay = Overlay::List { list, scroll: None };
     }
 
     /// Hakoniwa's own commands and the agents', and what they do.
@@ -1311,6 +1348,21 @@ impl App {
         true
     }
 
+    /// Shows the reviews; with an agent named, inspects it first, as the window follows that.
+    fn reviews_command(&mut self, words: &[&str]) -> bool {
+        match words {
+            [] => self.open_list(List::Reviews),
+            [agent_q] => {
+                if let Some(idx) = self.named_agent(agent_q) {
+                    self.set_focus(Some(idx));
+                    self.open_list(List::Reviews);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Quits, but asks for a second time if that would stop work.
     pub fn ask_to_quit(&mut self) {
         self.should_quit = self.quit_asked || self.work_to_stop().is_none();
@@ -1402,6 +1454,9 @@ impl App {
         let mut out = self.completions_of(word, first);
         let mut seen = HashSet::new();
         out.retain(|c| seen.insert(c.text.clone()));
+        // What is typed already comes first, so that `Tab` keeps `/review` as it is and doesn't
+        // make it `/reviews`.
+        out.sort_by_key(|c| c.text != word);
         // `/` or `@` alone lists everything; a finished word lists nothing more.
         if matches!(&out[..], [only] if only.text == word) {
             out.clear();
@@ -1935,6 +1990,64 @@ impl App {
             });
         }
         stages
+    }
+
+    /// The review threads the inspected agent has a part in, or all of them, in the order of
+    /// the stages and their tickets.
+    pub fn reviews(&self) -> Vec<ReviewThread> {
+        let finished = self.chain.as_ref().map_or(usize::MAX, |c| c.archive.len());
+        let stages = self.review_threads().into_iter().enumerate();
+        let threads = stages.flat_map(|(i, stage)| {
+            let threads = stage.threads.into_iter();
+            threads.map(move |t| self.review_thread(&stage.stage, t, i >= finished))
+        });
+        let who = self.focus.map(|i| &self.agents[i]);
+        threads
+            .filter(|t| who.is_none_or(|a| t.involves(&a.id, &a.name)))
+            .collect()
+    }
+
+    /// `thread` of the stage `stage`, which is the running one when `live`.
+    fn review_thread(&self, stage: &str, thread: Thread, live: bool) -> ReviewThread {
+        let ticket = thread.ticket.as_ref().map(|t| t.number);
+        let configured = self.stages.iter().find(|s| s.name == stage);
+        let now = || self.worker(ticket).ok().filter(|_| live);
+        let worker = thread.worker().cloned();
+        ReviewThread {
+            stage: stage.to_string(),
+            max_rounds: configured.map(|s| s.max_fix_rounds),
+            standing: thread.standing(live),
+            worker: worker.or_else(|| now().map(|i| self.speaker(&self.agents[i].id))),
+            busy: if live {
+                self.busy_on(ticket)
+            } else {
+                Vec::new()
+            },
+            thread,
+        }
+    }
+
+    /// Who reviews or fixes a piece of the current stage's work now, or will once its
+    /// worktree is ready.
+    fn busy_on(&self, ticket: Option<u64>) -> Vec<Speaker> {
+        let chain = self.chain.iter();
+        chain
+            .flat_map(|c| c.waiting.iter().chain(&c.parked))
+            .filter(|run| {
+                let (kind, about) = self.run_role(run);
+                kind != RunKind::Work && about == ticket
+            })
+            .map(|run| self.speaker(&run.agent))
+            .collect()
+    }
+
+    /// The agent with this id, as review threads name it.
+    fn speaker(&self, id: &str) -> Speaker {
+        let idx = self.find_agent_index(id);
+        Speaker {
+            id: Some(id.to_string()),
+            name: idx.map_or(id, |i| &self.agents[i].name).to_string(),
+        }
     }
 
     pub fn start_pipeline(&mut self, input: &str) {
@@ -3151,13 +3264,7 @@ impl App {
         let run = chain.waiting.remove(pos);
         self.chain_changed = true;
         let (kind, ticket) = self.run_role(&run);
-        let name = self
-            .find_agent_index(&run.agent)
-            .map_or(run.agent.clone(), |i| self.agents[i].name.clone());
-        let by = Speaker {
-            id: Some(run.agent),
-            name,
-        };
+        let by = self.speaker(&run.agent);
         if ok {
             self.stage_run_done(kind, ticket, by, text.unwrap_or_default());
         } else {
@@ -5112,10 +5219,16 @@ role = "reviewer"
             "a plugin skill by its own name"
         );
         app.input.set("/RE");
-        assert_eq!(texts_of(&app), ["/resume", "/review"]);
+        assert_eq!(texts_of(&app), ["/resume", "/reviews", "/review"]);
         app.input.set("/hk:");
         assert!(texts_of(&app).iter().all(|t| t.starts_with("/hk:")));
         app.input.set("/review");
+        assert_eq!(
+            texts_of(&app),
+            ["/review", "/reviews"],
+            "the typed one first"
+        );
+        app.input.set("/reviews");
         assert!(app.completions().is_empty(), "nothing left to complete");
         app.input.set("/review ");
         assert!(app.completions().is_empty());
@@ -5155,7 +5268,7 @@ role = "reviewer"
         for c in "/re".chars() {
             app.type_char(c);
         }
-        app.move_completion(1);
+        app.move_completion(2);
         assert!(app.accept_completion());
         assert_eq!(app.input.text(), "/review ");
         assert!(
@@ -5173,7 +5286,7 @@ role = "reviewer"
         app.input.set("/re");
         app.move_completion(-1);
         assert_eq!(
-            app.completions()[app.completion_index(2)].text,
+            app.completions()[app.completion_index(3)].text,
             "/review",
             "wraps around"
         );
@@ -5881,6 +5994,7 @@ role = "qa"
             (review.accepted, review.passed, &review.held),
             (true, false, &None)
         );
+        assert_eq!(app.reviews()[0].standing, Standing::Accepted);
     }
 
     fn prepared_on(branch: &str) -> crate::ship::Prepared {
@@ -6444,6 +6558,8 @@ role = "rev"
             })
             .collect();
         assert_eq!(outcome, [(1, true, false, false), (2, false, false, true)]);
+        let standings: Vec<_> = app.reviews().iter().map(|t| t.standing).collect();
+        assert_eq!(standings, [Standing::Accepted, Standing::Failed]);
     }
 
     const IG: &str = "/work/.worktrees/integration";

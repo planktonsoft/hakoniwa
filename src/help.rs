@@ -22,6 +22,7 @@ pub const SECTIONS: [Section; 4] = [
                 "approve it and always allow the same; S changes how much that covers",
             ),
             ("v", "show every waiting request in full"),
+            ("r", "the pipeline's reviews and fix rounds"),
             (
                 "Tab Shift+Tab",
                 "inspect the next or previous agent; or click its row in TEAM",

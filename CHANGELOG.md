@@ -13,13 +13,14 @@ Each release's section here becomes its notes on the GitHub release.
 - The office names the agent you inspect: in its title and, in Diorama without a graphics protocol, over its head (#59).
 - The keys in the approval bar can be clicked. A click on the office, or on empty space in TEAM, stops inspecting (#60).
 - As a pipeline's review or fix round ends, the activity log and the agent's speech bubble say what it came to. Under a reviewer's name they show the stage or ticket, the verdict (`passed`, `blocked` or `no verdict`) and the first finding. Under the worker's name they show the fix round (`fix 1/2`) and the first line of the reply. The bubble shows even when the agent has gone to the Lounge, and comes before what others say (#146).
+- `r` or `/reviews [@agent]` opens the REVIEWS window, with every review and fix round of the pipeline's stages and tickets in full, and how each stands. It opens at the latest round, follows the agent you inspect, and `Y` / `N` answer from it (#147).
 
 ### Changed
 
 - Inspecting an agent no longer hides its log on a small screen: where the log is short, the agent's card is a single line (#57).
 - When a `per_ticket` stage can't list its tickets (GitHub's rate limit, no network), the pipeline waits at that stage and asks: `Y` lists again, `N` stops it. It used to end, and the stages before it had to run again.
 - A pipeline's fix round lets the worker push back: where a reviewer's finding doesn't apply, the worker says why instead of changing the work, and the reviewers' next round reads that reply (#145).
-- A pipeline keeps every review and fix round of each stage and ticket, also in its saved state, and the last pipeline's rounds stay until the next starts. Nothing shows them yet (#145).
+- A pipeline keeps every review and fix round of each stage and ticket, also in its saved state, and the last pipeline's rounds stay until the next starts (#145).
 - A review or fix reply is logged once, as its digest, instead of as `✓` and its first line. At a hold, the log no longer repeats each review's first line under `held: …` (#146).
 
 ### Fixed

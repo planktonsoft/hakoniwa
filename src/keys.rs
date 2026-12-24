@@ -108,6 +108,7 @@ const SHORTCUTS: &[(KeyCode, Act)] = &[
         }
     }),
     (KeyCode::Char('v'), |app| app.open_requests()),
+    (KeyCode::Char('r'), |app| app.open_list(List::Reviews)),
     (KeyCode::Char('g'), |app| {
         app.send_agent_to(app.default_gate_agent(), Station::ApprovalGate);
     }),
@@ -148,9 +149,10 @@ const REQUESTS_OVERLAY: &[(KeyCode, Act)] = &[(KeyCode::Char('v'), |app| app.clo
 
 const HELP_OVERLAY: &[(KeyCode, Act)] = &[(KeyCode::Char('?'), |app| app.close_overlay())];
 
+const REVIEWS_OVERLAY: &[(KeyCode, Act)] = &[(KeyCode::Char('r'), |app| app.close_overlay())];
+
 /// Does what `event` asks for; `hits` says where things were on the screen it was made on.
 pub fn handle(app: &mut App, event: &Event, hits: &UiHitTargets) -> Vec<Effect> {
-    app.limit_list_scroll(hits.list_end);
     match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => return press(app, key),
         Event::Mouse(m) => return mouse(app, m, hits),
@@ -248,6 +250,7 @@ fn list_keys(list: List) -> &'static [(KeyCode, Act)] {
     match list {
         List::Requests => REQUESTS_OVERLAY,
         List::Help => HELP_OVERLAY,
+        List::Reviews => REVIEWS_OVERLAY,
     }
 }
 
@@ -373,14 +376,13 @@ mod tests {
             &[OFFICE, ALWAYS].concat(),
             WITH_CTRL,
             SHORTCUTS,
-            &[
-                OVERLAY,
-                DIFF_OVERLAY,
-                OUTPUT_OVERLAY,
-                REQUESTS_OVERLAY,
-                HELP_OVERLAY,
-            ]
-            .concat(),
+            // Windows may share a key, as only one is open: `r` closes one, and does more in
+            // another.
+            &[OVERLAY, DIFF_OVERLAY].concat(),
+            &[OVERLAY, OUTPUT_OVERLAY].concat(),
+            &[OVERLAY, REQUESTS_OVERLAY].concat(),
+            &[OVERLAY, HELP_OVERLAY].concat(),
+            &[OVERLAY, REVIEWS_OVERLAY].concat(),
         ];
         for table in tables {
             for (i, (key, _)) in table.iter().enumerate() {
@@ -491,13 +493,14 @@ mod tests {
             let event = crate::events::parse_jsonl_line(&line).unwrap().unwrap();
             app.apply_event(event);
         }
-        let hits = UiHitTargets {
-            list_end: 4,
-            ..UiHitTargets::default()
+        // A key, and the frame drawn after it, of a list that scrolls 4 rows.
+        let press = |app: &mut App, code| {
+            let effects = key(app, code);
+            app.place_list(0, 4);
+            effects
         };
-        let press = |app: &mut App, code| handle(app, &Event::Key(KeyEvent::from(code)), &hits);
         let scroll = |app: &App| match app.overlay {
-            Overlay::List { scroll, .. } => scroll,
+            Overlay::List { scroll, .. } => scroll.unwrap(),
             _ => panic!("closed"),
         };
         press(&mut app, KeyCode::Char('v'));
