@@ -73,7 +73,7 @@ pub const SECTIONS: [Section; 4] = [
             ("PgUp [", "scroll up faster"),
             ("PgDn ]", "scroll down faster"),
             ("End G", "go to the end"),
-            ("r", "read the diff again"),
+            ("r", "read the diff again, or open reviews from requests"),
         ],
     ),
 ];

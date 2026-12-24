@@ -1,5 +1,6 @@
 //! The REVIEWS window: what a pipeline's reviewers and workers said to each other, round by
-//! round. Agents wrote it, so every piece goes through [`display`] before it is drawn.
+//! round. Also the part of it that REQUESTS shows where you decide on it. Agents wrote it, so
+//! every piece is made [`Clean`] before it is drawn.
 
 use ratatui::{
     style::Color,
@@ -12,9 +13,9 @@ use super::{
     wrap_words,
 };
 use crate::{
-    app::{App, ReviewThread},
+    app::{App, ApprovalRequest, ReviewThread},
     pipeline::{Exchange, Speaker, Standing, Verdict, verdict},
-    sanitize::display,
+    sanitize::{display, visible},
 };
 
 /// Columns a reply is indented under who said it.
@@ -46,17 +47,61 @@ fn title(app: &App, threads: usize) -> String {
     }
 }
 
+/// How text from agents is made safe to draw: [`display`] to read it, [`visible`], which hides
+/// nothing, to decide from it.
+type Clean = fn(&str) -> String;
+
+/// What a request asks you to decide on: the reviews, and the reply they were about. Empty for
+/// one that isn't about reviews.
+pub(super) fn to_decide(
+    app: &App,
+    req: &ApprovalRequest,
+    width: usize,
+    p: &Palette,
+) -> Vec<Line<'static>> {
+    let view = View {
+        app,
+        width,
+        p,
+        clean: visible,
+    };
+    let threads = app.reviews_to_decide(req);
+    let mut lines: Vec<Line> = threads
+        .iter()
+        .flat_map(|t| {
+            let turns = t.thread.review.exchanges.iter();
+            let turns = turns.flat_map(|turn| view.turn_lines(t, turn));
+            [Line::default()]
+                .into_iter()
+                .chain(view.subject(t))
+                .chain(turns)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if !lines.is_empty() {
+        let hint = Span::styled("[r] full review history", fg(p.dim));
+        lines.extend([Line::default(), Line::from(hint)]);
+    }
+    lines
+}
+
 /// Every thread, opened at the latest round of the last one.
 fn page(app: &App, threads: &[ReviewThread], width: usize, p: &Palette) -> Page<'static> {
     let mut page = Page {
         pinned: answers(app, width, p),
         ..Page::default()
     };
+    let view = View {
+        app,
+        width,
+        p,
+        clean: display,
+    };
     for thread in threads {
         if !page.lines.is_empty() {
             page.lines.push(Line::default());
         }
-        let (lines, latest) = thread_lines(app, thread, width, p);
+        let (lines, latest) = view.thread_lines(thread);
         page.start = page.lines.len() + latest;
         page.lines.extend(lines);
     }
@@ -90,39 +135,114 @@ fn answers(app: &App, width: usize, p: &Palette) -> Option<Line<'static>> {
     Some(Line::from(spans))
 }
 
-/// A thread's lines, and which of them its latest review round starts at.
-fn thread_lines(
-    app: &App,
-    t: &ReviewThread,
+/// What the pieces of a thread are drawn with.
+struct View<'a> {
+    app: &'a App,
     width: usize,
-    p: &Palette,
-) -> (Vec<Line<'static>>, usize) {
-    let mut lines = heading(app, t, width, p);
-    let mut latest = 0;
-    for turn in &t.thread.review.exchanges {
-        if matches!(turn, Exchange::Review { .. }) {
-            latest = lines.len();
-        }
-        lines.extend(turn_lines(app, t, turn, width, p));
-    }
-    lines.extend(under_way(t, p));
-    (lines, latest)
+    p: &'a Palette,
+    clean: Clean,
 }
 
-/// The stage and ticket, then who works on it and how it stands.
-fn heading(app: &App, t: &ReviewThread, width: usize, p: &Palette) -> Vec<Line<'static>> {
-    let ticket = t.thread.ticket.as_ref();
-    let ticket = ticket.map_or(String::new(), |ticket| format!(" · {}", ticket.heading()));
-    let what = display(&format!("{}{ticket}", t.stage));
-    let mut lines: Vec<Line> = rows(wrap_words(&what, width), bold(p.accent)).collect();
-    let mut standing = Vec::new();
-    if let Some(worker) = &t.worker {
-        standing.push(name(app, worker, p));
-        standing.push(Span::raw("  "));
+impl View<'_> {
+    /// A thread's lines, and which of them its latest review round starts at.
+    fn thread_lines(&self, t: &ReviewThread) -> (Vec<Line<'static>>, usize) {
+        let mut lines = self.subject(t);
+        lines.push(self.standing(t));
+        let mut latest = 0;
+        for turn in &t.thread.review.exchanges {
+            if matches!(turn, Exchange::Review { .. }) {
+                latest = lines.len();
+            }
+            lines.extend(self.turn_lines(t, turn));
+        }
+        lines.extend(self.under_way(t));
+        (lines, latest)
     }
-    standing.push(badge(t, p));
-    lines.push(Line::from(standing));
-    lines
+
+    /// The stage and ticket.
+    fn subject(&self, t: &ReviewThread) -> Vec<Line<'static>> {
+        let ticket = t.thread.ticket.as_ref();
+        let ticket = ticket.map_or(String::new(), |ticket| format!(" · {}", ticket.heading()));
+        let what = (self.clean)(&format!("{}{ticket}", t.stage));
+        rows(wrap_words(&what, self.width), bold(self.p.accent)).collect()
+    }
+
+    /// Who works on it and how it stands.
+    fn standing(&self, t: &ReviewThread) -> Line<'static> {
+        let worker = t.worker.iter();
+        let mut spans: Vec<Span> = worker
+            .flat_map(|worker| [self.name(worker), Span::raw("  ")])
+            .collect();
+        spans.push(badge(t, self.p));
+        Line::from(spans)
+    }
+
+    fn turn_lines(&self, t: &ReviewThread, turn: &Exchange) -> Vec<Line<'static>> {
+        match turn {
+            Exchange::Work { by, text } => self.said("Work".into(), by.as_ref(), None, text),
+            Exchange::Fix { round, by, text } => {
+                let what = format!("Fix {}", fix_round(t, *round));
+                self.said(what, by.as_ref(), None, text)
+            }
+            Exchange::Review { round, replies } => replies
+                .iter()
+                .flat_map(|r| {
+                    let call = Some(verdict_badge(&r.text, self.p));
+                    self.said(format!("Round {round}"), Some(&r.by), call, &r.text)
+                })
+                .collect(),
+        }
+    }
+
+    /// Who said it and what it was, then all of it.
+    fn said(
+        &self,
+        what: String,
+        by: Option<&Speaker>,
+        verdict: Option<Span<'static>>,
+        text: &str,
+    ) -> Vec<Line<'static>> {
+        let mut head = vec![Span::styled(what, bold(self.p.text))];
+        let dot = || Span::styled(" · ", fg(self.p.dim));
+        head.extend(by.into_iter().flat_map(|by| [dot(), self.name(by)]));
+        head.extend(verdict);
+        let mut lines = vec![Line::from(head)];
+        lines.extend(self.reply(text));
+        lines
+    }
+
+    /// All of a reply. Its own indentation stays, as lists and code need it.
+    fn reply(&self, text: &str) -> Vec<Line<'static>> {
+        let line = |line: &str| {
+            let line = (self.clean)(line);
+            let own = line.width() - line.trim_start_matches(' ').width();
+            let indent = INDENT + own.min(self.width / 3);
+            let wrapped = wrap_words(&line, self.width.saturating_sub(indent));
+            let indented = wrapped.into_iter().map(|row| " ".repeat(indent) + &row);
+            rows(indented.collect(), fg(self.p.text))
+        };
+        text.trim().lines().flat_map(line).collect()
+    }
+
+    /// Who has the work now, while someone reviews or fixes it.
+    fn under_way(&self, t: &ReviewThread) -> Option<Line<'static>> {
+        let names: Vec<String> = t.busy.iter().map(|who| (self.clean)(&who.name)).collect();
+        let rounds = t.thread.review.rounds;
+        let what = if t.standing == Standing::Fixing {
+            format!("Fix {}", fix_round(t, rounds))
+        } else {
+            format!("Round {}", rounds + 1)
+        };
+        let line = format!("… {what} is with {}", names.join(", "));
+        (!names.is_empty()).then(|| Line::from(Span::styled(line, fg(self.p.dim))))
+    }
+
+    /// Who said it, in its TEAM colour. By id: two agents can have the same name.
+    fn name(&self, who: &Speaker) -> Span<'static> {
+        let agent = self.app.agents.iter().find(|a| who.is(&a.id, &a.name));
+        let color = agent.map_or(self.p.accent, swatch);
+        Span::styled((self.clean)(&who.name), bold(color))
+    }
 }
 
 /// The word for how a thread stands, in its colour.
@@ -152,40 +272,6 @@ fn fix_round(t: &ReviewThread, round: u32) -> String {
     format!("{round}{max}")
 }
 
-fn turn_lines(
-    app: &App,
-    t: &ReviewThread,
-    turn: &Exchange,
-    width: usize,
-    p: &Palette,
-) -> Vec<Line<'static>> {
-    let said = |what: String, by: Option<&Speaker>, verdict, text| {
-        let mut head = vec![Span::styled(what, bold(p.text))];
-        head.extend(
-            by.into_iter()
-                .flat_map(|by| [Span::styled(" · ", fg(p.dim)), name(app, by, p)]),
-        );
-        head.extend(verdict);
-        let mut lines = vec![Line::from(head)];
-        lines.extend(reply(text, width, p));
-        lines
-    };
-    match turn {
-        Exchange::Work { by, text } => said("Work".into(), by.as_ref(), None, text),
-        Exchange::Fix { round, by, text } => {
-            let what = format!("Fix {}", fix_round(t, *round));
-            said(what, by.as_ref(), None, text)
-        }
-        Exchange::Review { round, replies } => replies
-            .iter()
-            .flat_map(|r| {
-                let call = Some(verdict_badge(&r.text, p));
-                said(format!("Round {round}"), Some(&r.by), call, &r.text)
-            })
-            .collect(),
-    }
-}
-
 fn verdict_badge(reply: &str, p: &Palette) -> Span<'static> {
     let (word, color) = match verdict(reply) {
         Some(Verdict::Block) => ("  BLOCK", LIGHT_RED),
@@ -193,38 +279,6 @@ fn verdict_badge(reply: &str, p: &Palette) -> Span<'static> {
         None => ("  NO VERDICT", p.accent),
     };
     Span::styled(word, bold(color))
-}
-
-/// All of a reply. Its own indentation stays, as lists and code need it.
-fn reply(text: &str, width: usize, p: &Palette) -> Vec<Line<'static>> {
-    let line = |line: &str| {
-        let line = display(line);
-        let own = line.width() - line.trim_start_matches(' ').width();
-        let indent = INDENT + own.min(width / 3);
-        let wrapped = wrap_words(&line, width.saturating_sub(indent));
-        let indented = wrapped.into_iter().map(|row| " ".repeat(indent) + &row);
-        rows(indented.collect(), fg(p.text))
-    };
-    text.trim().lines().flat_map(line).collect()
-}
-
-/// Who has the work now, while someone reviews or fixes it.
-fn under_way(t: &ReviewThread, p: &Palette) -> Option<Line<'static>> {
-    let names: Vec<String> = t.busy.iter().map(|who| display(&who.name)).collect();
-    let rounds = t.thread.review.rounds;
-    let what = if t.standing == Standing::Fixing {
-        format!("Fix {}", fix_round(t, rounds))
-    } else {
-        format!("Round {}", rounds + 1)
-    };
-    let line = format!("… {what} is with {}", names.join(", "));
-    (!names.is_empty()).then(|| Line::from(Span::styled(line, fg(p.dim))))
-}
-
-/// Who said it, in its TEAM colour. By id: two agents can have the same name.
-fn name(app: &App, who: &Speaker, p: &Palette) -> Span<'static> {
-    let agent = app.agents.iter().find(|a| who.is(&a.id, &a.name));
-    Span::styled(display(&who.name), bold(agent.map_or(p.accent, swatch)))
 }
 
 #[cfg(test)]
@@ -268,30 +322,32 @@ mod tests {
         app.submit_command();
     }
 
+    /// Ends `action`, if it is a run asked for, with `text`. Returns whose it was.
+    fn finish(app: &mut App, action: RunAction, text: &str) -> Option<String> {
+        let RunAction::Agent(AgentAction::Run { agent, tag, .. }) = action else {
+            return None;
+        };
+        app.apply_run_update(&RunUpdate::Finished(RunRecord {
+            v: 1,
+            agent: agent.clone(),
+            run_id: None,
+            prompt: String::new(),
+            ok: true,
+            cancelled: false,
+            session_id: None,
+            exit_code: Some(0),
+            result: Some(text.to_string()),
+            cost_usd: None,
+            error: None,
+            tag,
+        }));
+        Some(agent)
+    }
+
     /// Ends every run asked for since the last time with `text`. Returns whose they were.
     fn answer(app: &mut App, text: &str) -> Vec<String> {
-        let runs = app.take_run_actions().into_iter().filter_map(|a| match a {
-            RunAction::Agent(AgentAction::Run { agent, tag, .. }) => Some((agent, tag?)),
-            _ => None,
-        });
-        let done = runs.map(|(agent, tag)| {
-            app.apply_run_update(&RunUpdate::Finished(RunRecord {
-                v: 1,
-                agent: agent.clone(),
-                run_id: None,
-                prompt: String::new(),
-                ok: true,
-                cancelled: false,
-                session_id: None,
-                exit_code: Some(0),
-                result: Some(text.to_string()),
-                cost_usd: None,
-                error: None,
-                tag: Some(tag),
-            }));
-            agent
-        });
-        done.collect()
+        let asked = app.take_run_actions().into_iter();
+        asked.filter_map(|a| finish(app, a, text)).collect()
     }
 
     /// A pipeline whose work was blocked, defended by its worker, and passed.
@@ -597,6 +653,143 @@ mod tests {
             press(&mut app, KeyCode::Up);
             assert_eq!(row_after_drawing(&mut app), bottom - 1);
         }
+    }
+
+    /// The rows of the Requests window, opened with `v`.
+    fn requests(app: &mut App) -> Vec<String> {
+        press(app, KeyCode::Char('v'));
+        let buf = frame(app, 120, 60);
+        let inside = centered_modal(buf.area, 86, 80).inner(Margin::new(1, 1));
+        let row = |row: Rect| {
+            row.positions()
+                .map(|at| buf[at].symbol())
+                .collect::<String>()
+        };
+        let rows = inside.rows().map(|r| row(r).trim_end().to_string());
+        rows.filter(|r| !r.is_empty()).collect()
+    }
+
+    /// The rows under the request's question.
+    fn digest(app: &mut App) -> Vec<String> {
+        let rows = requests(app);
+        let from = rows.iter().position(|r| r.starts_with("Branch:")).unwrap();
+        rows[from + 1..].to_vec()
+    }
+
+    const HINT: &str = "[r] full review history";
+
+    #[test]
+    fn a_held_request_shows_what_blocks_and_the_pushback() {
+        for (last, badge) in [
+            ("Still leaks.\nVerdict: block", "BLOCK"),
+            ("Hm.", "NO VERDICT"),
+        ] {
+            let mut app = office(r#"["sec", "qa"]"#);
+            command(&mut app, "/pipeline add login");
+            answer(&mut app, "Login added.");
+            for fix in ["Fixed one.", "The other is redacted."] {
+                answer(&mut app, "An old point.\nVerdict: block");
+                answer(&mut app, fix);
+            }
+            // Kai's third review doesn't pass it; Ren's does.
+            let runs = app.take_run_actions();
+            for (run, text) in runs.into_iter().zip([last, "Fine.\nVerdict: pass"]) {
+                finish(&mut app, run, text);
+            }
+            let kai = format!("Round 3 · Kai  {badge}");
+            let mut wanted = vec!["build", "Fix 2/2 · Mina", "  The other is redacted.", &kai];
+            let last: Vec<String> = last.lines().map(|l| format!("  {l}")).collect();
+            wanted.extend(last.iter().map(String::as_str));
+            wanted.push(HINT);
+            assert_eq!(digest(&mut app), wanted);
+
+            press(&mut app, KeyCode::Char('r'));
+            shows(
+                &mut app,
+                &["Fix 1/2 · Mina", "  Fixed one.", "Round 3 · Ren  PASS"],
+            );
+            press(&mut app, KeyCode::Esc);
+            requests(&mut app);
+            press(&mut app, KeyCode::Char('n'));
+            assert!(app.chain.is_none(), "answered from REQUESTS");
+        }
+    }
+
+    /// Ticket `n` with one review by Kai, held for `held`.
+    fn held_ticket(n: u64, review: &str, held: &str) -> String {
+        format!(
+            r#"{{"number":{n},"title":"T{n}","result":"Did it.",
+                "findings":[["Kai","{review}"]],"rounds":0,{held}}}"#
+        )
+    }
+
+    fn with_tickets(phase: &str, tickets: &[String]) -> App {
+        let mut app = office(r#"["sec"]"#);
+        app.resume_pipeline(loaded(&format!(
+            r#"{{"v":2,"input":"x","stage":0,"phase":"{phase}","outputs":[],"serial":4,
+                "tickets":[{}]}}"#,
+            tickets.join(",")
+        )));
+        app
+    }
+
+    #[test]
+    fn each_held_ticket_has_its_own_reviews_in_the_request() {
+        let tickets = [
+            held_ticket(4, r"Leaks.\nVerdict: block", r#""held":"blocked""#),
+            held_ticket(5, r"Fine.\nVerdict: pass", r#""passed":true"#),
+            held_ticket(6, r"Odd\u202e.\u001b[2J", r#""held":"no verdict""#),
+        ];
+        let wanted = [
+            "build · #4 T4",
+            "Round 1 · Kai  BLOCK",
+            "  Leaks.",
+            "  Verdict: block",
+            "build · #6 T6",
+            "Round 1 · Kai  NO VERDICT",
+            "  Odd⟨U+202E⟩.␛[2J",
+            HINT,
+        ];
+        assert_eq!(digest(&mut with_tickets("hold", &tickets)), wanted);
+    }
+
+    #[test]
+    fn a_gate_shows_the_latest_reviews_with_their_nits() {
+        let passed = held_ticket(5, r"A nit.\nVerdict: pass", r#""passed":true"#);
+        let wanted = [
+            "build · #5 T5",
+            "Round 1 · Kai  PASS",
+            "  A nit.",
+            "  Verdict: pass",
+            HINT,
+        ];
+        assert_eq!(digest(&mut with_tickets("gate", &[passed])), wanted);
+        assert!(
+            digest(&mut with_tickets("gate", &[])).is_empty(),
+            "no reviews"
+        );
+    }
+
+    #[test]
+    fn a_request_that_is_not_about_reviews_shows_none() {
+        // The ticket list of the stage after the reviewed one failed.
+        let saved = reviewed().take_chain_change().unwrap().unwrap();
+        let mut saved = serde_json::to_value(saved).unwrap();
+        saved["phase"] = "unlisted".into();
+        let mut app = office(r#"["sec"]"#);
+        app.resume_pipeline(loaded(&saved.to_string()));
+        assert_eq!(app.reviews().len(), 1);
+        assert!(digest(&mut app).is_empty());
+
+        // A tool asks while a stage is held: only the pipeline's own request shows reviews.
+        let mut app = office(r#"["sec"]"#);
+        let line = r#"{"request_id":"r1","agent":"dev","approval":"Edit main.rs"}"#;
+        app.apply_event(crate::events::parse_jsonl_line(line).unwrap().unwrap());
+        app.resume_pipeline(loaded(OLD_HOLD));
+        let rows = requests(&mut app);
+        let second = rows.iter().position(|r| r.starts_with("2/2")).unwrap();
+        assert!(!rows[..second].concat().contains("Round"), "{rows:?}");
+        assert!(rows[second..].concat().contains("Round 2 · Kai  BLOCK"));
     }
 
     #[test]

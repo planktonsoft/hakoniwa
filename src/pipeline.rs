@@ -427,6 +427,21 @@ impl Thread {
         })
     }
 
+    /// Only what you decide on it from: the latest reviews. Where they left it held, those that
+    /// don't pass it, after the worker's latest fix reply.
+    pub fn cut_to_decision(mut self) -> Self {
+        let held = self.review.held.is_some();
+        let turns = &self.review.exchanges;
+        let latest = |wanted: fn(&Exchange) -> bool| turns.iter().rfind(|t| wanted(t)).cloned();
+        let fix = latest(|t| matches!(t, Exchange::Fix { .. })).filter(|_| held);
+        let mut reviews = latest(|t| matches!(t, Exchange::Review { .. }));
+        if let Some(Exchange::Review { replies, .. }) = &mut reviews {
+            replies.retain(|r| !held || verdict(&r.text) != Some(Verdict::Pass));
+        }
+        self.review.exchanges = fix.into_iter().chain(reviews).collect();
+        self
+    }
+
     /// Everyone who said something in it, once for each time.
     pub fn speakers(&self) -> impl Iterator<Item = &Speaker> {
         self.review.exchanges.iter().flat_map(|turn| match turn {

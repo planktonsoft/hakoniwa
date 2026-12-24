@@ -1565,6 +1565,7 @@ fn request_lines(app: &App, width: usize, p: &Palette) -> Vec<Line<'static>> {
             let mut lines = vec![Line::from(head)];
             lines.extend(rows(wrap_words(&req.summary, width), fg(p.text)));
             lines.extend(request_facts(app, req, width, p));
+            lines.extend(reviews::to_decide(app, req, width, p));
             lines.push(Line::default());
             lines
         })

@@ -145,7 +145,10 @@ const DIFF_OVERLAY: &[(KeyCode, Act)] = &[
 
 const OUTPUT_OVERLAY: &[(KeyCode, Act)] = &[(KeyCode::Char('o'), |app| app.close_overlay())];
 
-const REQUESTS_OVERLAY: &[(KeyCode, Act)] = &[(KeyCode::Char('v'), |app| app.close_overlay())];
+const REQUESTS_OVERLAY: &[(KeyCode, Act)] = &[
+    (KeyCode::Char('v'), |app| app.close_overlay()),
+    (KeyCode::Char('r'), |app| app.open_list(List::Reviews)),
+];
 
 const HELP_OVERLAY: &[(KeyCode, Act)] = &[(KeyCode::Char('?'), |app| app.close_overlay())];
 
@@ -547,7 +550,7 @@ mod tests {
             office,
             ["PgUp", "PgDn", "End", "[", "]"].map(String::from).to_vec(),
             typing,
-            names(&[OVERLAY, &DIFF_OVERLAY[1..]]),
+            names(&[OVERLAY, &DIFF_OVERLAY[1..], &REQUESTS_OVERLAY[1..]]),
         ];
         for ((title, rows), mut keys) in crate::help::SECTIONS.iter().zip(in_order) {
             let listed = rows.iter().flat_map(|(keys, _)| keys.split(' '));

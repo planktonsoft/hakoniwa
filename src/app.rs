@@ -2007,6 +2007,25 @@ impl App {
             .collect()
     }
 
+    /// The review threads that `req` asks you about, each cut to what you decide from: all of
+    /// the stage's at its gate, the held ones where the reviews didn't settle. Any other
+    /// request isn't about reviews.
+    pub fn reviews_to_decide(&self, req: &ApprovalRequest) -> Vec<ReviewThread> {
+        let Some(chain) = self.chain.as_ref().filter(|_| req.pipeline) else {
+            return Vec::new();
+        };
+        let asked_about: fn(&Thread) -> bool = match chain.phase {
+            Phase::Gate => |_| true,
+            Phase::Hold if self.integration_asking().is_none() => |t| t.review.held.is_some(),
+            _ => |_| false,
+        };
+        let stage = &self.stages[chain.stage].name;
+        let threads = chain.threads().into_iter().filter(asked_about);
+        threads
+            .map(|t| self.review_thread(stage, t.cut_to_decision(), true))
+            .collect()
+    }
+
     /// `thread` of the stage `stage`, which is the running one when `live`.
     fn review_thread(&self, stage: &str, thread: Thread, live: bool) -> ReviewThread {
         let ticket = thread.ticket.as_ref().map(|t| t.number);
@@ -6675,7 +6694,10 @@ role = "rev"
 
         // #2 conflicts with #1: you decide.
         app.apply_worktree_answer(tag, integrated(&[1], Some((2, "src/app.rs")), None));
-        let gate = app.current_approval().unwrap().summary.clone();
+        let req = app.current_approval().unwrap();
+        assert!(!app.reviews().is_empty());
+        assert!(app.reviews_to_decide(req).is_empty(), "not about a review");
+        let gate = req.summary.clone();
         assert_eq!(
             gate,
             "Pipeline: tdd needs you. #2 B conflicts with #1 in src/app.rs. Go on without #2? \
