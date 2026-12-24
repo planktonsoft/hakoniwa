@@ -556,14 +556,10 @@ fn draw_office(
     );
 }
 
-/// What the first two agents at work say, in a line for an office `width` columns wide.
+/// What the agents in `App::shown_bubbles` say, in a line for an office `width` columns wide.
 fn speech_bubbles(app: &App, p: &Palette, width: u16) -> Option<Line<'static>> {
-    let agents = app.agents.iter().zip(&app.info);
-    let bubbles: Vec<(&IsometricAgent, &str)> = agents
-        .filter(|(a, _)| a.station != Station::Lounge)
-        .filter_map(|(a, info)| info.bubble.as_ref().map(|b| (a, b.text.as_str())))
-        .take(2)
-        .collect();
+    let shown = app.shown_bubbles().into_iter();
+    let bubbles: Vec<(&IsometricAgent, &str)> = shown.map(|(i, t)| (&app.agents[i], t)).collect();
     if bubbles.is_empty() || width < 20 {
         return None;
     }
