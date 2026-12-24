@@ -56,8 +56,9 @@ const BLOCKING_LABELS: [&str; 3] = ["wontfix", "needs-info", "ready-for-human"];
 ///   (`## Parent`, `Part of #n`) or by `parent`. An issue naming itself doesn't count.
 /// - the open list is "cut short" when it holds [`OPEN_LIMIT`] (1000) or more issues; then
 ///   every missing issue is refused, as its children may be among those not seen.
-/// - labels are compared without regard to case; `needs-triage` and any label not in
-///   [`BLOCKING_LABELS`] is allowed.
+/// - labels are compared without regard to case. `ready-for-agent` is refused, as an issue
+///   carrying it should have been in the ready list (it was labelled since; try again). The
+///   [`BLOCKING_LABELS`] are refused. `needs-triage` and every other label are allowed.
 /// - an issue gets the reason of the first guard it fails, in [`GUARDS`] order.
 ///
 /// `open` is the open-issue list, and `records` each candidate's REST record or `gh`'s

@@ -575,6 +575,94 @@ echo '[{"number":5,"title":"Spec","labels":[]},{"number":8,"title":"Child","body
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The reasons #5 is skipped when `gh` answers the open list with `open` and #5's REST
+    /// record with `record`, both JSON.
+    fn skips_of_5(name: &str, open: &str, record: &str) -> Vec<(u64, String)> {
+        let dir = temp_dir(name);
+        let answer = |json: &str| format!("printf '%s' '{json}'");
+        let gh = recording_gh(&dir, "echo '[]'", &answer(open), &answer(record));
+        let list = list_tickets(&gh, &dir, &named(&[5])).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        list.skips
+            .into_iter()
+            .map(|s| (s.number, s.reason))
+            .collect()
+    }
+
+    const OPEN_5_BARE: &str = r#"[{"number":5,"title":"T","labels":[],"parent":null}]"#;
+    const CLEAN: &str =
+        r#"{"sub_issues_summary":{"total":0},"issue_dependencies_summary":{"blocked_by":0}}"#;
+
+    #[test]
+    fn the_open_list_gives_each_issue_its_labels_and_native_parent() {
+        let cases = [
+            (OPEN_5_BARE, None),
+            (
+                r#"[{"number":5,"title":"T","labels":[{"name":"bug"},{"name":"Wontfix"}]}]"#,
+                Some("#5 is labelled wontfix"),
+            ),
+            (
+                r#"[{"number":5,"title":"T","labels":[{"name":"ready-for-agent"}]}]"#,
+                Some("#5 is labelled ready-for-agent but wasn't in the ready list; try again"),
+            ),
+            (
+                r#"[{"number":5,"title":"T","labels":[]},{"number":8,"title":"C","labels":[],"parent":{"number":5}}]"#,
+                Some("#5 has open sub-issues, none labelled ready-for-agent"),
+            ),
+        ];
+        for (open, why) in cases {
+            let want: Vec<(u64, String)> = why.map(|w| (5, w.to_string())).into_iter().collect();
+            assert_eq!(skips_of_5("open-fields", open, CLEAN), want, "{open}");
+        }
+    }
+
+    #[test]
+    fn the_rest_record_gives_pull_request_sub_issue_and_blocker_facts() {
+        let cases = [
+            (CLEAN, None),
+            (
+                r#"{"pull_request":null,"sub_issues_summary":{"total":0},"issue_dependencies_summary":{"blocked_by":0}}"#,
+                None,
+            ),
+            (
+                r#"{"pull_request":{"url":"u"},"sub_issues_summary":{"total":0},"issue_dependencies_summary":{"blocked_by":0}}"#,
+                Some("#5 is a pull request"),
+            ),
+            (
+                r#"{"sub_issues_summary":{"total":3},"issue_dependencies_summary":{"blocked_by":0}}"#,
+                Some("#5 has or had sub-issues (3 total)"),
+            ),
+            (
+                r#"{"sub_issues_summary":{"total":0},"issue_dependencies_summary":{"blocked_by":2}}"#,
+                Some("#5 is blocked by 2 open issues"),
+            ),
+            (
+                r#"{"issue_dependencies_summary":{"blocked_by":0}}"#,
+                Some("couldn't tell whether #5 has sub-issues"),
+            ),
+            (
+                r#"{"sub_issues_summary":null,"issue_dependencies_summary":{"blocked_by":0}}"#,
+                Some("couldn't tell whether #5 has sub-issues"),
+            ),
+            (
+                r#"{"sub_issues_summary":{"total":0}}"#,
+                Some("couldn't tell whether #5 is blocked"),
+            ),
+            (
+                r#"{"sub_issues_summary":{"total":0},"issue_dependencies_summary":null}"#,
+                Some("couldn't tell whether #5 is blocked"),
+            ),
+        ];
+        for (record, why) in cases {
+            let want: Vec<(u64, String)> = why.map(|w| (5, w.to_string())).into_iter().collect();
+            assert_eq!(
+                skips_of_5("record-fields", OPEN_5_BARE, record),
+                want,
+                "{record}"
+            );
+        }
+    }
+
     #[test]
     fn a_cut_short_open_list_looks_nothing_up() {
         let dir = temp_dir("cut-short");
