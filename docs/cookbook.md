@@ -142,7 +142,7 @@ Then, in the prompt bar:
 /pipeline fix the login timeout
 ```
 
-To work through your GitHub backlog, add `per_ticket = true` to a stage. It then runs once for each open issue labelled `ready-for-agent`, oldest first, and is done when they all are. It needs the GitHub CLI (`gh`), logged in, in the project folder.
+To work through your GitHub backlog, add `per_ticket = true` to a stage. It then runs once for each open issue labelled `ready-for-agent`, oldest first, and is done when they all are. It needs the GitHub CLI (`gh`), logged in, in the project folder. To work a single issue and the tickets filed under it, name it: `/pipeline start issue 67`.
 
 To finish each issue before the next one starts, add `ship = true` next to `per_ticket = true`. Each ticket is then worked on, reviewed and fixed, and then Hakoniwa commits it to its own branch, pushes it and opens a pull request that closes the issue. Only then does the next ticket start, on top of that work. The pull requests stack (each goes into the one before), so merge them in order. Anything uncommitted in the agent's folder when the stage starts is stashed first, and the log says how to get it back.
 

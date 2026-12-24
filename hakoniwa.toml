@@ -12,7 +12,7 @@ idle_lounge_secs = 120     # seconds without events before an agent rests in the
 # max_parallel_runs = 4    # most agent runs, setups, teardowns and suites at once (default: half the cores)
 # What the runs Hakoniwa starts may do without asking: "default" (Claude asks here before an
 # edit, Gemini is denied it), "accept-edits" or "auto". An agent can have its own.
-permission_mode = "accept-edits"
+permission_mode = "auto"
 
 # What `connect --gate` lets Gemini CLI, Antigravity and OpenCode do without asking here.
 # Protected files (.env, .git, this file, ...) always ask. See the README.
@@ -99,7 +99,7 @@ name = "tickets"
 role = "sora"
 skill = "to-tickets"
 # A run can't wait for an answer: if Sora asks first, the stage ends with nothing published.
-prompt = "Publish the tickets now, blockers first, labelled ready-for-agent. Don't ask for approval: nobody can answer during this run. Decide open questions yourself and say what you chose. If the spec's tickets already exist, create no duplicates: list them."
+prompt = "Publish the tickets now, blockers first, labelled ready-for-agent. Don't ask for approval: nobody can answer during this run. Decide open questions yourself and say what you chose. If the goal names an issue, make every ticket a sub-issue of that issue: the tdd stage works only those. If the spec's tickets already exist, create no duplicates: list them."
 
 [[pipeline]]
 name = "tdd"
