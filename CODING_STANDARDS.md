@@ -2,6 +2,16 @@
 
 Read this when reviewing a change. It holds the judgement calls a reviewer makes; formatting, lint rules, and ignored errors are enforced by the project's checks, so leave those to them. Apply every rule to every unit the change adds or touches, and report each break with its file, line, and the rule it breaks.
 
+## What blocks
+
+A pipeline sends work back only when a review blocks it: nits on a passing review never reach the author. So these must be fixed before a change passes, however small:
+
+- A break of any rule below.
+- Wrong behaviour for an input that can really occur.
+- An acceptance criterion that isn't met, or that no test would catch breaking.
+
+Everything else is a nit, such as naming, a tidier way to write something, or a guard against a caller that doesn't exist.
+
 ## Units
 
 - Each new function, type, module, and service has one job, stated in one sentence without "and".
