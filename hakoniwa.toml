@@ -105,6 +105,8 @@ prompt = "Publish the tickets now, blockers first, labelled ready-for-agent. Don
 name = "tdd"
 role = "mina"
 skill = "tdd"
+# The rules Ren reviews against: a break found here costs no fix round.
+prompt = "Before you finish, read CODING_STANDARDS.md, check every unit you added or touched against it, and fix what breaks a rule."
 per_ticket = true   # once per open issue labelled ready-for-agent
 ship = true         # each ticket to its own pull request before the next starts (a pool: see below)
 reviewers = ["ren"] # each ticket, as Mina finishes it; a block goes back to her
