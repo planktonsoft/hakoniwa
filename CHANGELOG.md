@@ -14,6 +14,7 @@ Each release's section here becomes its notes on the GitHub release.
 - The keys in the approval bar can be clicked. A click on the office, or on empty space in TEAM, stops inspecting (#60).
 - As a pipeline's review or fix round ends, the activity log and the agent's speech bubble say what it came to. Under a reviewer's name they show the stage or ticket, the verdict (`passed`, `blocked` or `no verdict`) and the first finding. Under the worker's name they show the fix round (`fix 1/2`) and the first line of the reply. The bubble shows even when the agent has gone to the Lounge, and comes before what others say (#146).
 - `r` or `/reviews [@agent]` opens the REVIEWS window, with every review and fix round of the pipeline's stages and tickets in full, and how each stands. It opens at the latest round, follows the agent you inspect, and `Y` / `N` answer from it (#147).
+- When a pipeline asks about reviewed work, `v` shows the latest reviews with the request. For held work, these are the ones that don't pass it and the worker's latest reply. `r` there opens the REVIEWS window (#148).
 
 ### Changed
 
