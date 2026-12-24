@@ -382,7 +382,7 @@ impl Workers {
     fn work_on_ticket(&self, action: TicketAction) {
         let folder_of = |agent: &str| dispatch::agent_folder(&self.cfg, &self.project, agent);
         match action {
-            TicketAction::List { tag } => self.lister.request(tag),
+            TicketAction::List { tag, named } => self.lister.request(tag, named),
             TicketAction::Prepare { tag, agent } => self.shipper.prepare(tag, folder_of(&agent)),
             TicketAction::Ship {
                 tag,
@@ -744,7 +744,10 @@ mod tests {
             })
         };
         let actions = [
-            RunAction::Ticket(TicketAction::List { tag: "list".into() }),
+            RunAction::Ticket(TicketAction::List {
+                tag: "list".into(),
+                named: BTreeSet::new(),
+            }),
             RunAction::Ticket(TicketAction::Prepare {
                 tag: "ready".into(),
                 agent: agent.clone(),

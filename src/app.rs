@@ -14,8 +14,8 @@ use crate::{
     dispatch::{RunRecord, RunUpdate, UsageStats},
     events::{StudioEvent, WIRE_VERSION, WireDecision},
     pipeline::{
-        Exchange, NextStep, Pending, Phase, PipelineState, RunKind, Speaker, StageThreads,
-        Standing, Thread, Ticket, TicketRun,
+        Exchange, NextStep, Pending, Phase, PipelineState, RunKind, Skip, Speaker, StageThreads,
+        Standing, Thread, Ticket, TicketList, TicketRun,
     },
     prompt::Prompt,
     ship::{Prepared, ShipAnswer, Shipped},
@@ -200,7 +200,12 @@ pub enum AgentAction {
 pub enum TicketAction {
     /// List the open `ready-for-agent` issues for a `per_ticket` stage, and hand the list
     /// back with [`App::apply_ticket_list`] and this tag.
-    List { tag: String },
+    List {
+        tag: String,
+        /// The issues the chain's input names: each with no ready ticket of its own is
+        /// looked up, to say why it can't be worked.
+        named: BTreeSet<u64>,
+    },
     /// Get `agent`'s folder ready for a `ship` stage's first ticket. The answer comes back
     /// with [`App::apply_ship_answer`] and this tag.
     Prepare { tag: String, agent: String },
@@ -2248,8 +2253,9 @@ impl App {
         let Some(chain) = &mut self.chain else { return };
         let tag = chain.next_tag();
         chain.listing = Some(tag.clone());
+        let named = crate::issues::named_issues(&chain.input);
         self.run_actions
-            .push(RunAction::Ticket(TicketAction::List { tag }));
+            .push(RunAction::Ticket(TicketAction::List { tag, named }));
         let label = crate::tickets::READY_LABEL;
         self.pipeline_log(Some(idx), format!("{stage}: listing {label} tickets"));
     }
@@ -2287,7 +2293,7 @@ impl App {
     }
 
     /// The ticket list a `per_ticket` stage asked for, tagged as it was asked.
-    pub fn apply_ticket_list(&mut self, tag: &str, list: Result<Vec<Ticket>, String>) {
+    pub fn apply_ticket_list(&mut self, tag: &str, list: Result<TicketList, String>) {
         let Some(chain) = &mut self.chain else { return };
         if chain.listing.as_deref() != Some(tag) {
             return; // for a chain that stopped, or a stage that moved on
@@ -2295,15 +2301,15 @@ impl App {
         chain.listing = None;
         self.chain_changed = true;
         match list {
-            Ok(tickets) => self.work_listed(tickets),
+            Ok(list) => self.work_listed(list),
             Err(e) => {
                 self.ask_about_list(format!("couldn't list tickets: {}", first_line(&e)));
             }
         }
     }
 
-    fn work_listed(&mut self, tickets: Vec<Ticket>) {
-        if let Err(why) = self.take_tickets(tickets) {
+    fn work_listed(&mut self, list: TicketList) {
+        if let Err(why) = self.take_tickets(list) {
             self.fail_stage(why);
         }
     }
@@ -2337,40 +2343,44 @@ impl App {
     /// Works the `ready` tickets the chain is about: those of the issues its input names, or
     /// all of them when it names none. When it names some and none is ready, it asks you:
     /// neither another issue's ticket nor nothing at all is what you asked for.
-    fn take_tickets(&mut self, ready: Vec<Ticket>) -> Result<(), String> {
+    fn take_tickets(&mut self, list: TicketList) -> Result<(), String> {
         let idx = self.worker(None)?;
         let input = self.chain.as_ref().map_or("", |c| c.input.as_str());
         let named = crate::issues::named_issues(input);
-        let mut tickets = crate::pipeline::choose_tickets(ready, &named);
+        let mut tickets = crate::pipeline::choose_tickets(list.tickets, &named);
         tickets.sort_by_key(|t| t.number);
         tickets.dedup_by_key(|t| t.number);
         if named.is_empty() {
             self.work_tickets(idx, tickets, "");
         } else {
-            self.work_named(idx, tickets, &named);
+            self.work_named(idx, tickets, &named, &list.skips);
         }
         Ok(())
     }
 
-    /// Works the `tickets` chosen for the `named` issues.
-    fn work_named(&mut self, idx: usize, tickets: Vec<Ticket>, named: &BTreeSet<u64>) {
+    /// Works the `tickets` chosen for the `named` issues; `skips` say why the others can't be.
+    fn work_named(
+        &mut self,
+        idx: usize,
+        tickets: Vec<Ticket>,
+        named: &BTreeSet<u64>,
+        skips: &[Skip],
+    ) {
         let list = |issues: &[u64]| crate::pipeline::ticket_list(issues);
         let all: Vec<u64> = named.iter().copied().collect();
         let missing = crate::pipeline::without_tickets(named, &tickets);
+        let reasons = crate::pipeline::why_missing(&missing, skips);
         let label = crate::tickets::READY_LABEL;
         if tickets.is_empty() {
             return self.ask_about_list(format!(
-                "found no {label} ticket for {} (label it, or make its tickets sub-issues of it)",
-                list(&all)
+                "found no {label} ticket for {}: {}",
+                list(&all),
+                reasons.join("; ")
             ));
         }
-        if !missing.is_empty() {
-            let stage = self.unit_label(None);
-            let missing = list(&missing);
-            self.pipeline_log(
-                None,
-                format!("[warn] {stage}: no {label} ticket for {missing}"),
-            );
+        let stage = self.unit_label(None);
+        for reason in reasons {
+            self.pipeline_log(None, format!("[warn] {stage}: {reason}"));
         }
         self.work_tickets(idx, tickets, &format!(" for {}", list(&all)));
     }
@@ -4724,7 +4734,7 @@ mod tests {
                 title: "A".into(),
                 parents: vec![],
             };
-            app.apply_ticket_list(&listing, Ok(vec![ticket]));
+            app.apply_ready(&listing, Ok(vec![ticket]));
             assert!(
                 app.logs.iter().any(|l| l.text.ends_with(failed)),
                 "{failed}"
@@ -5787,7 +5797,7 @@ role = "qa"
     fn list_asked(app: &mut App) -> Option<String> {
         let actions = app.take_run_actions();
         let mut tags = actions.iter().filter_map(|a| match a {
-            RunAction::Ticket(TicketAction::List { tag }) => Some(tag.clone()),
+            RunAction::Ticket(TicketAction::List { tag, .. }) => Some(tag.clone()),
             _ => None,
         });
         let tag = tags.next();
@@ -5858,7 +5868,7 @@ role = "qa"
     /// Runs a ship stage up to its first ticket's run; returns that run.
     fn up_to_first_ticket(app: &mut App) -> (String, String, String) {
         let list = up_to_tickets(app);
-        app.apply_ticket_list(
+        app.apply_ready(
             &list,
             Ok(vec![ticket(12, "Add a parser"), ticket(9, "Fix login")]),
         );
@@ -6028,7 +6038,7 @@ role = "qa"
         use crate::ship::{Prepared, ShipAnswer, Stashed};
         let mut app = ship_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login")]));
+        app.apply_ready(&list, Ok(vec![ticket(9, "Fix login")]));
         let tag = prepare_tag(&mut app);
         app.apply_ship_answer(
             &tag,
@@ -6060,7 +6070,7 @@ role = "qa"
         use crate::ship::ShipAnswer;
         let mut app = ship_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login")]));
+        app.apply_ready(&list, Ok(vec![ticket(9, "Fix login")]));
         let tag = prepare_tag(&mut app);
         app.apply_ship_answer(
             "pipeline:1:99",
@@ -6137,6 +6147,13 @@ role = "qa"
         assert!(list_asked(&mut app).is_some());
     }
 
+    impl App {
+        /// [`App::apply_ticket_list`] with only ready tickets.
+        fn apply_ready(&mut self, tag: &str, list: Result<Vec<Ticket>, String>) {
+            self.apply_ticket_list(tag, list.map(TicketList::from));
+        }
+    }
+
     fn ticket(number: u64, title: &str) -> Ticket {
         Ticket {
             number,
@@ -6209,7 +6226,7 @@ role = "qa"
         let wt = Some(PathBuf::from(WT));
         let mut app = worktree_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login")]));
+        app.apply_ready(&list, Ok(vec![ticket(9, "Fix login")]));
         let first = worktrees_asked(&mut app);
         assert_eq!(first.len(), 1);
         let req = &first[0].1;
@@ -6289,7 +6306,7 @@ role = "qa"
         use crate::worktrees::{Failure, WorktreeAnswer};
         let mut app = worktree_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(
+        app.apply_ready(
             &list,
             Ok(vec![ticket(9, "Fix login"), ticket(12, "Add a parser")]),
         );
@@ -6437,7 +6454,7 @@ role = "rev"
      {
         let mut app = pool_app("");
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(
+        app.apply_ready(
             &list,
             Ok(vec![ticket(1, "A"), ticket(2, "B"), ticket(3, "C")]),
         );
@@ -6544,7 +6561,7 @@ role = "rev"
     fn in_a_pool_your_y_accepts_the_held_ticket_and_leaves_the_failed_one_failed() {
         let mut app = pool_app("");
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        app.apply_ready(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
         ready_all(&mut app);
         let runs = runs_with_folders(&mut app);
         finish(&mut app, "dev", &run_of(&runs, "dev").0, true, "Did A.");
@@ -6649,7 +6666,7 @@ role = "rev"
     fn a_pool_stage_integrates_its_tickets_in_order_and_holds_on_a_conflict_or_a_failed_suite() {
         let mut app = pool_app("");
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(
+        app.apply_ready(
             &list,
             Ok(vec![ticket(1, "A"), ticket(2, "B"), ticket(3, "C")]),
         );
@@ -6806,7 +6823,7 @@ role = "rev"
     fn a_stage_whose_every_ticket_conflicted_still_says_which_were_left_out() {
         let mut app = pool_app("");
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        app.apply_ready(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
         work_all(&mut app);
         // #1 conflicts with what is on main already; then #2 does too.
         for n in [1, 2] {
@@ -6858,7 +6875,7 @@ role = "rev"
         let mut app = pool_app("");
         app.stages[1].ship = true;
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(
+        app.apply_ready(
             &list,
             Ok(vec![ticket(1, "A"), ticket(2, "B"), ticket(3, "C")]),
         );
@@ -6929,7 +6946,7 @@ role = "rev"
         let mut app = pool_app("");
         app.stages[1].ship = true;
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        app.apply_ready(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
         work_all(&mut app);
         // Only the integration says what the default branch is; the hold must keep it.
         app.chain.as_mut().unwrap().default_branch = None;
@@ -7033,7 +7050,7 @@ role = "rev"
     fn a_restart_while_integrating_asks_again_and_a_stop_or_n_ends_it() {
         let mut app = pool_app("");
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        app.apply_ready(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
         work_all(&mut app);
         let first = integration_asked(&mut app);
         let saved = app.take_chain_change().unwrap().unwrap();
@@ -7070,7 +7087,7 @@ role = "rev"
         // N at a conflict stops the chain; the worktrees and branches stay.
         let mut app = pool_app("");
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        app.apply_ready(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
         work_all(&mut app);
         let asked = integration_asked(&mut app);
         app.apply_worktree_answer(&asked[0].0, integrated(&[1], Some((2, "a.rs")), None));
@@ -7088,7 +7105,7 @@ role = "rev"
         use crate::worktrees::{Failure, WorktreeAnswer};
         let mut app = pool_app("");
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        app.apply_ready(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
         let asked = worktrees_asked(&mut app);
         app.apply_worktree_answer(
             &asked[0].0,
@@ -7117,7 +7134,7 @@ role = "rev"
     fn once_the_budget_is_spent_a_pool_starts_no_new_ticket_or_fix_round() {
         let mut app = pool_app("budget_usd = 1.0");
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(
+        app.apply_ready(
             &list,
             Ok(vec![ticket(1, "A"), ticket(2, "B"), ticket(3, "C")]),
         );
@@ -7168,7 +7185,7 @@ role = "rev"
         let mut app = pool_app("");
         app.stages[1].max_parallel = Some(1);
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        app.apply_ready(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
         assert_eq!(ready_all(&mut app), [1]);
         let (one, _) = run_of(&runs_with_folders(&mut app), "dev");
         finish(&mut app, "dev", &one, true, "Did A.");
@@ -7188,7 +7205,7 @@ role = "rev"
                 ..Default::default()
             },
         });
-        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        app.apply_ready(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
         assert!(worktrees_asked(&mut app).is_empty());
         assert!(has_log(
             &app,
@@ -7218,7 +7235,7 @@ role = "rev"
         let mut app = pool_app("");
         app.stages[1].max_parallel = Some(1);
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        app.apply_ready(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
         assert_eq!(ready_all(&mut app), [1], "one at a time");
         let (one, _) = run_of(&runs_with_folders(&mut app), "dev");
         finish(&mut app, "dev", &one, true, "Did A.");
@@ -7235,7 +7252,7 @@ role = "rev"
     fn a_pool_picks_up_after_a_restart_with_each_ticket_on_its_own_agent() {
         let mut app = pool_app("");
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(
+        app.apply_ready(
             &list,
             Ok(vec![ticket(1, "A"), ticket(2, "B"), ticket(3, "C")]),
         );
@@ -7288,7 +7305,7 @@ role = "rev"
         };
         let mut app = worktree_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(9, "A"), ticket(12, "B")]));
+        app.apply_ready(&list, Ok(vec![ticket(9, "A"), ticket(12, "B")]));
         let asked = worktrees_asked(&mut app);
         assert_eq!(asked.len(), 2);
         command(&mut app, "/pipeline stop");
@@ -7297,7 +7314,7 @@ role = "rev"
 
         let mut app = worktree_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(9, "A"), ticket(12, "B")]));
+        app.apply_ready(&list, Ok(vec![ticket(9, "A"), ticket(12, "B")]));
         let asked = worktrees_asked(&mut app);
         app.apply_worktree_answer(
             &asked[0].0,
@@ -7317,7 +7334,7 @@ role = "rev"
     fn with_worktrees_a_failed_setup_fails_the_stage_and_says_why() {
         let mut app = worktree_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login")]));
+        app.apply_ready(&list, Ok(vec![ticket(9, "Fix login")]));
         let asked = worktrees_asked(&mut app);
         app.apply_worktree_answer(
             &asked[0].0,
@@ -7345,7 +7362,7 @@ role = "rev"
             wt.teardown = Some("docker compose down".into());
         }
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(
+        app.apply_ready(
             &list,
             Ok(vec![ticket(9, "Fix login"), ticket(12, "Add a parser")]),
         );
@@ -7437,7 +7454,7 @@ role = "rev"
             app.last_log()
         );
 
-        app.apply_ticket_list(
+        app.apply_ready(
             &list,
             Ok(vec![ticket(12, "Add a parser"), ticket(9, "Fix login")]),
         );
@@ -7517,7 +7534,7 @@ role = "rev"
     fn a_per_ticket_stage_with_no_ready_tickets_is_done() {
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(Vec::new()));
+        app.apply_ready(&list, Ok(Vec::new()));
         assert!(
             app.logs
                 .iter()
@@ -7535,7 +7552,7 @@ role = "rev"
     fn prompts_for(input: &str, tickets: Vec<Ticket>) -> Vec<String> {
         let mut app = ticket_app();
         let list = up_to_tickets_of(&mut app, input);
-        app.apply_ticket_list(&list, Ok(tickets));
+        app.apply_ready(&list, Ok(tickets));
         let runs = runs_asked(&mut app).into_iter();
         runs.map(|(_, prompt, _)| prompt.lines().next().unwrap().to_string())
             .collect()
@@ -7566,18 +7583,18 @@ role = "rev"
     fn a_named_issue_with_no_ready_ticket_asks_you_and_starts_nothing_else() {
         let mut app = ticket_app();
         let list = up_to_tickets_of(&mut app, "start issue 67");
-        app.apply_ticket_list(&list, Ok(vec![ticket(145, "Keep reviews")]));
+        app.apply_ready(&list, Ok(vec![ticket(145, "Keep reviews")]));
         assert!(runs_asked(&mut app).is_empty());
         assert_eq!(statuses(&app), [Done, Active, Pending]);
         assert_eq!(
             app.current_approval().unwrap().summary,
-            "Pipeline: tdd found no ready-for-agent ticket for #67 (label it, or make its \
-             tickets sub-issues of it). Try again?"
+            "Pipeline: tdd found no ready-for-agent ticket for #67: #67 wasn't looked up. \
+             Try again?"
         );
         // Labelled since: your Y finds it.
         app.approve(true);
         let again = list_asked(&mut app).expect("listed again");
-        app.apply_ticket_list(
+        app.apply_ready(
             &again,
             Ok(vec![ticket(67, "Price Codex"), ticket(145, "K")]),
         );
@@ -7590,14 +7607,89 @@ role = "rev"
         );
     }
 
+    /// A ticket list with `ready` tickets and `skips` of named issues, `(number, reason)`.
+    fn listed(ready: Vec<Ticket>, skips: &[(u64, &str)]) -> TicketList {
+        let skips = skips.iter().map(|&(number, reason)| Skip {
+            number,
+            reason: reason.into(),
+        });
+        TicketList {
+            tickets: ready,
+            skips: skips.collect(),
+        }
+    }
+
     #[test]
-    fn a_named_issue_that_is_not_ready_is_logged_while_the_others_are_worked() {
+    fn the_ticket_list_is_asked_for_with_the_issues_the_input_names() {
+        let mut app = ticket_app();
+        command(&mut app, "/pipeline start issue 67 like #45");
+        let spec = runs_asked(&mut app);
+        finish(&mut app, "dev", &spec[0].2, true, "Filed #12.");
+        let named: Vec<_> = app
+            .take_run_actions()
+            .into_iter()
+            .filter_map(|a| match a {
+                RunAction::Ticket(TicketAction::List { named, .. }) => Some(named),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named, [BTreeSet::from([45, 67])]);
+    }
+
+    #[test]
+    fn a_named_issue_that_cannot_be_worked_says_why_when_nothing_else_can() {
+        let mut app = ticket_app();
+        let list = up_to_tickets_of(&mut app, "#67 and #68");
+        app.apply_ticket_list(
+            &list,
+            Ok(listed(
+                vec![ticket(145, "Keep reviews")],
+                &[
+                    (67, "#67 is labelled wontfix"),
+                    (68, "#68 has or had sub-issues (4 total)"),
+                ],
+            )),
+        );
+        assert!(runs_asked(&mut app).is_empty());
+        assert_eq!(
+            app.current_approval().unwrap().summary,
+            "Pipeline: tdd found no ready-for-agent ticket for #67, #68: #67 is labelled \
+             wontfix; #68 has or had sub-issues (4 total). Try again?"
+        );
+    }
+
+    #[test]
+    fn a_named_issue_that_cannot_be_worked_is_warned_about_with_its_reason() {
         let mut app = ticket_app();
         let list = up_to_tickets_of(&mut app, "#9 and #12");
-        app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login"), ticket(3, "A")]));
+        app.apply_ticket_list(
+            &list,
+            Ok(listed(
+                vec![ticket(9, "Fix login")],
+                &[(12, "#12 only lacks the ready-for-agent label")],
+            )),
+        );
         assert_eq!(runs_asked(&mut app).len(), 1);
         for line in [
-            "[Pipeline] [warn] tdd: no ready-for-agent ticket for #12",
+            "[Pipeline] [warn] tdd: #12 only lacks the ready-for-agent label",
+            "[Pipeline] tdd: 1 ready-for-agent ticket for #9, #12",
+        ] {
+            assert!(
+                app.logs.iter().any(|l| l.text == line),
+                "{line}: {:?}",
+                app.logs
+            );
+        }
+    }
+
+    #[test]
+    fn a_named_issue_the_lister_gave_no_reason_for_is_logged_while_the_others_are_worked() {
+        let mut app = ticket_app();
+        let list = up_to_tickets_of(&mut app, "#9 and #12");
+        app.apply_ready(&list, Ok(vec![ticket(9, "Fix login"), ticket(3, "A")]));
+        assert_eq!(runs_asked(&mut app).len(), 1);
+        for line in [
+            "[Pipeline] [warn] tdd: #12 wasn't looked up",
             "[Pipeline] tdd: 1 ready-for-agent ticket for #9, #12",
         ] {
             assert!(
@@ -7612,7 +7704,7 @@ role = "rev"
     fn a_failed_ticket_fails_the_stage_and_names_the_ticket() {
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(3, "Parse dates"), ticket(4, "Docs")]));
+        app.apply_ready(&list, Ok(vec![ticket(3, "Parse dates"), ticket(4, "Docs")]));
         let runs = runs_asked(&mut app);
         finish(&mut app, "dev", &runs[0].2, false, "tests still fail\nmore");
         assert_eq!(statuses(&app), [Done, Failed, Pending]);
@@ -7637,7 +7729,7 @@ role = "rev"
     fn listing_again(app: &mut App, failures: usize) -> String {
         let mut list = up_to_tickets(app);
         for _ in 0..failures {
-            app.apply_ticket_list(&list, Err("API rate limit exceeded".into()));
+            app.apply_ready(&list, Err("API rate limit exceeded".into()));
             app.approve(true);
             list = list_asked(app).expect("your Y lists the tickets again");
         }
@@ -7648,9 +7740,9 @@ role = "rev"
     fn a_ticket_list_that_fails_waits_for_you_at_its_stage() {
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list("pipeline:1:99", Ok(vec![ticket(1, "Stale")]));
+        app.apply_ready("pipeline:1:99", Ok(vec![ticket(1, "Stale")]));
         assert!(runs_asked(&mut app).is_empty(), "not the list it asked for");
-        app.apply_ticket_list(&list, Err("gh: not logged in\nrun gh auth login".into()));
+        app.apply_ready(&list, Err("gh: not logged in\nrun gh auth login".into()));
         assert_eq!(statuses(&app), [Done, Active, Pending]);
         assert_eq!(
             app.current_approval().unwrap().summary,
@@ -7665,7 +7757,7 @@ role = "rev"
             app.last_log()
         );
         // A late answer to the list that failed changes nothing.
-        app.apply_ticket_list(&list, Ok(vec![ticket(1, "Late")]));
+        app.apply_ready(&list, Ok(vec![ticket(1, "Late")]));
         assert!(runs_asked(&mut app).is_empty());
         assert_eq!(app.approval_count(), 1);
     }
@@ -7677,7 +7769,7 @@ role = "rev"
             let list = listing_again(&mut app, failures);
             assert_eq!(statuses(&app), [Done, Active, Pending]);
             assert_eq!(app.approval_count(), 0);
-            app.apply_ticket_list(&list, Ok(vec![ticket(9, "B"), ticket(3, "A")]));
+            app.apply_ready(&list, Ok(vec![ticket(9, "B"), ticket(3, "A")]));
             let runs = runs_asked(&mut app);
             // Their tags differ: each list takes one too.
             runs.into_iter()
@@ -7695,7 +7787,7 @@ role = "rev"
     fn your_n_on_a_ticket_list_that_failed_fails_the_stage() {
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Err("gh: not logged in".into()));
+        app.apply_ready(&list, Err("gh: not logged in".into()));
         app.approve(false);
         assert_eq!(statuses(&app), [Done, Failed, Pending]);
         assert!(
@@ -7710,7 +7802,7 @@ role = "rev"
         // `/pipeline stop` takes the question back.
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Err("gh: not logged in".into()));
+        app.apply_ready(&list, Err("gh: not logged in".into()));
         command(&mut app, "/pipeline stop");
         assert!(app.chain.is_none());
         assert_eq!(app.approval_count(), 0);
@@ -7720,7 +7812,7 @@ role = "rev"
     fn a_restart_asks_again_about_a_ticket_list_that_failed() {
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Err("gh: not logged in".into()));
+        app.apply_ready(&list, Err("gh: not logged in".into()));
         let question = app.current_approval().unwrap().summary.clone();
         let saved = app.take_chain_change().unwrap().unwrap();
         let saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
@@ -7731,7 +7823,7 @@ role = "rev"
         assert_eq!(list_asked(&mut app), None, "not before you answer");
         app.approve(true);
         let again = list_asked(&mut app).expect("listed again");
-        app.apply_ticket_list(&again, Ok(vec![ticket(5, "E")]));
+        app.apply_ready(&again, Ok(vec![ticket(5, "E")]));
         assert_eq!(runs_asked(&mut app).len(), 1);
     }
 
@@ -7739,7 +7831,7 @@ role = "rev"
     fn stopping_mid_stage_cancels_the_tickets_runs() {
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
+        app.apply_ready(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")]));
         let runs = runs_asked(&mut app);
         command(&mut app, "/pipeline stop");
         assert_eq!(
@@ -7761,7 +7853,7 @@ role = "rev"
     fn a_restart_reruns_only_the_tickets_still_out() {
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(
+        app.apply_ready(
             &list,
             Ok(vec![ticket(1, "A"), ticket(2, "B"), ticket(3, "C")]),
         );
@@ -7795,7 +7887,7 @@ role = "rev"
         let mut app = ticket_app();
         app.resume_pipeline(saved);
         let again = list_asked(&mut app).expect("listed again");
-        app.apply_ticket_list(&again, Ok(vec![ticket(5, "E")]));
+        app.apply_ready(&again, Ok(vec![ticket(5, "E")]));
         assert_eq!(runs_asked(&mut app).len(), 1);
     }
 
@@ -8087,7 +8179,7 @@ reviewers = ["security", "qa"]
     fn each_ticket_keeps_its_own_review_thread_under_its_stage() {
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(
+        app.apply_ready(
             &list,
             Ok(vec![ticket(9, "Fix login"), ticket(12, "Add a parser")]),
         );
@@ -8333,7 +8425,7 @@ reviewers = ["security", "qa"]
         // A review with no verdict, on a ticket.
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login")]));
+        app.apply_ready(&list, Ok(vec![ticket(9, "Fix login")]));
         step(&mut app, "dev", "Login fixed.");
         step(&mut app, "sec", "Hmm, not sure.");
         assert_eq!(
@@ -8465,7 +8557,7 @@ reviewers = ["security", "qa"]
     fn on_a_per_ticket_stage_only_the_blocked_ticket_goes_back() {
         let mut app = ticket_app();
         let list = up_to_tickets(&mut app);
-        app.apply_ticket_list(
+        app.apply_ready(
             &list,
             Ok(vec![ticket(9, "Fix login"), ticket(12, "Add a parser")]),
         );

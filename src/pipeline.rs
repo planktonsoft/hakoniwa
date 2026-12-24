@@ -494,6 +494,41 @@ pub fn without_tickets(named: &BTreeSet<u64>, chosen: &[Ticket]) -> Vec<u64> {
     named.iter().copied().filter(missing).collect()
 }
 
+/// What listing a `per_ticket` stage's tickets found: the `ready-for-agent` tickets, and
+/// each named issue with no ready ticket of its own, with why it can't be worked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TicketList {
+    pub tickets: Vec<Ticket>,
+    pub skips: Vec<Skip>,
+}
+
+impl From<Vec<Ticket>> for TicketList {
+    fn from(tickets: Vec<Ticket>) -> Self {
+        Self {
+            tickets,
+            skips: Vec::new(),
+        }
+    }
+}
+
+/// A named issue that can't be worked, and why: a sentence that names it (`#42 is labelled
+/// wontfix`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skip {
+    pub number: u64,
+    pub reason: String,
+}
+
+/// Why each `missing` named issue can't be worked: its skip's reason, or, for one the
+/// lister didn't look up, that it wasn't.
+pub fn why_missing(missing: &[u64], skips: &[Skip]) -> Vec<String> {
+    let reason = |n: &u64| match skips.iter().find(|s| s.number == *n) {
+        Some(skip) => skip.reason.clone(),
+        None => format!("#{n} wasn't looked up"),
+    };
+    missing.iter().map(reason).collect()
+}
+
 /// A `per_ticket` stage's ticket and how far it got.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketRun {

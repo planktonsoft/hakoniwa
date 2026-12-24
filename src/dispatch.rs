@@ -2338,8 +2338,9 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
                     }
                     // Each worktree is made at once here, so nothing is left to cancel.
                     RunAction::CancelWorktree { .. } => {}
-                    RunAction::Ticket(TicketAction::List { tag }) => {
-                        let list = crate::tickets::list_ready(&dir.join("fake-gh"), dir);
+                    RunAction::Ticket(TicketAction::List { tag, named }) => {
+                        let gh = dir.join("fake-gh");
+                        let list = crate::tickets::list_tickets(&gh, dir, &named);
                         app.apply_ticket_list(&tag, list);
                     }
                     RunAction::Ticket(TicketAction::Prepare { tag, agent }) => {

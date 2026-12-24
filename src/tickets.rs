@@ -12,7 +12,10 @@ use std::sync::mpsc;
 use serde::Deserialize;
 
 use crate::issues::parents_in;
-use crate::pipeline::Ticket;
+use std::collections::BTreeSet;
+
+use crate::pipeline::{Skip, Ticket, TicketList, choose_tickets, without_tickets};
+use crate::workable::{OpenIssue, OpenList, Record, decide, to_look_up};
 
 /// Overrides the `gh` program Hakoniwa lists tickets with.
 pub const GH_BIN_ENV: &str = "HAKONIWA_GH_BIN";
@@ -51,17 +54,150 @@ fn gh_args(fields: &str) -> Vec<&str> {
 /// Lists the open `ready-for-agent` issues of the repo in `project`. An error carries
 /// `gh`'s own message (not installed, not logged in, not a GitHub repo, …).
 pub fn list_ready(gh: &Path, project: &Path) -> Result<Vec<Ticket>, String> {
-    let json = match run_gh(gh, project, FIELDS) {
-        Err(e) if e.contains("Unknown JSON field") => run_gh(gh, project, OLD_FIELDS),
-        listed => listed,
-    }?;
-    parse_list(&json)
+    let list = |fields| run_gh(gh, project, &gh_args(fields));
+    parse_list(&with_old_fields(list, FIELDS, OLD_FIELDS)?)
 }
 
-/// `gh`'s issue list, as JSON with `fields`.
-fn run_gh(gh: &Path, project: &Path, fields: &str) -> Result<String, String> {
+/// `list` with `fields`, or with `old` on a `gh` that doesn't know some of them.
+fn with_old_fields<'a>(
+    list: impl Fn(&'a str) -> Result<String, String>,
+    fields: &'a str,
+    old: &'a str,
+) -> Result<String, String> {
+    match list(fields) {
+        Err(e) if e.contains("Unknown JSON field") => list(old),
+        listed => listed,
+    }
+}
+
+/// Lists the ready tickets, and says why each of the `named` issues that has no ready ticket
+/// of its own, neither itself nor a child, can't be worked. Only such an issue costs extra
+/// calls, and a failed one refuses only the issues it concerns.
+pub fn list_tickets(
+    gh: &Path,
+    project: &Path,
+    named: &BTreeSet<u64>,
+) -> Result<TicketList, String> {
+    let tickets = list_ready(gh, project)?;
+    let missing = without_tickets(named, &choose_tickets(tickets.clone(), named));
+    let skips = if missing.is_empty() {
+        Vec::new()
+    } else {
+        why_not(gh, project, &missing)
+    };
+    Ok(TicketList { tickets, skips })
+}
+
+/// Why each `missing` named issue can't be worked. One that could be on its own still lacks
+/// the label, and this version never works an issue without it.
+fn why_not(gh: &Path, project: &Path, missing: &[u64]) -> Vec<Skip> {
+    let open = list_open(gh, project);
+    let look_up = |n: u64| (n, look_up(gh, project, n));
+    let records = to_look_up(missing, &open)
+        .into_iter()
+        .map(look_up)
+        .collect();
+    let only_unlabelled = |ticket: Ticket| Skip {
+        number: ticket.number,
+        reason: format!("#{} only lacks the {READY_LABEL} label", ticket.number),
+    };
+    let decided = decide(missing, &open, &records).into_iter();
+    decided
+        .map(|d| d.map_or_else(|skip| skip, only_unlabelled))
+        .collect()
+}
+
+/// What to ask `gh` about every open issue, and the same for a `gh` older than sub-issues.
+const OPEN_FIELDS: &str = "number,title,body,labels,parent";
+const OLD_OPEN_FIELDS: &str = "number,title,body,labels";
+/// How many open issues to list; a list this long may lack some.
+const OPEN_LIMIT: usize = 1000;
+
+/// Every open issue of the repo, whatever its labels. `gh issue list` gives no pull requests.
+fn list_open(gh: &Path, project: &Path) -> Result<OpenList, String> {
+    let limit = OPEN_LIMIT.to_string();
+    let list = |fields| {
+        let args = ["issue", "list", "--state", "open", "--json", fields];
+        run_gh(gh, project, &[&args[..], &["--limit", &limit]].concat())
+    };
+    parse_open(&with_old_fields(list, OPEN_FIELDS, OLD_OPEN_FIELDS)?)
+}
+
+/// `gh issue list --json` output, with [`OPEN_FIELDS`] or [`OLD_OPEN_FIELDS`].
+fn parse_open(json: &str) -> Result<OpenList, String> {
+    #[derive(Deserialize)]
+    struct Label {
+        name: String,
+    }
+    #[derive(Deserialize)]
+    struct Issue {
+        number: u64,
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        labels: Vec<Label>,
+        #[serde(default)]
+        parent: Option<Number>,
+    }
+    let issues: Vec<Issue> = serde_json::from_str(json)
+        .map_err(|e| format!("couldn't read gh's list of open issues: {e}"))?;
+    let open = |i: Issue| OpenIssue {
+        number: i.number,
+        title: i.title,
+        body: i.body,
+        labels: i.labels.into_iter().map(|l| l.name).collect(),
+        parent: i.parent.map(|p| p.number),
+    };
+    Ok(OpenList {
+        cut_short: issues.len() >= OPEN_LIMIT,
+        issues: issues.into_iter().map(open).collect(),
+    })
+}
+
+/// Issue `n`'s REST record: unlike the issue list, it has sub-issue and blocker counts.
+fn look_up(gh: &Path, project: &Path, n: u64) -> Result<Record, String> {
+    let path = format!("repos/{{owner}}/{{repo}}/issues/{n}");
+    let json = run_gh(gh, project, &["api", &path])?;
+    parse_record(&json).map_err(|e| format!("couldn't read gh's issue #{n}: {e}"))
+}
+
+fn parse_record(json: &str) -> Result<Record, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct SubIssues {
+        total: u64,
+    }
+    #[derive(Deserialize)]
+    struct Dependencies {
+        blocked_by: u64,
+    }
+    #[derive(Deserialize)]
+    struct Rest {
+        #[serde(default)]
+        pull_request: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        sub_issues_summary: Option<SubIssues>,
+        #[serde(default)]
+        issue_dependencies_summary: Option<Dependencies>,
+    }
+    let rest: Rest = serde_json::from_str(json)?;
+    Ok(Record {
+        pull_request: rest.pull_request.is_some(),
+        sub_issues: rest.sub_issues_summary.map(|s| s.total),
+        blocked_by: rest.issue_dependencies_summary.map(|d| d.blocked_by),
+    })
+}
+
+/// An issue as `gh` names another: `{"number": 67}`.
+#[derive(Deserialize)]
+struct Number {
+    number: u64,
+}
+
+/// What `gh` printed for `args`, or what went wrong.
+fn run_gh(gh: &Path, project: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new(gh)
-        .args(gh_args(fields))
+        .args(args)
         .current_dir(project)
         .output()
         .map_err(|e| {
@@ -77,7 +213,7 @@ fn run_gh(gh: &Path, project: &Path, fields: &str) -> Result<String, String> {
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
-            format!("gh issue list failed ({})", out.status)
+            format!("gh {} failed ({})", args[..2].join(" "), out.status)
         } else {
             stderr
         });
@@ -88,17 +224,13 @@ fn run_gh(gh: &Path, project: &Path, fields: &str) -> Result<String, String> {
 /// `gh issue list --json` output, with [`FIELDS`] or [`OLD_FIELDS`].
 fn parse_list(json: &str) -> Result<Vec<Ticket>, String> {
     #[derive(Deserialize)]
-    struct Parent {
-        number: u64,
-    }
-    #[derive(Deserialize)]
     struct Issue {
         number: u64,
         title: String,
         #[serde(default)]
         body: String,
         #[serde(default)]
-        parent: Option<Parent>,
+        parent: Option<Number>,
     }
     let issues: Vec<Issue> =
         serde_json::from_str(json).map_err(|e| format!("couldn't read gh's issue list: {e}"))?;
@@ -121,8 +253,8 @@ fn parse_list(json: &str) -> Result<Vec<Ticket>, String> {
 pub struct Lister {
     gh: PathBuf,
     project: PathBuf,
-    tx: mpsc::Sender<(String, Result<Vec<Ticket>, String>)>,
-    rx: mpsc::Receiver<(String, Result<Vec<Ticket>, String>)>,
+    tx: mpsc::Sender<(String, Result<TicketList, String>)>,
+    rx: mpsc::Receiver<(String, Result<TicketList, String>)>,
 }
 
 impl Lister {
@@ -137,15 +269,15 @@ impl Lister {
     }
 
     /// Starts listing; the answer comes back from [`Lister::poll`] with `tag`.
-    pub fn request(&self, tag: String) {
+    pub fn request(&self, tag: String, named: BTreeSet<u64>) {
         let (gh, project, tx) = (self.gh.clone(), self.project.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send((tag, list_ready(&gh, &project)));
+            let _ = tx.send((tag, list_tickets(&gh, &project, &named)));
         });
     }
 
     /// The lists that came back since the last call.
-    pub fn poll(&self) -> Vec<(String, Result<Vec<Ticket>, String>)> {
+    pub fn poll(&self) -> Vec<(String, Result<TicketList, String>)> {
         self.rx.try_iter().collect()
     }
 }
@@ -285,12 +417,201 @@ echo '[{"number":12,"title":"T","body":"Part of #7"}]'"##,
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A stand-in `gh` that logs every call to `calls.log` and answers: the ready list with
+    /// `ready`, the open list with `open`, and the REST lookup of each issue with `record`.
+    /// An answer of `fail` fails that call.
+    fn stand_in_gh(dir: &Path, ready: &str, open: &str, record: &str) -> PathBuf {
+        let answer = |json: &str| {
+            if json == "fail" {
+                "echo 'HTTP 502: Bad Gateway' >&2; exit 1".to_string()
+            } else {
+                format!("echo '{json}'")
+            }
+        };
+        fake_gh(
+            dir,
+            &format!(
+                r#"echo "$*" >> "$(dirname "$0")/calls.log"
+case "$*" in
+  *--label*) {};;
+  "issue list"*) {};;
+  "api repos/{{owner}}/{{repo}}/issues/"*) {};;
+esac"#,
+                answer(ready),
+                answer(open),
+                answer(record)
+            ),
+        )
+    }
+
+    fn calls(dir: &Path) -> Vec<String> {
+        let log = fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+        log.lines().map(String::from).collect()
+    }
+
+    const READY_CALL: &str = "issue list --state open --label ready-for-agent --json number,title,body,parent --limit 200";
+    const OPEN_CALL: &str =
+        "issue list --state open --json number,title,body,labels,parent --limit 1000";
+    /// A standalone issue's REST record, as GitHub sends it.
+    const STANDALONE: &str = r#"{"sub_issues_summary":{"total":0,"completed":0},"issue_dependencies_summary":{"blocked_by":0,"total_blocked_by":0}}"#;
+
+    fn named(issues: &[u64]) -> BTreeSet<u64> {
+        issues.iter().copied().collect()
+    }
+
+    fn reasons(list: &TicketList) -> Vec<&str> {
+        list.skips.iter().map(|s| s.reason.as_str()).collect()
+    }
+
+    #[test]
+    fn named_issues_with_ready_tickets_make_no_extra_calls() {
+        let dir = temp_dir("covered");
+        let ready = r#"[{"number":9,"title":"A"},{"number":12,"title":"B","body":"Part of #67"}]"#;
+        let gh = stand_in_gh(&dir, ready, "fail", "fail");
+        for issues in [&[][..], &[9], &[67], &[9, 67]] {
+            let _ = fs::remove_file(dir.join("calls.log"));
+            let list = list_tickets(&gh, &dir, &named(issues)).unwrap();
+            assert_eq!(list.tickets.len(), 2, "{issues:?}");
+            assert!(list.skips.is_empty(), "{issues:?}");
+            assert_eq!(calls(&dir), [READY_CALL], "{issues:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_named_issue_without_a_ready_ticket_is_looked_up_and_refused() {
+        let dir = temp_dir("lookup");
+        let ready = r#"[{"number":9,"title":"A"}]"#;
+        let open = r#"[{"number":9,"title":"A","labels":[{"name":"ready-for-agent"}]},{"number":42,"title":"Fix the login","body":"","labels":[{"name":"needs-triage"}]},{"number":43,"title":"T","labels":[{"name":"wontfix"}]}]"#;
+        let gh = stand_in_gh(&dir, ready, open, STANDALONE);
+        let list = list_tickets(&gh, &dir, &named(&[9, 42, 43, 44])).unwrap();
+        assert_eq!(list.tickets.len(), 1);
+        assert_eq!(
+            list.skips,
+            [
+                Skip {
+                    number: 42,
+                    reason: "#42 only lacks the ready-for-agent label".into()
+                },
+                Skip {
+                    number: 43,
+                    reason: "#43 is labelled wontfix".into()
+                },
+                Skip {
+                    number: 44,
+                    reason: "#44 is closed, a pull request, or not found".into()
+                },
+            ]
+        );
+        // Only the issue the open list doesn't refuse is looked up.
+        assert_eq!(
+            calls(&dir),
+            [READY_CALL, OPEN_CALL, "api repos/{owner}/{repo}/issues/42"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finished_spec_is_refused_for_having_had_sub_issues() {
+        let dir = temp_dir("spec");
+        let open = r#"[{"number":143,"title":"Spec","labels":[]}]"#;
+        let record = r#"{"sub_issues_summary":{"total":4,"completed":4},"issue_dependencies_summary":{"blocked_by":0}}"#;
+        let gh = stand_in_gh(&dir, "[]", open, record);
+        let list = list_tickets(&gh, &dir, &named(&[143])).unwrap();
+        assert_eq!(reasons(&list), ["#143 has or had sub-issues (4 total)"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pull_request_or_a_record_without_summaries_is_refused() {
+        let dir = temp_dir("record");
+        let open = r#"[{"number":5,"title":"T","labels":[]}]"#;
+        let pr = r#"{"pull_request":{"url":"u"},"sub_issues_summary":{"total":0},"issue_dependencies_summary":{"blocked_by":0}}"#;
+        for (record, reason) in [
+            (pr, "#5 is a pull request"),
+            (
+                r#"{"issue_dependencies_summary":{"blocked_by":0}}"#,
+                "couldn't tell whether #5 has sub-issues",
+            ),
+            (
+                r#"{"sub_issues_summary":{"total":0}}"#,
+                "couldn't tell whether #5 is blocked",
+            ),
+            (
+                r#"{"sub_issues_summary":{"total":0},"issue_dependencies_summary":{"blocked_by":2}}"#,
+                "#5 is blocked by 2 open issues",
+            ),
+            ("fail", "couldn't look up #5: HTTP 502: Bad Gateway"),
+            (
+                "not json",
+                "couldn't look up #5: couldn't read gh's issue #5",
+            ),
+        ] {
+            let gh = stand_in_gh(&dir, "[]", open, record);
+            let list = list_tickets(&gh, &dir, &named(&[5])).unwrap();
+            let got = reasons(&list);
+            assert!(got.len() == 1 && got[0].starts_with(reason), "{got:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_open_list_refuses_only_the_issues_it_concerns() {
+        let dir = temp_dir("open-fails");
+        let gh = stand_in_gh(&dir, r#"[{"number":9,"title":"A"}]"#, "fail", "fail");
+        let list = list_tickets(&gh, &dir, &named(&[9, 42])).unwrap();
+        assert_eq!(list.tickets.len(), 1);
+        assert_eq!(
+            reasons(&list),
+            ["couldn't list the open issues to check #42: HTTP 502: Bad Gateway"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_open_list_at_its_limit_refuses() {
+        let dir = temp_dir("limit");
+        let gh = fake_gh(
+            &dir,
+            r#"case "$*" in
+  *--label*) echo '[]';;
+  "issue list"*) seq 1 1000 | awk 'BEGIN{printf "["} NR>1{printf ","} {printf "{\"number\":%d,\"title\":\"T\",\"labels\":[]}", $1} END{print "]"}';;
+  *) echo '{"sub_issues_summary":{"total":0},"issue_dependencies_summary":{"blocked_by":0}}';;
+esac"#,
+        );
+        let list = list_tickets(&gh, &dir, &named(&[42])).unwrap();
+        assert_eq!(
+            reasons(&list),
+            ["couldn't check #42: couldn't see every open issue (1000 or more)"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_gh_too_old_to_know_parents_still_finds_open_children_by_their_text() {
+        let dir = temp_dir("old-open");
+        let gh = fake_gh(
+            &dir,
+            r###"case "$*" in *parent*) echo 'Unknown JSON field: "parent"' >&2; exit 1;; esac
+case "$*" in
+  *--label*) echo '[]';;
+  "issue list --state open --json number,title,body,labels --limit 1000") printf '%s\n' '[{"number":150,"title":"Spec","labels":[]},{"number":151,"title":"T","body":"## Parent\n\n#150","labels":[]}]';;
+esac"###,
+        );
+        let list = list_tickets(&gh, &dir, &named(&[150])).unwrap();
+        assert_eq!(
+            reasons(&list),
+            ["#150 has open sub-issues, none labelled ready-for-agent"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_lister_answers_with_the_requests_tag() {
         let dir = temp_dir("lister");
         let gh = fake_gh(&dir, r#"echo '[{"number":3,"title":"T"}]'"#);
         let lister = Lister::new(gh, dir.clone());
-        lister.request("pipeline:1:4".into());
+        lister.request("pipeline:1:4".into(), BTreeSet::new());
         let deadline = Instant::now() + Duration::from_secs(10);
         let answers = loop {
             let a = lister.poll();
@@ -301,7 +622,7 @@ echo '[{"number":12,"title":"T","body":"Part of #7"}]'"##,
             std::thread::sleep(Duration::from_millis(20));
         };
         assert_eq!(answers[0].0, "pipeline:1:4");
-        assert_eq!(answers[0].1.as_ref().unwrap()[0].number, 3);
+        assert_eq!(answers[0].1.as_ref().unwrap().tickets[0].number, 3);
         let _ = fs::remove_dir_all(&dir);
     }
 }

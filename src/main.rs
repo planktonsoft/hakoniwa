@@ -26,6 +26,7 @@ mod studio_renderer;
 mod tickets;
 mod tui;
 mod ui;
+mod workable;
 mod worktrees;
 
 use std::{

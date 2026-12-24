@@ -6,6 +6,10 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+### Changed
+
+- When `/pipeline` names an issue that has no `ready-for-agent` ticket, Hakoniwa looks it up and says why it can't be worked: closed or not found, open sub-issues, a `wontfix`, `needs-info` or `ready-for-human` label, a pull request, sub-issues it has or had, an open blocker, or only the missing label. When it can't tell, it refuses and says why. The reasons show in the approval bar when nothing can be worked, and as warnings in the log when other named issues are worked (#165).
+
 ## [0.10.0] - 2026-12-24
 
 ### Added
