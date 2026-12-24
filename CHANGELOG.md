@@ -6,6 +6,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-24
+
 ### Added
 
 - `l` lets the activity log fill the window, as `z` does for the office (#57).
@@ -200,7 +202,8 @@ Each release's section here becomes its notes on the GitHub release.
 - `hakoniwa connect` and `hakoniwa disconnect` for Claude Code and Gemini CLI.
 - Install with Homebrew: `brew install planktonsoft/tap/hakoniwa`.
 
-[Unreleased]: https://github.com/planktonsoft/hakoniwa/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/planktonsoft/hakoniwa/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/planktonsoft/hakoniwa/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.7.0...v0.8.0
