@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 
+mod reviews;
+
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Rect, Size},
@@ -26,7 +28,9 @@ pub struct UiHitTargets {
     pub keys: Vec<(Rect, char)>,
     /// Where there is nothing to click.
     pub empty: Vec<Rect>,
-    /// How far the open list scrolls.
+    /// The row the open list starts at, when it was just opened.
+    pub list_start: usize,
+    /// How far it scrolls.
     pub list_end: usize,
 }
 
@@ -190,7 +194,7 @@ pub fn draw_with_hits(
     let mut hits = UiHitTargets::default();
     let p = palette(app);
     draw_screen(f, app, renderer, &mut hits);
-    hits.list_end = draw_overlay(f, f.area(), app, &p);
+    (hits.list_start, hits.list_end) = draw_overlay(f, f.area(), app, &p);
     // On top of everything but the last 4 rows: the approval bar, where a request may come
     // in while you type, and the prompt bar.
     let area = f.area();
@@ -1367,9 +1371,9 @@ fn centered_modal(area: Rect, pct_w: u16, pct_h: u16) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-/// Draws what is open. Returns how far its rows scroll, for one that has all of them drawn.
-fn draw_overlay(f: &mut Frame, area: Rect, app: &App, p: &Palette) -> usize {
-    open_modal(app, p).map_or(0, |modal| modal.draw(f, area, p))
+/// Draws what is open. For a list, returns the row it starts at and how far it scrolls.
+fn draw_overlay(f: &mut Frame, area: Rect, app: &App, p: &Palette) -> (usize, usize) {
+    open_modal(app, p).map_or((0, 0), |modal| modal.draw(f, area, p))
 }
 
 /// A window over the office.
@@ -1379,17 +1383,38 @@ struct Modal<'a> {
     title: String,
     /// The keys, on the bottom border.
     keys: &'static str,
-    /// Its lines for the space inside. Those that don't fit are cut off, after `scroll`.
-    lines: Lines<'a>,
-    scroll: usize,
+    /// What it shows in the space inside. Lines that don't fit are cut off, after `scroll`,
+    /// or while that isn't known yet, from where the page starts.
+    page: Pager<'a>,
+    scroll: Option<usize>,
 }
 
-type Lines<'a> = Box<dyn FnOnce(Size) -> Vec<Line<'a>> + 'a>;
+/// What a window shows.
+#[derive(Default)]
+struct Page<'a> {
+    /// Stays above the lines, wherever they are scrolled to.
+    pinned: Option<Line<'a>>,
+    lines: Vec<Line<'a>>,
+    /// The line to open at.
+    start: usize,
+}
+
+impl<'a> From<Vec<Line<'a>>> for Page<'a> {
+    fn from(lines: Vec<Line<'a>>) -> Self {
+        Self {
+            lines,
+            ..Self::default()
+        }
+    }
+}
+
+type Pager<'a> = Box<dyn FnOnce(Size) -> Page<'a> + 'a>;
 
 impl Modal<'_> {
-    fn draw(self, f: &mut Frame, area: Rect, p: &Palette) -> usize {
+    /// Returns the line it starts at and how far it scrolls.
+    fn draw(self, f: &mut Frame, area: Rect, p: &Palette) -> (usize, usize) {
         if area.width < 12 || area.height < 6 {
-            return 0;
+            return (0, 0);
         }
         let modal = centered_modal(area, self.size.0, self.size.1);
         let keys = Line::from(Span::styled(self.keys, fg(p.dim)));
@@ -1399,11 +1424,16 @@ impl Modal<'_> {
         let inner = block.inner(modal);
         f.render_widget(Clear, modal);
         f.render_widget(block, modal);
-        let mut lines = (self.lines)(inner.as_size());
-        let end = lines.len().saturating_sub(inner.height as usize);
-        lines.drain(..self.scroll.min(end));
-        f.render_widget(Paragraph::new(lines), inner);
-        end
+        let mut page = (self.page)(inner.as_size());
+        let above = u16::from(page.pinned.is_some());
+        let [pinned, body] =
+            Layout::vertical([Constraint::Length(above), Constraint::Min(0)]).areas(inner);
+        f.render_widget(Paragraph::new(page.pinned.unwrap_or_default()), pinned);
+        let end = page.lines.len().saturating_sub(body.height as usize);
+        let start = page.start.min(end);
+        page.lines.drain(..self.scroll.unwrap_or(start).min(end));
+        f.render_widget(Paragraph::new(page.lines), body);
+        (start, end)
     }
 }
 
@@ -1427,29 +1457,30 @@ fn open_modal<'a>(app: &'a App, p: &'a Palette) -> Option<Modal<'a>> {
             size: (88, 84),
             title: diff_title(title, *loading, branch),
             keys: diff_keys(app),
-            lines: diff_content(*loading, error.as_deref(), lines, *scroll, p),
-            scroll: 0,
+            page: diff_content(*loading, error.as_deref(), lines, *scroll, p),
+            scroll: None,
         }),
         Overlay::List { list, scroll } => Some(list_modal(app, *list, *scroll, p)),
     }
 }
 
-fn list_modal<'a>(app: &'a App, list: List, scroll: usize, p: &'a Palette) -> Modal<'a> {
+fn list_modal<'a>(app: &'a App, list: List, scroll: Option<usize>, p: &'a Palette) -> Modal<'a> {
     match list {
         List::Requests => Modal {
             size: (86, 80),
             title: format!(" REQUESTS · {} waiting ", app.approval_count()),
             keys: " ↑↓ scroll · [Y]/[N] answer the first · [v]/[Esc] close ",
-            lines: Box::new(|space| request_lines(app, space.width as usize, p)),
+            page: Box::new(|space| request_lines(app, space.width as usize, p).into()),
             scroll,
         },
         List::Help => Modal {
             size: (86, 88),
             title: " HELP ".to_string(),
             keys: " ↑↓/PgUp/PgDn scroll · [?]/[Esc] close ",
-            lines: Box::new(|space| help_lines(app, space.width as usize, p)),
+            page: Box::new(|space| help_lines(app, space.width as usize, p).into()),
             scroll,
         },
+        List::Reviews => reviews::modal(app, scroll, p),
     }
 }
 
@@ -1511,8 +1542,10 @@ fn output_modal<'a>(
         size: (86, 80),
         title: output_title(&agent.name, output.len(), scroll, follow),
         keys: " ↑↓/PgUp/PgDn scroll · End live · [o]/[Esc] close ",
-        lines: Box::new(move |space| output_lines(agent, output, scroll, space.height as usize, p)),
-        scroll: 0,
+        page: Box::new(move |space| {
+            output_lines(agent, output, scroll, space.height as usize, p).into()
+        }),
+        scroll: None,
     })
 }
 
@@ -1582,19 +1615,19 @@ fn diff_content<'a>(
     lines: &'a [DiffLine],
     scroll: usize,
     p: &'a Palette,
-) -> Lines<'a> {
+) -> Pager<'a> {
     if loading {
         return note("Running git status & git diff…", p.dim);
     }
     match error {
         Some(error) => note(error, LIGHT_RED),
-        None => Box::new(move |space| diff_lines(lines, scroll, space.height as usize, p)),
+        None => Box::new(move |space| diff_lines(lines, scroll, space.height as usize, p).into()),
     }
 }
 
 /// A modal's only line.
-fn note<'a>(text: &'a str, color: Color) -> Lines<'a> {
-    Box::new(move |_| vec![Line::from(Span::styled(text, fg(color)))])
+fn note<'a>(text: &'a str, color: Color) -> Pager<'a> {
+    Box::new(move |_| vec![Line::from(Span::styled(text, fg(color)))].into())
 }
 
 fn output_title(name: &str, lines: usize, scroll: usize, follow: bool) -> String {
@@ -2786,7 +2819,7 @@ mod tests {
         app.scroll_overlay(isize::MIN);
         let bottom = screen(&app, &mut renderer(), 60, 16);
         assert!(bottom.contains("$ cargo test"), "{bottom}");
-        app.limit_list_scroll(end);
+        app.place_list(0, end);
         assert_eq!(screen(&app, &mut renderer(), 60, 16), bottom);
 
         while app.approve(true).is_some() {}

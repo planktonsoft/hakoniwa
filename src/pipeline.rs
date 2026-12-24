@@ -214,6 +214,15 @@ pub struct Speaker {
     pub name: String,
 }
 
+impl Speaker {
+    /// Whether it is the agent with this id, or, where only a name was saved, this name.
+    pub fn is(&self, id: &str, name: &str) -> bool {
+        self.id
+            .as_deref()
+            .map_or(self.name == name, |known| known == id)
+    }
+}
+
 /// A reviewer's reply in a review round. Its verdict is [`verdict`] of its text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
@@ -371,6 +380,60 @@ pub struct Thread {
     /// Why the ticket is out of the stage, as on [`TicketRun::failed`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<String>,
+}
+
+/// How a reviewed piece of work stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    Reviewing,
+    /// Back with its worker, for fix round [`Review::rounds`].
+    Fixing,
+    /// Waits for you.
+    Held,
+    Passed,
+    /// Was held, and you let it go on.
+    Accepted,
+    Failed,
+    /// Its pipeline ended before it was settled.
+    Stopped,
+}
+
+impl Thread {
+    /// How the work stands; `live` while its stage still runs.
+    pub fn standing(&self, live: bool) -> Standing {
+        let review = &self.review;
+        // A fix round is counted as it starts, so then the last reviews are of the one before.
+        let sent_back = matches!(
+            review.exchanges.last(),
+            Some(Exchange::Review { round, .. }) if *round <= review.rounds
+        );
+        let first_that_holds = [
+            (self.failed.is_some(), Standing::Failed),
+            (review.passed, Standing::Passed),
+            (review.accepted, Standing::Accepted),
+            (!live, Standing::Stopped),
+            (review.held.is_some(), Standing::Held),
+            (sent_back, Standing::Fixing),
+        ];
+        let found = first_that_holds.into_iter().find(|(holds, _)| *holds);
+        found.map_or(Standing::Reviewing, |(_, standing)| standing)
+    }
+
+    /// Who did the work, unless it was saved before version 3.
+    pub fn worker(&self) -> Option<&Speaker> {
+        self.review.exchanges.iter().find_map(|turn| match turn {
+            Exchange::Work { by, .. } => by.as_ref(),
+            _ => None,
+        })
+    }
+
+    /// Everyone who said something in it, once for each time.
+    pub fn speakers(&self) -> impl Iterator<Item = &Speaker> {
+        self.review.exchanges.iter().flat_map(|turn| match turn {
+            Exchange::Work { by, .. } | Exchange::Fix { by, .. } => by.iter().collect::<Vec<_>>(),
+            Exchange::Review { replies, .. } => replies.iter().map(|r| &r.by).collect(),
+        })
+    }
 }
 
 /// A stage's review threads, under the stage's name.

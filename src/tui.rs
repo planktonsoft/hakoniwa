@@ -224,6 +224,7 @@ impl Office {
         self.catch_up(Instant::now());
         screen.notify(&self.notifications());
         let hits = screen.draw(&self.app)?;
+        self.app.place_list(hits.list_start, hits.list_end);
         if let Some(event) = screen.next_event()? {
             self.handle(&event, &hits, || screen.renderer.cycle_protocol());
         }
