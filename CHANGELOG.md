@@ -17,6 +17,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 - Inspecting an agent no longer hides its log on a small screen: where the log is short, the agent's card is a single line (#57).
 - When a `per_ticket` stage can't list its tickets (GitHub's rate limit, no network), the pipeline waits at that stage and asks: `Y` lists again, `N` stops it. It used to end, and the stages before it had to run again.
+- A pipeline's fix round lets the worker push back: where a reviewer's finding doesn't apply, the worker says why instead of changing the work, and the reviewers' next round reads that reply (#145).
+- A pipeline keeps every review and fix round of each stage and ticket, also in its saved state, and the last pipeline's rounds stay until the next starts. Nothing shows them yet (#145).
 
 ### Fixed
 
