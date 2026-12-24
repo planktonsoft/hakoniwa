@@ -1625,20 +1625,23 @@ impl App {
             self.touch(i);
             self.record_run(i, update);
         }
-        // A review or fix reply gets a digest instead of its `✓` line (see `log_digest`).
-        let notes = if self.digested(update) {
-            Vec::new()
-        } else {
-            run_notes(update)
-        };
-        for note in notes {
-            self.push_log_for(idx, format!("[{name}] {note}"));
-        }
+        self.log_run_notes(idx, &name, update);
         if let Some((tag, ok, text)) = tagged_end(update) {
             self.stage_run_ended(tag, ok, text);
         }
         if let RunUpdate::Finished(rec) = update {
             self.drop_requests_of(rec.run_id.as_deref());
+        }
+    }
+
+    /// Says in the log what became of a run. A review or fix reply gets a digest instead of
+    /// its `✓` line (see [`Self::log_digest`]).
+    fn log_run_notes(&mut self, idx: Option<usize>, name: &str, update: &RunUpdate) {
+        if self.digested(update) {
+            return;
+        }
+        for note in run_notes(update) {
+            self.push_log_for(idx, format!("[{name}] {note}"));
         }
     }
 
