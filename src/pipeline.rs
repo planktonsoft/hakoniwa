@@ -458,7 +458,8 @@ pub struct StageThreads {
     pub threads: Vec<Thread>,
 }
 
-/// An open issue labelled `ready-for-agent`, for a `per_ticket` stage.
+/// An open issue for a `per_ticket` stage: one labelled `ready-for-agent`, or one its input
+/// named that passed the guards in [`crate::guards`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ticket {
     pub number: u64,
@@ -466,6 +467,10 @@ pub struct Ticket {
     /// The issues it was filed under.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parents: Vec<u64>,
+    /// Whether it was picked up without the `ready-for-agent` label, because its input
+    /// named it. Left out when false, so files saved by 0.10.0 load unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unlabelled: bool,
 }
 
 impl Ticket {
@@ -1245,6 +1250,7 @@ mod tests {
                 number,
                 title: String::new(),
                 parents: vec![number / 2],
+                unlabelled: false,
             })
             .collect();
         for bits in 0..32u64 {
@@ -1456,6 +1462,7 @@ mod tests {
                     number: 9,
                     title: "Fix login".into(),
                     parents: vec![],
+                    unlabelled: false,
                 },
                 tag: None,
                 result: Some("Done.".into()),
@@ -1482,6 +1489,7 @@ mod tests {
                     number: 10,
                     title: "Fix logout".into(),
                     parents: vec![],
+                    unlabelled: false,
                 })
             },
             TicketRun {
@@ -1490,6 +1498,7 @@ mod tests {
                     number: 12,
                     title: "Add a parser".into(),
                     parents: vec![],
+                    unlabelled: false,
                 })
             },
         ]);
@@ -1530,6 +1539,34 @@ mod tests {
         let t = &load(&path).unwrap().unwrap().tickets.unwrap()[0];
         assert_eq!((&t.worktree, t.setup_completed), (&None, false));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_state_saved_by_0_10_0_loads_and_saves_its_tickets_unchanged() {
+        // As 0.10.0 (state version 3) saved a stage working a ticket filed under #2.
+        let saved =
+            r#"{"number":4,"title":"T","parents":[2],"result":"Parsed.","pr":"https://x/pull/7"}"#;
+        let text = format!(
+            r#"{{"v":3,"input":"issue 2","stage":1,"phase":"main","outputs":["a"],"serial":3,
+                "tickets":[{saved}]}}"#
+        );
+        let state = parse_state(&text).unwrap();
+        let ticket = &state.tickets.unwrap()[0];
+        assert!(!ticket.ticket.unlabelled);
+        let again: serde_json::Value = serde_json::to_value(ticket).unwrap();
+        assert_eq!(
+            again,
+            serde_json::from_str::<serde_json::Value>(saved).unwrap()
+        );
+        // A ticket picked up without the label says so, and keeps saying so.
+        let unlabelled = TicketRun::new(Ticket {
+            unlabelled: true,
+            ..ticket.ticket.clone()
+        });
+        let json = serde_json::to_string(&unlabelled).unwrap();
+        assert!(json.contains(r#""unlabelled":true"#), "{json}");
+        let back: TicketRun = serde_json::from_str(&json).unwrap();
+        assert!(back.ticket.unlabelled);
     }
 
     #[test]
@@ -1614,6 +1651,7 @@ mod tests {
                 number,
                 title: String::new(),
                 parents: vec![number / 2],
+                unlabelled: false,
             })
             .collect();
         // Named issues include 6, which is neither a ticket nor a parent of any ready ticket.
@@ -1683,12 +1721,14 @@ mod tests {
             number: 1,
             title: "One".into(),
             parents: vec![],
+            unlabelled: false,
         });
         t1.slot = Some(0);
         let t2 = TicketRun::new(Ticket {
             number: 2,
             title: "Two".into(),
             parents: vec![],
+            unlabelled: false,
         });
         s.tickets = Some(vec![t1, t2]);
         s.busy_slots = vec![1];
@@ -1709,6 +1749,7 @@ mod tests {
             number: 1,
             title: "One".into(),
             parents: vec![],
+            unlabelled: false,
         });
         t1.preparing = Some("prep-1".into());
         s.tickets = Some(vec![t1]);
@@ -1755,12 +1796,14 @@ mod tests {
             number: 1,
             title: "One".into(),
             parents: vec![],
+            unlabelled: false,
         });
         assigned.agent = Some("mina".into());
         let mut finished = TicketRun::new(Ticket {
             number: 2,
             title: "Two".into(),
             parents: vec![],
+            unlabelled: false,
         });
         finished.agent = Some("kai".into());
         finished.result = Some("done".into());
@@ -1796,6 +1839,7 @@ mod tests {
             number: 1,
             title: "First".into(),
             parents: vec![],
+            unlabelled: false,
         });
         shipped.branch = Some("hakoniwa/issue-1".into());
         shipped.pr = Some("https://github.com/o/r/pull/1".into());
@@ -1803,6 +1847,7 @@ mod tests {
             number: 2,
             title: "Second".into(),
             parents: vec![],
+            unlabelled: false,
         });
         next.review.held = Some("blocked by Ren".into());
         s.tickets = Some(vec![shipped, next]);
@@ -1844,6 +1889,7 @@ mod tests {
             number: 1,
             title: "First".into(),
             parents: vec![],
+            unlabelled: false,
         });
         t1.branch = Some("hakoniwa/issue-1".into());
         t1.pr = Some("https://github.com/o/r/pull/1".into());
@@ -1853,6 +1899,7 @@ mod tests {
             number: 2,
             title: "Second".into(),
             parents: vec![],
+            unlabelled: false,
         });
         let stacked = pr_body(&t2, "goal", Some(&t1));
         assert!(stacked.contains("Closes #2."));

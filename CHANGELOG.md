@@ -6,6 +6,10 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+### Changed
+
+- When `/pipeline` names an issue with no `ready-for-agent` ticket, the log says why it can't be worked: closed or a pull request, has or had sub-issues, labelled `wontfix`, `needs-info` or `ready-for-human`, blocked, `gh` couldn't tell, or just not labelled. It used to say only that it found no ticket. When nothing named can be worked, the "Try again?" question gives the reasons. A closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having none (#165).
+
 ## [0.10.0] - 2026-12-24
 
 ### Added

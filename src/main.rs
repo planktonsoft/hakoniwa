@@ -9,6 +9,7 @@ mod dispatch;
 mod events;
 mod flags;
 mod gate;
+mod guards;
 mod help;
 mod hook;
 mod issues;

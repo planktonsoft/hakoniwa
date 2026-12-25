@@ -436,7 +436,20 @@ A `per_ticket` stage can work your `ready-for-agent` issues in four ways:
 | + `[worktrees]` | one at a time | its own worktree | a branch per ticket, or stacked pull requests with `ship` |
 | + `[worktrees]` and a pool (`role = ["mina", "kai"]`) | several at once | its own worktree | the tickets merged and tested on `hakoniwa/integration`, plus a separate pull request each with `ship` |
 
-To work one issue rather than the whole backlog, name it: `/pipeline #67`, `/pipeline start issue 67`, `/pipeline issues 12 and 14`, or a link to it. The stage then runs the named issues that are labelled `ready-for-agent`, and the labelled issues filed directly under them: GitHub sub-issues, or issues whose body has the parent under a `## Parent` heading or in a line starting `Part of #67`. If there are none, the approval bar asks: label the issue or link its tickets, then `Y` lists again, or `N` fails the stage. An input that names no issue works the whole backlog.
+To work one issue rather than the whole backlog, name it: `/pipeline #67`, `/pipeline start issue 67`, `/pipeline issues 12 and 14`, or a link to it. The stage then runs the named issues that are labelled `ready-for-agent`, and the labelled issues filed directly under them: GitHub sub-issues, or issues whose body has the parent under a `## Parent` heading or in a line starting `Part of #67`. A named issue with no such ticket is looked up, and the log warns why it can't be worked:
+
+- `couldn't see every open issue (1000 or more)`
+- `#n is closed, a pull request, or not found`
+- `#n has open sub-issues, none labelled ready-for-agent`
+- `#n is labelled ready-for-agent but wasn't in the ready list; try again`
+- `#n is labelled wontfix` (or `needs-info`, `ready-for-human`, whatever their case; `needs-triage` is fine)
+- `gh`'s own message, when it couldn't list the open issues or fetch the issue
+- `#n is a pull request`
+- `#n has or had sub-issues (k total)`, or `couldn't tell whether #n has sub-issues`
+- `#n is blocked by k open issues`, or `couldn't tell whether #n is blocked`
+- `#n isn't labelled ready-for-agent`, when none of these apply: label it to have it worked.
+
+The ready tickets of the other named issues are still worked. If none is left, the approval bar asks, giving those reasons: fix the cause, then `Y` lists again, or `N` fails the stage. An input that names no issue works the whole backlog, and makes no extra `gh` calls. One limit: a closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having no sub-issues.
 
 The next three sections cover `ship`, `[worktrees]` and pools. Without `ship`, Hakoniwa opens no pull requests and leaves the issues open and labelled, so the next `/pipeline` would work them again: merge the work and close them, or take the label off, first.
 

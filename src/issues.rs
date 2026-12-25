@@ -22,6 +22,11 @@ pub fn named_issues(input: &str) -> BTreeSet<u64> {
     named
 }
 
+/// The issues an issue was filed under: its native `parent`, then the ones its `body` names.
+pub fn parents_of(parent: Option<u64>, body: &str) -> Vec<u64> {
+    parent.into_iter().chain(parents_in(body)).collect()
+}
+
 /// The issues a ticket's `body` says it was filed under: those in its `Parent` section, and
 /// the one a line starting with `Part of` names.
 pub fn parents_in(body: &str) -> Vec<u64> {
