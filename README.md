@@ -460,7 +460,9 @@ Pipeline: tdd: #42 Fix the login isn't labelled ready-for-agent. Work it anyway?
 - Nothing else answers it. Always Allow rules never cover a pipeline question, it has no time limit, and `permission_mode = "auto"` decides only what an agent may do during its run. For an unattended run, label the issues first.
 - While it waits, `/pipeline` says `asking about unlabelled tickets`, and `/pipeline stop` withdraws it. After a restart, the same question is asked again and nothing starts. A chain saved while it waits can't be read by an older Hakoniwa.
 - The start line says which tickets lack the label: `tdd: 2 tickets for #42, #67 (1 not labelled ready-for-agent)`.
-- A ticket worked without the label keeps the labels it has once shipped: Hakoniwa takes `ready-for-agent` off only the issues that had it. An input that names no issue works the whole backlog, and makes no extra `gh` calls. One limit: a closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having no sub-issues.
+- A ticket worked without the label keeps the labels it has once shipped: Hakoniwa takes `ready-for-agent` off only the issues that had it.
+
+An input that names no issue works the whole backlog, and makes no extra `gh` calls. One limit: a closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having no sub-issues.
 
 The next three sections cover `ship`, `[worktrees]` and pools. Without `ship`, Hakoniwa opens no pull requests and leaves the issues open and labelled, so the next `/pipeline` would work them again: merge the work and close them, or take the label off, first.
 
