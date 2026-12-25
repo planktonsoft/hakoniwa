@@ -13,8 +13,8 @@
 //!   `hakoniwa/issue-<n>` (its uncommitted changes committed), which is pushed and opened as a
 //!   pull request into the ticket before's branch (or the default branch for the first).
 //!   The folder stays at that commit, detached, so the next ticket builds on it without
-//!   moving a branch that is already shipped. The issue loses its
-//!   `ready-for-agent` label: it isn't waiting for an agent any more.
+//!   moving a branch that is already shipped. An issue that had the `ready-for-agent` label
+//!   loses it: it isn't waiting for an agent any more. One worked without it keeps its labels.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,6 +39,9 @@ pub struct ShipRequest {
     /// The branch the pull request goes into: the ticket before's, or the default branch.
     /// The ticket's commits are counted from its copy on `origin`.
     pub base_branch: String,
+    /// Whether to take the `ready-for-agent` label off the issue once its pull request is
+    /// open: only an issue that had it, so one worked unlabelled keeps the labels it has.
+    pub remove_label: bool,
 }
 
 /// A ticket's pull request, opened (or found already open).
@@ -233,18 +236,24 @@ pub fn ship(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<Shipped, Str
     commit_ticket(tools, dir, req, &branch)?;
     push_branch(tools, dir, req, &branch)?;
     let url = pull_request(tools, dir, req, &branch)?;
-    let warning = run(
-        &tools.gh,
-        dir,
-        &["issue", "edit", &n, "--remove-label", READY_LABEL],
-    )
-    .err()
-    .map(|e| format!("#{n} kept its {READY_LABEL} label: {e}"));
+    let warning = req
+        .remove_label
+        .then(|| remove_ready_label(tools, dir, &n))
+        .flatten();
     Ok(Shipped {
         branch,
         url,
         warning,
     })
+}
+
+/// Takes the `ready-for-agent` label off issue `n`; what went wrong, as a warning.
+fn remove_ready_label(tools: &Tools, dir: &Path, n: &str) -> Option<String> {
+    let args = ["issue", "edit", n, "--remove-label", READY_LABEL];
+    let removed = run(&tools.gh, dir, &args);
+    removed
+        .err()
+        .map(|e| format!("#{n} kept its {READY_LABEL} label: {e}"))
 }
 
 /// Moves to the ticket's branch and commits what is in the folder, if anything.
@@ -428,6 +437,7 @@ mod tests {
             title: format!("Ticket {ticket}"),
             body: format!("Closes #{ticket}"),
             base_branch: base.into(),
+            remove_label: true,
         }
     }
 
@@ -483,6 +493,27 @@ mod tests {
                 "pr list --head hakoniwa/issue-13 --state open --json url --jq .[0].url // empty",
                 "pr create --base hakoniwa/issue-12 --head hakoniwa/issue-13 --title Ticket 13 --body Closes #13",
                 "issue edit 13 --remove-label ready-for-agent",
+            ]
+        );
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn a_ticket_worked_unlabelled_ships_without_touching_its_labels() {
+        let (work, tools) = repo("unlabelled", "");
+        prepare(&tools, &work).unwrap();
+        fs::write(work.join("a.txt"), "a\n").unwrap();
+        let req = ShipRequest {
+            remove_label: false,
+            ..request(12, "main")
+        };
+        let shipped = ship(&tools, &work, &req).unwrap();
+        assert_eq!(shipped.warning, None);
+        assert_eq!(
+            gh_calls(&work),
+            [
+                "pr list --head hakoniwa/issue-12 --state open --json url --jq .[0].url // empty",
+                "pr create --base main --head hakoniwa/issue-12 --title Ticket 12 --body Closes #12",
             ]
         );
         let _ = fs::remove_dir_all(work.parent().unwrap());

@@ -675,7 +675,10 @@ echo '[{"number":5,"title":"Spec","labels":[]},{"number":8,"title":"Child","body
         let list = list_tickets(&gh, &dir, &named(&[5])).unwrap();
         assert_eq!(
             reasons(&list),
-            [(5, "couldn't see every open issue (1000 or more)")]
+            [(
+                5,
+                "couldn't check #5: couldn't see every open issue (1000 or more)"
+            )]
         );
         assert!(
             !calls(&dir).iter().any(|c| c.starts_with("api")),

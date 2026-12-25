@@ -200,8 +200,10 @@ fn first_failure<'g>(facts: &Facts, mut guards: impl Iterator<Item = &'g Guard>)
 }
 
 fn sees_every_open_issue(f: &Facts) -> Option<String> {
-    f.cut_short
-        .then(|| format!("couldn't see every open issue ({OPEN_LIMIT} or more)"))
+    let n = f.number;
+    f.cut_short.then(|| {
+        format!("couldn't check #{n}: couldn't see every open issue ({OPEN_LIMIT} or more)")
+    })
 }
 
 fn is_open_issue(f: &Facts) -> Option<String> {
@@ -392,7 +394,10 @@ mod tests {
         fn expected(self) -> Option<&'static str> {
             let c = self.0;
             let checks = [
-                (c[CUT_SHORT], "couldn't see every open issue (1000 or more)"),
+                (
+                    c[CUT_SHORT],
+                    "couldn't check #5: couldn't see every open issue (1000 or more)",
+                ),
                 (!c[IN_LIST], "#5 is closed, a pull request, or not found"),
                 (
                     c[CHILD_BY_PARENT] || c[CHILD_BY_BODY],

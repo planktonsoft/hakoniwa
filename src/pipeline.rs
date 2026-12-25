@@ -34,6 +34,10 @@ pub enum Phase {
     /// Waiting for Y/N on listing the stage's tickets again: the list failed, or had none
     /// for the issues the input names.
     Unlisted,
+    /// Waiting for Y/N on working the named tickets that aren't labelled `ready-for-agent`.
+    /// A file saved in it can't be read by a Hakoniwa older than this phase, as with
+    /// `Unlisted`.
+    Unlabelled,
     /// A parallel stage's tickets are being merged and tested together.
     Integrate,
 }
@@ -493,6 +497,29 @@ pub fn choose_tickets(ready: Vec<Ticket>, named: &BTreeSet<u64>) -> Vec<Ticket> 
     ready.into_iter().filter(chosen).collect()
 }
 
+/// The question about the `waiting` tickets that aren't labelled `ready-for-agent`: it
+/// names only those, and says what `N` still works when some waiting ticket is labelled.
+pub fn unlabelled_question(waiting: &[Ticket]) -> String {
+    let (unlabelled, ready): (Vec<&Ticket>, Vec<&Ticket>) =
+        waiting.iter().partition(|t| t.unlabelled);
+    let headings: Vec<String> = unlabelled.iter().map(|t| t.heading()).collect();
+    let (is, it) = if unlabelled.len() == 1 {
+        ("isn't", "it")
+    } else {
+        ("aren't", "them")
+    };
+    let label = crate::tickets::READY_LABEL;
+    let mut question = format!(
+        "{} {is} labelled {label}. Work {it} anyway?",
+        headings.join(", ")
+    );
+    if !ready.is_empty() {
+        let numbers: Vec<u64> = ready.iter().map(|t| t.number).collect();
+        question.push_str(&format!(" N works only {}.", ticket_list(&numbers)));
+    }
+    question
+}
+
 /// The `named` issues that none of the `chosen` tickets belongs to.
 pub fn without_tickets(named: &BTreeSet<u64>, chosen: &[Ticket]) -> Vec<u64> {
     let missing = |n: &u64| !chosen.iter().any(|t| t.belongs_to(*n));
@@ -624,6 +651,10 @@ pub struct PipelineState {
     /// Why the ticket list was no use, while you decide whether to try again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_error: Option<String>,
+    /// The chosen tickets, while you're asked whether to work the unlabelled ones among them.
+    /// Kept apart from `tickets`: a chain with tickets counts as working them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting: Vec<Ticket>,
     /// On a `ship` stage: the tag of the git work it is waiting for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shipping: Option<String>,
@@ -657,6 +688,7 @@ impl PipelineState {
             tickets: None,
             listing: None,
             list_error: None,
+            awaiting: Vec::new(),
             shipping: None,
             default_branch: None,
             integration: None,
@@ -680,6 +712,7 @@ impl PipelineState {
         self.tickets = None;
         self.listing = None;
         self.list_error = None;
+        self.awaiting = Vec::new();
         if per_ticket {
             self.integration = None;
         }
@@ -1567,6 +1600,29 @@ mod tests {
         assert!(json.contains(r#""unlabelled":true"#), "{json}");
         let back: TicketRun = serde_json::from_str(&json).unwrap();
         assert!(back.ticket.unlabelled);
+    }
+
+    #[test]
+    fn a_chain_asking_about_unlabelled_tickets_saves_them_apart_from_its_tickets() {
+        let text = r##"{"v":3,"input":"#42","stage":1,"phase":"main","outputs":["a"],"serial":3}"##;
+        let old = parse_state(text).unwrap();
+        assert!(old.awaiting.is_empty(), "as 0.10.0 saved it");
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("awaiting"), "{json}");
+
+        let asking = PipelineState {
+            phase: Phase::Unlabelled,
+            awaiting: vec![Ticket {
+                number: 42,
+                title: "Fix the login".into(),
+                parents: vec![],
+                unlabelled: true,
+            }],
+            ..old
+        };
+        let json = serde_json::to_string(&asking).unwrap();
+        assert!(json.contains(r#""phase":"unlabelled""#), "{json}");
+        assert_eq!(parse_state(&json).unwrap(), asking);
     }
 
     #[test]
