@@ -3429,14 +3429,25 @@ impl App {
     fn stage_run_done(&mut self, kind: RunKind, ticket: Option<u64>, by: Speaker, text: String) {
         // Before what the reply leads to (the next round, a hold) is logged.
         self.log_digest(kind, ticket, &by, &text);
-        let known = match kind {
-            RunKind::Work => self.work_in(ticket, by, text),
-            RunKind::Fix => self.fix_in(ticket, by, &text),
-            RunKind::Review => self.review_in(ticket, by, text),
-        };
-        if known.is_some() {
+        if self.take_in(kind, ticket, by, text).is_some() {
             // Its agent may be free for the next ticket now.
             self.fill_pool();
+        }
+    }
+
+    /// Takes in what a run of this kind handed back. `None`: the chain has no such piece of work.
+    fn take_in(
+        &mut self,
+        kind: RunKind,
+        ticket: Option<u64>,
+        by: Speaker,
+        text: String,
+    ) -> Option<()> {
+        match kind {
+            RunKind::Work => self.work_in(ticket, by, text),
+            RunKind::Fix => self.fix_in(ticket, by, &text),
+            RunKind::Nits => self.nits_in(ticket, by, &text),
+            RunKind::Review => self.review_in(ticket, by, text),
         }
     }
 
@@ -3444,8 +3455,7 @@ impl App {
     /// in its bubble. The stage's own work has no digest: its `✓` line says it.
     fn log_digest(&mut self, kind: RunKind, ticket: Option<u64>, by: &Speaker, text: &str) {
         let round = self.review_of(ticket).map_or(0, |r| r.rounds);
-        let max = self.stage().map_or(0, |s| s.max_fix_rounds);
-        let Some(gist) = digest(kind, text, (round, max)) else {
+        let Some(gist) = self.stage().and_then(|s| digest(kind, text, round, s)) else {
             return;
         };
         // Its `✓` line is gone: log it even for an agent no longer in the roster.
@@ -3465,7 +3475,7 @@ impl App {
         }
     }
 
-    // `work_in`, `fix_in` and `review_in` take in what a run handed back. `None`: the chain
+    // `work_in`, `fix_in`, `nits_in` and `review_in` take in what a run handed back. `None`: the chain
     // has no such piece of work.
 
     fn work_in(&mut self, ticket: Option<u64>, by: Speaker, text: String) -> Option<()> {
@@ -3501,6 +3511,19 @@ impl App {
         Some(())
     }
 
+    fn nits_in(&mut self, ticket: Option<u64>, by: Speaker, text: &str) -> Option<()> {
+        let (result, review) = self.chain.as_mut()?.unit_mut(ticket)?;
+        review.nits_in(by, text.to_string());
+        let done = result.take().unwrap_or_default();
+        *result = Some(format!(
+            "{}\n\nAfter the nit round:\n{}",
+            done.trim(),
+            text.trim()
+        ));
+        self.start_review(ticket);
+        Some(())
+    }
+
     fn review_in(&mut self, ticket: Option<u64>, by: Speaker, text: String) -> Option<()> {
         let chain = self.chain.as_mut()?;
         let (_, review) = chain.unit_mut(ticket)?;
@@ -3529,6 +3552,7 @@ impl App {
         if ticket.is_none() {
             chain.phase = Phase::Review;
         }
+        let stage = self.stages[chain.stage].clone();
         let Some((result, review)) = chain.unit_mut(ticket) else {
             return;
         };
@@ -3536,11 +3560,12 @@ impl App {
         let result = result.clone().unwrap_or_default();
         let rounds = review.rounds;
         self.chain_changed = true;
-        let stage = self.stages[chain.stage].clone();
+        let nits = crate::pipeline::NitRound::of(&stage, review);
         let note = base.map_or(String::new(), |b| {
             format!("\n\n{}", crate::pipeline::ship_review_note(&b))
         });
-        let prompt = crate::pipeline::review_prompt(&stage.name, &what, &result, rounds) + &note;
+        let prompt =
+            crate::pipeline::review_prompt(&stage.name, &what, &result, rounds, nits) + &note;
         let mut reviewers = stage.reviewers.iter();
         if let Err(why) = reviewers.try_for_each(|r| self.ask_reviewer(r, ticket, &prompt)) {
             self.fail_stage(why);
@@ -3571,14 +3596,18 @@ impl App {
     }
 
     /// Every reviewer answered about a piece of the stage's work: it passes, goes back to
-    /// the stage's agent to fix what they block, or waits for you.
+    /// the stage's agent to fix what they block or answer their nits, or waits for you.
     fn review_done(&mut self, ticket: Option<u64>) {
         let label = self.unit_label(ticket);
-        let max = self.stage().map_or(0, |s| s.max_fix_rounds);
+        let Some(stage) = self.stage().cloned() else {
+            return;
+        };
+        let max = stage.max_fix_rounds;
         let budget_spent = self.budget_spent();
         let unit = self.chain.as_mut().and_then(|c| c.unit_mut(ticket));
         let Some((_, review)) = unit else { return };
-        let note = match review.next_step(max, budget_spent) {
+        let note = match review.next_step(&stage, budget_spent) {
+            NextStep::Nits(nits) => return self.send_for_nits(ticket, &nits),
             NextStep::Pass => {
                 review.passed = true;
                 format!("{label}: review passed")
@@ -3625,6 +3654,30 @@ impl App {
         let prompt = crate::pipeline::fix_prompt(&stage, &what, blocking, round, max);
         let (folder, env) = (self.work_folder(ticket), self.ticket_env(ticket));
         self.dispatch_stage_run(idx, prompt, RunKind::Fix, ticket, folder, env);
+    }
+
+    /// Sends a piece of work back to its worker for its one nit round, with the reviews that
+    /// passed it with nits.
+    fn send_for_nits(&mut self, ticket: Option<u64>, nits: &[(String, String)]) {
+        let (what, label) = (self.unit_what(ticket), self.unit_label(ticket));
+        let stage = self.unit_label(None);
+        let idx = match self.worker(ticket) {
+            Ok(idx) => idx,
+            Err(why) => return self.fail_stage(why),
+        };
+        if self
+            .chain
+            .as_mut()
+            .and_then(|c| c.start_nit_round(ticket))
+            .is_none()
+        {
+            return;
+        }
+        let name = &self.agents[idx].name;
+        self.pipeline_log(Some(idx), format!("{label}: nits → {name}"));
+        let prompt = crate::pipeline::nit_prompt(&stage, &what, nits);
+        let (folder, env) = (self.work_folder(ticket), self.ticket_env(ticket));
+        self.dispatch_stage_run(idx, prompt, RunKind::Nits, ticket, folder, env);
     }
 
     /// Moves the stage on once all its work is in and reviewed: to the stage's gate or the
@@ -4466,6 +4519,17 @@ fn working_status(chain: &PipelineState, reviewed: bool) -> String {
         "listing tickets".to_string()
     } else if let Some(tickets) = &chain.tickets {
         tickets_status(tickets, reviewed)
+    } else {
+        own_work_status(chain)
+    }
+}
+
+/// What the stage's agent does on the stage's own work: its nit round, a fix round, or the
+/// work itself.
+fn own_work_status(chain: &PipelineState) -> String {
+    let nits = |p: &Pending| p.kind == Some(RunKind::Nits);
+    if chain.waiting.iter().chain(&chain.parked).any(nits) {
+        "answering nits".to_string()
     } else if chain.review.rounds > 0 {
         format!("fixing (round {})", chain.review.rounds)
     } else {
@@ -4660,22 +4724,29 @@ fn wall_clock() -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// What a review or fix reply comes to, its outcome first so a bubble shows it: the verdict
-/// (`passed`, `blocked`, `no verdict`) or the fix round (`fix 1/2`), then its first point.
-/// `round` is the fix round the reply answers and the stage's most. `None` for other runs.
-fn digest(kind: RunKind, reply: &str, (round, max): (u32, u32)) -> Option<String> {
+/// What a review, fix or nit reply on `stage` comes to, its outcome first so a bubble shows
+/// it: the verdict (`passed`, `passed with nits`, `blocked`, `no verdict`), the fix round
+/// (`fix 1/2`) or `nit round`, then its first point. `round` is the fix round the reply
+/// answers. `None` for other runs.
+fn digest(kind: RunKind, reply: &str, round: u32, stage: &PipelineStageConfig) -> Option<String> {
     let outcome = match kind {
-        RunKind::Review => verdict_word(crate::pipeline::verdict(reply)).to_string(),
-        RunKind::Fix => format!("fix {round}/{max}"),
+        RunKind::Review => {
+            verdict_word(crate::pipeline::verdict(reply), stage.nit_round).to_string()
+        }
+        RunKind::Fix => format!("fix {round}/{}", stage.max_fix_rounds),
+        RunKind::Nits => "nit round".to_string(),
         RunKind::Work => return None,
     };
     let point = first_point(reply).unwrap_or("(nothing said)");
     Some(format!("{outcome} · {}", first_line(point)))
 }
 
-fn verdict_word(verdict: Option<crate::pipeline::Verdict>) -> &'static str {
+/// A verdict in the log. On a stage without a nit round, `pass with nits` is a pass.
+fn verdict_word(verdict: Option<crate::pipeline::Verdict>, nit_round: bool) -> &'static str {
+    use crate::pipeline::Verdict;
     match verdict {
-        Some(crate::pipeline::Verdict::Pass) => "passed",
+        Some(Verdict::PassWithNits) if nit_round => "passed with nits",
+        Some(Verdict::Pass | Verdict::PassWithNits) => "passed",
         Some(crate::pipeline::Verdict::Block) => "blocked",
         None => "no verdict",
     }
@@ -7329,6 +7400,58 @@ role = "rev"
     }
 
     #[test]
+    fn in_a_pool_nits_go_back_to_who_did_the_ticket_until_the_budget_is_spent() {
+        let mut app = pool_app("budget_usd = 1.0");
+        app.stages[1].nit_round = true;
+        app.stages[1].max_parallel = Some(2);
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(
+            &list,
+            Ok(vec![ticket(1, "A"), ticket(2, "B"), ticket(3, "C")].into()),
+        );
+        ready_all(&mut app);
+        let runs = runs_with_folders(&mut app);
+        let (one, _) = run_of(&runs, "dev");
+        let (two, _) = run_of(&runs, "kai");
+        finish(&mut app, "dev", &one, true, "Did A.");
+        let (r1, at) = run_of(&runs_with_folders(&mut app), "rev");
+        finish(&mut app, "rev", &r1, true, NITS);
+
+        // Back to Mina, in #1's worktree.
+        let (n1, folder) = run_of(&runs_with_folders(&mut app), "dev");
+        assert_eq!(folder, at);
+        assert!(has_log(&app, "[Pipeline] #1 A: nits → Mina"));
+
+        // #2 passes: #3 starts, with Kai, as Mina is answering nits.
+        finish(&mut app, "kai", &two, true, "Did B.");
+        let (r2, _) = run_of(&runs_with_folders(&mut app), "rev");
+        finish(&mut app, "rev", &r2, true, PASS);
+        let three = worktrees_asked(&mut app);
+        assert_eq!(three.len(), 1);
+        app.apply_worktree_answer(&three[0].0, worktree_ready(&wt_of(3)));
+        let (w3, _) = run_of(&runs_with_folders(&mut app), "kai");
+
+        finish(&mut app, "dev", &n1, true, "Renamed it.");
+        let (r1, _) = run_of(&runs_with_folders(&mut app), "rev");
+        finish(&mut app, "rev", &r1, true, PASS);
+        assert!(has_log(&app, "[Pipeline] #1 A: review passed"));
+
+        // Once the budget is spent, nits pass with no nit round.
+        app.apply_run_update(&crate::dispatch::RunUpdate::Usage {
+            agent: "dev".into(),
+            usage: crate::dispatch::UsageStats {
+                cost_usd: 1.5,
+                ..Default::default()
+            },
+        });
+        finish(&mut app, "kai", &w3, true, "Did C.");
+        let (r3, _) = run_of(&runs_with_folders(&mut app), "rev");
+        finish(&mut app, "rev", &r3, true, NITS);
+        assert!(has_log(&app, "[Pipeline] #3 C: review passed"));
+        assert!(!has_log(&app, "[Pipeline] #3 C: nits → Kai"));
+    }
+
+    #[test]
     fn a_failed_review_of_the_last_ticket_in_flight_still_starts_the_next() {
         let mut app = pool_app("");
         app.stages[1].max_parallel = Some(1);
@@ -8582,11 +8705,13 @@ reviewers = ["security", "qa"]
                 } => {
                     vec![format!("fix {round} {}: {text}", by(who))]
                 }
+                Exchange::Nits { by: who, text, .. } => vec![format!("nits {}: {text}", by(who))],
                 Exchange::Review { round, replies } => replies
                     .iter()
                     .map(|r| {
                         let verdict = match crate::pipeline::verdict(&r.text) {
                             Some(Verdict::Pass) => "pass",
+                            Some(Verdict::PassWithNits) => "pass with nits",
                             Some(Verdict::Block) => "block",
                             None => "no verdict",
                         };
@@ -8889,6 +9014,269 @@ reviewers = ["security", "qa"]
         assert_eq!(
             logs_of(&app, 1).last(),
             Some(&"[Kai] #9 Fix login: no verdict · Hmm, not sure.")
+        );
+    }
+
+    const NITS: &str = "Name it `parse`.\nVerdict: pass with nits";
+
+    #[test]
+    fn without_the_setting_pass_with_nits_is_a_pass_as_before() {
+        let mut app = loop_app(r#"["security"]"#, "");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Login added.");
+        let review = runs_asked(&mut app);
+        assert!(!review[0].1.contains("pass with nits"), "{}", review[0].1);
+        finish(&mut app, "sec", &review[0].2, true, NITS);
+        assert!(has_log(&app, "[Pipeline] build: review passed"));
+        assert_eq!(
+            logs_of(&app, 1).last(),
+            Some(&"[Kai] build: passed · Name it `parse`.")
+        );
+        let saved = app.take_chain_change().unwrap().unwrap();
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(!json.contains("nit_round"), "{json}");
+        assert_eq!(runs_asked(&mut app)[0].0, "qa", "on to the test stage");
+    }
+
+    #[test]
+    fn a_block_after_the_nit_round_gets_a_fix_round_while_one_is_left() {
+        let block = "Broke the parser.\nVerdict: block";
+        let mut app = loop_app(r#"["security"]"#, "nit_round = true\nmax_fix_rounds = 1");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Login added.");
+        step(&mut app, "sec", NITS);
+        step(&mut app, "dev", "Renamed it.");
+        step(&mut app, "sec", block);
+        assert!(has_log(
+            &app,
+            "[Pipeline] build: blocked by Kai; back to Mina (fix round 1/1)"
+        ));
+        step(&mut app, "dev", "Fixed the parser.");
+        let review = runs_asked(&mut app);
+        assert!(
+            review[0]
+                .1
+                .contains("sent back once to fix what a review blocked")
+        );
+        assert!(review[0].1.contains("sent back once to answer nits"));
+        // No second nit round: nits after it pass.
+        finish(&mut app, "sec", &review[0].2, true, NITS);
+        assert!(has_log(&app, "[Pipeline] build: review passed"));
+
+        // With no fix rounds, the nit round still runs, and a block after it asks you.
+        let mut app = loop_app(r#"["security"]"#, "nit_round = true\nmax_fix_rounds = 0");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Login added.");
+        step(&mut app, "sec", NITS);
+        step(&mut app, "dev", "Renamed it.");
+        step(&mut app, "sec", block);
+        assert!(runs_asked(&mut app).is_empty());
+        assert!(has_log(
+            &app,
+            "[Pipeline] build: blocked by Kai; you decide"
+        ));
+    }
+
+    #[test]
+    fn only_the_exact_verdict_and_no_block_or_missing_verdict_start_a_nit_round() {
+        for (kai, ren, wanted) in [
+            ("Verdict: pass", PASS, "[Pipeline] build: review passed"),
+            (
+                "Verdict: pass, nits below",
+                PASS,
+                "[Pipeline] build: review passed",
+            ),
+            (
+                NITS,
+                "Bug.\nVerdict: block",
+                "[Pipeline] build: blocked by Ren; back to Mina (fix round 1/2)",
+            ),
+            (
+                NITS,
+                "Not sure.",
+                "[Pipeline] build: no verdict from Ren; you decide",
+            ),
+        ] {
+            let mut app = loop_app(r#"["security", "qa"]"#, "nit_round = true");
+            command(&mut app, "/pipeline add login");
+            step(&mut app, "dev", "Login added.");
+            let reviews = runs_asked(&mut app);
+            finish(&mut app, "sec", &reviews[0].2, true, kai);
+            finish(&mut app, "qa", &reviews[1].2, true, ren);
+            assert!(has_log(&app, wanted), "{kai} / {ren}");
+            assert!(
+                !app.logs.iter().any(|l| l.text.contains("nits →")),
+                "{kai} / {ren}"
+            );
+        }
+    }
+
+    /// The chain saved to a file and loaded into a new app, as after a restart.
+    fn restarted(app: &mut App, new_app: fn() -> App, name: &str) -> App {
+        let dir = std::env::temp_dir().join(format!("hakoniwa-{name}-{}", std::process::id()));
+        let path = crate::pipeline::state_file(&dir.join(".hakoniwa/events.jsonl"));
+        let saved = app.take_chain_change().unwrap();
+        crate::pipeline::save(&path, saved.as_ref()).unwrap();
+        let loaded = crate::pipeline::load(&path).unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        let mut app = new_app();
+        app.resume_pipeline(loaded);
+        app
+    }
+
+    #[test]
+    fn a_restart_in_the_nit_round_or_the_review_after_it_starts_no_second() {
+        let new_app = || loop_app(r#"["security"]"#, "nit_round = true");
+        let mut app = new_app();
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Login added.");
+        step(&mut app, "sec", NITS);
+        let _ = runs_asked(&mut app);
+
+        // Mid nit round: the nit run starts again, as one.
+        let mut app = restarted(&mut app, new_app, "nits");
+        let nit = runs_asked(&mut app);
+        assert_eq!(nit.len(), 1);
+        assert!(
+            nit[0].1.contains("This is its only nit round."),
+            "{}",
+            nit[0].1
+        );
+        finish(&mut app, "dev", &nit[0].2, true, "Renamed it.");
+        assert!(has_log(&app, "[Mina] build: nit round · Renamed it."));
+        let _ = runs_asked(&mut app);
+
+        // Mid review after it: more nits pass.
+        let mut app = restarted(&mut app, new_app, "after-nits");
+        step(&mut app, "sec", NITS);
+        assert!(has_log(&app, "[Pipeline] build: review passed"));
+        assert_eq!(
+            threads_of(&app, "build"),
+            [[
+                "work Mina: Login added.",
+                "round 1 Kai pass with nits: Name it `parse`.",
+                "nits Mina: Renamed it.",
+                "round 1 Kai pass with nits: Name it `parse`.",
+            ]]
+        );
+    }
+
+    #[test]
+    fn tickets_worked_one_at_a_time_each_get_their_own_nit_round() {
+        let mut app = ship_app();
+        app.stages[1].nit_round = true;
+        let first = up_to_first_ticket(&mut app);
+        finish(&mut app, "dev", &first.2, true, "Login fixed.");
+        for (n, heading) in [(9, "#9 Fix login"), (12, "#12 Add a parser")] {
+            step(&mut app, "sec", NITS);
+            assert!(has_log(&app, &format!("[Pipeline] {heading}: nits → Mina")));
+            let nit = runs_asked(&mut app);
+            assert_eq!(nit.len(), 1, "{nit:?}");
+            assert!(nit[0].1.contains(heading), "{}", nit[0].1);
+            finish(&mut app, "dev", &nit[0].2, true, "Renamed it.");
+            step(&mut app, "sec", PASS);
+            assert!(has_log(
+                &app,
+                &format!("[Pipeline] {heading}: review passed")
+            ));
+            let (tag, _) = ship_asked(&mut app);
+            app.apply_ship_answer(&tag, shipped(n, n));
+            if n == 9 {
+                step(&mut app, "dev", "Parser added.");
+            }
+        }
+    }
+
+    #[test]
+    fn nits_go_back_to_the_worker_once_then_a_new_review_sees_the_answers() {
+        let mut app = loop_app(r#"["security", "qa"]"#, "nit_round = true");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Login added.");
+        let reviews = runs_asked(&mut app);
+        assert!(
+            reviews[0].1.contains("`Verdict: pass with nits`"),
+            "{}",
+            reviews[0].1
+        );
+        finish(&mut app, "sec", &reviews[0].2, true, NITS);
+        finish(&mut app, "qa", &reviews[1].2, true, PASS);
+
+        // Back to Mina with only Kai's nits.
+        let nit = runs_asked(&mut app);
+        assert_eq!(nit.len(), 1, "{nit:?}");
+        assert_eq!(nit[0].0, "dev");
+        assert!(nit[0].1.starts_with(
+            "The review of your build work on add login passed it, with nits. This is its only \
+             nit round.\n\nReview by Kai:\nName it `parse`."
+        ));
+        assert!(!nit[0].1.contains("Review by Ren"), "{}", nit[0].1);
+        assert!(has_log(&app, "[Pipeline] build: nits → Mina"));
+        assert_eq!(
+            logs_of(&app, 1).last(),
+            Some(&"[Kai] build: passed with nits · Name it `parse`.")
+        );
+        let saved = app.take_chain_change().unwrap().unwrap();
+        assert!(saved.review.nit_round, "set as the round starts");
+        assert_eq!(saved.review.rounds, 0, "no fix round used");
+        command(&mut app, "/pipeline");
+        assert!(
+            app.last_log().contains("is answering nits"),
+            "{}",
+            app.last_log()
+        );
+
+        finish(&mut app, "dev", &nit[0].2, true, "Renamed it to `parse`.");
+        assert_eq!(
+            logs_of(&app, 0).last(),
+            Some(&"[Mina] build: nit round · Renamed it to `parse`.")
+        );
+        let bubble = app.info[0].bubble.as_ref().map(|b| b.text.as_str());
+        assert!(
+            bubble.is_some_and(|b| b.starts_with("nit round · Renamed")),
+            "{bubble:?}"
+        );
+
+        // A new round of reviews, of the answers too.
+        let again = runs_asked(&mut app);
+        assert_eq!(again.len(), 2);
+        assert!(
+            again[0].1.contains("sent back once to answer nits"),
+            "{}",
+            again[0].1
+        );
+        assert!(
+            !again[0].1.contains("to fix what a review blocked"),
+            "{}",
+            again[0].1
+        );
+        assert!(
+            again[0]
+                .1
+                .ends_with("Result:\nLogin added.\n\nAfter the nit round:\nRenamed it to `parse`."),
+            "{}",
+            again[0].1
+        );
+        // A second `pass with nits` passes.
+        finish(
+            &mut app,
+            "sec",
+            &again[0].2,
+            true,
+            "Still long.\nVerdict: pass with nits",
+        );
+        finish(&mut app, "qa", &again[1].2, true, PASS);
+        assert!(has_log(&app, "[Pipeline] build: review passed"));
+        assert_eq!(runs_asked(&mut app)[0].0, "qa", "on to the test stage");
+        assert_eq!(
+            threads_of(&app, "build"),
+            [[
+                "work Mina: Login added.",
+                "round 1 Kai pass with nits: Name it `parse`.",
+                "round 1 Ren pass: Fine.",
+                "nits Mina: Renamed it to `parse`.",
+                "round 1 Kai pass with nits: Still long.",
+                "round 1 Ren pass: Fine.",
+            ]]
         );
     }
 

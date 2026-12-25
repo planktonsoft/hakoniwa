@@ -328,6 +328,9 @@ pub struct PipelineStageConfig {
     /// How often a reviewer's `Verdict: block` sends the work back to the stage's agent
     /// before you decide at a gate.
     pub max_fix_rounds: u32,
+    /// Whether a review that passes with nits sends them, once, to the stage's agent to fix
+    /// or answer before the reviewers look again.
+    pub nit_round: bool,
 }
 
 impl PipelineStageConfig {
@@ -387,6 +390,7 @@ impl PipelineStageConfig {
             ship: false,
             reviewers: Vec::new(),
             max_fix_rounds: DEFAULT_FIX_ROUNDS,
+            nit_round: false,
         }
     }
 }
@@ -1054,6 +1058,7 @@ const STAGE_KEYS: &[Key<PipelineStageConfig>] = &[
         Ok(())
     },
     read_fix_rounds,
+    read_nit_round,
     |o, t, _| {
         put(&mut o.per_ticket, opt_bool(t, "per_ticket")?);
         Ok(())
@@ -1109,6 +1114,20 @@ fn read_fix_rounds(
         || format!("{scope}.max_fix_rounds must be a number from 0 to {MAX_FIX_ROUNDS}"),
     )?;
     put(&mut stage.max_fix_rounds, rounds);
+    Ok(())
+}
+
+fn read_nit_round(
+    stage: &mut PipelineStageConfig,
+    tbl: &Table,
+    scope: &str,
+) -> Result<(), ConfigError> {
+    if tbl.contains_key("nit_round") && stage.reviewers.is_empty() {
+        return Err(ConfigError::new(format!(
+            "{scope}.nit_round is for a stage with reviewers; add reviewers or leave it out"
+        )));
+    }
+    put(&mut stage.nit_round, opt_bool(tbl, "nit_round")?);
     Ok(())
 }
 
@@ -1844,6 +1863,24 @@ status = "failed"
             );
         }
         assert!(err("max_fix_rounds = 1").contains("is for a stage with reviewers"));
+    }
+
+    #[test]
+    fn a_nit_round_is_off_by_default_and_only_for_a_stage_with_reviewers() {
+        let stage = |body: &str| {
+            StudioConfig::parse_toml(&format!("[[pipeline]]\nname = \"x\"\n{body}\n"))
+                .map(|cfg| cfg.pipeline[0].nit_round)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(stage("reviewers = [\"kai\"]"), Ok(false));
+        assert_eq!(stage("reviewers = [\"kai\"]\nnit_round = true"), Ok(true));
+        assert_eq!(
+            stage("nit_round = true"),
+            Err("pipeline[0].nit_round is for a stage with reviewers; add reviewers or leave it out"
+                .into())
+        );
+        let typed = stage("reviewers = [\"kai\"]\nnit_round = \"yes\"").unwrap_err();
+        assert!(typed.contains("'nit_round' to be a boolean"), "{typed}");
     }
 
     #[test]

@@ -105,6 +105,8 @@ pub enum RunKind {
     Review,
     /// The stage's agent fixing what a reviewer blocked.
     Fix,
+    /// The stage's agent answering the nits of a review that passed with them.
+    Nits,
 }
 
 /// A run the chain is waiting for.
@@ -130,43 +132,68 @@ pub struct Pending {
 pub enum Verdict {
     /// Only nits are left: the work goes on, with them.
     Pass,
+    /// Only nits are left, and they are worth a nit round. On a stage without one, a pass.
+    PassWithNits,
     /// Something must be fixed first.
     Block,
 }
 
+impl Verdict {
+    /// It lets the work go on: a pass, with nits or without.
+    pub fn passes(self) -> bool {
+        matches!(self, Verdict::Pass | Verdict::PassWithNits)
+    }
+}
+
 /// The verdict in a reviewer's reply: its last line that starts with `Verdict:`, in any
 /// case and markdown (`**Verdict:** block`). `None` when there is none, or it names
-/// neither verdict.
+/// neither verdict. Only the exact words `pass with nits` are [`Verdict::PassWithNits`]:
+/// reviewers often write `pass — minor nits below`, and that shouldn't cost a nit round.
 pub fn verdict(reply: &str) -> Option<Verdict> {
-    let line = reply.lines().rev().find_map(|line| {
+    let line = verdict_words(reply)?;
+    let words = line.trim_start_matches(|c: char| c.is_whitespace() || ":*_`".contains(c));
+    if words == "pass with nits" {
+        return Some(Verdict::PassWithNits);
+    }
+    let word = words.split(|c: char| !c.is_ascii_alphabetic()).next()?;
+    let known = VERDICT_WORDS.iter().find(|(w, _)| *w == word);
+    known.map(|&(_, verdict)| verdict)
+}
+
+/// The first word of a verdict, in its forms, and the verdict it gives.
+const VERDICT_WORDS: [(&str, Verdict); 7] = [
+    ("pass", Verdict::Pass),
+    ("passed", Verdict::Pass),
+    ("passes", Verdict::Pass),
+    ("block", Verdict::Block),
+    ("blocked", Verdict::Block),
+    ("blocks", Verdict::Block),
+    ("blocking", Verdict::Block),
+];
+
+/// What follows `Verdict` on the reply's last line that starts with it, in lower case.
+fn verdict_words(reply: &str) -> Option<String> {
+    reply.lines().rev().find_map(|line| {
         let line = line.trim_matches(|c: char| c.is_whitespace() || "*_`#>-".contains(c));
         let rest = line
             .get(..7)?
             .eq_ignore_ascii_case("verdict")
             .then(|| &line[7..])?;
         Some(rest.to_ascii_lowercase())
-    })?;
-    let word = line
-        .trim_start_matches(|c: char| c.is_whitespace() || ":*_`".contains(c))
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or("");
-    match word {
-        "pass" | "passed" | "passes" => Some(Verdict::Pass),
-        "block" | "blocked" | "blocks" | "blocking" => Some(Verdict::Block),
-        _ => None,
-    }
+    })
 }
 
 /// What a round of reviews comes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Judgement {
-    /// Every reviewer passed it.
-    Pass,
-    /// These reviews `(reviewer, reply)` block it.
-    Block(Vec<(String, String)>),
     /// These reviewers gave no verdict, so you decide.
     Unclear(Vec<String>),
+    /// These reviews `(reviewer, reply)` block it.
+    Block(Vec<(String, String)>),
+    /// It passes, with nits from these reviews `(reviewer, reply)`: those that passed with nits.
+    Nits(Vec<(String, String)>),
+    /// Every reviewer passed it.
+    Pass,
 }
 
 /// What to do with a piece of work once its reviewers answered.
@@ -177,6 +204,8 @@ pub enum NextStep {
     Hold(String),
     /// Send it back with these reviews, as `(who, reply)`.
     Fix(Vec<(String, String)>),
+    /// Send it back for its nit round, with the reviews that passed it with nits.
+    Nits(Vec<(String, String)>),
 }
 
 /// The names in `reviews`, given as `(who, reply)`.
@@ -253,6 +282,15 @@ pub enum Exchange {
         by: Option<Speaker>,
         text: String,
     },
+    /// The nit round: the worker's answer to each nit, and the reviews it answered, as they
+    /// were sent, since a later review may no longer mention them. Apart from `Fix`, so a
+    /// nit round never reads as a fix round.
+    Nits {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<Speaker>,
+        text: String,
+        nits: Vec<Reply>,
+    },
 }
 
 /// How a reviewed piece of work (the whole stage's, or one ticket's) stands.
@@ -277,6 +315,11 @@ pub struct Review {
     /// It was held, and your Y let it go on: not passed, but settled.
     #[serde(default, skip_serializing_if = "is_false")]
     pub accepted: bool,
+    /// It had its nit round: set as the round starts, so a restart during it, or during the
+    /// review after it, never starts a second. Left out when false, so a file saved by 0.10.0
+    /// loads as "none yet" and one saved with the setting off is unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub nit_round: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -288,6 +331,22 @@ fn is_false(b: &bool) -> bool {
 }
 
 impl Review {
+    /// Takes in the worker's answer to the nits of this round's reviews, kept with the
+    /// replies that passed with nits.
+    pub fn nits_in(&mut self, by: Speaker, text: String) {
+        let replies = self.exchanges.iter().rev().find_map(|turn| match turn {
+            Exchange::Review { replies, .. } => Some(replies),
+            _ => None,
+        });
+        let with_nits = |r: &&Reply| verdict(&r.text) == Some(Verdict::PassWithNits);
+        let nits = replies.into_iter().flatten().filter(with_nits).cloned();
+        self.exchanges.push(Exchange::Nits {
+            by: Some(by),
+            text,
+            nits: nits.collect(),
+        });
+    }
+
     /// Takes in a reviewer's reply: into the findings, and into the round under way, which the
     /// first reply opens. A round is `rounds + 1`: the one after the fix rounds done.
     pub fn reply_in(&mut self, by: Speaker, text: String) {
@@ -336,41 +395,70 @@ impl Review {
         self.passed || self.accepted || self.held.is_some()
     }
 
-    /// What follows this round. While the budget is spent, no fix round starts.
-    pub fn next_step(&self, max_rounds: u32, budget_spent: bool) -> NextStep {
+    /// What follows this round of reviews, by the first of these that holds:
+    ///
+    /// - a review has no verdict: you decide;
+    /// - one blocks: a fix round while `stage.max_fix_rounds` has one left, else you decide;
+    /// - one passes with nits, on a stage with `nit_round`, and the work had no nit round
+    ///   yet: the nit round;
+    /// - otherwise it passes, with any nits.
+    ///
+    /// While the budget is spent no fix round starts (you decide) and no nit round (it passes).
+    pub fn next_step(&self, stage: &PipelineStageConfig, budget_spent: bool) -> NextStep {
         match self.judge() {
-            Judgement::Pass => NextStep::Pass,
             Judgement::Unclear(who) => {
                 NextStep::Hold(format!("no verdict from {}", who.join(", ")))
             }
-            Judgement::Block(blocking) if self.rounds >= max_rounds => {
-                NextStep::Hold(still_blocked(&reviewers_of(&blocking), max_rounds))
+            Judgement::Block(blocking) => {
+                self.after_block(blocking, stage.max_fix_rounds, budget_spent)
             }
-            Judgement::Block(blocking) => blocked(blocking, budget_spent),
+            Judgement::Nits(nits) if self.nit_round_due(stage, budget_spent) => {
+                NextStep::Nits(nits)
+            }
+            Judgement::Nits(_) | Judgement::Pass => NextStep::Pass,
         }
     }
 
-    /// The round's verdict. A review without a verdict outweighs a block: you decide.
-    pub fn judge(&self) -> Judgement {
-        let unclear: Vec<String> = self
-            .findings
-            .iter()
-            .filter(|(_, reply)| verdict(reply).is_none())
-            .map(|(who, _)| who.clone())
-            .collect();
-        if !unclear.is_empty() {
-            return Judgement::Unclear(unclear);
+    /// What follows a block: a fix round while one of `max_rounds` is left, else you decide.
+    fn after_block(
+        &self,
+        blocking: Vec<(String, String)>,
+        max_rounds: u32,
+        budget_spent: bool,
+    ) -> NextStep {
+        if self.rounds >= max_rounds {
+            return NextStep::Hold(still_blocked(&reviewers_of(&blocking), max_rounds));
         }
-        let blocking: Vec<(String, String)> = self
-            .findings
-            .iter()
-            .filter(|(_, reply)| verdict(reply) == Some(Verdict::Block))
-            .cloned()
-            .collect();
-        if blocking.is_empty() {
+        blocked(blocking, budget_spent)
+    }
+
+    /// Whether nits would get a nit round: the stage has them, the work had none yet, and
+    /// the budget isn't spent.
+    fn nit_round_due(&self, stage: &PipelineStageConfig, budget_spent: bool) -> bool {
+        let wanted = [stage.nit_round, !self.nit_round, !budget_spent];
+        wanted.iter().all(|&holds| holds)
+    }
+
+    /// The round's verdict, from the first of these that holds: a review without a verdict
+    /// (you decide), a block, nits, or else every reviewer passed it.
+    pub fn judge(&self) -> Judgement {
+        let with = |wanted: Option<Verdict>| -> Vec<(String, String)> {
+            let found = self.findings.iter().filter(|(_, r)| verdict(r) == wanted);
+            found.cloned().collect()
+        };
+        let unclear = with(None);
+        if !unclear.is_empty() {
+            return Judgement::Unclear(unclear.into_iter().map(|(who, _)| who).collect());
+        }
+        let blocking = with(Some(Verdict::Block));
+        if !blocking.is_empty() {
+            return Judgement::Block(blocking);
+        }
+        let nits = with(Some(Verdict::PassWithNits));
+        if nits.is_empty() {
             Judgement::Pass
         } else {
-            Judgement::Block(blocking)
+            Judgement::Nits(nits)
         }
     }
 }
@@ -432,15 +520,17 @@ impl Thread {
     }
 
     /// Only what you decide on it from: the latest reviews. Where they left it held, those that
-    /// don't pass it, after the worker's latest fix reply.
+    /// don't pass it, after the worker's latest reply to a review (a fix round's or the nit
+    /// round's, whichever came last).
     pub fn cut_to_decision(mut self) -> Self {
         let held = self.review.held.is_some();
         let turns = &self.review.exchanges;
         let latest = |wanted: fn(&Exchange) -> bool| turns.iter().rfind(|t| wanted(t)).cloned();
-        let fix = latest(|t| matches!(t, Exchange::Fix { .. })).filter(|_| held);
+        let answer = |t: &Exchange| matches!(t, Exchange::Fix { .. } | Exchange::Nits { .. });
+        let fix = latest(answer).filter(|_| held);
         let mut reviews = latest(|t| matches!(t, Exchange::Review { .. }));
         if let Some(Exchange::Review { replies, .. }) = &mut reviews {
-            replies.retain(|r| !held || verdict(&r.text) != Some(Verdict::Pass));
+            replies.retain(|r| !held || !verdict(&r.text).is_some_and(Verdict::passes));
         }
         self.review.exchanges = fix.into_iter().chain(reviews).collect();
         self
@@ -449,7 +539,9 @@ impl Thread {
     /// Everyone who said something in it, once for each time.
     pub fn speakers(&self) -> impl Iterator<Item = &Speaker> {
         self.review.exchanges.iter().flat_map(|turn| match turn {
-            Exchange::Work { by, .. } | Exchange::Fix { by, .. } => by.iter().collect::<Vec<_>>(),
+            Exchange::Work { by, .. } | Exchange::Fix { by, .. } | Exchange::Nits { by, .. } => {
+                by.iter().collect::<Vec<_>>()
+            }
             Exchange::Review { replies, .. } => replies.iter().map(|r| &r.by).collect(),
         })
     }
@@ -761,7 +853,8 @@ impl PipelineState {
     /// Whether agent `id` works on a ticket. Reviewing one doesn't count.
     pub fn is_working(&self, id: &str) -> bool {
         let works = |p: &Pending| {
-            p.agent == id && matches!(p.kind, Some(RunKind::Work) | Some(RunKind::Fix))
+            let working = [RunKind::Work, RunKind::Fix, RunKind::Nits];
+            p.agent == id && p.kind.is_some_and(|k| working.contains(&k))
         };
         self.tickets.iter().flatten().any(|t| t.is_with(id))
             || self.waiting.iter().chain(&self.parked).any(works)
@@ -784,6 +877,16 @@ impl PipelineState {
         let (_, review) = self.unit_mut(ticket)?;
         review.rounds += 1;
         Some(review.rounds)
+    }
+
+    /// Starts the nit round of a piece of the stage's work: it can have no other.
+    pub fn start_nit_round(&mut self, ticket: Option<u64>) -> Option<()> {
+        if ticket.is_none() {
+            self.phase = Phase::Main;
+        }
+        let (_, review) = self.unit_mut(ticket)?;
+        review.nit_round = true;
+        Some(())
     }
 
     /// The slot for ticket `n`'s worktree: its own, or the first free one. A slot is held by
@@ -1150,9 +1253,57 @@ fn bare_prompt(stage: &str, input: &str, first: bool) -> String {
     )
 }
 
+/// Where a reviewed piece of work stands on its nit round, as its reviewers are told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NitRound {
+    /// Its stage has no nit round: two verdicts, as before the setting.
+    Off,
+    /// Nits may still get one.
+    Ahead,
+    /// It had its one.
+    Done,
+}
+
+impl NitRound {
+    /// How the work under `review`, on `stage`, stands on its nit round.
+    pub fn of(stage: &PipelineStageConfig, review: &Review) -> Self {
+        match (stage.nit_round, review.nit_round) {
+            (false, _) => Self::Off,
+            (true, false) => Self::Ahead,
+            (true, true) => Self::Done,
+        }
+    }
+
+    /// The verdicts a reviewer may give, and when.
+    fn verdicts(self) -> &'static str {
+        match self {
+            Self::Off => {
+                "`Verdict: block` if anything must be fixed, or `Verdict: pass` if only nits are \
+                 left."
+            }
+            Self::Ahead | Self::Done => {
+                "`Verdict: block` if anything must be fixed (wrong behaviour is always a block, \
+                 never a nit), `Verdict: pass with nits` if only nits are left and they are worth \
+                 the agent's time, or `Verdict: pass` if nothing worth its time is left."
+            }
+        }
+    }
+
+    /// What the reviewer is told about a nit round the work had.
+    fn note(self) -> &'static str {
+        match self {
+            Self::Done => {
+                " It was sent back once to answer nits: check the answers, and any changes made \
+                 for them."
+            }
+            Self::Off | Self::Ahead => "",
+        }
+    }
+}
+
 /// The prompt for a reviewer of `stage`'s work on `what` (the goal, or a ticket), after
-/// `rounds` fix rounds.
-pub fn review_prompt(stage: &str, what: &str, result: &str, rounds: u32) -> String {
+/// `rounds` fix rounds and, where its stage has one, as it stands on its nit round.
+pub fn review_prompt(stage: &str, what: &str, result: &str, rounds: u32, nits: NitRound) -> String {
     let again = match rounds {
         0 => String::new(),
         1 => " It was sent back once to fix what a review blocked: check the fixes too.".into(),
@@ -1162,13 +1313,30 @@ pub fn review_prompt(stage: &str, what: &str, result: &str, rounds: u32) -> Stri
     };
     format!(
         "Review the result of the {stage} stage, for: {}\n\
-         Look at the work itself (for code, the changes in this folder), not only the summary below.{again}\n\n\
-         List what must be fixed before it goes on first, then any nits. End your reply with one line: \
-         `Verdict: block` if anything must be fixed, or `Verdict: pass` if only nits are left.\n\n\
+         Look at the work itself (for code, the changes in this folder), not only the summary below.{again}{}\n\n\
+         List what must be fixed before it goes on first, then any nits. End your reply with one line: {}\n\n\
          Result:\n{}",
         what.trim(),
+        nits.note(),
+        nits.verdicts(),
         result.trim()
     )
+}
+
+/// The prompt that sends `stage`'s work on `what` back to its agent for its one nit round,
+/// with only the reviews that passed it with nits.
+pub fn nit_prompt(stage: &str, what: &str, nit_reviews: &[(String, String)]) -> String {
+    let mut prompt = format!(
+        "The review of your {stage} work on {} passed it, with nits. This is its only nit round.",
+        what.trim()
+    );
+    push_reviews(&mut prompt, nit_reviews);
+    // Unlike a block, a nit may be declined: the reviewers' next round sees the reason.
+    prompt.push_str(
+        "\n\nGo through each nit: fix it, or leave the work as it is and say why. Keep the tests \
+         passing. Reply with an answer for each nit: fixed (and how), or not fixed and why.",
+    );
+    prompt
 }
 
 /// The prompt that sends `stage`'s work on `what` back to its agent, with the reviews that
@@ -1384,6 +1552,14 @@ mod tests {
                 "You said `Verdict: block` last time.\nVerdict: pass",
                 Some(Verdict::Pass),
             ),
+            // Only the exact words ask for a nit round.
+            ("Verdict: pass with nits", Some(Verdict::PassWithNits)),
+            ("**Verdict:** Pass With Nits", Some(Verdict::PassWithNits)),
+            ("`Verdict: pass with nits`", Some(Verdict::PassWithNits)),
+            ("Verdict: pass, with nits", Some(Verdict::Pass)),
+            ("Verdict: pass with nits and more", Some(Verdict::Pass)),
+            ("Verdict: pass — minor nits below", Some(Verdict::Pass)),
+            ("Verdict: passed with nits", Some(Verdict::Pass)),
             ("Nothing to add.", None),
             ("Verdict: it depends", None),
             ("The verdict is in: pass", None),
@@ -1416,6 +1592,35 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_verdict_or_a_block_outweighs_nits_and_nits_outweigh_a_pass() {
+        let review = |findings: &[(&str, &str)]| Review {
+            findings: findings
+                .iter()
+                .map(|(w, r)| (w.to_string(), r.to_string()))
+                .collect(),
+            ..Review::default()
+        };
+        let nits = ("Kai", "Name it better.\nVerdict: pass with nits");
+        let pass = ("Ren", "Fine.\nVerdict: pass");
+        assert_eq!(
+            review(&[nits, pass]).judge(),
+            Judgement::Nits(vec![(
+                "Kai".into(),
+                "Name it better.\nVerdict: pass with nits".into()
+            )])
+        );
+        assert_eq!(
+            review(&[nits, ("Ren", "bug\nVerdict: block")]).judge(),
+            Judgement::Block(vec![("Ren".into(), "bug\nVerdict: block".into())])
+        );
+        assert_eq!(
+            review(&[nits, ("Ren", "hmm")]).judge(),
+            Judgement::Unclear(vec!["Ren".into()])
+        );
+        assert_eq!(review(&[pass]).judge(), Judgement::Pass);
+    }
+
+    #[test]
     fn a_fix_prompt_carries_the_blocking_reviews() {
         let p = fix_prompt(
             "tdd",
@@ -1432,8 +1637,65 @@ mod tests {
              doesn't apply, don't change the work for it: say why instead. Reply with what you \
              changed, and why for each finding you didn't act on."
         );
-        assert!(review_prompt("tdd", "x", "r", 2).contains("sent back 2 times"));
-        assert!(!review_prompt("tdd", "x", "r", 0).contains("sent back"));
+        assert!(review_prompt("tdd", "x", "r", 2, NitRound::Off).contains("sent back 2 times"));
+        assert!(!review_prompt("tdd", "x", "r", 0, NitRound::Off).contains("sent back"));
+    }
+
+    #[test]
+    fn a_review_prompt_explains_three_verdicts_only_on_a_stage_with_a_nit_round() {
+        // Today's prompt, word for word: the setting off changes nothing.
+        assert_eq!(
+            review_prompt("tdd", "#9 Fix login", "Done.", 1, NitRound::Off),
+            "Review the result of the tdd stage, for: #9 Fix login\n\
+             Look at the work itself (for code, the changes in this folder), not only the summary \
+             below. It was sent back once to fix what a review blocked: check the fixes too.\n\n\
+             List what must be fixed before it goes on first, then any nits. End your reply with \
+             one line: `Verdict: block` if anything must be fixed, or `Verdict: pass` if only \
+             nits are left.\n\nResult:\nDone."
+        );
+        let three = "List what must be fixed before it goes on first, then any nits. End your \
+             reply with one line: `Verdict: block` if anything must be fixed (wrong behaviour is \
+             always a block, never a nit), `Verdict: pass with nits` if only nits are left and \
+             they are worth the agent's time, or `Verdict: pass` if nothing worth its time is \
+             left.";
+        assert_eq!(
+            review_prompt("tdd", "#9 Fix login", "Done.", 0, NitRound::Ahead),
+            format!(
+                "Review the result of the tdd stage, for: #9 Fix login\n\
+                 Look at the work itself (for code, the changes in this folder), not only the \
+                 summary below.\n\n{three}\n\nResult:\nDone."
+            )
+        );
+        assert_eq!(
+            review_prompt("tdd", "#9 Fix login", "Done.", 1, NitRound::Done),
+            format!(
+                "Review the result of the tdd stage, for: #9 Fix login\n\
+                 Look at the work itself (for code, the changes in this folder), not only the \
+                 summary below. It was sent back once to fix what a review blocked: check the \
+                 fixes too. It was sent back once to answer nits: check the answers, and any \
+                 changes made for them.\n\n{three}\n\nResult:\nDone."
+            )
+        );
+    }
+
+    #[test]
+    fn a_nit_prompt_carries_only_the_nits_and_asks_for_an_answer_to_each() {
+        let p = nit_prompt(
+            "tdd",
+            "#9 Fix login (part of: auth)",
+            &[(
+                "Kai".into(),
+                "1. Name it `parse`.\nVerdict: pass with nits".into(),
+            )],
+        );
+        assert_eq!(
+            p,
+            "The review of your tdd work on #9 Fix login (part of: auth) passed it, with nits. \
+             This is its only nit round.\n\nReview by Kai:\n1. Name it `parse`.\n\
+             Verdict: pass with nits\n\n\
+             Go through each nit: fix it, or leave the work as it is and say why. Keep the tests \
+             passing. Reply with an answer for each nit: fixed (and how), or not fixed and why."
+        );
     }
 
     #[test]
@@ -1603,6 +1865,146 @@ mod tests {
     }
 
     #[test]
+    fn a_review_saved_by_0_10_0_had_no_nit_round_and_saves_unchanged() {
+        // As 0.10.0 saved a stage's own work, reviewed once and sent back for fix round 1.
+        let saved = r#"{"v":3,"input":"login","stage":0,"phase":"main","outputs":[],
+            "result":"Done.","findings":[["Kai","Bug.\nVerdict: block"]],
+            "exchanges":[{"kind":"work","text":"Done."},
+                {"kind":"review","round":1,"replies":[{"by":{"name":"Kai"},"text":"Bug.\nVerdict: block"}]}],
+            "rounds":1,
+            "waiting":[{"tag":"pipeline:0:3","agent":"dev","prompt":"Fix it.","kind":"fix"}],
+            "serial":3}"#;
+        let state = parse_state(saved).unwrap();
+        assert!(!state.review.nit_round);
+        let again = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            again,
+            serde_json::from_str::<serde_json::Value>(saved).unwrap()
+        );
+
+        // A nit round and its run are saved as such, and load back.
+        let mut state = state;
+        state.review.nit_round = true;
+        state.waiting[0].kind = Some(RunKind::Nits);
+        state.review.nits_in(
+            Speaker {
+                id: Some("dev".into()),
+                name: "Mina".into(),
+            },
+            "Renamed it.".into(),
+        );
+        let json = serde_json::to_string(&state).unwrap();
+        for part in [r#""nit_round":true"#, r#""kind":"nits""#] {
+            assert!(json.contains(part), "{part} not in {json}");
+        }
+        assert_eq!(parse_state(&json).unwrap(), state);
+    }
+
+    #[test]
+    fn a_held_decision_drops_every_passing_review_and_keeps_the_latest_answer() {
+        let who = |name: &str| Speaker {
+            id: Some(name.to_lowercase()),
+            name: name.into(),
+        };
+        let reply = |name: &str, text: &str| Reply {
+            by: who(name),
+            text: text.into(),
+        };
+        let thread = |exchanges: Vec<Exchange>| Thread {
+            ticket: None,
+            review: Review {
+                exchanges,
+                held: Some("out of fix rounds".into()),
+                ..Review::default()
+            },
+            failed: None,
+        };
+        let review = |round| Exchange::Review {
+            round,
+            replies: vec![
+                reply("Kai", "Fine.\nVerdict: pass with nits"),
+                reply("Sora", "Fine.\nVerdict: pass"),
+                reply("Ren", "Broken.\nVerdict: block"),
+                reply("Mina", "Hmm."),
+            ],
+        };
+        let fix = Exchange::Fix {
+            round: 1,
+            by: Some(who("Ivy")),
+            text: "Fixed.".into(),
+        };
+        let nits = Exchange::Nits {
+            by: Some(who("Ivy")),
+            text: "Renamed it.".into(),
+            nits: vec![reply("Kai", "Name it.\nVerdict: pass with nits")],
+        };
+        let kept = |exchanges| thread(exchanges).cut_to_decision().review.exchanges;
+        let cut_review = Exchange::Review {
+            round: 3,
+            replies: vec![
+                reply("Ren", "Broken.\nVerdict: block"),
+                reply("Mina", "Hmm."),
+            ],
+        };
+        // After a fix round then a nit round, the nit round's answer is what was reviewed.
+        let history = vec![review(1), fix.clone(), review(2), nits.clone(), review(3)];
+        assert_eq!(kept(history), vec![nits, cut_review.clone()]);
+        // Without a nit round, the latest fix round is the answer, as before.
+        let history = vec![review(1), fix.clone(), review(3)];
+        assert_eq!(kept(history), vec![fix, cut_review]);
+    }
+
+    #[test]
+    fn a_nit_round_keeps_the_nits_it_answered_as_they_were_sent() {
+        let who = |name: &str| Speaker {
+            id: Some(name.to_lowercase()),
+            name: name.into(),
+        };
+        let mut review = Review::default();
+        review.reply_in(
+            who("Kai"),
+            "Name it `parse`.\nVerdict: pass with nits".into(),
+        );
+        review.reply_in(who("Ren"), "Fine.\nVerdict: pass".into());
+        review.nit_round = true;
+        let during = Thread {
+            ticket: None,
+            review: review.clone(),
+            failed: None,
+        };
+        assert_ne!(
+            during.standing(true),
+            Standing::Fixing,
+            "a nit round isn't a fix round"
+        );
+        review.nits_in(who("Mina"), "Renamed it.".into());
+        assert_eq!(
+            review.exchanges.last(),
+            Some(&Exchange::Nits {
+                by: Some(who("Mina")),
+                text: "Renamed it.".into(),
+                nits: vec![Reply {
+                    by: who("Kai"),
+                    text: "Name it `parse`.\nVerdict: pass with nits".into(),
+                }],
+            })
+        );
+        // The review after it opens a round of its own, though no fix round was added.
+        review.reply_in(who("Kai"), "Good.\nVerdict: pass".into());
+        let rounds = review.exchanges.iter();
+        let reviews = rounds
+            .filter(|t| matches!(t, Exchange::Review { .. }))
+            .count();
+        assert_eq!(reviews, 2);
+        let thread = Thread {
+            ticket: None,
+            review,
+            failed: None,
+        };
+        assert_eq!(thread.standing(true), Standing::Reviewing, "never fixing");
+    }
+
+    #[test]
     fn a_chain_asking_about_unlabelled_tickets_saves_them_apart_from_its_tickets() {
         let text = r##"{"v":3,"input":"#42","stage":1,"phase":"main","outputs":["a"],"serial":3}"##;
         let old = parse_state(text).unwrap();
@@ -1737,37 +2139,205 @@ mod tests {
             rounds,
             ..Review::default()
         };
+        let rules = |max_fix_rounds: u32, nit_round: bool| PipelineStageConfig {
+            max_fix_rounds,
+            nit_round,
+            ..PipelineStageConfig::named("tdd", crate::config::StageStatus::Pending)
+        };
 
         assert_eq!(
-            with_findings(&[("Kai", "Verdict: pass")], 0).next_step(2, true),
+            with_findings(&[("Kai", "Verdict: pass")], 0).next_step(&rules(2, false), true),
             NextStep::Pass
         );
         assert_eq!(
-            with_findings(&[("Kai", "no call"), ("Ren", "Verdict: block")], 0).next_step(2, false),
+            with_findings(&[("Kai", "no call"), ("Ren", "Verdict: block")], 0)
+                .next_step(&rules(2, false), false),
             NextStep::Hold("no verdict from Kai".into())
         );
 
         let blocked = with_findings(&[("Ren", "fix it\nVerdict: block")], 0);
         assert_eq!(
-            blocked.next_step(2, false),
+            blocked.next_step(&rules(2, false), false),
             NextStep::Fix(vec![("Ren".into(), "fix it\nVerdict: block".into())])
         );
         assert_eq!(
-            blocked.next_step(2, true),
+            blocked.next_step(&rules(2, false), true),
             NextStep::Hold("blocked by Ren; no fix round, the budget is spent".into())
         );
         assert_eq!(
-            blocked.next_step(0, false),
+            blocked.next_step(&rules(0, false), false),
             NextStep::Hold("blocked by Ren".into())
         );
         assert_eq!(
-            with_findings(&[("Ren", "Verdict: block")], 1).next_step(1, false),
+            with_findings(&[("Ren", "Verdict: block")], 1).next_step(&rules(1, false), false),
             NextStep::Hold("still blocked by Ren after 1 fix round".into())
         );
         assert_eq!(
-            with_findings(&[("Ren", "Verdict: block")], 2).next_step(2, false),
+            with_findings(&[("Ren", "Verdict: block")], 2).next_step(&rules(2, false), false),
             NextStep::Hold("still blocked by Ren after 2 fix rounds".into())
         );
+    }
+
+    /// The review decision as 0.10.0 made it, word for word but for `self` and the names:
+    /// the spec a stage without a nit round must still follow.
+    mod spec_0_10_0 {
+        use super::super::{
+            Judgement, NextStep, Review, Verdict, blocked, reviewers_of, still_blocked,
+        };
+
+        pub fn verdict(reply: &str) -> Option<Verdict> {
+            let line = reply.lines().rev().find_map(|line| {
+                let line = line.trim_matches(|c: char| c.is_whitespace() || "*_`#>-".contains(c));
+                let rest = line
+                    .get(..7)?
+                    .eq_ignore_ascii_case("verdict")
+                    .then(|| &line[7..])?;
+                Some(rest.to_ascii_lowercase())
+            })?;
+            let word = line
+                .trim_start_matches(|c: char| c.is_whitespace() || ":*_`".contains(c))
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .next()
+                .unwrap_or("");
+            match word {
+                "pass" | "passed" | "passes" => Some(Verdict::Pass),
+                "block" | "blocked" | "blocks" | "blocking" => Some(Verdict::Block),
+                _ => None,
+            }
+        }
+
+        pub fn next_step(review: &Review, max_rounds: u32, budget_spent: bool) -> NextStep {
+            match judge(review) {
+                Judgement::Pass => NextStep::Pass,
+                Judgement::Unclear(who) => {
+                    NextStep::Hold(format!("no verdict from {}", who.join(", ")))
+                }
+                Judgement::Block(blocking) if review.rounds >= max_rounds => {
+                    NextStep::Hold(still_blocked(&reviewers_of(&blocking), max_rounds))
+                }
+                Judgement::Block(blocking) => blocked(blocking, budget_spent),
+                Judgement::Nits(_) => unreachable!("0.10.0 had no nits"),
+            }
+        }
+
+        fn judge(review: &Review) -> Judgement {
+            let unclear: Vec<String> = review
+                .findings
+                .iter()
+                .filter(|(_, reply)| verdict(reply).is_none())
+                .map(|(who, _)| who.clone())
+                .collect();
+            if !unclear.is_empty() {
+                return Judgement::Unclear(unclear);
+            }
+            let blocking: Vec<(String, String)> = review
+                .findings
+                .iter()
+                .filter(|(_, reply)| verdict(reply) == Some(Verdict::Block))
+                .cloned()
+                .collect();
+            if blocking.is_empty() {
+                Judgement::Pass
+            } else {
+                Judgement::Block(blocking)
+            }
+        }
+    }
+
+    /// A small seeded generator (xorshift), so the law needs no new dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    #[test]
+    fn the_review_loop_law_holds_over_random_rounds_of_verdicts() {
+        const REPLIES: [&str; 4] = [
+            "Hmm.",
+            "Bug.\nVerdict: block",
+            "Name it.\nVerdict: pass with nits",
+            "Fine.\nVerdict: pass",
+        ];
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..5_000 {
+            let stage = PipelineStageConfig {
+                max_fix_rounds: rng.below(4) as u32,
+                nit_round: rng.below(2) == 1,
+                ..PipelineStageConfig::named("tdd", crate::config::StageStatus::Pending)
+            };
+            let reviewers = 1 + rng.below(3);
+            let mut review = Review::default();
+            let mut nit_rounds = 0;
+            for _ in 0..8 {
+                review.findings = (0..reviewers)
+                    .map(|i| (format!("r{i}"), REPLIES[rng.below(4) as usize].to_string()))
+                    .collect();
+                let budget_spent = rng.below(4) == 0;
+                let next = review.next_step(&stage, budget_spent);
+                if !stage.nit_round {
+                    let spec = spec_0_10_0::next_step(&review, stage.max_fix_rounds, budget_spent);
+                    assert_eq!(next, spec, "{review:?}");
+                }
+                let passes = |r: &str| verdict(r).is_some_and(Verdict::passes);
+                let blocks = review.findings.iter().any(|(_, r)| !passes(r));
+                match next {
+                    NextStep::Pass | NextStep::Hold(_) => {
+                        // Passing takes every reviewer's pass; anything else waits for you.
+                        assert!(!blocks || matches!(next, NextStep::Hold(_)), "{review:?}");
+                        break;
+                    }
+                    NextStep::Fix(_) => review.rounds += 1,
+                    NextStep::Nits(_) => {
+                        assert!(!blocks, "nits never hide a block: {review:?}");
+                        nit_rounds += 1;
+                        review.nit_round = true;
+                    }
+                }
+                assert!(review.rounds <= stage.max_fix_rounds, "{review:?}");
+                assert!(nit_rounds <= 1, "{review:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nits_get_one_nit_round_on_a_stage_with_it_while_the_budget_lasts() {
+        let reply = "Name it better.\nVerdict: pass with nits";
+        let review = Review {
+            findings: vec![
+                ("Kai".into(), reply.into()),
+                ("Ren".into(), "Fine.\nVerdict: pass".into()),
+            ],
+            ..Review::default()
+        };
+        let on = PipelineStageConfig {
+            nit_round: true,
+            ..PipelineStageConfig::named("tdd", crate::config::StageStatus::Pending)
+        };
+        let off = PipelineStageConfig::named("tdd", crate::config::StageStatus::Pending);
+        let nits = vec![("Kai".to_string(), reply.to_string())];
+        assert_eq!(review.next_step(&on, false), NextStep::Nits(nits));
+        assert_eq!(review.next_step(&off, false), NextStep::Pass);
+        assert_eq!(review.next_step(&on, true), NextStep::Pass, "budget spent");
+        let had_one = Review {
+            nit_round: true,
+            ..review.clone()
+        };
+        assert_eq!(had_one.next_step(&on, false), NextStep::Pass);
+        // A nit round needs no fix round left.
+        let no_fixes = PipelineStageConfig {
+            max_fix_rounds: 0,
+            ..on.clone()
+        };
+        assert!(matches!(
+            review.next_step(&no_fixes, false),
+            NextStep::Nits(_)
+        ));
     }
 
     #[test]
