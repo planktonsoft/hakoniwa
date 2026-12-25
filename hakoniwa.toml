@@ -105,7 +105,7 @@ name = "tickets"
 role = "sora"
 skill = "to-tickets"
 # A run can't wait for an answer: if Sora asks first, the stage ends with nothing published.
-prompt = "Publish the tickets now, blockers first, labelled ready-for-agent. Don't ask for approval: nobody can answer during this run. Decide open questions yourself and say what you chose. If the goal names an issue, make every ticket a sub-issue of that issue: the tdd stage works only those. If the spec's tickets already exist, create no duplicates: list them."
+prompt = "Publish the tickets now, blockers first, labelled ready-for-agent. Don't ask for approval: nobody can answer during this run. Decide open questions yourself and say what you chose. If the goal names an issue, make every ticket a sub-issue of that issue: the tdd stage works only those. If the spec's tickets already exist, create no duplicates: list them. Keep each ticket small enough for one short run: one behaviour, few files. Name the files and functions to change. Split anything larger."
 reviewers = ["mina"]   # she builds them: is each one small enough, in order, nothing missing?
 max_fix_rounds = 1
 
@@ -113,8 +113,9 @@ max_fix_rounds = 1
 name = "tdd"
 role = "mina"
 skill = "tdd"
+# Every turn sends the whole conversation again, so fewer turns and smaller reads cost less.
 # The rules Ren reviews against: a break found here costs no fix round.
-prompt = "Before you finish, read CODING_STANDARDS.md, check every unit you added or touched against it, and fix what breaks a rule."
+prompt = "Make independent reads and searches in one turn, and read only the parts of large files you need. While working, run only the tests your change affects. Before you finish, read CODING_STANDARDS.md, check every unit you added or touched against it, and fix what breaks a rule. Then run the project's full checks once, and again only if you change something after that."
 per_ticket = true   # once per open issue labelled ready-for-agent
 ship = true         # each ticket to its own pull request before the next starts (a pool: see below)
 reviewers = ["ren"] # each ticket, as Mina finishes it; a block goes back to her
