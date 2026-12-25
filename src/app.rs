@@ -247,6 +247,37 @@ pub enum WorktreeAction {
 /// The request id of a `/pipeline` gate in the approval queue.
 const PIPELINE_GATE: &str = "pipeline-gate";
 
+/// What your Y and N do in a phase that asks you something.
+struct GateAnswers {
+    phase: Phase,
+    yes: fn(&mut App),
+    no: fn(&mut App),
+}
+
+/// Each phase that asks you, and what your answer does there. `[A]` answers Y once.
+const GATE_ANSWERS: [GateAnswers; 4] = [
+    GateAnswers {
+        phase: Phase::Gate,
+        yes: App::advance,
+        no: |app| app.rejected(Phase::Gate),
+    },
+    GateAnswers {
+        phase: Phase::Hold,
+        yes: App::go_on_anyway,
+        no: |app| app.rejected(Phase::Hold),
+    },
+    GateAnswers {
+        phase: Phase::Unlisted,
+        yes: App::begin_stage,
+        no: App::give_up_listing,
+    },
+    GateAnswers {
+        phase: Phase::Unlabelled,
+        yes: App::work_unlabelled_anyway,
+        no: App::leave_out_unlabelled,
+    },
+];
+
 /// One line of the activity log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogEntry {
@@ -2127,7 +2158,9 @@ impl App {
     fn resume_phase(&mut self, phase: Phase, stopped: Vec<Pending>) {
         match phase {
             Phase::Main | Phase::Review => self.resume_work(phase, stopped),
-            Phase::Gate | Phase::Hold | Phase::Unlisted => self.ask_again(phase),
+            Phase::Gate | Phase::Hold | Phase::Unlisted | Phase::Unlabelled => {
+                self.ask_again(phase)
+            }
             Phase::Integrate => self.resume_integration(),
         }
     }
@@ -2137,6 +2170,7 @@ impl App {
         match phase {
             Phase::Gate => self.open_gate(),
             Phase::Unlisted => self.ask_to_list_again(),
+            Phase::Unlabelled => self.ask_to_work_unlabelled(),
             _ => self.open_hold(),
         }
     }
@@ -2338,33 +2372,79 @@ impl App {
         self.fail_stage(chain.list_failure());
     }
 
-    /// Works the `ready` tickets the chain is about: those of the issues its input names, or
-    /// all of them when it names none. When it names some and none is ready, it asks you,
+    /// Your Y (or `[A]`, once) on the unlabelled tickets: every waiting ticket is worked.
+    fn work_unlabelled_anyway(&mut self) {
+        let waiting = self.take_awaiting();
+        self.work_chosen(waiting);
+    }
+
+    /// Your N on the unlabelled tickets: they are left out, so only the labelled ones are
+    /// worked, or the stage fails when none is labelled.
+    fn leave_out_unlabelled(&mut self) {
+        let (left_out, ready): (Vec<Ticket>, Vec<Ticket>) =
+            self.take_awaiting().into_iter().partition(|t| t.unlabelled);
+        let label = crate::tickets::READY_LABEL;
+        if ready.is_empty() {
+            let headings: Vec<String> = left_out.iter().map(Ticket::heading).collect();
+            return self.fail_stage(format!("not labelled {label}: {}", headings.join(", ")));
+        }
+        let stage = self.unit_label(None);
+        for t in &left_out {
+            let heading = t.heading();
+            self.pipeline_log(
+                None,
+                format!("{stage}: left out {heading}, not labelled {label}"),
+            );
+        }
+        self.work_chosen(ready);
+    }
+
+    /// Ends the question: the chain is back at the stage's own work, and gets the tickets that
+    /// waited for your answer.
+    fn take_awaiting(&mut self) -> Vec<Ticket> {
+        let Some(chain) = &mut self.chain else {
+            return Vec::new();
+        };
+        chain.phase = Phase::Main;
+        self.chain_changed = true;
+        std::mem::take(&mut chain.awaiting)
+    }
+
+    /// Works the `tickets` chosen for the issues the chain's input names.
+    fn work_chosen(&mut self, tickets: Vec<Ticket>) {
+        let idx = match self.worker(None) {
+            Ok(idx) => idx,
+            Err(why) => return self.fail_stage(why),
+        };
+        let input = self.chain.as_ref().map_or("", |c| c.input.as_str());
+        let named: Vec<u64> = crate::issues::named_issues(input).into_iter().collect();
+        let whose = format!(" for {}", crate::pipeline::ticket_list(&named));
+        self.work_tickets(idx, tickets, &whose);
+    }
+
+    /// Works the tickets the chain is about: those of the issues its input names, or all of
+    /// them when it names none. When it names some and none can be worked, it asks you,
     /// giving the skipped issues' reasons: neither another issue's ticket nor nothing at all
-    /// is what you asked for.
+    /// is what you asked for. When some it named aren't labelled `ready-for-agent`, it asks
+    /// you whether to work them before starting any.
     fn take_tickets(&mut self, list: TicketList) -> Result<(), String> {
         let idx = self.worker(None)?;
         let input = self.chain.as_ref().map_or("", |c| c.input.as_str());
         let named = crate::issues::named_issues(input);
-        let (unlabelled, ready): (Vec<Ticket>, Vec<Ticket>) =
-            list.tickets.into_iter().partition(|t| t.unlabelled);
-        // Until you can be asked about them (#166), they are skipped like any other.
-        let skips = list
-            .skips
-            .into_iter()
-            .chain(unlabelled.iter().map(not_labelled));
-        let mut tickets = crate::pipeline::choose_tickets(ready, &named);
+        let mut tickets = crate::pipeline::choose_tickets(list.tickets, &named);
         tickets.sort_by_key(|t| t.number);
         tickets.dedup_by_key(|t| t.number);
         if named.is_empty() {
             self.work_tickets(idx, tickets, "");
         } else {
-            self.work_named(idx, tickets, &named, skips.collect());
+            self.work_named(idx, tickets, &named, list.skips);
         }
         Ok(())
     }
 
-    /// Works the `tickets` chosen for the `named` issues, warning of each of the `skips`.
+    /// Goes on with the `tickets` chosen for the `named` issues: it warns of each of the
+    /// `skips` that no chosen ticket belongs to, then works them, or first asks you when some
+    /// of them aren't labelled.
     fn work_named(
         &mut self,
         idx: usize,
@@ -2380,10 +2460,34 @@ impl App {
             return self.ask_about_list(format!("found nothing to work for {all}: {reasons}"));
         }
         let stage = self.unit_label(None);
-        for skip in &skips {
+        // A parent named with its child is worked through the child: no warning for it.
+        let covered = |s: &&Skip| tickets.iter().any(|t| t.belongs_to(s.number));
+        for skip in skips.iter().filter(|s| !covered(s)) {
             self.pipeline_log(None, format!("[warn] {stage}: {}", skip.reason));
         }
+        if tickets.iter().any(|t| t.unlabelled) {
+            return self.ask_about_unlabelled(tickets);
+        }
         self.work_tickets(idx, tickets, &format!(" for {all}"));
+    }
+
+    /// Keeps the chosen `tickets` waiting while it asks whether to work the unlabelled ones.
+    fn ask_about_unlabelled(&mut self, tickets: Vec<Ticket>) {
+        if let Some(chain) = &mut self.chain {
+            chain.awaiting = tickets;
+        }
+        self.ask_to_work_unlabelled();
+    }
+
+    /// Asks whether to work the waiting tickets that aren't labelled. Only you answer it: an
+    /// agent's permission mode or an Always Allow rule never covers a pipeline gate.
+    fn ask_to_work_unlabelled(&mut self) {
+        let stage = self.unit_label(None);
+        let Some(chain) = &mut self.chain else { return };
+        chain.phase = Phase::Unlabelled;
+        self.chain_changed = true;
+        let question = crate::pipeline::unlabelled_question(&chain.awaiting);
+        self.ask_at_gate(format!("Pipeline: {stage}: {question}"));
     }
 
     /// Starts on `tickets`; `whose` says in the log which issues they are for.
@@ -2395,8 +2499,8 @@ impl App {
             self.pipeline_log(Some(idx), format!("{stage}: {none}"));
             self.nothing_to_do(none);
         } else {
-            let (n, s) = (tickets.len(), plural(tickets.len()));
-            self.pipeline_log(Some(idx), format!("{stage}: {n} {label} ticket{s}{whose}"));
+            let count = tickets_counted(&tickets, whose);
+            self.pipeline_log(Some(idx), format!("{stage}: {count}"));
             self.start_tickets(idx, tickets);
         }
     }
@@ -2788,6 +2892,7 @@ impl App {
             title: t.ticket.title.trim().to_string(),
             body: crate::pipeline::integrated_pr_body(&t, &chain.input, &ig),
             base_branch: base_branch.clone(),
+            remove_label: !t.ticket.unlabelled,
         };
         let tag = chain.next_tag();
         chain.shipping = Some(tag.clone());
@@ -3649,6 +3754,7 @@ impl App {
             title: ticket.ticket.title.trim().to_string(),
             body: crate::pipeline::pr_body(ticket, &chain.input, previous.as_ref()),
             base_branch: base_branch.clone(),
+            remove_label: !ticket.ticket.unlabelled,
         };
         let tag = chain.next_tag();
         chain.shipping = Some(tag.clone());
@@ -3880,31 +3986,15 @@ impl App {
         });
     }
 
+    /// Your Y or N on the chain's question, as [`GATE_ANSWERS`] says for its phase. A
+    /// phase that asks nothing ignores it.
     fn gate_answered(&mut self, accepted: bool) {
         let Some(phase) = self.chain.as_ref().map(|c| c.phase) else {
             return;
         };
-        if accepted {
-            self.gate_accepted(phase);
-        } else {
-            self.gate_refused(phase);
-        }
-    }
-
-    fn gate_accepted(&mut self, phase: Phase) {
-        match phase {
-            Phase::Gate => self.advance(),
-            Phase::Hold => self.go_on_anyway(),
-            Phase::Unlisted => self.begin_stage(),
-            _ => {}
-        }
-    }
-
-    fn gate_refused(&mut self, phase: Phase) {
-        match phase {
-            Phase::Gate | Phase::Hold => self.rejected(phase),
-            Phase::Unlisted => self.give_up_listing(),
-            _ => {}
+        let answers = GATE_ANSWERS.iter().find(|a| a.phase == phase);
+        if let Some(a) = answers {
+            (if accepted { a.yes } else { a.no })(self);
         }
     }
 
@@ -4068,11 +4158,10 @@ impl App {
     fn waiting_status(&self, chain: &PipelineState) -> String {
         match chain.phase {
             Phase::Integrate => integrating_status(chain),
-            Phase::Review => "in review".to_string(),
             Phase::Hold | Phase::Unlisted => {
                 format!("waiting for you on {}", self.asking_about(chain))
             }
-            Phase::Main | Phase::Gate => "waiting at the gate".to_string(),
+            phase => phase_status(phase).to_string(),
         }
     }
 
@@ -4604,12 +4693,25 @@ fn is_heading(line: &str) -> bool {
     rest.len() < line.len() && (rest.is_empty() || rest.starts_with(' '))
 }
 
-/// An unlabelled ticket, skipped as not yet worked without the label.
-fn not_labelled(t: &Ticket) -> Skip {
+/// How many `tickets` start, for the issues `whose` names, and how many of them aren't
+/// labelled: `2 ready-for-agent tickets for #67`, `1 ticket for #42 (not labelled
+/// ready-for-agent)`, or `2 tickets for #42, #67 (1 not labelled ready-for-agent)`.
+fn tickets_counted(tickets: &[Ticket], whose: &str) -> String {
     let label = crate::tickets::READY_LABEL;
-    Skip {
-        number: t.number,
-        reason: format!("#{} isn't labelled {label}", t.number),
+    let (n, s) = (tickets.len(), plural(tickets.len()));
+    match tickets.iter().filter(|t| t.unlabelled).count() {
+        0 => format!("{n} {label} ticket{s}{whose}"),
+        k if k == n => format!("{n} ticket{s}{whose} (not labelled {label})"),
+        k => format!("{n} ticket{s}{whose} ({k} not labelled {label})"),
+    }
+}
+
+/// What a chain does in a `phase` whose status is always the same.
+fn phase_status(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Review => "in review",
+        Phase::Unlabelled => "asking about unlabelled tickets",
+        _ => "waiting at the gate",
     }
 }
 
@@ -5761,9 +5863,7 @@ role = "Ren"
     }
 
     /// A chain whose `tdd` stage runs once per ready ticket, reviewed and gated.
-    fn ticket_app() -> App {
-        let cfg = StudioConfig::parse_toml(
-            r#"
+    const TICKET_APP: &str = r#"
 [[agents]]
 id = "dev"
 name = "Mina"
@@ -5798,10 +5898,10 @@ gate = true
 [[pipeline]]
 name = "test"
 role = "qa"
-"#,
-        )
-        .unwrap();
-        App::from_config(&cfg)
+"#;
+
+    fn ticket_app() -> App {
+        App::from_config(&StudioConfig::parse_toml(TICKET_APP).unwrap())
     }
 
     /// The tag of the ticket list the app asked for, if it asked.
@@ -6876,6 +6976,49 @@ role = "rev"
     }
 
     #[test]
+    fn a_pool_works_an_unlabelled_ticket_after_your_y_and_its_pull_request_keeps_its_labels() {
+        let mut app = pool_app("");
+        app.stages[1].ship = true;
+        let list = up_to_tickets_of(&mut app, "#1 and #2");
+        let tickets = vec![ticket(1, "A"), unlabelled(2, "B")];
+        app.apply_ticket_list(&list, Ok(tickets.into()));
+        assert!(
+            app.take_run_actions().is_empty(),
+            "no worktree before you answer"
+        );
+        app.approve(true);
+        work_all(&mut app);
+        let asked = integration_asked(&mut app);
+        assert_eq!(asked[0].1.tickets.len(), 2, "both integrated");
+        app.apply_worktree_answer(&asked[0].0, integrated(&[1, 2], None, Some(Ok(()))));
+        let mut removes = Vec::new();
+        for (n, pr) in [(1, 1), (2, 2)] {
+            let ship = app.take_run_actions().into_iter().find_map(|a| match a {
+                RunAction::Ticket(TicketAction::Ship { tag, request, .. }) => Some((tag, request)),
+                _ => None,
+            });
+            let (tag, req) = ship.expect("a pull request opened");
+            removes.push((req.ticket, req.remove_label));
+            app.apply_ship_answer(&tag, shipped(n, pr));
+        }
+        assert_eq!(removes, [(1, true), (2, false)]);
+    }
+
+    #[test]
+    fn with_worktrees_an_unlabelled_ticket_gets_its_worktree_only_after_your_y() {
+        let mut app = worktree_app();
+        let list = up_to_tickets_of(&mut app, "#42");
+        app.apply_ticket_list(&list, Ok(vec![unlabelled(42, "Fix the login")].into()));
+        assert!(worktrees_asked(&mut app).is_empty());
+        app.approve(true);
+        let asked = worktrees_asked(&mut app);
+        assert_eq!(
+            asked.iter().map(|(_, r)| r.ticket).collect::<Vec<_>>(),
+            [42]
+        );
+    }
+
+    #[test]
     fn a_shipping_pool_opens_each_integrated_tickets_pull_request_in_order_into_main() {
         let mut app = pool_app("");
         app.stages[1].ship = true;
@@ -7668,34 +7811,348 @@ role = "rev"
         }
     }
 
-    #[test]
-    fn an_unlabelled_ticket_is_never_worked_and_says_it_lacks_the_label() {
-        let unlabelled = |number, title| Ticket {
+    /// A ticket its input named, picked up without the `ready-for-agent` label.
+    fn unlabelled(number: u64, title: &str) -> Ticket {
+        Ticket {
             unlabelled: true,
             ..ticket(number, title)
-        };
-        // Beside a ready ticket, it is only warned of.
-        let mut app = ticket_app();
-        let list = up_to_tickets_of(&mut app, "#9 and #42");
-        let tickets = vec![ticket(9, "Fix login"), unlabelled(42, "Price Codex")];
-        app.apply_ticket_list(&list, Ok(tickets.into()));
-        let runs = runs_asked(&mut app);
-        assert_eq!(runs.len(), 1);
-        assert!(runs[0].1.starts_with("/tdd #9 Fix login"), "{}", runs[0].1);
-        assert!(has_log(
-            &app,
-            "[Pipeline] [warn] tdd: #42 isn't labelled ready-for-agent"
-        ));
-        // Alone, it is the reason nothing can be worked.
+        }
+    }
+
+    #[test]
+    fn a_named_unlabelled_issue_is_asked_about_before_anything_starts() {
         let mut app = ticket_app();
         let list = up_to_tickets_of(&mut app, "#42");
-        app.apply_ticket_list(&list, Ok(vec![unlabelled(42, "Price Codex")].into()));
-        assert!(runs_asked(&mut app).is_empty());
+        app.apply_ticket_list(&list, Ok(vec![unlabelled(42, "Fix the login")].into()));
+        assert!(app.take_run_actions().is_empty(), "nothing starts");
         assert_eq!(
             app.current_approval().unwrap().summary,
-            "Pipeline: tdd found nothing to work for #42: #42 isn't labelled ready-for-agent. \
-             Try again?"
+            "Pipeline: tdd: #42 Fix the login isn't labelled ready-for-agent. Work it anyway?"
         );
+        let chain = app.chain.as_ref().unwrap();
+        assert_eq!(chain.phase, Phase::Unlabelled);
+        assert_eq!(
+            chain.tickets, None,
+            "waiting tickets aren't the stage's tickets"
+        );
+    }
+
+    /// `ticket_app` up to the question about #42 and #45, named with the ready #67.
+    fn asked_about_two_of_three() -> App {
+        let mut app = ticket_app();
+        let list = up_to_tickets_of(&mut app, "#42, #45 and #67");
+        let tickets = vec![
+            ticket(67, "Price Codex"),
+            unlabelled(45, "Fix login"),
+            unlabelled(42, "Fix the login"),
+        ];
+        app.apply_ticket_list(&list, Ok(tickets.into()));
+        app
+    }
+
+    /// The first line of each prompt of the runs the app asked for.
+    fn prompts_asked(app: &mut App) -> Vec<String> {
+        let runs = runs_asked(app).into_iter();
+        runs.map(|(_, prompt, _)| prompt.lines().next().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn beside_a_ready_ticket_y_works_every_ticket_and_n_only_the_ready_one() {
+        let mut app = asked_about_two_of_three();
+        assert!(app.take_run_actions().is_empty(), "nothing starts");
+        assert_eq!(
+            app.current_approval().unwrap().summary,
+            "Pipeline: tdd: #42 Fix the login, #45 Fix login aren't labelled ready-for-agent. \
+             Work them anyway? N works only #67."
+        );
+        app.approve(true);
+        assert_eq!(
+            prompts_asked(&mut app),
+            [
+                "/tdd #42 Fix the login",
+                "/tdd #45 Fix login",
+                "/tdd #67 Price Codex"
+            ]
+        );
+        assert!(has_log(
+            &app,
+            "[Pipeline] tdd: 3 tickets for #42, #45, #67 (2 not labelled ready-for-agent)"
+        ));
+        assert_eq!(app.chain.as_ref().unwrap().phase, Phase::Main);
+
+        let mut app = asked_about_two_of_three();
+        app.approve(false);
+        assert_eq!(prompts_asked(&mut app), ["/tdd #67 Price Codex"]);
+        for line in [
+            "[Pipeline] tdd: left out #42 Fix the login, not labelled ready-for-agent",
+            "[Pipeline] tdd: left out #45 Fix login, not labelled ready-for-agent",
+            "[Pipeline] tdd: 1 ready-for-agent ticket for #42, #45, #67",
+        ] {
+            assert!(has_log(&app, line), "{line}");
+        }
+    }
+
+    #[test]
+    fn always_allow_works_an_unlabelled_issue_once_and_saves_no_rule() {
+        let mut app = ticket_app();
+        let list = up_to_tickets_of(&mut app, "#42");
+        app.apply_ticket_list(&list, Ok(vec![unlabelled(42, "Fix the login")].into()));
+        assert!(!app.can_always_allow(app.current_approval().unwrap()));
+        app.approve_always();
+        assert_eq!(prompts_asked(&mut app), ["/tdd #42 Fix the login"]);
+        assert!(app.allow_rules.is_empty());
+
+        // So the next unlabelled issue is asked about again.
+        command(&mut app, "/pipeline stop");
+        let list = up_to_tickets_of(&mut app, "#43");
+        app.apply_ticket_list(&list, Ok(vec![unlabelled(43, "Add a parser")].into()));
+        assert!(app.take_run_actions().is_empty());
+        assert_eq!(app.chain.as_ref().unwrap().phase, Phase::Unlabelled);
+    }
+
+    #[test]
+    fn neither_auto_mode_nor_an_always_allow_rule_answers_the_question() {
+        let cfg = format!("[studio]\npermission_mode = \"auto\"\n{TICKET_APP}");
+        let mut app = App::from_config(&StudioConfig::parse_toml(&cfg).unwrap());
+        for agent in ["dev", "*"] {
+            app.allow_rules.push(AllowRule {
+                agent: agent.into(),
+                pattern: AllowPattern::WorkspaceEdits,
+            });
+        }
+        let list = up_to_tickets_of(&mut app, "#42");
+        app.apply_ticket_list(&list, Ok(vec![unlabelled(42, "Fix the login")].into()));
+        app.on_tick_at(Instant::now() + Duration::from_secs(24 * 3600));
+        assert!(app.take_run_actions().is_empty(), "nothing starts");
+        assert_eq!(app.approval_count(), 1, "the question stays open");
+        assert_eq!(
+            app.current_approval().unwrap().expires,
+            None,
+            "no time limit"
+        );
+    }
+
+    #[test]
+    fn a_restart_asks_the_same_question_again_and_starts_nothing() {
+        for (yes, works) in [
+            (
+                true,
+                &[
+                    "/tdd #42 Fix the login",
+                    "/tdd #45 Fix login",
+                    "/tdd #67 Price Codex",
+                ][..],
+            ),
+            (false, &["/tdd #67 Price Codex"]),
+        ] {
+            let mut app = asked_about_two_of_three();
+            let question = app.current_approval().unwrap().summary.clone();
+            let saved = app.take_chain_change().unwrap().unwrap();
+            assert_eq!(saved.phase, Phase::Unlabelled);
+            let mut app = ticket_app();
+            app.resume_pipeline(saved);
+            assert!(app.take_run_actions().is_empty(), "nothing starts");
+            assert_eq!(app.approval_count(), 1);
+            assert_eq!(app.current_approval().unwrap().summary, question);
+            app.approve(yes);
+            assert_eq!(prompts_asked(&mut app), works);
+        }
+    }
+
+    #[test]
+    fn the_status_says_it_asks_and_stop_withdraws_the_question() {
+        let mut app = asked_about_two_of_three();
+        command(&mut app, "/pipeline");
+        assert!(has_log(
+            &app,
+            "[Pipeline] tdd (2/3) is asking about unlabelled tickets: #42, #45 and #67"
+        ));
+        let req = app.current_approval().unwrap();
+        assert!(app.reviews_to_decide(req).is_empty(), "no review digest");
+        command(&mut app, "/pipeline stop");
+        assert_eq!(app.approval_count(), 0, "withdrawn");
+        assert!(app.chain.is_none(), "the chain ends");
+        assert!(app.take_run_actions().is_empty());
+    }
+
+    /// What you can do while the chain asks about unlabelled tickets.
+    #[derive(Clone, Copy, Debug)]
+    enum Answer {
+        Yes,
+        No,
+        Always,
+        Restart,
+        Status,
+        Stop,
+    }
+
+    /// `app` after `answer`; a restart picks the chain up from what it last saved.
+    fn answered(mut app: App, answer: Answer) -> App {
+        match answer {
+            Answer::Yes => drop(app.approve(true)),
+            Answer::No => drop(app.approve(false)),
+            Answer::Always => drop(app.approve_always()),
+            Answer::Restart => {
+                let saved = app.chain.clone();
+                app = ticket_app();
+                if let Some(saved) = saved {
+                    app.resume_pipeline(saved);
+                }
+            }
+            Answer::Status => command(&mut app, "/pipeline"),
+            Answer::Stop => command(&mut app, "/pipeline stop"),
+        }
+        app
+    }
+
+    /// Every sequence of `len` answers.
+    fn sequences(len: u32) -> impl Iterator<Item = Vec<Answer>> {
+        use Answer::*;
+        const ALL: [Answer; 6] = [Yes, No, Always, Restart, Status, Stop];
+        (0..6usize.pow(len)).map(move |mut i| {
+            (0..len)
+                .map(|_| {
+                    let a = ALL[i % 6];
+                    i /= 6;
+                    a
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn nothing_is_run_or_shipped_while_the_chain_asks_about_unlabelled_tickets() {
+        let starts: [fn() -> App; 2] = [asked_about_two_of_three, || {
+            let mut app = ticket_app();
+            let list = up_to_tickets_of(&mut app, "#45");
+            app.apply_ticket_list(&list, Ok(vec![unlabelled(45, "Fix login")].into()));
+            app
+        }];
+        for start in starts {
+            for answers in (1..=4).flat_map(sequences) {
+                let mut app = start();
+                for &answer in &answers {
+                    app = answered(app, answer);
+                    let asked = app.take_run_actions();
+                    let Some(chain) = app.chain.as_ref() else {
+                        break;
+                    };
+                    if chain.phase == Phase::Unlabelled {
+                        assert!(asked.is_empty(), "{answers:?}: {asked:?}");
+                        assert_eq!(chain.tickets, None, "{answers:?}");
+                        assert_eq!(app.approval_count(), 1, "{answers:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_unlabelled_phase_moves_as_its_table_says() {
+        let phase = |app: &App| app.chain.as_ref().map(|c| c.phase);
+        fn listed(tickets: Vec<Ticket>) -> App {
+            let mut app = ticket_app();
+            let list = up_to_tickets_of(&mut app, "#42 and #67");
+            app.apply_ticket_list(&list, Ok(tickets.into()));
+            app
+        }
+        // From #166's table; `None`: the chain ended.
+        let from_listing = [
+            (
+                vec![unlabelled(42, "A"), ticket(67, "B")],
+                Some(Phase::Unlabelled),
+            ),
+            (vec![ticket(42, "A"), ticket(67, "B")], Some(Phase::Main)),
+            (vec![], Some(Phase::Unlisted)),
+        ];
+        for (tickets, to) in from_listing {
+            assert_eq!(phase(&listed(tickets.clone())), to, "{tickets:?}");
+        }
+        let only_unlabelled: fn() -> App = || listed(vec![unlabelled(42, "A")]);
+        // Where it starts, your answer, and the phase it goes to.
+        type Move = (fn() -> App, Answer, Option<Phase>);
+        let from_question: [Move; 6] = [
+            (asked_about_two_of_three, Answer::Yes, Some(Phase::Main)),
+            (asked_about_two_of_three, Answer::Always, Some(Phase::Main)),
+            (asked_about_two_of_three, Answer::No, Some(Phase::Main)),
+            (only_unlabelled, Answer::No, None),
+            (asked_about_two_of_three, Answer::Stop, None),
+            (
+                asked_about_two_of_three,
+                Answer::Restart,
+                Some(Phase::Unlabelled),
+            ),
+        ];
+        for (start, answer, to) in from_question {
+            assert_eq!(phase(&answered(start(), answer)), to, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_named_parent_of_a_named_unlabelled_child_is_not_warned_of() {
+        let mut app = ticket_app();
+        let list = up_to_tickets_of(&mut app, "#10 and #11");
+        let child = Ticket {
+            parents: vec![10],
+            ..unlabelled(11, "Fix login")
+        };
+        let skips = [(10, "#10 has open sub-issues, none labelled ready-for-agent")];
+        app.apply_ticket_list(&list, Ok(listed(vec![child], &skips)));
+        assert!(
+            !app.logs.iter().any(|l| l.text.contains("[warn]")),
+            "{:?}",
+            app.logs
+        );
+        assert_eq!(app.chain.as_ref().unwrap().phase, Phase::Unlabelled);
+    }
+
+    #[test]
+    fn a_shipped_ticket_loses_its_label_only_if_it_was_labelled() {
+        let mut app = ship_app();
+        let list = up_to_tickets_of(&mut app, "#9 and #12");
+        let tickets = vec![ticket(9, "Fix login"), unlabelled(12, "Add a parser")];
+        app.apply_ticket_list(&list, Ok(tickets.into()));
+        app.approve(true);
+        let tag = prepare_tag(&mut app);
+        app.apply_ship_answer(
+            &tag,
+            crate::ship::ShipAnswer::Prepared(Ok(prepared_on("main"))),
+        );
+        let mut removes = Vec::new();
+        for (n, pr) in [(9, 1), (12, 2)] {
+            step(&mut app, "dev", "Done.");
+            step(&mut app, "sec", PASS);
+            let (tag, req) = ship_asked(&mut app);
+            removes.push((req.ticket, req.remove_label));
+            app.apply_ship_answer(&tag, shipped(n, pr));
+        }
+        assert_eq!(removes, [(9, true), (12, false)]);
+    }
+
+    #[test]
+    fn with_only_unlabelled_tickets_n_fails_the_stage_and_y_works_them() {
+        let mut app = ticket_app();
+        let list = up_to_tickets_of(&mut app, "#45");
+        app.apply_ticket_list(&list, Ok(vec![unlabelled(45, "Fix login")].into()));
+        app.approve(false);
+        assert!(app.take_run_actions().is_empty());
+        assert_eq!(statuses(&app), [Done, Failed, Pending]);
+        assert!(app.chain.is_none(), "the chain ends");
+        assert!(has_log(
+            &app,
+            "[Pipeline] tdd failed: not labelled ready-for-agent: #45 Fix login"
+        ));
+
+        let mut app = ticket_app();
+        let list = up_to_tickets_of(&mut app, "#42");
+        app.apply_ticket_list(&list, Ok(vec![unlabelled(42, "Fix the login")].into()));
+        app.approve(true);
+        assert_eq!(prompts_asked(&mut app), ["/tdd #42 Fix the login"]);
+        assert!(has_log(
+            &app,
+            "[Pipeline] tdd: 1 ticket for #42 (not labelled ready-for-agent)"
+        ));
     }
 
     #[test]

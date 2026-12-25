@@ -6,9 +6,14 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+### Added
+
+- When `/pipeline` names an issue that passes every check but isn't labelled `ready-for-agent`, the approval bar asks before working it: `Pipeline: tdd: #42 Fix the login isn't labelled ready-for-agent. Work it anyway? N works only #67.` `Y` works it, and `[A]` does so once without saving a rule. `N` works only the labelled tickets, or fails the stage when there are none. Neither `permission_mode = "auto"` nor an Always Allow rule answers it, and a restart asks it again. Shipped, such an issue keeps its labels. A chain saved while it waits can't be read by an older Hakoniwa (#166).
+
 ### Changed
 
-- When `/pipeline` names an issue with no `ready-for-agent` ticket, the log says why it can't be worked: closed or a pull request, has or had sub-issues, labelled `wontfix`, `needs-info` or `ready-for-human`, blocked, `gh` couldn't tell, or just not labelled. It used to say only that it found no ticket. When nothing named can be worked, the "Try again?" question gives the reasons. A closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having none (#165).
+- When the open-issue list is cut short, each reason names its issue: `couldn't check #n: couldn't see every open issue (1000 or more)` (#166).
+- When `/pipeline` names an issue with no `ready-for-agent` ticket, the log says why it can't be worked: closed or a pull request, has or had sub-issues, labelled `wontfix`, `needs-info` or `ready-for-human`, blocked, or `gh` couldn't tell. It used to say only that it found no ticket. When nothing named can be worked, the "Try again?" question gives the reasons. A closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having none (#165).
 
 ## [0.10.0] - 2026-12-24
 

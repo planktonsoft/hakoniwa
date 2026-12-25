@@ -438,7 +438,7 @@ A `per_ticket` stage can work your `ready-for-agent` issues in four ways:
 
 To work one issue rather than the whole backlog, name it: `/pipeline #67`, `/pipeline start issue 67`, `/pipeline issues 12 and 14`, or a link to it. The stage then runs the named issues that are labelled `ready-for-agent`, and the labelled issues filed directly under them: GitHub sub-issues, or issues whose body has the parent under a `## Parent` heading or in a line starting `Part of #67`. A named issue with no such ticket is looked up, and the log warns why it can't be worked:
 
-- `couldn't see every open issue (1000 or more)`
+- `couldn't check #n: couldn't see every open issue (1000 or more)`
 - `#n is closed, a pull request, or not found`
 - `#n has open sub-issues, none labelled ready-for-agent`
 - `#n is labelled ready-for-agent but wasn't in the ready list; try again`
@@ -447,9 +447,20 @@ To work one issue rather than the whole backlog, name it: `/pipeline #67`, `/pip
 - `#n is a pull request`
 - `#n has or had sub-issues (k total)`, or `couldn't tell whether #n has sub-issues`
 - `#n is blocked by k open issues`, or `couldn't tell whether #n is blocked`
-- `#n isn't labelled ready-for-agent`, when none of these apply: label it to have it worked.
+The ready tickets of the other named issues are still worked. If none is left, the approval bar asks, giving those reasons: fix the cause, then `Y` lists again, or `N` fails the stage.
 
-The ready tickets of the other named issues are still worked. If none is left, the approval bar asks, giving those reasons: fix the cause, then `Y` lists again, or `N` fails the stage. An input that names no issue works the whole backlog, and makes no extra `gh` calls. One limit: a closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having no sub-issues.
+A named issue that none of these stops, and that only lacks the `ready-for-agent` label, is never started without asking. The approval bar names each such issue and says what `N` still works:
+
+```text
+Pipeline: tdd: #42 Fix the login isn't labelled ready-for-agent. Work it anyway? N works only #67.
+```
+
+- `Y` works every named ticket, the unlabelled ones too. `[A]` does the same once and saves no rule, so the next unlabelled issue is asked about again.
+- `N` works only the labelled ones and logs each it left out (`tdd: left out #45 Fix login, not labelled ready-for-agent`). With none labelled, the stage fails (`not labelled ready-for-agent: #45 Fix login`) and the chain ends.
+- Nothing else answers it. Always Allow rules never cover a pipeline question, it has no time limit, and `permission_mode = "auto"` decides only what an agent may do during its run. For an unattended run, label the issues first.
+- While it waits, `/pipeline` says `asking about unlabelled tickets`, and `/pipeline stop` withdraws it. After a restart, the same question is asked again and nothing starts. A chain saved while it waits can't be read by an older Hakoniwa.
+- The start line says which tickets lack the label: `tdd: 2 tickets for #42, #67 (1 not labelled ready-for-agent)`.
+- A ticket worked without the label keeps the labels it has once shipped: Hakoniwa takes `ready-for-agent` off only the issues that had it. An input that names no issue works the whole backlog, and makes no extra `gh` calls. One limit: a closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having no sub-issues.
 
 The next three sections cover `ship`, `[worktrees]` and pools. Without `ship`, Hakoniwa opens no pull requests and leaves the issues open and labelled, so the next `/pipeline` would work them again: merge the work and close them, or take the label off, first.
 
@@ -460,7 +471,7 @@ On a `per_ticket` stage with one agent, `ship = true` finishes one issue before 
 1. Before the first ticket, Hakoniwa stashes anything uncommitted in the stage's agent's folder (its `worktree`, or the project). Usually that's files an earlier stage's agent left in a shared folder. They are kept, not lost, and they don't end up in the first ticket's pull request. The log names the files and the command to get them back (`git -C <folder> stash apply <commit>`). Hakoniwa then fetches and moves the folder to `origin/<default branch>` (detached), so the work starts from an up-to-date base.
 2. The agent works on the ticket. Its prompt says Hakoniwa does the git work: it may commit, but doesn't switch branches, push or open a pull request.
 3. The stage's `reviewers` review it, and blocks go back for fixes as usual. Reviewers are told the ticket's changes are everything since its base branch. A review that can't settle asks you right away: `Y` ships the ticket anyway, `N` stops the chain.
-4. Hakoniwa ships it. It creates branch `hakoniwa/issue-<n>` from what the agent left and commits any uncommitted changes. It then pushes the branch, opens a pull request with `gh` (title: the issue's title; body: `Closes #n`, what was done and the reviews), and removes the issue's `ready-for-agent` label. The log shows `#12 Add a parser: pull request https://…`.
+4. Hakoniwa ships it. It creates branch `hakoniwa/issue-<n>` from what the agent left and commits any uncommitted changes. It then pushes the branch, opens a pull request with `gh` (title: the issue's title; body: `Closes #n`, what was done and the reviews), and removes the issue's `ready-for-agent` label (an issue worked without it keeps its labels). The log shows `#12 Add a parser: pull request https://…`.
 5. The next ticket starts on top of that commit, so it can use the earlier work. **The pull requests stack:** the second one goes into the first one's branch, and so on. Merge them in order. When you merge one and delete its branch, GitHub moves the next pull request onto `main`.
 
 The stage hands on each ticket's result with its pull request link. A git or `gh` failure (a rejected push, say) fails the stage and names the ticket. Pull requests already open stay open. A ticket that left no changes fails too, because there is nothing to open. After a restart, a ship step that was under way is repeated. An existing pull request for the branch is reused, not opened twice.
@@ -541,7 +552,7 @@ reviewers = ["ren"]
 - The next parallel stage resets `hakoniwa/integration`. Without `ship`, that branch is the stage's combined result, so merge or push it before you run another.
 - `max_parallel` alone (with one agent) turns on the same handling without a pool.
 - Without a list or `max_parallel`, a stage works as described in the sections above.
-- **`ship = true`** on such a stage opens one pull request per integrated ticket, once integration is done, from each ticket's worktree into the default branch. They don't stack: each holds only its own ticket's work. They open one at a time, in merge order. Each body says to merge them in this order (`#12, #15, #17`), at which commit of `hakoniwa/integration` they were tested together, and whether the suite passed or you went on after it failed. A parallel `ship` stage needs `[worktrees] test`. To open the pull requests without a suite, set `test = ""`.
+- **`ship = true`** on such a stage opens one pull request per integrated ticket, once integration is done, from each ticket's worktree into the default branch. They don't stack: each holds only its own ticket's work. They open one at a time, in merge order. Each body says to merge them in this order (`#12, #15, #17`), at which commit of `hakoniwa/integration` they were tested together, and whether the suite passed or you went on after it failed. As with one-at-a-time shipping, each issue that had the `ready-for-agent` label loses it, and one worked without it keeps its labels. A parallel `ship` stage needs `[worktrees] test`. To open the pull requests without a suite, set `test = ""`.
 - **Cleanup.** A ticket's worktree is torn down and removed once its pull request is open, or once integration is done when the stage doesn't ship. Failed, held-out and conflicting tickets keep theirs. So does the integration worktree, for the stages after it.
 - **`/pipeline clean`** removes Hakoniwa's leftover worktrees (`issue-<n>` and `integration` under `[worktrees] dir`), each after its `teardown` with its own env. It only runs when no chain is running. A worktree with uncommitted changes, or whose teardown failed, is kept and named in the log. `/pipeline clean --force` (or `-f`) removes those too, and what isn't committed in them is lost. The log warns when a teardown failed, as what it should have stopped may still run. Branches always stay.
 
