@@ -10,6 +10,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 - When `/pipeline` names an issue that passes every check but isn't labelled `ready-for-agent`, the approval bar asks before working it: `Pipeline: tdd: #42 Fix the login isn't labelled ready-for-agent. Work it anyway? N works only #67.` `Y` works it, and `[A]` does so once without saving a rule. `N` works only the labelled tickets, or fails the stage when there are none. Neither `permission_mode = "auto"` nor an Always Allow rule answers it, and a restart asks it again. Shipped, such an issue keeps its labels. A chain saved while it waits can't be read by an older Hakoniwa (#166).
 
+- A reviewed stage can set `nit_round = true`. Its reviewers then have a third verdict, `Verdict: pass with nits`, and the stage's agent gets those nits once, to fix each one or say why not, before the reviewers look again. The log and the agent's bubble name the nit round (`#12 Add a parser: nits → Mina`, `nit round · …`), and a review's digest says `passed with nits`. It takes no fix round, a second `pass with nits` passes, and no nit round starts once the budget is spent. Off by default, and refused on a stage without reviewers. With it off, prompts, verdicts and saved state are as before (#174).
+
 ### Changed
 
 - When the open-issue list is cut short, each reason names its issue: `couldn't check #n: couldn't see every open issue (1000 or more)` (#166).

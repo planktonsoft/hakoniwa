@@ -184,6 +184,9 @@ impl View<'_> {
                 let what = format!("Fix {}", fix_round(t, *round));
                 self.said(what, by.as_ref(), None, text)
             }
+            Exchange::Nits { by, text, .. } => {
+                self.said("Nit round".into(), by.as_ref(), None, text)
+            }
             Exchange::Review { round, replies } => replies
                 .iter()
                 .flat_map(|r| {
@@ -275,7 +278,7 @@ fn fix_round(t: &ReviewThread, round: u32) -> String {
 fn verdict_badge(reply: &str, p: &Palette) -> Span<'static> {
     let (word, color) = match verdict(reply) {
         Some(Verdict::Block) => ("  BLOCK", LIGHT_RED),
-        Some(Verdict::Pass) => ("  PASS", GREEN),
+        Some(Verdict::Pass | Verdict::PassWithNits) => ("  PASS", GREEN),
         None => ("  NO VERDICT", p.accent),
     };
     Span::styled(word, bold(color))
