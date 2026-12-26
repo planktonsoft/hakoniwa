@@ -88,6 +88,21 @@ fn help_and_mistakes() {
 }
 
 #[test]
+fn a_bad_price_stops_it_at_startup() {
+    let project = Project::new("bad-price");
+    fs::write(
+        project.0.join("hakoniwa.toml"),
+        "[pricing.\"gpt-5.1-codex\"]\ninput = 1.25\nouput = 10.0\n",
+    )
+    .unwrap();
+    let out = project.run(&[], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let error = stderr(&out);
+    assert!(error.contains("pricing.\"gpt-5.1-codex\".ouput"), "{error}");
+}
+
+#[test]
 fn setup_commands_print_what_they_did() {
     let project = Project::new("setup");
     let connect = project.run(&["connect", "claude"], "");
