@@ -147,9 +147,9 @@ impl Verdict {
 
 /// The verdict in a reviewer's reply: its last line that starts with `Verdict:`, in any
 /// case and markdown (`**Verdict:** block`). `None` when there is none, or it names
-/// neither verdict. Only the exact words `pass with nits`, with or without one full stop, are
-/// [`Verdict::PassWithNits`]: reviewers often write `pass — minor nits below`, and that
-/// shouldn't cost a nit round.
+/// none of the verdicts. Only the exact words `pass with nits`, with or without one full
+/// stop, are [`Verdict::PassWithNits`]: reviewers often write `pass — minor nits below`, and
+/// that shouldn't cost a nit round.
 pub fn verdict(reply: &str) -> Option<Verdict> {
     let line = verdict_words(reply)?;
     let words = line.trim_start_matches(|c: char| c.is_whitespace() || ":*_`".contains(c));
@@ -1206,6 +1206,9 @@ fn body_with(t: &TicketRun, goal: &str, note: Option<String>) -> String {
 /// next to them.
 fn what_was_done(result: &str, answered: Option<&NitAnswer>) -> String {
     let answer = answered.map_or(String::new(), |a| nit_round_result(a.text));
+    // A result that starts with the answer (the work's own reply was empty) lost the blank line
+    // before it if a fix round followed.
+    let result = format!("\n\n{}", result.trim_start());
     result.replacen(&answer, "", 1).trim().to_string()
 }
 

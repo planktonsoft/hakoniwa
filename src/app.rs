@@ -89,8 +89,8 @@ impl ApprovalRequest {
 pub struct SpeechBubble {
     pub text: String,
     pub expires_at: Instant,
-    /// A digest of a review or fix reply: it outlasts its agent's walk to the Lounge, which
-    /// can come just before or after the run ends.
+    /// A digest of a review, fix or nit round reply: it outlasts its agent's walk to the
+    /// Lounge, which can come just before or after the run ends.
     pub keep_in_lounge: bool,
 }
 
@@ -150,7 +150,7 @@ pub struct ReviewThread {
     pub max_rounds: Option<u32>,
     pub standing: Standing,
     pub worker: Option<Speaker>,
-    /// Who reviews or fixes it now.
+    /// Who reviews it, fixes it or answers its nits now.
     pub busy: Vec<Speaker>,
     pub thread: Thread,
 }
@@ -9362,6 +9362,31 @@ reviewers = ["security", "qa"]
              ## Latest reviews\n\nReview by Kai:\nFine.\nVerdict: pass\n\n\
              ---\n_Opened by a Hakoniwa pipeline._"
         );
+    }
+
+    #[test]
+    fn a_pull_request_has_the_answer_to_its_nits_once_whatever_the_other_replies_said() {
+        let block = "Broke the build.\nVerdict: block";
+        for work in ["Login fixed.", "", " \n"] {
+            for fixes in 0..3 {
+                let mut app = ship_app();
+                app.stages[1].nit_round = true;
+                let first = up_to_first_ticket(&mut app);
+                finish(&mut app, "dev", &first.2, true, work);
+                step(&mut app, "sec", NITS);
+                step(&mut app, "dev", "Renamed it.");
+                for _ in 0..fixes {
+                    step(&mut app, "sec", block);
+                    step(&mut app, "dev", "Builds again.");
+                }
+                step(&mut app, "sec", PASS);
+                let (_, req) = ship_asked(&mut app);
+                let about = format!("work {work:?}, {fixes} fixes: {}", req.body);
+                assert_eq!(req.body.matches("Renamed it.").count(), 1, "{about}");
+                assert_eq!(req.body.matches("Builds again.").count(), fixes, "{about}");
+                assert!(req.body.contains("Answer by Mina:\nRenamed it."), "{about}");
+            }
+        }
     }
 
     #[test]
