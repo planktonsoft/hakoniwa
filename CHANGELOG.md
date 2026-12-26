@@ -16,6 +16,7 @@ Each release's section here becomes its notes on the GitHub release.
 
 ### Changed
 
+- Usage without a cost no longer looks free. The Agent Card of a Codex or Gemini agent says `unpriced` after its tokens, and an agent whose run reported nothing (Antigravity) says `usage not reported`. The header's dollar total names the harnesses it leaves out (`$0.40 excl. Codex · 310k tok`), and with `budget_usd` set it shows even at `$0.00`. A cost reported as $0 shows as `$0.00` on the card, and is kept in `runs.jsonl` (#153).
 - `/pipeline` followed by an unknown `--flag` shows the usage. It used to start a chain with the flag as part of what to do.
 - When the open-issue list is cut short, each reason names its issue: `couldn't check #n: couldn't see every open issue (1000 or more)` (#166).
 - When `/pipeline` names an issue with no `ready-for-agent` ticket, the log says why it can't be worked: closed or a pull request, has or had sub-issues, labelled `wontfix`, `needs-info` or `ready-for-human`, blocked, or `gh` couldn't tell. It used to say only that it found no ticket. When nothing named can be worked, the "Try again?" question gives the reasons. A closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having none (#165).

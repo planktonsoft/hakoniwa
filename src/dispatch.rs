@@ -34,6 +34,7 @@ use crate::events::WireEvent;
 use crate::flags::{Flag, Table};
 use crate::hook;
 use crate::skills::{RunSkills, SkillIndex};
+use crate::usage::{Cost, Tokens, UsageDelta, UsageTotal, Usd};
 
 /// Set on every agent Hakoniwa starts. Hooks without `--run` (from `hakoniwa connect`) see it
 /// and stand down, so the run's own hooks are the only ones that report.
@@ -332,36 +333,6 @@ pub fn opencode_args(spec: &RunSpec, session: Option<&str>) -> Vec<String> {
     args
 }
 
-/// Token and cost counters emitted by a run stream.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct UsageStats {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cached_tokens: u64,
-    pub cost_usd: f64,
-}
-
-impl UsageStats {
-    pub fn add(&mut self, other: Self) {
-        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
-        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
-        if other.cost_usd.is_finite() && other.cost_usd > 0.0 {
-            self.cost_usd += other.cost_usd;
-        }
-    }
-
-    pub fn total_tokens(&self) -> u64 {
-        self.input_tokens
-            .saturating_add(self.output_tokens)
-            .saturating_add(self.cached_tokens)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.total_tokens() == 0 && self.cost_usd <= 0.0
-    }
-}
-
 /// What a run's final `result` line says.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunResult {
@@ -384,7 +355,7 @@ pub enum StreamItem {
     /// The agent calls a tool.
     Tool { name: String, input: Value },
     /// Token and/or cost telemetry from a turn or step.
-    Usage(UsageStats),
+    Usage(UsageDelta),
     /// A problem the harness reports and gets past (Codex's `error` item): shown in the run's
     /// output, but it neither ends the run nor fails it.
     Notice(String),
@@ -407,7 +378,7 @@ struct Profile {
     args: fn(&RunSpec, Option<&str>, &RunPaths) -> Vec<String>,
     stream: Format,
     /// What its `result` line says was used, where it says so.
-    result_usage: fn(&Value) -> UsageStats,
+    result_usage: fn(&Value) -> UsageDelta,
     /// Shows an item of its stream in the office, as its hooks would.
     wire_event: fn(&str, &StreamItem) -> Option<WireEvent>,
     /// It sends whole messages, not pieces of one, and may end without saying so.
@@ -453,7 +424,7 @@ const PROFILES: [Profile; 5] = [
         bin_env: AGY_BIN_ENV,
         args: |spec, session, _| agy_args(spec, session),
         stream: AGY_STREAM,
-        result_usage: |_| UsageStats::default(),
+        result_usage: |_| UsageDelta::default(),
         wire_event: agy_wire_event,
         whole_messages: false,
         headless: Some(
@@ -468,7 +439,7 @@ const PROFILES: [Profile; 5] = [
         bin_env: CODEX_BIN_ENV,
         args: |spec, session, _| codex_args(spec, session),
         stream: CODEX_STREAM,
-        result_usage: |_| UsageStats::default(),
+        result_usage: |_| UsageDelta::default(),
         wire_event: |agent, item| CODEX_HOOKS.wire_event(agent, item),
         whole_messages: true,
         headless: Some(
@@ -482,7 +453,7 @@ const PROFILES: [Profile; 5] = [
         bin_env: OPENCODE_BIN_ENV,
         args: |spec, session, _| opencode_args(spec, session),
         stream: OPENCODE_STREAM,
-        result_usage: |_| UsageStats::default(),
+        result_usage: |_| UsageDelta::default(),
         wire_event: |agent, item| OPENCODE_HOOKS.wire_event(agent, item),
         whole_messages: true,
         headless: Some("OpenCode runs headless via `opencode run --format json`"),
@@ -551,8 +522,9 @@ fn count(v: &Value, paths: &[&str]) -> u64 {
     first(v, paths).and_then(Value::as_u64).unwrap_or(0)
 }
 
-fn dollars(v: &Value, path: &str) -> f64 {
-    v.pointer(path).and_then(Value::as_f64).unwrap_or(0.0)
+/// The cost the line reports at `path`: unpriced when it has none, which isn't $0.
+fn cost(v: &Value, path: &str) -> Cost {
+    Cost::reported(v.pointer(path).and_then(Value::as_f64))
 }
 
 fn is(v: &Value, path: &str, word: &str) -> bool {
@@ -568,7 +540,7 @@ fn tool(v: &Value, name: &[&str], input: &[&str]) -> Option<StreamItem> {
 }
 
 /// What a turn used, when it says anything.
-fn used(usage: UsageStats) -> Option<StreamItem> {
+fn used(usage: UsageDelta) -> Option<StreamItem> {
     (!usage.is_empty()).then_some(StreamItem::Usage(usage))
 }
 
@@ -582,32 +554,36 @@ fn failure(v: &Value, paths: &[&str]) -> Option<StreamItem> {
 }
 
 /// Extracts token/cost telemetry carried on a Claude or Gemini `result` line.
-fn parse_result_usage(harness: Harness, line: &str) -> Option<UsageStats> {
+fn parse_result_usage(harness: Harness, line: &str) -> Option<UsageDelta> {
     let line: Value = serde_json::from_str(line.trim()).ok()?;
     let result = Some(line).filter(|v| is(v, "/type", "result"))?;
     Some((Profile::of(harness).result_usage)(&result)).filter(|u| !u.is_empty())
 }
 
-fn claude_usage(result: &Value) -> UsageStats {
-    UsageStats {
-        input_tokens: count(result, &["/usage/input_tokens"]),
-        output_tokens: count(result, &["/usage/output_tokens"]),
-        cached_tokens: count(result, &["/usage/cache_read_input_tokens"]),
-        cost_usd: dollars(result, "/total_cost_usd"),
+fn claude_usage(result: &Value) -> UsageDelta {
+    UsageDelta {
+        tokens: Tokens {
+            input: count(result, &["/usage/input_tokens"]),
+            output: count(result, &["/usage/output_tokens"]),
+            cached: count(result, &["/usage/cache_read_input_tokens"]),
+        },
+        cost: cost(result, "/total_cost_usd"),
     }
 }
 
-fn gemini_usage(result: &Value) -> UsageStats {
-    let mut usage = UsageStats {
-        input_tokens: count(result, &["/stats/input_tokens", "/stats/input"]),
-        output_tokens: count(result, &["/stats/output_tokens", "/stats/output"]),
-        cached_tokens: count(result, &["/stats/cached", "/stats/cached_tokens"]),
-        cost_usd: 0.0,
+fn gemini_usage(result: &Value) -> UsageDelta {
+    let mut tokens = Tokens {
+        input: count(result, &["/stats/input_tokens", "/stats/input"]),
+        output: count(result, &["/stats/output_tokens", "/stats/output"]),
+        cached: count(result, &["/stats/cached", "/stats/cached_tokens"]),
     };
-    if usage.input_tokens == 0 && usage.output_tokens == 0 {
-        usage.input_tokens = count(result, &["/stats/total_tokens"]);
+    if tokens.input == 0 && tokens.output == 0 {
+        tokens.input = count(result, &["/stats/total_tokens"]);
     }
-    usage
+    UsageDelta {
+        tokens,
+        cost: Cost::Unpriced,
+    }
 }
 
 const CLAUDE_STREAM: Format = Format {
@@ -726,11 +702,13 @@ const CODEX_STREAM: Format = Format {
         ("item.started", |v| CODEX_STARTED.read(v)),
         ("item.completed", |v| CODEX_COMPLETED.read(v)),
         ("turn.completed", |v| {
-            used(UsageStats {
-                input_tokens: count(v, &["/usage/input_tokens"]),
-                output_tokens: count(v, &["/usage/output_tokens"]),
-                cached_tokens: count(v, &["/usage/cached_input_tokens"]),
-                cost_usd: 0.0,
+            used(UsageDelta {
+                tokens: Tokens {
+                    input: count(v, &["/usage/input_tokens"]),
+                    output: count(v, &["/usage/output_tokens"]),
+                    cached: count(v, &["/usage/cached_input_tokens"]),
+                },
+                cost: Cost::Unpriced,
             })
         }),
         ("turn.failed", |v| {
@@ -787,11 +765,13 @@ const OPENCODE_STREAM: Format = Format {
             tool(v, &name, &["/part/state/input", "/part/input"])
         }),
         ("step_finish", |v| {
-            used(UsageStats {
-                input_tokens: count(v, &["/part/tokens/input"]),
-                output_tokens: count(v, &["/part/tokens/output"]),
-                cached_tokens: count(v, &["/part/tokens/cache/read"]),
-                cost_usd: dollars(v, "/part/cost"),
+            used(UsageDelta {
+                tokens: Tokens {
+                    input: count(v, &["/part/tokens/input"]),
+                    output: count(v, &["/part/tokens/output"]),
+                    cached: count(v, &["/part/tokens/cache/read"]),
+                },
+                cost: cost(v, "/part/cost"),
             })
         }),
         ("error", |v| {
@@ -1107,7 +1087,7 @@ pub enum RunUpdate {
     /// Token/cost usage delta from a running agent's stream.
     Usage {
         agent: String,
-        usage: UsageStats,
+        usage: UsageDelta,
     },
     Finished(RunRecord),
     /// The run couldn't start.
@@ -1213,7 +1193,7 @@ struct Active {
     /// The answer so far, since the last tool call.
     answer: String,
     /// Accumulated token/cost usage for this run.
-    usage: UsageStats,
+    usage: UsageTotal,
     /// Whether any live assistant text line was already emitted to the output stream.
     emitted_text: bool,
     /// Whether a terminal Stop/Turn wire event was already written for stream-driven harnesses.
@@ -1324,16 +1304,10 @@ impl Active {
 
 /// What an item says was used. `line` is where it came from: a `result` line can carry more
 /// than its [`StreamItem::Result`].
-fn usage_of(harness: Harness, item: &StreamItem, line: &str) -> Option<UsageStats> {
+fn usage_of(harness: Harness, item: &StreamItem, line: &str) -> Option<UsageDelta> {
     match item {
         StreamItem::Usage(u) => Some(*u),
-        StreamItem::Result(r) => parse_result_usage(harness, line).or_else(|| {
-            let cost_usd = r.cost_usd.filter(|&c| c > 0.0)?;
-            Some(UsageStats {
-                cost_usd,
-                ..UsageStats::default()
-            })
-        }),
+        StreamItem::Result(_) => parse_result_usage(harness, line),
         _ => None,
     }
 }
@@ -1527,7 +1501,9 @@ impl Dispatcher {
             let _ = crate::events::append_wire_event(&self.paths.events, &event);
         }
         let usage = usage_of(harness, &item, line);
-        a.usage.add(usage.unwrap_or_default());
+        if let Some(usage) = usage {
+            a.usage.add(UsageTotal::of(usage, Some(harness)));
+        }
         let lines = a.hear(item);
         self.updates
             .extend(lines.into_iter().map(|line| RunUpdate::Output {
@@ -1697,7 +1673,7 @@ impl Dispatcher {
             session_id: session,
             result: None,
             answer: String::new(),
-            usage: UsageStats::default(),
+            usage: UsageTotal::default(),
             emitted_text: false,
             emitted_stop: false,
             stderr: ErrorTail::of(stderr),
@@ -1804,7 +1780,7 @@ fn record(mut a: Active, status: Option<ExitStatus>) -> RunRecord {
     let ok = !cancelled && exit_code == Some(0) && !result.is_error;
     let failed = !ok && !cancelled;
     let error = failed.then(|| a.last_errors()).flatten();
-    let cost = Some(a.usage.cost_usd).filter(|&c| c > 0.0);
+    let cost = a.usage.priced.map(Usd::amount);
     RunRecord {
         v: RUN_VERSION,
         agent: a.spec.agent_id,
@@ -4302,21 +4278,38 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
             "usage": { "input_tokens": 3, "output_tokens": 2, "cache_read_input_tokens": 1 } });
         let gemini = json!({ "type": "result", "stats": { "total_tokens": 9, "cached": 4 } });
         let used = |harness, line: &Value| parse_result_usage(harness, &line.to_string());
-        let stats = |input_tokens, output_tokens, cached_tokens, cost_usd| {
-            Some(UsageStats {
-                input_tokens,
-                output_tokens,
-                cached_tokens,
-                cost_usd,
+        let stats = |input, output, cached, cost| {
+            Some(UsageDelta {
+                tokens: Tokens {
+                    input,
+                    output,
+                    cached,
+                },
+                cost: Cost::reported(cost),
             })
         };
-        assert_eq!(used(Harness::Claude, &claude), stats(3, 2, 1, 0.5));
+        assert_eq!(used(Harness::Claude, &claude), stats(3, 2, 1, Some(0.5)));
         // Without a split, all of it counts as input.
-        assert_eq!(used(Harness::Gemini, &gemini), stats(9, 0, 4, 0.0));
+        assert_eq!(used(Harness::Gemini, &gemini), stats(9, 0, 4, None));
         for harness in [Harness::Claude, Harness::Gemini, Harness::Codex] {
             assert_eq!(used(harness, &json!({ "type": "result" })), None);
             assert_eq!(used(harness, &json!({ "type": "init", "usage": 1 })), None);
         }
+    }
+
+    #[test]
+    fn a_free_opencode_step_reports_a_cost_and_codex_never_does() {
+        let cost = |harness, line: Value| match parse_stream_line(harness, &line.to_string()) {
+            Some(StreamItem::Usage(usage)) => usage.cost,
+            other => panic!("expected usage, got {other:?}"),
+        };
+        let step = |part: Value| json!({ "type": "step_finish", "part": part });
+        let free = step(json!({ "cost": 0, "tokens": { "input": 5 } }));
+        assert_eq!(cost(Harness::OpenCode, free), Cost::reported(Some(0.0)));
+        let silent = step(json!({ "tokens": { "input": 5 } }));
+        assert_eq!(cost(Harness::OpenCode, silent), Cost::Unpriced);
+        let turn = json!({ "type": "turn.completed", "usage": { "input_tokens": 5 } });
+        assert_eq!(cost(Harness::Codex, turn), Cost::Unpriced);
     }
 
     #[test]
@@ -4433,7 +4426,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
         assert!(updates.iter().any(|u| matches!(
             u,
             RunUpdate::Usage { usage, .. }
-                if usage.input_tokens == 1200 && usage.output_tokens == 180 && usage.cached_tokens == 400
+                if usage.tokens.input == 1200 && usage.tokens.output == 180 && usage.tokens.cached == 400
         )));
         assert!(updates.iter().any(|u| matches!(
             u,
@@ -4483,7 +4476,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
         assert!(updates.iter().any(|u| matches!(
             u,
             RunUpdate::Usage { usage, .. }
-                if usage.input_tokens == 800 && usage.output_tokens == 200 && usage.cached_tokens == 100
+                if usage.tokens.input == 800 && usage.tokens.output == 200 && usage.tokens.cached == 100
         )));
         let _ = fs::remove_dir_all(&dir);
     }

@@ -15,9 +15,10 @@ use crate::{
     app::{AgentInfo, App, ApprovalRequest, List, LogEntry, Overlay, Zoom},
     config::{StageStatus, Station},
     diff::{DiffLine, DiffLineKind},
-    dispatch::{RunRecord, UsageStats},
+    dispatch::RunRecord,
     scene::Theme,
     studio_renderer::{AnimState, IsometricAgent, IsometricStudioRenderer},
+    usage::{UnpricedHarnesses, UsageTotal},
 };
 
 /// Clickable screen regions recorded during rendering for mouse interaction.
@@ -393,8 +394,19 @@ fn format_tokens(n: u64) -> String {
     }
 }
 
-fn format_cost(u: &UsageStats) -> Option<String> {
-    (u.cost_usd > 0.0).then(|| format!("${:.2}", u.cost_usd))
+/// The studio's dollars, and the harnesses they leave out. A budget is compared against them, so
+/// with one they show even at $0.
+fn format_spend(u: &UsageTotal, budget: Option<f64>) -> Option<String> {
+    let spend = format!("${:.2}{}", u.priced_usd(), excluded(u.unpriced));
+    (u.priced_usd() > 0.0 || budget.is_some()).then_some(spend)
+}
+
+/// " excl. Codex, Gemini", or nothing when every harness's usage has a cost.
+fn excluded(unpriced: UnpricedHarnesses) -> String {
+    match unpriced.names().join(", ") {
+        names if names.is_empty() => names,
+        names => format!(" excl. {names}"),
+    }
 }
 
 /// The parts there are, on one line.
@@ -403,10 +415,10 @@ fn joined(parts: [Option<String>; 2]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-fn format_usage_summary(u: &UsageStats) -> Option<String> {
-    let total = u.total_tokens();
+fn format_usage_summary(u: &UsageTotal, budget: Option<f64>) -> Option<String> {
+    let total = u.tokens.total();
     let tokens = (total > 0).then(|| format!("{} tok", format_tokens(total)));
-    joined([format_cost(u), tokens])
+    joined([format_spend(u, budget), tokens])
 }
 
 /// The hotkeys in the header, `{keys}` standing for the agents' own. The first that fits is
@@ -480,8 +492,8 @@ fn header_status(app: &App, p: &Palette) -> Vec<Span<'static>> {
         ));
     }
     let usage = app.total_usage();
-    if let Some(summary) = format_usage_summary(&usage) {
-        let color = cost_color(usage.cost_usd, app.budget_usd, p);
+    if let Some(summary) = format_usage_summary(&usage, app.budget_usd) {
+        let color = cost_color(usage.priced_usd(), app.budget_usd, p);
         spans.push(Span::styled(format!(" · {summary}"), fg(color)));
     }
     spans
@@ -1009,7 +1021,7 @@ fn short_duration(d: std::time::Duration) -> String {
 fn agent_card<'a>(app: &'a App, i: usize, p: &Palette) -> Vec<Line<'a>> {
     let info = &app.info[i];
     let mut lines = vec![card_who(&app.agents[i], p), card_place(app, i, p)];
-    let more = [card_checkout(info), card_usage(&info.usage)];
+    let more = [card_checkout(info), card_usage(info)];
     let more = more.into_iter().flatten();
     lines.extend(more.map(|text| Line::from(Span::styled(text, fg(p.dim)))));
     lines.extend(card_work(run_status(app, i), info.last_run.as_ref(), p));
@@ -1045,15 +1057,20 @@ fn card_checkout(info: &AgentInfo) -> Option<String> {
     joined([branch, worktree])
 }
 
-fn card_usage(u: &UsageStats) -> Option<String> {
-    let tokens = (u.input_tokens > 0 || u.output_tokens > 0).then(|| {
+/// The tokens and the cost, or which of them the agent's runs didn't report.
+fn card_usage(info: &AgentInfo) -> Option<String> {
+    let u = &info.usage;
+    let tokens = (u.tokens.input > 0 || u.tokens.output > 0).then(|| {
         format!(
             "{} in · {} out",
-            format_tokens(u.input_tokens),
-            format_tokens(u.output_tokens)
+            format_tokens(u.tokens.input),
+            format_tokens(u.tokens.output)
         )
     });
-    joined([tokens, format_cost(u)])
+    let unpriced = || (u.tokens.total() > 0).then(|| "unpriced".to_string());
+    let cost = u.priced.map(|usd| format!("${:.2}", usd.amount()));
+    let silent = || info.last_run.as_ref().map(|_| "usage not reported".into());
+    joined([tokens, cost.or_else(unpriced)]).or_else(silent)
 }
 
 /// The run going on, else how the last one ended.
@@ -1865,6 +1882,8 @@ fn cursor_and_rest<'a>(after: &'a str, blink: bool, p: &Palette) -> [Span<'a>; 2
 mod tests {
     use super::*;
     use crate::config::StudioConfig;
+    use crate::dispatch::RunUpdate;
+    use crate::usage::{Cost, Tokens, UsageDelta};
     use ratatui::{Terminal, backend::TestBackend};
 
     fn renderer() -> IsometricStudioRenderer {
@@ -2877,6 +2896,145 @@ mod tests {
         shows(&app, &[" DIFF ", "not a git folder"]);
     }
 
+    /// A usage delta of `agent`: its input and output tokens, and the cost it reports.
+    fn used(agent: &str, (input, output): (u64, u64), cost: Option<f64>) -> RunUpdate {
+        RunUpdate::Usage {
+            agent: agent.into(),
+            usage: UsageDelta {
+                tokens: Tokens {
+                    input,
+                    output,
+                    cached: 0,
+                },
+                cost: Cost::reported(cost),
+            },
+        }
+    }
+
+    /// The end of a run of `agent`, with the cost in its record.
+    fn ended(agent: &str, cost_usd: Option<f64>) -> RunUpdate {
+        RunUpdate::Finished(RunRecord {
+            v: 1,
+            agent: agent.into(),
+            run_id: None,
+            prompt: "p".into(),
+            ok: true,
+            cancelled: false,
+            session_id: None,
+            exit_code: Some(0),
+            result: None,
+            cost_usd,
+            error: None,
+            tag: None,
+        })
+    }
+
+    /// One agent per harness, each with its harness's name as its id.
+    fn mixed_team(studio: &str) -> App {
+        let agent = |h| format!("[[agents]]\nid = \"{h}\"\nharness = \"{h}\"\n");
+        let agents = ["claude", "opencode", "codex", "gemini", "antigravity"].map(agent);
+        let cfg = format!("[studio]\n{studio}\n{}", agents.concat());
+        App::from_config(&StudioConfig::parse_toml(&cfg).unwrap())
+    }
+
+    /// The header's row on a screen `width` wide.
+    fn header(app: &App, width: u16) -> String {
+        let screen = screen(app, &mut renderer(), width, 48);
+        screen.lines().next().unwrap().to_string()
+    }
+
+    /// The Agent Card's rows for `agent`.
+    fn card(app: &App, agent: &str) -> Vec<String> {
+        let i = app.agents.iter().position(|a| a.id == agent).unwrap();
+        let lines = agent_card(app, i, &palette(app));
+        lines.iter().map(row_text).collect()
+    }
+
+    #[test]
+    fn a_claude_only_team_sees_its_usage_as_before() {
+        let mut app = mixed_team("");
+        app.apply_run_update(&used("claude", (12_000, 3_000), Some(0.42)));
+        app.apply_run_update(&ended("claude", Some(0.42)));
+        assert!(header(&app, 200).contains("5 agents · $0.42 · 15.0k tok  "));
+        assert_eq!(card(&app, "claude")[2], "12.0k in · 3.0k out · $0.42");
+        assert_eq!(card(&app, "codex").len(), 2, "it hasn't run");
+    }
+
+    #[test]
+    fn codex_usage_is_unpriced_on_its_card_and_named_in_the_header() {
+        let mut app = mixed_team("");
+        app.apply_run_update(&used("claude", (1_000, 0), Some(0.4)));
+        app.apply_run_update(&used("codex", (12_400, 1_800), None));
+        assert_eq!(card(&app, "codex")[2], "12.4k in · 1.8k out · unpriced");
+        let h = header(&app, 200);
+        assert!(h.contains(" · $0.40 excl. Codex · 15.2k tok  "), "{h}");
+    }
+
+    #[test]
+    fn a_budget_shows_what_it_is_compared_against_even_at_nothing() {
+        let mut app = mixed_team("budget_usd = 5.0");
+        assert!(header(&app, 200).contains("5 agents · $0.00  "));
+        app.apply_run_update(&used("codex", (900, 0), None));
+        let h = header(&app, 200);
+        assert!(h.contains(" · $0.00 excl. Codex · 900 tok  "), "{h}");
+    }
+
+    #[test]
+    fn an_antigravity_run_that_ends_says_its_usage_isnt_reported() {
+        let mut app = mixed_team("budget_usd = 5.0");
+        assert_eq!(card(&app, "antigravity").len(), 2, "it hasn't run");
+        app.apply_run_update(&ended("antigravity", None));
+        assert_eq!(card(&app, "antigravity")[2], "usage not reported");
+        let h = header(&app, 200);
+        assert!(h.contains(" · $0.00 excl. Antigravity  "), "{h}");
+    }
+
+    #[test]
+    fn the_header_names_harnesses_in_the_same_order_whichever_ran_first() {
+        for order in [["codex", "gemini"], ["gemini", "codex"]] {
+            let mut app = mixed_team("");
+            app.apply_run_update(&used("claude", (0, 0), Some(1.0)));
+            for agent in order {
+                app.apply_run_update(&used(agent, (500, 0), None));
+            }
+            let h = header(&app, 200);
+            assert!(h.contains("$1.00 excl. Codex, Gemini · 1.0k tok  "), "{h}");
+        }
+    }
+
+    #[test]
+    fn a_narrow_header_drops_its_key_hints_before_what_the_dollars_leave_out() {
+        let mut app = mixed_team("budget_usd = 5.0");
+        app.apply_run_update(&used("codex", (900, 0), None));
+        app.apply_run_update(&used("gemini", (100, 0), None));
+        let spend = "$0.00 excl. Codex, Gemini · 1.0k tok";
+        let wide = header(&app, 200);
+        assert!(wide.contains(spend) && wide.contains("[?] help"), "{wide}");
+        let end = wide[..wide.find(spend).unwrap() + spend.len()]
+            .chars()
+            .count();
+        let narrow = header(&app, end as u16);
+        assert!(narrow.ends_with(spend), "{narrow}");
+        assert!(!narrow.contains("[?]"), "{narrow}");
+    }
+
+    #[test]
+    fn an_opencode_run_reported_as_free_is_not_unpriced() {
+        let mut app = mixed_team("budget_usd = 5.0");
+        app.apply_run_update(&used("opencode", (800, 200), Some(0.0)));
+        app.apply_run_update(&ended("opencode", Some(0.0)));
+        assert_eq!(card(&app, "opencode")[2], "800 in · 200 out · $0.00");
+        assert!(header(&app, 200).contains(" · $0.00 · 1.0k tok  "));
+    }
+
+    #[test]
+    fn a_claude_run_cancelled_before_its_cost_leaves_the_total_as_it_was() {
+        let mut app = mixed_team("");
+        app.apply_run_update(&used("claude", (1_000, 0), Some(0.4)));
+        app.apply_run_update(&ended("claude", None));
+        assert!(header(&app, 200).contains(" · $0.40 · 1.0k tok  "));
+    }
+
     #[test]
     fn the_cost_warns_near_the_budget_and_over_it() {
         let p = palette(&App::from_config(&StudioConfig::default()));
@@ -2905,12 +3063,7 @@ mod tests {
         let mut app = inspected_team();
         app.info[0].branch = Some("login".into());
         app.info[0].worktree = Some("/w/sora".into());
-        app.info[0].usage = UsageStats {
-            input_tokens: 1_500,
-            output_tokens: 20,
-            cached_tokens: 0,
-            cost_usd: 0.5,
-        };
+        app.apply_run_update(&used("sora", (1_500, 20), Some(0.5)));
         let card = |app: &App| -> Vec<String> {
             let lines = agent_card(app, 0, &palette(app));
             lines.iter().map(row_text).collect()
@@ -3014,22 +3167,13 @@ mod tests {
     #[test]
     fn usage_meters_bubbles_hit_targets_and_modals_render_cleanly() {
         use crate::diff::{DiffLine, DiffLineKind, DiffResult};
-        use crate::dispatch::{RunUpdate, UsageStats};
 
         let mut app = App::from_config(&StudioConfig::default());
         app.apply_run_update(&RunUpdate::Output {
             agent: "mina".into(),
             line: "[tool] Bash: cargo test".into(),
         });
-        app.apply_run_update(&RunUpdate::Usage {
-            agent: "mina".into(),
-            usage: UsageStats {
-                input_tokens: 12_000,
-                output_tokens: 3_000,
-                cached_tokens: 0,
-                cost_usd: 0.42,
-            },
-        });
+        app.apply_run_update(&used("mina", (12_000, 3_000), Some(0.42)));
         let mut r = renderer();
         let mut hits = UiHitTargets::default();
         let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
