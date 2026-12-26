@@ -302,7 +302,7 @@ mod tests {
         config::StudioConfig,
         dispatch::{RunRecord, RunUpdate},
         keys,
-        studio_renderer::{IsometricStudioRenderer, fixed_picker},
+        studio_renderer::IsometricStudioRenderer,
         ui::{UiHitTargets, centered_modal, draw_with_hits},
     };
 
@@ -376,10 +376,10 @@ mod tests {
         app
     }
 
-    /// Draws a frame as the office does, and gives its rows.
+    /// Draws a frame as the office does, with half-blocks whatever terminal the tests run in,
+    /// and gives its rows.
     fn frame(app: &mut App, w: u16, h: u16) -> Buffer {
-        let mut renderer =
-            IsometricStudioRenderer::with_picker(&StudioConfig::default(), fixed_picker(1, 2));
+        let mut renderer = IsometricStudioRenderer::from_config(&StudioConfig::default());
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         let mut hits = UiHitTargets::default();
         term.draw(|f| hits = draw_with_hits(f, app, &mut renderer))
