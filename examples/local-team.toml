@@ -1,0 +1,97 @@
+# Local three-agent team — plan, build with independent review, and QA, without GitHub.
+#
+# This mirrors the repo's own `hakoniwa.toml` workflow (Sora, Mina, and Ren),
+# adapted so nothing touches GitHub: no `gh` CLI, no `per_ticket` backlog, no
+# `ship` pull requests, and no external skills required.
+#
+# Lifecycle:
+#   1. Sora writes a short plan in her reply and stops at a gate for your Y/N.
+#   2. Mina implements the approved plan test-first; Ren reviews on a second
+#      harness and sends blockers back to Mina (up to 2 fix rounds).
+#   3. Ren runs QA against the goal and stops at a gate so you read the report
+#      before committing or merging locally.
+#
+# Try it directly:  hakoniwa --config examples/local-team.toml
+# Or copy it:       cp examples/local-team.toml hakoniwa.toml
+
+[studio]
+title = "HAKONIWA"
+midnight_mode = false
+events_file = ".hakoniwa/events.jsonl"
+decisions_file = ".hakoniwa/decisions.jsonl"
+office_bg = "assets/office_bg.png"
+auto_spawn_agents = true
+idle_lounge_secs = 120
+# budget_usd = 10.0              # optional: stop new fix rounds once spent
+# Applies to every claude/gemini/antigravity agent below ("default", "accept-edits", or "auto").
+# If you switch any agent to "codex" or "opencode", remove this line and set
+# `permission_mode` on the individual claude/gemini/antigravity agents instead.
+permission_mode = "accept-edits"
+
+[[agents]]
+id = "sora"
+name = "Sora"
+role = "plan"
+station = "Whiteboard"
+hotkey = "1"
+hotkey_station = "DevDesk"
+outfit = "#70C6FF"
+hair = "#2A2E3E"
+open_cardigan = true
+style = "glasses"
+prop = "notebook"
+sprite = "assets/chars/sora.png"
+harness = "claude"
+effort = "high"                  # a wrong plan is the most expensive mistake
+# worktree = ".worktrees/team"   # optional: isolate the team in one local git worktree
+
+[[agents]]
+id = "mina"
+name = "Mina"
+role = "dev"
+station = "DevDesk"
+hotkey = "2"
+hotkey_station = "Whiteboard"
+outfit = "#FF86B4"
+hair = "#5C382C"
+style = "ponytail"
+prop = "headphones"
+sprite = "assets/chars/mina.png"
+harness = "claude"
+effort = "medium"
+# worktree = ".worktrees/team"
+
+[[agents]]
+id = "ren"
+name = "Ren"
+role = "qa"
+station = "ServerRack"
+hotkey = "3"
+hotkey_station = "ApprovalGate"
+outfit = "#8AE8A8"
+hair = "#242830"
+style = "plain"
+prop = "tablet"
+sprite = "assets/chars/ren.png"
+harness = "antigravity"          # a second harness for an independent check (or "gemini")
+# worktree = ".worktrees/team"
+
+[[pipeline]]
+name = "plan"
+role = "sora"
+prompt = "Write a concise implementation plan in your reply: goal, affected files, edge cases, and how to test it. Don't edit code and don't create issues."
+gate = true                      # you approve the plan before any code is written
+
+[[pipeline]]
+name = "build"
+role = "mina"
+# skill = "tdd"                  # optional: uncomment if you installed a TDD skill
+prompt = "Implement the approved plan test-first with small, clean changes. Keep all work local: don't push branches or open pull requests."
+reviewers = ["ren"]              # independent review; a block sends the work back to Mina
+max_fix_rounds = 2
+
+[[pipeline]]
+name = "qa"
+role = "ren"
+prompt = "Check what the earlier stages built against the goal and plan: run the tests and try it out. Don't change the code; report what fails."
+gate = true                      # you read the QA report before committing or merging locally

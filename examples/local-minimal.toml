@@ -1,0 +1,50 @@
+# Minimal local Hakoniwa configuration — one agent, two-stage pipeline, no GitHub.
+#
+# Use this when you want to run `/pipeline <what to do>` directly in your project
+# folder without GitHub issues (`per_ticket`), pull requests (`ship`), `gh`, or
+# extra skills.
+#
+# Try it directly:  hakoniwa --config examples/local-minimal.toml
+# Or copy it:       cp examples/local-minimal.toml hakoniwa.toml
+
+[studio]
+title = "HAKONIWA"
+midnight_mode = false
+events_file = ".hakoniwa/events.jsonl"
+decisions_file = ".hakoniwa/decisions.jsonl"
+auto_spawn_agents = true
+idle_lounge_secs = 120
+
+[[agents]]
+id = "dev"
+name = "Dev"
+role = "dev"
+station = "DevDesk"
+hotkey = "1"
+hotkey_station = "ServerRack"
+outfit = "#70C6FF"
+hair = "#2A2E3E"
+style = "glasses"
+prop = "notebook"
+# Swap to "gemini", "antigravity", "codex", or "opencode" if you use another CLI.
+# Note: `permission_mode` applies only to "claude", "gemini", and "antigravity";
+# remove it if you switch to "codex" or "opencode".
+harness = "claude"
+permission_mode = "accept-edits" # "default" asks before edits; "auto" runs unattended
+# model = "sonnet"               # optional: pass a specific model to the harness
+# worktree = ".worktrees/dev"    # optional: keep the agent's local branch separate from yours
+
+# Run with `/pipeline <task>` in the prompt bar (for example: `/pipeline fix the login timeout`).
+# Everything stays in your local folder for you to inspect and commit.
+[[pipeline]]
+name = "build"
+role = "dev"
+# skill = "tdd"                  # optional: run a skill if you have one installed
+prompt = "Implement the goal with focused changes and tests. Keep your changes local: don't push or open pull requests."
+
+[[pipeline]]
+name = "check"
+role = "dev"
+station = "ServerRack"
+prompt = "Check what the earlier stage built against the goal: run the test suite and inspect the local diff. Don't change the code; report what fails."
+gate = true                      # wait for your Y/N after reading the report
