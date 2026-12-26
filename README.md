@@ -651,6 +651,7 @@ Press `Tab` to inspect an agent, and again for the next one. The inspected agent
 - name, role and harness;
 - what it's doing, where, and for how long;
 - its branch and worktree, once a hook event or a `/run` has told Hakoniwa;
+- what its runs used: tokens, then the cost its harness reported (`12.4k in · 1.8k out · $0.42`). Claude Code and OpenCode report a cost. Codex and Gemini CLI report only tokens, so their usage is `unpriced`. Antigravity reports neither: `usage not reported`. The header's total names the harnesses with unpriced usage, which its dollars leave out: `$0.40 excl. Codex · 310k tok`;
 - its `/run` state: running (and how many prompts are queued), or how the last run ended.
 
 Where that would leave fewer than 6 lines of log, only the last line of the card is shown. Below the card, the log shows only that agent's lines. `Esc` (or `Tab` past the last agent) goes back to everyone.

@@ -8,10 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::{
     allow::{AllowFile, AllowPattern, AllowRule},
     config::{
-        AgentConfig, PipelineStageConfig, StageStatus, Station, StudioConfig, WorktreesConfig,
+        AgentConfig, Harness, PipelineStageConfig, StageStatus, Station, StudioConfig,
+        WorktreesConfig,
     },
     diff::{DiffLine, DiffResult},
-    dispatch::{RunRecord, RunUpdate, UsageStats},
+    dispatch::{RunRecord, RunUpdate},
     events::{StudioEvent, WIRE_VERSION, WireDecision},
     guards::Skip,
     pipeline::{
@@ -23,6 +24,7 @@ use crate::{
     skills::{Skill, SkillIndex},
     studio_renderer::{IsometricAgent, WALK_SPEED},
     tickets::TicketList,
+    usage::{Cost, Tokens, UsageDelta, UsageTotal},
     worktrees::{Base, Cleaned, Failure, Integrated, Ready, WorktreeAnswer},
 };
 
@@ -299,7 +301,9 @@ pub struct AgentInfo {
     /// The agent's last finished run (`/run`).
     pub last_run: Option<crate::dispatch::RunRecord>,
     /// Cumulative token and cost telemetry for this agent in the current session.
-    pub usage: UsageStats,
+    pub usage: UsageTotal,
+    /// Whether any cost in `usage` came from a run's stream, not from its record.
+    cost_streamed: bool,
     /// Bounded ring buffer of live stream output lines for `[o]` / `/output`.
     pub output: VecDeque<String>,
     /// Transient speech bubble shown in the office while working.
@@ -331,16 +335,21 @@ impl AgentInfo {
         }
     }
 
-    fn run_finished(&mut self, rec: &RunRecord) {
+    /// Counts what a run of `harness` says it used as it goes.
+    fn used(&mut self, delta: UsageDelta, harness: Option<Harness>) {
+        self.cost_streamed |= delta.cost != Cost::Unpriced;
+        self.usage.add(UsageTotal::of(delta, harness));
+    }
+
+    /// The end of a run of `harness`. Its record's cost counts only if no cost came in live,
+    /// not even $0, or it would count twice. Without a cost, the run is unpriced.
+    fn run_finished(&mut self, rec: &RunRecord, harness: Option<Harness>) {
         self.last_run = Some(rec.clone());
-        // Only for a harness that didn't report its cost as it went.
-        if let Some(cost_usd) = rec.cost_usd.filter(|&c| c > 0.0)
-            && self.usage.cost_usd <= 0.0
-        {
-            self.usage.add(UsageStats {
-                cost_usd,
-                ..UsageStats::default()
-            });
+        let cost = Cost::reported(rec.cost_usd);
+        if cost == Cost::Unpriced || !self.cost_streamed {
+            let tokens = Tokens::default();
+            self.usage
+                .add(UsageTotal::of(UsageDelta { tokens, cost }, harness));
         }
     }
 }
@@ -657,9 +666,11 @@ impl App {
         quiet && !agent.is_alert && agent.station != Station::Lounge
     }
 
-    /// Sums token and cost usage across all agents in the current session.
-    pub fn total_usage(&self) -> UsageStats {
-        let mut total = UsageStats::default();
+    /// What all agents used since Hakoniwa started: their tokens, their reported and estimated
+    /// cost in USD (not rounded; the header shows cents), and which harnesses that leaves out.
+    /// A harness is left out once one of its runs ends, or says what it used, without a cost.
+    pub fn total_usage(&self) -> UsageTotal {
+        let mut total = UsageTotal::default();
         for info in &self.info {
             total.add(info.usage);
         }
@@ -1694,7 +1705,7 @@ impl App {
             RunUpdate::Output { agent, line } => self.run_said(agent, line),
             RunUpdate::Usage { agent, usage } => {
                 if let Some(i) = self.find_agent_index(agent) {
-                    self.info[i].usage.add(*usage);
+                    self.info[i].used(*usage, self.agents[i].harness);
                 }
             }
             _ => self.run_moved_on(update),
@@ -1778,7 +1789,7 @@ impl App {
                 info.branch = branch.or(info.branch.take());
                 info.push_output(format!("─── ▶ {} ───", first_line(prompt)));
             }
-            RunUpdate::Finished(rec) => self.info[i].run_finished(rec),
+            RunUpdate::Finished(rec) => self.info[i].run_finished(rec, self.agents[i].harness),
             _ => {}
         }
     }
@@ -1996,7 +2007,7 @@ impl App {
     /// Whether `[studio] budget_usd` is spent: no new ticket or fix round starts.
     fn budget_spent(&self) -> bool {
         self.budget_usd
-            .is_some_and(|b| self.total_usage().cost_usd >= b)
+            .is_some_and(|b| self.total_usage().priced_usd() >= b)
     }
 
     /// Checks every stage has an agent that can run it, and every reviewer exists.
@@ -7532,8 +7543,8 @@ role = "rev"
         let (two, _) = run_of(&runs, "kai");
         app.apply_run_update(&crate::dispatch::RunUpdate::Usage {
             agent: "dev".into(),
-            usage: crate::dispatch::UsageStats {
-                cost_usd: 1.5,
+            usage: UsageDelta {
+                cost: Cost::reported(Some(1.5)),
                 ..Default::default()
             },
         });
@@ -7608,8 +7619,8 @@ role = "rev"
         // Once the budget is spent, nits pass with no nit round.
         app.apply_run_update(&crate::dispatch::RunUpdate::Usage {
             agent: "dev".into(),
-            usage: crate::dispatch::UsageStats {
-                cost_usd: 1.5,
+            usage: UsageDelta {
+                cost: Cost::reported(Some(1.5)),
                 ..Default::default()
             },
         });
@@ -7640,8 +7651,8 @@ role = "rev"
         let list = up_to_tickets(&mut app);
         app.apply_run_update(&crate::dispatch::RunUpdate::Usage {
             agent: "dev".into(),
-            usage: crate::dispatch::UsageStats {
-                cost_usd: 1.5,
+            usage: UsageDelta {
+                cost: Cost::reported(Some(1.5)),
                 ..Default::default()
             },
         });
@@ -10318,10 +10329,102 @@ harness = "claude"
         assert_eq!(app.approval_count(), 1);
     }
 
+    /// An agent of `harness`, and a record of its run that cost `cost_usd`.
+    fn one_run(harness: &str, cost_usd: Option<f64>) -> (App, RunUpdate) {
+        let cfg = format!("[[agents]]\nid = \"a\"\nharness = \"{harness}\"\n");
+        let app = App::from_config(&StudioConfig::parse_toml(&cfg).unwrap());
+        let rec = RunRecord {
+            v: 1,
+            agent: "a".into(),
+            run_id: None,
+            prompt: "p".into(),
+            ok: true,
+            cancelled: false,
+            session_id: None,
+            exit_code: Some(0),
+            result: None,
+            cost_usd,
+            error: None,
+            tag: None,
+        };
+        (app, RunUpdate::Finished(rec))
+    }
+
+    fn costs(cost: Cost) -> RunUpdate {
+        RunUpdate::Usage {
+            agent: "a".into(),
+            usage: UsageDelta {
+                cost,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_cost_counted_live_is_not_added_again_when_the_run_ends() {
+        let usd = |amount| crate::usage::Usd::parse(amount).unwrap();
+        for (harness, live, counted) in [
+            ("claude", Cost::Reported(usd(0.5)), 0.5),
+            // The stream's $0 counts as a cost, whatever the record says.
+            ("opencode", Cost::Reported(usd(0.0)), 0.0),
+            ("codex", Cost::Estimated(usd(0.5)), 0.5),
+        ] {
+            let (mut app, finished) = one_run(harness, Some(0.5));
+            app.apply_run_update(&costs(live));
+            app.apply_run_update(&finished);
+            let total = app.total_usage();
+            assert_eq!(total.priced_usd(), counted, "{live:?}");
+            assert_eq!(total.estimated, matches!(live, Cost::Estimated(_)));
+            assert!(total.unpriced.names().is_empty(), "{live:?}");
+        }
+    }
+
+    #[test]
+    fn the_studios_priced_amount_is_the_sum_of_its_agents() {
+        let mut seed = 5_u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % n
+        };
+        let mut app = App::from_config(&StudioConfig::default());
+        let mut cents = vec![0; app.agents.len()];
+        for _ in 0..500 {
+            let i = next(cents.len() as u32) as usize;
+            let spent = next(300);
+            let usd = crate::usage::Usd::parse(f64::from(spent) / 100.0).unwrap();
+            let (cost, counted) = [
+                (Cost::Reported(usd), spent),
+                (Cost::Estimated(usd), spent),
+                (Cost::Unpriced, 0),
+            ][next(3) as usize];
+            cents[i] += counted;
+            app.apply_run_update(&RunUpdate::Usage {
+                agent: app.agents[i].id.clone(),
+                usage: UsageDelta {
+                    cost,
+                    ..Default::default()
+                },
+            });
+            let agents: f64 = app.info.iter().map(|info| info.usage.priced_usd()).sum();
+            let total = app.total_usage().priced_usd();
+            assert!((total - agents).abs() < 1e-6, "{total} != {agents}");
+            let spent = f64::from(cents.iter().sum::<u32>()) / 100.0;
+            assert!((total - spent).abs() < 1e-6, "{total} != {spent}");
+        }
+    }
+
+    #[test]
+    fn a_cost_only_the_record_has_is_added_for_every_run() {
+        let (mut app, finished) = one_run("claude", Some(0.5));
+        app.apply_run_update(&finished);
+        app.apply_run_update(&finished);
+        assert_eq!(app.total_usage().priced_usd(), 1.0);
+    }
+
     #[test]
     fn live_output_usage_bubbles_and_diff_overlay_update_state() {
         use crate::diff::{DiffLine, DiffLineKind, DiffResult};
-        use crate::dispatch::{RunUpdate, UsageStats};
+        use crate::dispatch::RunUpdate;
 
         let mut app = App::from_config(&StudioConfig::default());
         let t0 = Instant::now();
@@ -10333,16 +10436,18 @@ harness = "claude"
         });
         app.apply_run_update(&RunUpdate::Usage {
             agent: "mina".into(),
-            usage: UsageStats {
-                input_tokens: 1500,
-                output_tokens: 300,
-                cached_tokens: 200,
-                cost_usd: 0.12,
+            usage: UsageDelta {
+                tokens: Tokens {
+                    input: 1500,
+                    output: 300,
+                    cached: 200,
+                },
+                cost: Cost::reported(Some(0.12)),
             },
         });
         assert_eq!(app.info[1].output.len(), 1);
-        assert_eq!(app.total_usage().total_tokens(), 2000);
-        assert!((app.total_usage().cost_usd - 0.12).abs() < 1e-9);
+        assert_eq!(app.total_usage().tokens.total(), 2000);
+        assert!((app.total_usage().priced_usd() - 0.12).abs() < 1e-9);
         assert!(app.info[1].bubble.is_some());
 
         // Bubble expires after TTL.
