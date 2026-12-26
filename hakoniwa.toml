@@ -83,7 +83,8 @@ worktree = ".worktrees/team"   # gate it with `hakoniwa connect antigravity --ga
 # handed on. `gate = true` waits for Y/N before the next stage; `reviewers` check the
 # stage's result first and end with `Verdict: block` or `Verdict: pass`. A block sends
 # the work back to the stage's agent, up to `max_fix_rounds` times (2 by default); after
-# that, or with no verdict, you decide at a gate.
+# that, or with no verdict, you decide at a gate. With `nit_round = true` they can also end
+# with `Verdict: pass with nits`, which sends the nits back once.
 #
 # The lifecycle: you triage, Sora writes the spec (Mina and Ren review it, you approve it),
 # Sora splits it into tickets (Mina reviews them), Mina builds each ticket test-first and
@@ -120,6 +121,10 @@ per_ticket = true   # once per open issue labelled ready-for-agent
 ship = true         # each ticket to its own pull request before the next starts (a pool: see below)
 reviewers = ["ren"] # each ticket, as Mina finishes it; a block goes back to her
 max_fix_rounds = 2
+# When Ren ends with `Verdict: pass with nits`, Mina gets the nits once: she fixes each one or
+# says why not, Ren looks again, and the pull request shows the nits with her answers. It
+# costs up to two more rounds of runs per ticket (the nit round and the review after it).
+nit_round = true
 
 # To work each ticket in a git worktree of its own (.worktrees/issue-<n>), instead of
 # Mina's folder, add this. setup runs in each new worktree before she starts.

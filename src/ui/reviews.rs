@@ -21,6 +21,9 @@ use crate::{
 /// Columns a reply is indented under who said it.
 const INDENT: usize = 2;
 
+/// What a thread calls its nit round, so it can't be mistaken for a fix round.
+const NIT_ROUND: &str = "Nit round";
+
 pub(super) fn modal<'a>(app: &'a App, scroll: Option<usize>, p: &'a Palette) -> Modal<'a> {
     let threads = app.reviews();
     Modal {
@@ -184,9 +187,7 @@ impl View<'_> {
                 let what = format!("Fix {}", fix_round(t, *round));
                 self.said(what, by.as_ref(), None, text)
             }
-            Exchange::Nits { by, text, .. } => {
-                self.said("Nit round".into(), by.as_ref(), None, text)
-            }
+            Exchange::Nits { by, text, .. } => self.said(NIT_ROUND.into(), by.as_ref(), None, text),
             Exchange::Review { round, replies } => replies
                 .iter()
                 .flat_map(|r| {
@@ -227,14 +228,14 @@ impl View<'_> {
         text.trim().lines().flat_map(line).collect()
     }
 
-    /// Who has the work now, while someone reviews or fixes it.
+    /// Who has the work now, while someone reviews it, fixes it or answers its nits.
     fn under_way(&self, t: &ReviewThread) -> Option<Line<'static>> {
         let names: Vec<String> = t.busy.iter().map(|who| (self.clean)(&who.name)).collect();
         let rounds = t.thread.review.rounds;
-        let what = if t.standing == Standing::Fixing {
-            format!("Fix {}", fix_round(t, rounds))
-        } else {
-            format!("Round {}", rounds + 1)
+        let what = match t.standing {
+            Standing::Fixing => format!("Fix {}", fix_round(t, rounds)),
+            Standing::AnsweringNits => NIT_ROUND.to_string(),
+            _ => format!("Round {}", rounds + 1),
         };
         let line = format!("… {what} is with {}", names.join(", "));
         (!names.is_empty()).then(|| Line::from(Span::styled(line, fg(self.p.dim))))
@@ -254,6 +255,7 @@ fn badge(t: &ReviewThread, p: &Palette) -> Span<'static> {
     let words = [
         ("REVIEWING", CYAN),
         ("FIX", p.accent),
+        ("ANSWERING NITS", CYAN),
         ("HELD", p.accent),
         ("PASSED", GREEN),
         ("ACCEPTED", p.accent),
@@ -306,6 +308,11 @@ mod tests {
 
     /// Mina builds, Kai and another agent called Kai can review, Ren tests.
     fn office(reviewers: &str) -> App {
+        office_with(reviewers, "")
+    }
+
+    /// [`office`], with these `settings` on the reviewed stage too.
+    fn office_with(reviewers: &str, settings: &str) -> App {
         let agent = |id: &str, name: &str| {
             format!("[[agents]]\nid = \"{id}\"\nname = \"{name}\"\nharness = \"claude\"\n")
         };
@@ -315,6 +322,7 @@ mod tests {
             agent("sec2", "Kai"),
             agent("qa", "Ren"),
             format!("[[pipeline]]\nname = \"build\"\nrole = \"dev\"\nreviewers = {reviewers}\n"),
+            format!("{settings}\n"),
             "[[pipeline]]\nname = \"test\"\nrole = \"qa\"\n".to_string(),
         ];
         App::from_config(&StudioConfig::parse_toml(&cfg.concat()).unwrap())
@@ -498,6 +506,69 @@ mod tests {
         shows(&mut app, &["FIX 1/2", "Leaks.", "… Fix 1/2 is with Mina"]);
         command(&mut app, "/pipeline stop");
         shows(&mut app, &["Mina  STOPPED", "Leaks."]);
+    }
+
+    #[test]
+    fn a_nit_round_shows_as_one_while_it_runs_after_a_restart_and_after_the_end() {
+        let new_app = || office_with(r#"["sec"]"#, "nit_round = true");
+        let mut app = new_app();
+        command(&mut app, "/pipeline add login");
+        answer(&mut app, "Login added.");
+        answer(&mut app, "Name it `parse`.\nVerdict: pass with nits");
+        press(&mut app, KeyCode::Char('r'));
+        let answering = [
+            "Mina  ANSWERING NITS",
+            "Work · Mina",
+            "Round 1 · Kai  PASS",
+            "  Name it `parse`.",
+            "… Nit round is with Mina",
+        ];
+        shows(&mut app, &answering);
+        let rows = window(&mut app, 120, 50).join("\n");
+        assert!(!rows.contains("BLOCK") && !rows.contains("FIX"), "{rows}");
+
+        let saved = app.take_chain_change().unwrap().unwrap();
+        let mut app = new_app();
+        app.resume_pipeline(loaded(&serde_json::to_string(&saved).unwrap()));
+        press(&mut app, KeyCode::Char('r'));
+        shows(&mut app, &answering);
+
+        // The answer is an agent's text: made safe to draw.
+        answer(&mut app, "Kept\u{202e}: \u{1b}[2Jpublic.");
+        shows(&mut app, &["Mina  REVIEWING", "… Round 1 is with Kai"]);
+        answer(&mut app, "Fair.\nVerdict: pass");
+        let answered = [
+            "Mina  PASSED",
+            "Round 1 · Kai  PASS",
+            "  Name it `parse`.",
+            "Nit round · Mina",
+            "  Kept⟨U+202E⟩: public.",
+            "Round 1 · Kai  PASS",
+            "  Fair.",
+        ];
+        shows(&mut app, &answered);
+        let screen = text_of(&frame(&mut app, 120, 50)).concat();
+        assert!(!screen.contains(['\u{1b}', '\u{202e}']), "{screen}");
+
+        assert_eq!(answer(&mut app, "Tested."), ["qa"]);
+        assert!(app.chain.is_none());
+        shows(&mut app, &answered);
+    }
+
+    #[test]
+    fn a_fix_round_after_the_nit_round_shows_as_a_fix_round() {
+        let mut app = office_with(r#"["sec"]"#, "nit_round = true");
+        command(&mut app, "/pipeline add login");
+        for text in [
+            "Login added.",
+            "Name it.\nVerdict: pass with nits",
+            "Renamed it.",
+            "Broken.\nVerdict: block",
+        ] {
+            answer(&mut app, text);
+        }
+        press(&mut app, KeyCode::Char('r'));
+        shows(&mut app, &["Mina  FIX 1/2", "… Fix 1/2 is with Mina"]);
     }
 
     /// The state in this JSON, read as it is at a restart.

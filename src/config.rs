@@ -2446,6 +2446,7 @@ APP_PORT = "{port_base}"
         // a block goes back to Mina.
         assert_eq!(cfg.pipeline[2].reviewers, ["ren"]);
         assert_eq!(cfg.pipeline[2].max_fix_rounds, 2);
+        assert!(cfg.pipeline[2].nit_round, "his nits go back to her once");
         assert_eq!(cfg.agents[2].harness, Some(Harness::Antigravity));
         // Ren checks the work; without a prompt the QA stage would redo it.
         let qa = &cfg.pipeline[3];
