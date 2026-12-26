@@ -203,6 +203,8 @@ Every stage gets your input as the chain's goal. Give a stage a `skill` or a `pr
 
 **You should see:** the PIPELINE panel step through `▶ build`, then `▶ check`. Each stage hands its result to the next. At a `gate` stage the approval bar asks whether to go on: `Y` continues, `N` stops. `/pipeline` on its own shows where it is, and `/pipeline stop` stops it. If you quit, it picks up at the same stage next time.
 
+When the earlier stages have nothing left to do, such as for a ticket that is already written, start at a later one: `/pipeline --from tdd #153`. The stages before `tdd` are skipped.
+
 Until you add stages, there is no PIPELINE panel, and `/pipeline` tells you to add some.
 
 ## 8. Use skills

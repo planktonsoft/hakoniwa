@@ -322,8 +322,8 @@ pub struct Review {
     pub nit_round: bool,
 }
 
-fn is_zero(n: &u32) -> bool {
-    *n == 0
+fn is_zero<N: Default + PartialEq>(n: &N) -> bool {
+    *n == N::default()
 }
 
 fn is_false(b: &bool) -> bool {
@@ -715,8 +715,11 @@ pub struct PipelineState {
     pub input: String,
     /// The current stage, as an index into the configured stages.
     pub stage: usize,
+    /// The stage it started from (`/pipeline --from`): the ones before it are skipped.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub first: usize,
     pub phase: Phase,
-    /// What each finished stage handed on, in order.
+    /// What each finished stage handed on, in order. A skipped stage handed on nothing.
     pub outputs: Vec<String>,
     /// The current stage's own result, once its agent finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -770,6 +773,7 @@ impl PipelineState {
             v: STATE_VERSION,
             input: input.trim().to_string(),
             stage: 0,
+            first: 0,
             phase: Phase::Main,
             outputs: Vec::new(),
             result: None,
@@ -786,6 +790,16 @@ impl PipelineState {
             integration: None,
             archive: Vec::new(),
             serial: 0,
+        }
+    }
+
+    /// A chain that skips the stages before `first`.
+    pub fn starting_at(first: usize, input: &str) -> Self {
+        Self {
+            stage: first,
+            first,
+            outputs: vec![String::new(); first],
+            ..Self::new(input)
         }
     }
 
@@ -1187,6 +1201,36 @@ fn push_reviews(out: &mut String, findings: &[(String, String)]) {
     }
 }
 
+/// Why the words after `/pipeline --from` start nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoStart {
+    /// They don't begin with a stage's name; the word that was tried as one.
+    Unknown(String),
+    /// No stage is named, or nothing follows its name.
+    NoGoal,
+}
+
+/// The stage `/pipeline --from <stage> <goal>` starts from, as an index into `names`, and the
+/// goal.
+///
+/// `words` begin with the stage's name exactly as configured. A name can have several words,
+/// so the longest one that fits counts. Of two stages with the same name, it is the first.
+pub fn first_stage(names: &[&str], words: &[&str]) -> Result<(usize, String), NoStart> {
+    let Some(tried) = words.first() else {
+        return Err(NoStart::NoGoal);
+    };
+    let fits = names.iter().enumerate().filter_map(|(i, name)| {
+        let name: Vec<&str> = name.split_whitespace().collect();
+        let goal = words.strip_prefix(&name[..])?;
+        (!name.is_empty()).then_some((i, goal))
+    });
+    match fits.min_by_key(|(_, goal)| goal.len()) {
+        None => Err(NoStart::Unknown(tried.to_string())),
+        Some((_, [])) => Err(NoStart::NoGoal),
+        Some((i, goal)) => Ok((i, goal.join(" "))),
+    }
+}
+
 /// The prompt for a stage's agent.
 ///
 /// - A `skill` runs on the chain's input (`/tdd <input>`), and the stage's `prompt` follows.
@@ -1440,6 +1484,46 @@ mod tests {
             skill: skill.map(String::from),
             prompt: prompt.map(String::from),
             ..PipelineStageConfig::named(name, crate::config::StageStatus::Pending)
+        }
+    }
+
+    #[test]
+    fn every_stage_can_be_named_as_the_first_and_the_rest_is_the_goal() {
+        // Names of several words, one the start of another, and one used twice.
+        let names = ["spec", "code", "code review", "/tdd", "spec"];
+        for (i, name) in names.iter().enumerate() {
+            for goal in ["#153", "fix  the login", "stop"] {
+                let line = format!("{name} {goal}");
+                let words: Vec<&str> = line.split_whitespace().collect();
+                let goal = goal.split_whitespace().collect::<Vec<_>>().join(" ");
+                let first = names.iter().position(|n| n == name).unwrap();
+                assert_eq!(
+                    first_stage(&names, &words),
+                    Ok((first, goal)),
+                    "{i}: {line}"
+                );
+            }
+            let alone: Vec<&str> = name.split_whitespace().collect();
+            // "code review" alone is also the stage "code" with the goal "review"; the longer
+            // name wins, so there is no goal.
+            assert_eq!(first_stage(&names, &alone), Err(NoStart::NoGoal), "{name}");
+        }
+        assert_eq!(first_stage(&names, &[]), Err(NoStart::NoGoal));
+        for unknown in ["Spec", "spe", "review"] {
+            assert_eq!(
+                first_stage(&names, &[unknown, "#153"]),
+                Err(NoStart::Unknown(unknown.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn a_chain_saves_its_first_stage_only_when_it_skipped_some() {
+        let json = |first| serde_json::to_string(&PipelineState::starting_at(first, "x")).unwrap();
+        assert!(!json(0).contains("first"), "{}", json(0));
+        for first in 0..4 {
+            let state = PipelineState::starting_at(first, "x");
+            assert_eq!(parse_state(&json(first)), Ok(state));
         }
     }
 

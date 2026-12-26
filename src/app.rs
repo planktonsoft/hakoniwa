@@ -15,7 +15,7 @@ use crate::{
     events::{StudioEvent, WIRE_VERSION, WireDecision},
     guards::Skip,
     pipeline::{
-        Exchange, NextStep, Pending, Phase, PipelineState, RunKind, Speaker, StageThreads,
+        Exchange, NextStep, NoStart, Pending, Phase, PipelineState, RunKind, Speaker, StageThreads,
         Standing, Thread, Ticket, TicketRun,
     },
     prompt::Prompt,
@@ -455,7 +455,7 @@ const BUILTINS: [Builtin; 11] = [
     },
     Builtin {
         name: "pipeline",
-        args: "<input> | stop",
+        args: "[--from <stage>] <input> | stop",
         what: "run the pipeline's stages in turn",
         run: App::pipeline_command,
     },
@@ -503,12 +503,26 @@ const BUILTINS: [Builtin; 11] = [
     },
 ];
 
+const PIPELINE_USAGE: &str =
+    "usage: /pipeline [--from <stage>] <what to do> · /pipeline stop · /pipeline clean [--force]";
+
 /// `/pipeline clean` as it can be typed, and whether that is by force.
 const CLEAN: [(&[&str], bool); 3] = [
     (&["clean"], false),
     (&["clean", "--force"], true),
     (&["clean", "-f"], true),
 ];
+
+/// How stage `i` stands in a chain that started at `first` and is now at `current`. A stage
+/// skipped before `first` is shown like one still to do: it wasn't done.
+fn status_in_chain(i: usize, first: usize, current: usize) -> StageStatus {
+    match i.cmp(&current) {
+        Ordering::Less if i < first => StageStatus::Pending,
+        Ordering::Less => StageStatus::Done,
+        Ordering::Equal => StageStatus::Active,
+        Ordering::Greater => StageStatus::Pending,
+    }
+}
 
 /// One entry in the prompt bar's completion list.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1424,9 +1438,18 @@ impl App {
             [] => self.pipeline_status(),
             ["stop"] => self.stop_pipeline(),
             ["clean", ..] => self.clean_command(words),
-            input => self.start_pipeline(&input.join(" ")),
+            words => self.start_command(words),
         }
         true
+    }
+
+    fn start_command(&mut self, words: &[&str]) {
+        match words {
+            ["--from", from @ ..] => self.start_from(from),
+            // A mistyped flag must not start a chain at its first stage.
+            [flag, ..] if flag.starts_with("--") => self.pipeline_log(None, PIPELINE_USAGE.into()),
+            input => self.start_pipeline(&input.join(" ")),
+        }
     }
 
     fn clean_command(&mut self, words: &[&str]) {
@@ -1977,14 +2000,15 @@ impl App {
     }
 
     /// Checks every stage has an agent that can run it, and every reviewer exists.
-    fn check_stages(&self) -> Result<(), String> {
+    /// Whether the stages from `first` on can run.
+    fn check_stages(&self, first: usize) -> Result<(), String> {
         if self.stages.is_empty() {
             return Err(
                 "no stages: add [[pipeline]] entries with a role to hakoniwa.toml (see docs/cookbook.md)"
                     .into(),
             );
         }
-        (0..self.stages.len()).try_for_each(|i| self.check_stage(i))
+        (first..self.stages.len()).try_for_each(|i| self.check_stage(i))
     }
 
     fn check_stage(&self, i: usize) -> Result<(), String> {
@@ -2103,7 +2127,29 @@ impl App {
         }
     }
 
+    /// `/pipeline --from <stage> <what to do>`: skips the stages before the one named.
+    fn start_from(&mut self, words: &[&str]) {
+        let names: Vec<&str> = self.stages.iter().map(|s| s.name.as_str()).collect();
+        let why = match crate::pipeline::first_stage(&names, words) {
+            Ok((first, input)) => return self.start_pipeline_at(first, &input),
+            // Why there are no stages says more than that this isn't one.
+            Err(_) if names.is_empty() => return self.start_pipeline(""),
+            Err(NoStart::NoGoal) => PIPELINE_USAGE.to_string(),
+            Err(NoStart::Unknown(name)) => format!(
+                "can't start: no stage '{name}'; the stages are {}",
+                names.join(", ")
+            ),
+        };
+        self.pipeline_log(None, why);
+    }
+
     pub fn start_pipeline(&mut self, input: &str) {
+        self.start_pipeline_at(0, input);
+    }
+
+    /// Starts a chain at stage `first`. The stages before it don't run, so they needn't be
+    /// able to.
+    fn start_pipeline_at(&mut self, first: usize, input: &str) {
         if let Some(chain) = &self.chain {
             let name = self.stages[chain.stage].name.clone();
             return self.pipeline_log(
@@ -2111,17 +2157,25 @@ impl App {
                 format!("already running ({name}); /pipeline stop first"),
             );
         }
-        if let Err(why) = self.check_stages() {
+        if let Err(why) = self.check_stages(first) {
             return self.pipeline_log(None, format!("can't start: {why}"));
         }
         for i in 0..self.stages.len() {
             self.set_stage_status(i, StageStatus::Pending);
         }
-        let n = self.stages.len();
-        self.pipeline_log(None, format!("started ({n} stages): {}", input.trim()));
-        self.chain = Some(PipelineState::new(input));
+        self.log_start(first, input);
+        self.chain = Some(PipelineState::starting_at(first, input));
         self.ended_threads.clear();
         self.begin_stage();
+    }
+
+    fn log_start(&mut self, first: usize, input: &str) {
+        let n = self.stages.len() - first;
+        let at = match first {
+            0 => String::new(),
+            _ => format!(" at {}", self.stages[first].name),
+        };
+        self.pipeline_log(None, format!("started{at} ({n} stages): {}", input.trim()));
     }
 
     /// Picks up a chain saved before a restart, at the step it was on.
@@ -2132,7 +2186,7 @@ impl App {
                 "the saved chain doesn't fit the configured stages; dropped it".into(),
             );
         }
-        self.mark_stages(state.stage);
+        self.mark_stages(state.first, state.stage);
         let name = self.stages[state.stage].name.clone();
         self.pipeline_log(None, format!("resuming at {name}"));
         let stopped = state.take_runs();
@@ -2142,15 +2196,10 @@ impl App {
         self.resume_phase(phase, stopped);
     }
 
-    /// Shows the stages before `current` as done, and the ones after it as still to do.
-    fn mark_stages(&mut self, current: usize) {
+    /// Shows each stage of a chain that started at `first` and is now at `current`.
+    fn mark_stages(&mut self, first: usize, current: usize) {
         for i in 0..self.stages.len() {
-            let status = match i.cmp(&current) {
-                Ordering::Less => StageStatus::Done,
-                Ordering::Equal => StageStatus::Active,
-                Ordering::Greater => StageStatus::Pending,
-            };
-            self.set_stage_status(i, status);
+            self.set_stage_status(i, status_in_chain(i, first, current));
         }
     }
 
@@ -4141,9 +4190,10 @@ impl App {
     fn advance(&mut self) {
         let Some(chain) = &mut self.chain else { return };
         let done = chain.stage;
+        let first = chain.first;
         self.set_stage_status(done, StageStatus::Done);
         if done + 1 >= self.stages.len() {
-            let n = self.stages.len();
+            let n = self.stages.len() - first;
             self.pipeline_log(None, format!("done: all {n} stages finished"));
             self.push_notification(format!("Pipeline finished ({n} stages)"));
             return self.end_chain();
@@ -4191,8 +4241,7 @@ impl App {
                 chain.input
             )
         });
-        let usage = "usage: /pipeline <what to do> · /pipeline stop · /pipeline clean [--force]";
-        self.pipeline_log(None, status.unwrap_or_else(|| usage.into()));
+        self.pipeline_log(None, status.unwrap_or_else(|| PIPELINE_USAGE.into()));
     }
 
     /// What the chain does now, after "is".
@@ -5693,6 +5742,126 @@ role = "Ren"
             "{}",
             app.last_log()
         );
+    }
+
+    #[test]
+    fn a_pipeline_started_from_a_stage_skips_the_ones_before_it() {
+        let mut app = chain_app();
+        command(&mut app, "/pipeline --from tdd fix login");
+        assert_eq!(statuses(&app), [Pending, Active, Pending]);
+        assert!(app.approvals.is_empty(), "the skipped stage doesn't gate");
+        let runs = runs_asked(&mut app);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].0, "dev");
+        assert_eq!(runs[0].1, "/tdd fix login", "nothing was handed on");
+
+        // The next stage gets what this one handed on.
+        finish(&mut app, "dev", &runs[0].2, true, "Tests pass.");
+        let runs = runs_asked(&mut app);
+        assert!(
+            runs[0]
+                .1
+                .ends_with("The previous stage (tdd) handed on:\nTests pass."),
+            "{}",
+            runs[0].1
+        );
+        finish(&mut app, "qa", &runs[0].2, true, "Works.");
+        assert_eq!(statuses(&app), [Pending, Done, Done]);
+        assert!(app.chain.is_none());
+        assert!(
+            app.last_log().contains("done: all 2 stages finished"),
+            "{}",
+            app.last_log()
+        );
+    }
+
+    #[test]
+    fn a_later_stage_started_first_is_still_told_which_stage_it_does() {
+        let mut app = chain_app();
+        command(&mut app, "/pipeline --from test fix login");
+        assert_eq!(
+            runs_asked(&mut app)[0].1,
+            "You do the test stage of a pipeline. Its goal: fix login\n\
+             The earlier stages have done their part; do only the test stage's."
+        );
+    }
+
+    #[test]
+    fn starting_from_the_first_stage_is_a_plain_start() {
+        let started = |text: &str| {
+            let mut app = chain_app();
+            command(&mut app, text);
+            (statuses(&app), runs_asked(&mut app), app.chain)
+        };
+        assert_eq!(
+            started("/pipeline --from spec fix login"),
+            started("/pipeline fix login")
+        );
+    }
+
+    #[test]
+    fn a_restart_goes_on_with_a_chain_started_from_a_stage() {
+        let mut app = chain_app();
+        command(&mut app, "/pipeline --from tdd fix login");
+        let mut app = restarted(&mut app, chain_app, "from-stage");
+        assert_eq!(
+            statuses(&app),
+            [Pending, Active, Pending],
+            "a skipped stage isn't shown as done"
+        );
+        let runs = runs_asked(&mut app);
+        assert_eq!(runs[0].1, "/tdd fix login");
+        finish(&mut app, "dev", &runs[0].2, true, "Tests pass.");
+
+        let mut app = restarted(&mut app, chain_app, "from-stage-later");
+        assert_eq!(statuses(&app), [Pending, Done, Active]);
+        let prompt = runs_asked(&mut app)[0].1.clone();
+        assert!(prompt.ends_with("handed on:\nTests pass."), "{prompt}");
+    }
+
+    #[test]
+    fn a_start_that_names_no_stage_or_no_goal_starts_nothing() {
+        for (text, why) in [
+            ("/pipeline --from", "usage: /pipeline"),
+            ("/pipeline --from tdd", "usage: /pipeline"),
+            ("/pipeline --form tdd fix login", "usage: /pipeline"),
+            ("/pipeline --from=tdd fix login", "usage: /pipeline"),
+            (
+                "/pipeline --from build fix login",
+                "no stage 'build'; the stages are spec, tdd, test",
+            ),
+        ] {
+            let mut app = chain_app();
+            command(&mut app, text);
+            assert!(app.chain.is_none(), "{text}");
+            assert!(runs_asked(&mut app).is_empty(), "{text}");
+            assert_eq!(statuses(&app), [Pending; 3], "{text}");
+            assert!(app.last_log().contains(why), "{text}: {}", app.last_log());
+        }
+
+        let mut app = chain_app();
+        app.stages.clear();
+        command(&mut app, "/pipeline --from tdd fix login");
+        assert!(app.last_log().contains("no stages"), "{}", app.last_log());
+
+        let mut app = chain_app();
+        command(&mut app, "/pipeline fix login");
+        command(&mut app, "/pipeline --from tdd fix login");
+        assert!(
+            app.last_log().contains("already running (spec)"),
+            "{}",
+            app.last_log()
+        );
+    }
+
+    #[test]
+    fn only_the_stages_that_run_need_an_agent() {
+        let mut app = chain_app();
+        app.stages[0].role = Some("nobody".into());
+        command(&mut app, "/pipeline fix login");
+        assert!(app.last_log().contains("can't start"), "{}", app.last_log());
+        command(&mut app, "/pipeline --from tdd fix login");
+        assert_eq!(statuses(&app), [Pending, Active, Pending]);
     }
 
     #[test]
