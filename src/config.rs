@@ -4,14 +4,14 @@
 //! are parsed into constrained domain types at startup so invalid config fails fast with context.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fmt, fs,
     path::{Path, PathBuf},
 };
 
 use ratatui::style::Color;
 use serde::{Deserialize, Serialize};
-use toml_edit::{Document, Item, Table};
+use toml_edit::{Document, Item, Table, TableLike};
 
 pub const DEFAULT_CONFIG_PATH: &str = "hakoniwa.toml";
 pub const DEFAULT_EVENTS_PATH: &str = ".hakoniwa/events.jsonl";
@@ -557,6 +557,8 @@ pub struct StudioConfig {
     /// its own instead of the agent's folder.
     pub worktrees: Option<WorktreesConfig>,
     pub permissions: PermissionsConfig,
+    /// `[pricing]`: your own prices per model. Empty without one.
+    pub pricing: PriceTable,
 }
 
 /// `permission_mode`: what the runs Hakoniwa starts may do without asking.
@@ -664,6 +666,32 @@ impl GateEditPolicy {
                 "invalid permissions.edits '{raw}' (expected \"ask\" or \"allow\")"
             ))),
         }
+    }
+}
+
+/// Prices by model name, exactly as written in an agent's `model`: `gpt-5.1-codex` and
+/// `openai/gpt-5.1-codex` are different entries.
+pub type PriceTable = BTreeMap<String, ModelPrice>;
+
+/// `[pricing."<model>"]`: what one model's tokens cost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelPrice {
+    /// For input tokens that weren't read from the cache.
+    pub input: UsdPerMillion,
+    pub cached_input: UsdPerMillion,
+    pub output: UsdPerMillion,
+}
+
+/// A price in USD per million tokens: finite and never negative, since only
+/// [`UsdPerMillion::parse`] builds one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UsdPerMillion(f64);
+
+impl UsdPerMillion {
+    fn parse(item: &Item) -> Option<Self> {
+        number(item)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(Self)
     }
 }
 
@@ -824,6 +852,7 @@ impl Default for StudioConfig {
             ],
             worktrees: None,
             permissions: PermissionsConfig::default(),
+            pricing: PriceTable::new(),
         }
     }
 }
@@ -896,6 +925,10 @@ const SECTIONS: &[Key<StudioConfig>] = &[
     },
     |cfg, doc, _| {
         cfg.worktrees = section(doc, "worktrees", parse_worktrees)?;
+        Ok(())
+    },
+    |cfg, doc, _| {
+        put(&mut cfg.pricing, section(doc, "pricing", parse_pricing)?);
         Ok(())
     },
     check_parallel_stages,
@@ -1402,20 +1435,68 @@ fn default_outfit_for_index(idx: usize) -> HexColor {
     PALETTE[idx % PALETTE.len()]
 }
 
-/// Unlike other sections, a key it doesn't know is an error: a mistyped permission that is
-/// quietly ignored would leave you guessing what the gate lets through.
+/// A key it doesn't know is an error: a mistyped permission that is quietly ignored would
+/// leave you guessing what the gate lets through.
 fn parse_permissions(tbl: &Table) -> Result<PermissionsConfig, ConfigError> {
-    if let Some((key, _)) = tbl
-        .iter()
-        .find(|(k, _)| !["edits", "trust_antigravity_sandbox"].contains(k))
-    {
-        return Err(ConfigError::new(format!(
-            "unknown key 'permissions.{key}' (expected edits or trust_antigravity_sandbox)"
-        )));
-    }
+    only_keys(tbl, "permissions", &["edits", "trust_antigravity_sandbox"])?;
     Ok(PermissionsConfig {
         edits: opt_with(tbl, "edits", GateEditPolicy::parse)?.unwrap_or_default(),
         trust_antigravity_sandbox: opt_bool(tbl, "trust_antigravity_sandbox")?.unwrap_or_default(),
+    })
+}
+
+/// `[pricing]`: a price for each model it names, whether or not an agent uses that model.
+fn parse_pricing(tbl: &Table) -> Result<PriceTable, ConfigError> {
+    tbl.iter()
+        .map(|(model, entry)| Ok((model.to_string(), parse_model_price(model, entry)?)))
+        .collect()
+}
+
+/// The price of `model`, in USD per million tokens. Without `cached_input`, cached tokens cost
+/// as much as `input`, so leaving it out overestimates what was spent rather than
+/// underestimating it. A key it doesn't know is an error, so a typo can't pass for that.
+fn parse_model_price(model: &str, entry: &Item) -> Result<ModelPrice, ConfigError> {
+    let scope = format!("pricing.{model:?}");
+    let prices = price_keys(entry, &scope)?;
+    let input = required_price(prices, &scope, "input")?;
+    Ok(ModelPrice {
+        input,
+        cached_input: opt_price(prices, &scope, "cached_input")?.unwrap_or(input),
+        output: required_price(prices, &scope, "output")?,
+    })
+}
+
+/// The table of prices in `entry`, with no keys but the three it may have.
+fn price_keys<'a>(entry: &'a Item, scope: &str) -> Result<&'a dyn TableLike, ConfigError> {
+    let prices = entry.as_table_like().ok_or_else(|| {
+        ConfigError::new(format!(
+            "expected {scope} to be a table with input and output prices"
+        ))
+    })?;
+    // Before the prices are read: a mistyped `output` is a typo, not a missing price.
+    only_keys(prices, scope, &["input", "cached_input", "output"])?;
+    Ok(prices)
+}
+
+fn required_price(
+    tbl: &dyn TableLike,
+    scope: &str,
+    key: &str,
+) -> Result<UsdPerMillion, ConfigError> {
+    opt_price(tbl, scope, key)?.ok_or_else(|| {
+        ConfigError::new(format!(
+            "missing '{scope}.{key}' (a price in USD per million tokens)"
+        ))
+    })
+}
+
+fn opt_price(
+    tbl: &dyn TableLike,
+    scope: &str,
+    key: &str,
+) -> Result<Option<UsdPerMillion>, ConfigError> {
+    opt(tbl, key, UsdPerMillion::parse, || {
+        format!("expected '{scope}.{key}' to be a price in USD per million tokens (0 or more)")
     })
 }
 
@@ -1594,9 +1675,20 @@ fn not_blank(
     }
 }
 
+/// An error if `tbl` has a key that isn't one of `known`.
+fn only_keys(tbl: &dyn TableLike, scope: &str, known: &[&str]) -> Result<(), ConfigError> {
+    match tbl.iter().find(|(key, _)| !known.contains(key)) {
+        None => Ok(()),
+        Some((key, _)) => Err(ConfigError::new(format!(
+            "unknown key '{scope}.{key}' (expected {})",
+            known.join(" or ")
+        ))),
+    }
+}
+
 /// `key` as `convert` reads it, or the error `problem` when it can't.
 fn opt<T>(
-    tbl: &Table,
+    tbl: &dyn TableLike,
     key: &str,
     convert: impl FnOnce(&Item) -> Option<T>,
     problem: impl FnOnce() -> String,
@@ -1619,10 +1711,14 @@ fn int<T: TryFrom<i64> + PartialOrd>(
     range.contains(&n).then_some(n)
 }
 
-fn positive_amount(item: &Item) -> Option<f64> {
+/// A number written as an integer or a float.
+fn number(item: &Item) -> Option<f64> {
     item.as_float()
         .or_else(|| item.as_integer().map(|n| n as f64))
-        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn positive_amount(item: &Item) -> Option<f64> {
+    number(item).filter(|v| v.is_finite() && *v > 0.0)
 }
 
 /// A list with nothing but strings in it.
@@ -2201,6 +2297,68 @@ APP_PORT = "{port_base}"
                 StudioConfig::parse_toml(&format!("[studio]\nbudget_usd = {bad}\n")).unwrap_err();
             assert!(err.to_string().contains("budget_usd"), "{bad}: {err}");
         }
+    }
+
+    /// `[pricing]` as `(model, [input, cached_input, output])`.
+    fn prices(toml: &str) -> Vec<(String, [f64; 3])> {
+        StudioConfig::parse_toml(toml)
+            .unwrap()
+            .pricing
+            .into_iter()
+            .map(|(model, p)| (model, [p.input.0, p.cached_input.0, p.output.0]))
+            .collect()
+    }
+
+    #[test]
+    fn pricing_loads_a_price_per_model() {
+        assert_eq!(prices(""), []);
+        assert_eq!(prices("[pricing]\n"), []);
+
+        // No agent here uses either model, and a provider prefix makes a different one.
+        let two = "[pricing.\"gpt-5.1-codex\"]\ninput = 1.25\ncached_input = 0.125\noutput = 10.0\n\
+                   [pricing.\"openai/gpt-5.1-codex\"]\ninput = 2\ncached_input = 0\noutput = 8\n";
+        assert_eq!(
+            prices(two),
+            [
+                ("gpt-5.1-codex".to_string(), [1.25, 0.125, 10.0]),
+                ("openai/gpt-5.1-codex".to_string(), [2.0, 0.0, 8.0]),
+            ]
+        );
+
+        // Without `cached_input`, cached tokens cost as much as the rest of the input.
+        let inline = "[pricing]\no3 = { input = 2.5, output = 10 }\n";
+        assert_eq!(prices(inline), [("o3".to_string(), [2.5, 2.5, 10.0])]);
+    }
+
+    #[test]
+    fn a_bad_price_names_the_model_and_the_key() {
+        let entry = |body: &str| format!("[pricing.\"gpt-5.1-codex\"]\n{body}\n");
+        let error = |toml: &str| StudioConfig::parse_toml(toml).unwrap_err().to_string();
+
+        for key in ["input", "cached_input", "output"] {
+            for bad in ["-1", "-0.5", "inf", "-inf", "nan", "\"1.25\"", "true"] {
+                let others = ["input", "output"].into_iter().filter(|k| *k != key);
+                let others: String = others.map(|k| format!("{k} = 1\n")).collect();
+                let e = error(&entry(&format!("{others}{key} = {bad}")));
+                let name = format!("'pricing.\"gpt-5.1-codex\".{key}'");
+                assert!(e.contains(&name), "{key} = {bad}: {e}");
+            }
+        }
+        for (body, key) in [
+            ("output = 1", "input"),
+            ("input = 1", "output"),
+            ("input = 1\noutput = 1\nouput = 1", "ouput"),
+            // Named as the typo it is, not as the `output` it leaves missing.
+            ("input = 1\nouput = 1", "ouput"),
+        ] {
+            let e = error(&entry(body));
+            let name = format!("'pricing.\"gpt-5.1-codex\".{key}'");
+            assert!(e.contains(&name), "{body}: {e}");
+        }
+
+        let e = error("[pricing]\n\"gpt-5.1-codex\" = 1.25\n");
+        assert!(e.contains("pricing.\"gpt-5.1-codex\" to be a table"), "{e}");
+        assert!(error("pricing = 1.25\n").contains("[pricing] table"));
     }
 
     #[test]
