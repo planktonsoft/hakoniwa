@@ -18,6 +18,7 @@ Each release's section here becomes its notes on the GitHub release.
 
 ### Changed
 
+- When a git or `gh` step fails while a `ship` stage ships a finished ticket (GitHub's rate limit, no network, a rejected push), the approval bar gives the reason and asks whether to try again. `Y` repeats only the ship step, with no agent run and no review, and `N` fails the stage. It used to fail the stage at once, and running the pipeline again paid for the whole ticket twice. This covers tickets shipped one at a time and the pull requests opened after a parallel stage's integration. Neither `permission_mode = "auto"` nor an Always Allow rule answers it, and a restart asks it again. A ticket that left no changes still fails the stage. A chain saved while it waits can't be read by an older Hakoniwa; chains saved by an older one still load.
 - Usage without a cost no longer looks free. The Agent Card of a Codex or Gemini agent says `unpriced` after its tokens, and an agent whose run reported nothing (Antigravity) says `usage not reported`. The header's dollar total names the harnesses it leaves out (`$0.40 excl. Codex · 310k tok`), and with `budget_usd` set it shows even at `$0.00`. A cost reported as $0 shows as `$0.00` on the card, and is kept in `runs.jsonl` (#153).
 - `/pipeline` followed by an unknown `--flag` shows the usage. It used to start a chain with the flag as part of what to do.
 - When the open-issue list is cut short, each reason names its issue: `couldn't check #n: couldn't see every open issue (1000 or more)` (#166).

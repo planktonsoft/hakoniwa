@@ -2331,6 +2331,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
                     }) => {
                         let answer = folder
                             .map_or_else(|| agent_folder(&cfg, dir, &agent), Ok)
+                            .map_err(crate::ship::ShipError::from)
                             .and_then(|f| crate::ship::ship(&ship_tools(dir), &f, &request));
                         app.apply_ship_answer(&tag, crate::ship::ShipAnswer::Shipped(answer));
                     }
@@ -2940,6 +2941,60 @@ esac"#,
             "20\n21\n",
             "each torn down, with its env, before it went"
         );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&origin);
+    }
+
+    #[test]
+    fn a_rate_limited_pull_request_is_tried_again_without_another_run() {
+        const SHIP: &str = r#"
+[worktrees]
+port_base = 45000
+
+[[agents]]
+id = "dev"
+name = "Mina"
+role = "dev"
+harness = "claude"
+
+[[pipeline]]
+name = "tdd"
+role = "dev"
+per_ticket = true
+ship = true
+"#;
+        let dir = temp_dir("ship-rate-limit");
+        let origin = repo_with_origin(&dir);
+        crate::tickets::tests::fake_gh(
+            &dir,
+            r#"here="$(dirname "$0")"
+printf '%s\n' "$*" >> "$here/gh-calls.log"
+case "$1 $2" in
+  'issue list') echo '[{"number":20,"title":"Fix login"}]' ;;
+  'pr create')
+    if [ ! -e "$here/limited" ]; then
+      touch "$here/limited"
+      echo 'GraphQL: API rate limit already exceeded' >&2
+      exit 1
+    fi
+    echo 'https://github.com/o/r/pull/20' ;;
+esac"#,
+        );
+        let (app, prompts) = drive_pipeline(&dir, SHIP, "work the backlog", true);
+        let statuses: Vec<_> = app.pipeline.iter().map(|s| s.status).collect();
+        assert_eq!(
+            statuses,
+            [crate::config::StageStatus::Done],
+            "{:?}",
+            app.logs
+        );
+        assert_eq!(prompts.len(), 1, "the agent ran once: {prompts:?}");
+        assert!(app.logs.iter().any(|l| l.text.contains(
+            "couldn't open its pull request: fake-gh pr failed: GraphQL: API rate limit already \
+             exceeded. Try again?"
+        )));
+        let calls = fs::read_to_string(dir.join("gh-calls.log")).unwrap();
+        assert_eq!(calls.matches("pr create").count(), 2, "{calls}");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&origin);
     }
