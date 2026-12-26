@@ -302,7 +302,7 @@ pub struct AgentInfo {
     pub last_run: Option<crate::dispatch::RunRecord>,
     /// Cumulative token and cost telemetry for this agent in the current session.
     pub usage: UsageTotal,
-    /// Whether any cost in `usage` came from a run's stream, not from its record.
+    /// Whether the run going on has reported a cost in its stream. Each run starts without.
     cost_streamed: bool,
     /// Bounded ring buffer of live stream output lines for `[o]` / `/output`.
     pub output: VecDeque<String>,
@@ -346,7 +346,8 @@ impl AgentInfo {
     fn run_finished(&mut self, rec: &RunRecord, harness: Option<Harness>) {
         self.last_run = Some(rec.clone());
         let cost = Cost::reported(rec.cost_usd);
-        if cost == Cost::Unpriced || !self.cost_streamed {
+        let streamed = std::mem::take(&mut self.cost_streamed);
+        if cost == Cost::Unpriced || !streamed {
             let tokens = Tokens::default();
             self.usage
                 .add(UsageTotal::of(UsageDelta { tokens, cost }, harness));
@@ -10376,6 +10377,22 @@ harness = "claude"
             assert_eq!(total.priced_usd(), counted, "{live:?}");
             assert_eq!(total.estimated, matches!(live, Cost::Estimated(_)));
             assert!(total.unpriced.names().is_empty(), "{live:?}");
+        }
+    }
+
+    #[test]
+    fn a_cost_counted_live_says_nothing_about_the_next_run() {
+        let usd = |amount| crate::usage::Usd::parse(amount).unwrap();
+        // For any order of runs: a run's cost is the live one, else its record's.
+        for live in 0..16_u32 {
+            let (mut app, finished) = one_run("claude", Some(0.5));
+            for run in 0..4 {
+                if live >> run & 1 == 1 {
+                    app.apply_run_update(&costs(Cost::Reported(usd(0.5))));
+                }
+                app.apply_run_update(&finished);
+            }
+            assert_eq!(app.total_usage().priced_usd(), 2.0, "live: {live:04b}");
         }
     }
 
