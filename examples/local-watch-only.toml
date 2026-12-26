@@ -1,0 +1,67 @@
+# Watch and gate your own terminal sessions — no pipeline, no GitHub.
+#
+# Use this when you run coding agents yourself in separate terminals and want
+# Hakoniwa only as the virtual office and unified Approval Gate. Because this
+# file defines [[agents]] with no [[pipeline]], the PIPELINE panel stays hidden.
+#
+# Connect the tools you use from your project folder:
+#   hakoniwa connect claude --agent claude --gate
+#   hakoniwa connect gemini --agent gemini --gate
+#   hakoniwa connect codex --agent codex --gate
+# (Or swap in `antigravity` / `opencode` and update the matching [[agents]] entry.)
+#
+# Try it directly:  hakoniwa --config examples/local-watch-only.toml
+# Or copy it:       cp examples/local-watch-only.toml hakoniwa.toml
+
+[studio]
+title = "HAKONIWA"
+midnight_mode = false
+events_file = ".hakoniwa/events.jsonl"
+decisions_file = ".hakoniwa/decisions.jsonl"
+auto_spawn_agents = true         # extra HAKONIWA_AGENT_ID sessions get their own character
+idle_lounge_secs = 120
+notify = true                    # desktop notification and bell when an approval waits
+
+# Applies to connected Gemini CLI, Antigravity, and OpenCode sessions with `--gate`.
+# Protected files (.env, .git, hakoniwa.toml, ...) and shell commands still ask.
+[permissions]
+edits = "allow"
+
+[[agents]]
+id = "claude"
+name = "Claude"
+role = "dev"
+station = "DevDesk"
+hotkey = "1"
+hotkey_station = "Whiteboard"
+outfit = "#70C6FF"
+hair = "#2A2E3E"
+style = "glasses"
+prop = "notebook"
+harness = "claude"
+
+[[agents]]
+id = "gemini"
+name = "Gemini"
+role = "research"
+station = "Whiteboard"
+hotkey = "2"
+hotkey_station = "DevDesk"
+outfit = "#FF86B4"
+hair = "#5C382C"
+style = "ponytail"
+prop = "headphones"
+harness = "gemini"
+
+[[agents]]
+id = "codex"
+name = "Codex"
+role = "qa"
+station = "ServerRack"
+hotkey = "3"
+hotkey_station = "ApprovalGate"
+outfit = "#8AE8A8"
+hair = "#242830"
+style = "plain"
+prop = "tablet"
+harness = "codex"

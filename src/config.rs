@@ -2458,6 +2458,79 @@ APP_PORT = "{port_base}"
         );
     }
 
+    fn example_toml_paths() -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = fs::read_dir("examples")
+            .expect("examples/ directory should exist")
+            .map(|entry| entry.expect("readable entry in examples/").path())
+            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("toml"))
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn has_runnable_agent(cfg: &StudioConfig, target: &str) -> bool {
+        cfg.agents.iter().any(|agent| {
+            agent.harness.is_some()
+                && (agent.id.eq_ignore_ascii_case(target)
+                    || agent.name.eq_ignore_ascii_case(target)
+                    || agent.role.eq_ignore_ascii_case(target))
+        })
+    }
+
+    fn assert_stage_valid(
+        path: &Path,
+        cfg: &StudioConfig,
+        stage: &PipelineStageConfig,
+        is_local: bool,
+    ) {
+        assert!(
+            !is_local || (!stage.per_ticket && !stage.ship),
+            "{}: local example stage '{}' must not require GitHub (per_ticket/ship)",
+            path.display(),
+            stage.name
+        );
+        for target in stage.role.iter().chain(&stage.reviewers) {
+            assert!(
+                has_runnable_agent(cfg, target),
+                "{}: stage '{}' references '{}' without a matching runnable agent",
+                path.display(),
+                stage.name,
+                target
+            );
+        }
+    }
+
+    #[test]
+    fn example_configs_parse_cleanly() {
+        let paths = example_toml_paths();
+        assert!(
+            !paths.is_empty(),
+            "examples/ should contain at least one .toml config"
+        );
+        for path in &paths {
+            let cfg = StudioConfig::load_file(path)
+                .unwrap_or_else(|err| panic!("{} failed to parse: {err}", path.display()));
+            assert!(
+                !cfg.agents.is_empty(),
+                "{} must define at least one agent",
+                path.display()
+            );
+            let is_local = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("local-"));
+            for stage in &cfg.pipeline {
+                assert_stage_valid(path, &cfg, stage, is_local);
+            }
+        }
+        let watch_only = StudioConfig::load_file(Path::new("examples/local-watch-only.toml"))
+            .expect("local-watch-only.toml parses");
+        assert!(
+            watch_only.pipeline.is_empty(),
+            "watch-only example keeps the PIPELINE panel hidden"
+        );
+    }
+
     #[test]
     fn custom_four_agent_toml_parses_all_traits() {
         let toml = r##"

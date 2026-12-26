@@ -1,0 +1,64 @@
+# Local two-agent build and cross-harness review loop — no GitHub required.
+#
+# Use this when you already know what to build and want one agent to implement
+# it locally while a second harness reviews, blocks bugs, and gets one optional
+# pass to clean up nits before handing the diff back to you.
+#
+# Demonstrates mixing Claude Code and Codex (with per-agent `permission_mode`
+# and `effort`), `nit_round = true`, and a session `budget_usd` cap.
+#
+# Try it directly:  hakoniwa --config examples/local-review-loop.toml
+# Or copy it:       cp examples/local-review-loop.toml hakoniwa.toml
+
+[studio]
+title = "HAKONIWA"
+midnight_mode = false
+events_file = ".hakoniwa/events.jsonl"
+decisions_file = ".hakoniwa/decisions.jsonl"
+auto_spawn_agents = true
+idle_lounge_secs = 120
+budget_usd = 10.0                # stops new fix and nit rounds once reached
+
+[[agents]]
+id = "builder"
+name = "Builder"
+role = "dev"
+station = "DevDesk"
+hotkey = "1"
+hotkey_station = "Whiteboard"
+outfit = "#FF86B4"
+hair = "#5C382C"
+style = "ponytail"
+prop = "headphones"
+harness = "claude"
+effort = "medium"
+permission_mode = "accept-edits" # set per-agent because Codex has no permission_mode
+# worktree = ".worktrees/work"   # optional: isolate changes on a local git branch
+
+[[agents]]
+id = "reviewer"
+name = "Reviewer"
+role = "review"
+station = "ServerRack"
+hotkey = "2"
+hotkey_station = "ApprovalGate"
+outfit = "#8AE8A8"
+hair = "#242830"
+style = "cap"
+prop = "tablet"
+harness = "codex"                # or "gemini", "antigravity", "opencode"
+effort = "high"
+
+[[pipeline]]
+name = "build"
+role = "builder"
+prompt = "Implement the goal with unit tests covering the main paths and edge cases. Keep changes local: don't push or open pull requests."
+reviewers = ["reviewer"]
+max_fix_rounds = 2
+nit_round = true                 # lets Reviewer return `Verdict: pass with nits` once
+
+[[pipeline]]
+name = "verify"
+role = "reviewer"
+prompt = "Run the full test suite and summarise the local changes against the goal. Don't edit files; report anything that failed or still needs attention."
+gate = true                      # inspect the summary and `git diff` before committing locally

@@ -73,7 +73,7 @@ The built-in team (Sora, Mina and Ren) acts out a short story on a loop: a spec,
 
 ## Configure Agents (`hakoniwa.toml`)
 
-Edit [`hakoniwa.toml`](hakoniwa.toml) to customize studio settings, pipeline stages, and any number of agents — no recompilation needed:
+Edit [`hakoniwa.toml`](hakoniwa.toml) to customize studio settings, pipeline stages, and any number of agents — no recompilation needed. Not using GitHub Issues or pull requests? Ready-to-copy local configurations (single-agent, three-agent team, cross-harness review loop, and watch-only) live in [`examples/`](examples/README.md):
 
 ```toml
 [studio]
