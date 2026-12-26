@@ -121,8 +121,8 @@ pub struct Pending {
     /// The ticket it is for, on a `per_ticket` stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<u64>,
-    /// The folder it runs in, when not its agent's own: a review or fix runs where the work
-    /// it is about was done.
+    /// The folder it runs in, when not its agent's own: a review, fix or nit round runs where
+    /// the work it is about was done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<std::path::PathBuf>,
 }
@@ -147,17 +147,24 @@ impl Verdict {
 
 /// The verdict in a reviewer's reply: its last line that starts with `Verdict:`, in any
 /// case and markdown (`**Verdict:** block`). `None` when there is none, or it names
-/// neither verdict. Only the exact words `pass with nits` are [`Verdict::PassWithNits`]:
-/// reviewers often write `pass — minor nits below`, and that shouldn't cost a nit round.
+/// none of the verdicts. Only the exact words `pass with nits`, with or without one full
+/// stop, are [`Verdict::PassWithNits`]: reviewers often write `pass — minor nits below`, and
+/// that shouldn't cost a nit round.
 pub fn verdict(reply: &str) -> Option<Verdict> {
     let line = verdict_words(reply)?;
     let words = line.trim_start_matches(|c: char| c.is_whitespace() || ":*_`".contains(c));
-    if words == "pass with nits" {
+    if without_full_stop(words) == "pass with nits" {
         return Some(Verdict::PassWithNits);
     }
     let word = words.split(|c: char| !c.is_ascii_alphabetic()).next()?;
     let known = VERDICT_WORDS.iter().find(|(w, _)| *w == word);
     known.map(|&(_, verdict)| verdict)
+}
+
+/// `words` without the one full stop that may end them, before or after closing markdown.
+fn without_full_stop(words: &str) -> &str {
+    let words = words.strip_suffix('.').unwrap_or(words);
+    words.trim_end_matches(['*', '_', '`'])
 }
 
 /// The first word of a verdict, in its forms, and the verdict it gives.
@@ -293,6 +300,13 @@ pub enum Exchange {
     },
 }
 
+/// The nits a piece of work was sent back with, and what its worker answered.
+pub struct NitAnswer<'a> {
+    pub by: Option<&'a Speaker>,
+    pub text: &'a str,
+    pub nits: &'a [Reply],
+}
+
 /// How a reviewed piece of work (the whole stage's, or one ticket's) stands.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Review {
@@ -345,6 +359,23 @@ impl Review {
             text,
             nits: nits.collect(),
         });
+    }
+
+    /// What its nit round came to, once the worker answered: it has one at most.
+    pub fn nit_answer(&self) -> Option<NitAnswer<'_>> {
+        self.exchanges.iter().find_map(|turn| match turn {
+            Exchange::Nits { by, text, nits } => Some(NitAnswer {
+                by: by.as_ref(),
+                text,
+                nits,
+            }),
+            _ => None,
+        })
+    }
+
+    /// Its nit round started, and the worker hasn't answered yet.
+    fn answering_nits(&self) -> bool {
+        self.nit_round && self.nit_answer().is_none()
     }
 
     /// Takes in a reviewer's reply: into the findings, and into the round under way, which the
@@ -435,8 +466,7 @@ impl Review {
     /// Whether nits would get a nit round: the stage has them, the work had none yet, and
     /// the budget isn't spent.
     fn nit_round_due(&self, stage: &PipelineStageConfig, budget_spent: bool) -> bool {
-        let wanted = [stage.nit_round, !self.nit_round, !budget_spent];
-        wanted.iter().all(|&holds| holds)
+        stage.nit_round && !self.nit_round && !budget_spent
     }
 
     /// The round's verdict, from the first of these that holds: a review without a verdict
@@ -480,6 +510,8 @@ pub enum Standing {
     Reviewing,
     /// Back with its worker, for fix round [`Review::rounds`].
     Fixing,
+    /// Back with its worker, for its nit round: nothing blocks it.
+    AnsweringNits,
     /// Waits for you.
     Held,
     Passed,
@@ -506,6 +538,7 @@ impl Thread {
             (!live, Standing::Stopped),
             (review.held.is_some(), Standing::Held),
             (sent_back, Standing::Fixing),
+            (review.answering_nits(), Standing::AnsweringNits),
         ];
         let found = first_that_holds.into_iter().find(|(holds, _)| *holds);
         found.map_or(Standing::Reviewing, |(_, standing)| standing)
@@ -1146,18 +1179,54 @@ pub fn integrated_pr_body(t: &TicketRun, goal: &str, ig: &Integration) -> String
     body_with(t, goal, Some(note))
 }
 
+/// A pull request's body: the issue it closes comes first, as a body over GitHub's limit is
+/// cut at its end. After a nit round it shows the nits and the worker's answer, before the
+/// latest reviews, which may no longer mention them.
 fn body_with(t: &TicketRun, goal: &str, note: Option<String>) -> String {
     let mut out = format!("Closes #{}.", t.ticket.number);
     if let Some(note) = note {
         out.push_str(&format!("\n\n{note}"));
     }
     out.push_str(&format!("\n\nPart of: {}", goal.trim()));
-    if let Some(result) = t.result.as_deref().filter(|r| !r.trim().is_empty()) {
-        out.push_str(&format!("\n\n## What was done\n\n{}", result.trim()));
+    let answered = t.review.nit_answer();
+    let done = what_was_done(t.result.as_deref().unwrap_or_default(), answered.as_ref());
+    if !done.is_empty() {
+        out.push_str(&format!("\n\n## What was done\n\n{done}"));
+    }
+    if let Some(answered) = answered {
+        push_nit_answer(&mut out, &answered);
+        out.push_str("\n\n## Latest reviews");
     }
     push_reviews(&mut out, &t.review.findings);
     out.push_str("\n\n---\n_Opened by a Hakoniwa pipeline._");
     out
+}
+
+/// The `result` of a piece of work, without the answer to its nits: a pull request shows that
+/// next to them.
+fn what_was_done(result: &str, answered: Option<&NitAnswer>) -> String {
+    let answer = answered.map_or(String::new(), |a| nit_round_result(a.text));
+    // A result that starts with the answer (the work's own reply was empty) lost the blank line
+    // before it if a fix round followed.
+    let result = format!("\n\n{}", result.trim_start());
+    result.replacen(&answer, "", 1).trim().to_string()
+}
+
+/// Appends the nits, as their reviewers wrote them, and what the worker answered.
+fn push_nit_answer(out: &mut String, answered: &NitAnswer) {
+    out.push_str("\n\n## Nits and the answers to them");
+    for nit in answered.nits {
+        push_review(out, &nit.by.name, &nit.text);
+    }
+    let by = answered
+        .by
+        .map_or(String::new(), |by| format!(" by {}", by.name));
+    out.push_str(&format!("\n\nAnswer{by}:\n{}", answered.text.trim()));
+}
+
+/// What the worker's answer to its nits adds to the result of its work.
+pub fn nit_round_result(answer: &str) -> String {
+    format!("\n\nAfter the nit round:\n{}", answer.trim())
 }
 
 /// `#1, #2`.
@@ -1197,8 +1266,12 @@ fn suite_note(test: Option<&str>) -> String {
 
 fn push_reviews(out: &mut String, findings: &[(String, String)]) {
     for (who, text) in findings {
-        out.push_str(&format!("\n\nReview by {who}:\n{}", text.trim()));
+        push_review(out, who, text);
     }
+}
+
+fn push_review(out: &mut String, who: &str, text: &str) {
+    out.push_str(&format!("\n\nReview by {who}:\n{}", text.trim()));
 }
 
 /// Why the words after `/pipeline --from` start nothing.
@@ -1640,6 +1713,14 @@ mod tests {
             ("Verdict: pass with nits", Some(Verdict::PassWithNits)),
             ("**Verdict:** Pass With Nits", Some(Verdict::PassWithNits)),
             ("`Verdict: pass with nits`", Some(Verdict::PassWithNits)),
+            // An agent easily ends it with a full stop, in or out of the markdown.
+            ("Verdict: pass with nits.", Some(Verdict::PassWithNits)),
+            ("**Verdict: pass with nits.**", Some(Verdict::PassWithNits)),
+            ("**Verdict: pass with nits**.", Some(Verdict::PassWithNits)),
+            ("Verdict: pass with nits..", Some(Verdict::Pass)),
+            ("Verdict: pass with nits!", Some(Verdict::Pass)),
+            ("Verdict: pass with nits. Thanks", Some(Verdict::Pass)),
+            ("Verdict: pass — nits below", Some(Verdict::Pass)),
             ("Verdict: pass, with nits", Some(Verdict::Pass)),
             ("Verdict: pass with nits and more", Some(Verdict::Pass)),
             ("Verdict: pass — minor nits below", Some(Verdict::Pass)),
@@ -2056,11 +2137,8 @@ mod tests {
             review: review.clone(),
             failed: None,
         };
-        assert_ne!(
-            during.standing(true),
-            Standing::Fixing,
-            "a nit round isn't a fix round"
-        );
+        assert_eq!(during.standing(true), Standing::AnsweringNits);
+        assert_eq!(during.standing(false), Standing::Stopped);
         review.nits_in(who("Mina"), "Renamed it.".into());
         assert_eq!(
             review.exchanges.last(),
@@ -2611,6 +2689,15 @@ mod tests {
             parents: vec![],
             unlabelled: false,
         });
+        // Without a nit round, no part of the body is about one.
+        t1.review.findings = vec![("Ren".into(), "Nit: rename x.\nVerdict: pass".into())];
+        assert_eq!(
+            pr_body(&t1, "goal", None),
+            "Closes #1.\n\nPart of: goal\n\n## What was done\n\nImplemented it.\n\n\
+             Review by Ren:\nNit: rename x.\nVerdict: pass\n\n---\n\
+             _Opened by a Hakoniwa pipeline._"
+        );
+
         let stacked = pr_body(&t2, "goal", Some(&t1));
         assert!(stacked.contains("Closes #2."));
         assert!(stacked.contains("Stacked on https://github.com/o/r/pull/1 (`hakoniwa/issue-1`)"));

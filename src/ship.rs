@@ -499,6 +499,41 @@ mod tests {
     }
 
     #[test]
+    fn a_long_pull_request_body_is_cut_and_still_closes_its_issue() {
+        use crate::pipeline::{Speaker, Ticket, TicketRun, pr_body};
+        let (work, tools) = repo("long-body", "");
+        prepare(&tools, &work).unwrap();
+        fs::write(work.join("a.txt"), "a\n").unwrap();
+        let mut run = TicketRun::new(Ticket {
+            number: 12,
+            title: "Ticket 12".into(),
+            parents: vec![],
+            unlabelled: false,
+        });
+        let who = |name: &str| Speaker {
+            id: None,
+            name: name.into(),
+        };
+        let nit = "Name it.\nVerdict: pass with nits";
+        run.review.reply_in(who("Ren"), nit.into());
+        run.review
+            .nits_in(who("Mina"), "é".repeat(2 * MAX_BODY_CHARS));
+        let req = ShipRequest {
+            body: pr_body(&run, "goal", None),
+            ..request(12, "main")
+        };
+        ship(&tools, &work, &req).unwrap();
+        let log = gh_calls(&work).join("\n");
+        let (_, sent) = log.split_once("--body ").unwrap();
+        let (body, _) = sent.split_once("\nissue edit").unwrap();
+        assert_eq!(body.chars().count(), MAX_BODY_CHARS);
+        assert!(body.starts_with("Closes #12.\n"));
+        assert!(body.contains("Review by Ren:\nName it."));
+        assert!(body.contains("Answer by Mina:\né"));
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
     fn a_ticket_worked_unlabelled_ships_without_touching_its_labels() {
         let (work, tools) = repo("unlabelled", "");
         prepare(&tools, &work).unwrap();

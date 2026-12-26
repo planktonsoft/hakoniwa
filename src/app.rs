@@ -89,8 +89,8 @@ impl ApprovalRequest {
 pub struct SpeechBubble {
     pub text: String,
     pub expires_at: Instant,
-    /// A digest of a review or fix reply: it outlasts its agent's walk to the Lounge, which
-    /// can come just before or after the run ends.
+    /// A digest of a review, fix or nit round reply: it outlasts its agent's walk to the
+    /// Lounge, which can come just before or after the run ends.
     pub keep_in_lounge: bool,
 }
 
@@ -150,7 +150,7 @@ pub struct ReviewThread {
     pub max_rounds: Option<u32>,
     pub standing: Standing,
     pub worker: Option<Speaker>,
-    /// Who reviews or fixes it now.
+    /// Who reviews it, fixes it or answers its nits now.
     pub busy: Vec<Speaker>,
     pub thread: Thread,
 }
@@ -1758,8 +1758,8 @@ impl App {
         }
     }
 
-    /// Says in the log what became of a run. A review or fix reply gets a digest instead of
-    /// its `✓` line (see [`Self::log_digest`]).
+    /// Says in the log what became of a run. A review, fix or nit round reply gets a
+    /// digest instead of its `✓` line (see [`Self::log_digest`]).
     fn log_run_notes(&mut self, idx: Option<usize>, name: &str, update: &RunUpdate) {
         if self.digested(update) {
             return;
@@ -1769,7 +1769,7 @@ impl App {
         }
     }
 
-    /// Whether a run that ended well is a review or fix run of the chain.
+    /// Whether a run that ended well is a review, fix or nit round run of the chain.
     fn digested(&self, update: &RunUpdate) -> bool {
         let RunUpdate::Finished(rec) = update else {
             return false;
@@ -2116,8 +2116,8 @@ impl App {
         }
     }
 
-    /// Who reviews or fixes a piece of the current stage's work now, or will once its
-    /// worktree is ready.
+    /// Who reviews, fixes or answers the nits of a piece of the current stage's work now, or
+    /// will once its worktree is ready.
     fn busy_on(&self, ticket: Option<u64>) -> Vec<Speaker> {
         let chain = self.chain.iter();
         chain
@@ -3512,8 +3512,8 @@ impl App {
         }
     }
 
-    /// Says what a review or fix reply comes to, under the tag of the agent who wrote it and
-    /// in its bubble. The stage's own work has no digest: its `✓` line says it.
+    /// Says what a review, fix or nit round reply comes to, under the tag of the agent who
+    /// wrote it and in its bubble. The stage's own work has no digest: its `✓` line says it.
     fn log_digest(&mut self, kind: RunKind, ticket: Option<u64>, by: &Speaker, text: &str) {
         let round = self.review_of(ticket).map_or(0, |r| r.rounds);
         let Some(gist) = self.stage().and_then(|s| digest(kind, text, round, s)) else {
@@ -3576,11 +3576,7 @@ impl App {
         let (result, review) = self.chain.as_mut()?.unit_mut(ticket)?;
         review.nits_in(by, text.to_string());
         let done = result.take().unwrap_or_default();
-        *result = Some(format!(
-            "{}\n\nAfter the nit round:\n{}",
-            done.trim(),
-            text.trim()
-        ));
+        *result = Some(done.trim().to_string() + &crate::pipeline::nit_round_result(text));
         self.start_review(ticket);
         Some(())
     }
@@ -9340,6 +9336,88 @@ reviewers = ["security", "qa"]
                 "round 1 Kai pass with nits: Name it `parse`.",
             ]]
         );
+    }
+
+    #[test]
+    fn a_tickets_pull_request_shows_its_nits_next_to_the_answers() {
+        let mut app = ship_app();
+        app.stages[1].nit_round = true;
+        let first = up_to_first_ticket(&mut app);
+        finish(&mut app, "dev", &first.2, true, "Login fixed.");
+        step(&mut app, "sec", NITS);
+        step(&mut app, "dev", "1. Renamed it.\n2. Kept: it is public.");
+        // The review after it blocks, and the last one doesn't mention the nits.
+        step(&mut app, "sec", "Broke the build.\nVerdict: block");
+        step(&mut app, "dev", "Builds again.");
+        step(&mut app, "sec", PASS);
+        let (_, req) = ship_asked(&mut app);
+        let (_, done) = req.body.split_once("\n\n## What was done\n\n").unwrap();
+        assert!(req.body.starts_with("Closes #9.\n\n"), "{}", req.body);
+        assert_eq!(
+            done,
+            "Login fixed.\n\nAfter fix round 1:\nBuilds again.\n\n\
+             ## Nits and the answers to them\n\n\
+             Review by Kai:\nName it `parse`.\nVerdict: pass with nits\n\n\
+             Answer by Mina:\n1. Renamed it.\n2. Kept: it is public.\n\n\
+             ## Latest reviews\n\nReview by Kai:\nFine.\nVerdict: pass\n\n\
+             ---\n_Opened by a Hakoniwa pipeline._"
+        );
+    }
+
+    #[test]
+    fn a_pull_request_has_the_answer_to_its_nits_once_whatever_the_other_replies_said() {
+        let block = "Broke the build.\nVerdict: block";
+        for work in ["Login fixed.", "", " \n"] {
+            for fixes in 0..3 {
+                let mut app = ship_app();
+                app.stages[1].nit_round = true;
+                let first = up_to_first_ticket(&mut app);
+                finish(&mut app, "dev", &first.2, true, work);
+                step(&mut app, "sec", NITS);
+                step(&mut app, "dev", "Renamed it.");
+                for _ in 0..fixes {
+                    step(&mut app, "sec", block);
+                    step(&mut app, "dev", "Builds again.");
+                }
+                step(&mut app, "sec", PASS);
+                let (_, req) = ship_asked(&mut app);
+                let about = format!("work {work:?}, {fixes} fixes: {}", req.body);
+                assert_eq!(req.body.matches("Renamed it.").count(), 1, "{about}");
+                assert_eq!(req.body.matches("Builds again.").count(), fixes, "{about}");
+                assert!(req.body.contains("Answer by Mina:\nRenamed it."), "{about}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_integrated_tickets_pull_request_shows_its_nits_next_to_the_answers() {
+        let mut app = pool_app("");
+        app.stages[1].ship = true;
+        app.stages[1].nit_round = true;
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A")].into()));
+        ready_all(&mut app);
+        for (agent, text) in [
+            ("dev", "Did A."),
+            ("rev", NITS),
+            ("dev", "Kept: it is public."),
+            ("rev", PASS),
+        ] {
+            let (tag, _) = run_of(&runs_with_folders(&mut app), agent);
+            finish(&mut app, agent, &tag, true, text);
+        }
+        let asked = integration_asked(&mut app);
+        app.apply_worktree_answer(&asked[0].0, integrated(&[1], None, Some(Ok(()))));
+        let body = &ships_asked(&mut app)[0].4;
+        assert!(body.starts_with("Closes #1.\n\nIntegrated on"), "{body}");
+        assert!(
+            body.contains(
+                "Review by Ren:\nName it `parse`.\nVerdict: pass with nits\n\n\
+                 Answer by Mina:\nKept: it is public."
+            ),
+            "{body}"
+        );
+        assert_eq!(body.matches("Kept: it is public.").count(), 1, "{body}");
     }
 
     #[test]

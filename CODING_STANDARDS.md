@@ -4,7 +4,7 @@ Read this when reviewing a change. It holds the judgement calls a reviewer makes
 
 ## What blocks
 
-A pipeline sends work back only when a review blocks it: nits on a passing review never reach the author. So these must be fixed before a change passes, however small:
+A pipeline sends work back to be fixed only when a review blocks it: nits on a passing review reach the author at most once, and the author may decline them. So these must be fixed before a change passes, however small:
 
 - A break of any rule below.
 - Wrong behaviour for an input that can really occur.
