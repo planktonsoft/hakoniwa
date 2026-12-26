@@ -38,6 +38,9 @@ pub enum Phase {
     /// A file saved in it can't be read by a Hakoniwa older than this phase, as with
     /// `Unlisted`.
     Unlabelled,
+    /// Waiting for Y/N on shipping a finished ticket again: a git or `gh` step failed. A file
+    /// saved in it can't be read by a Hakoniwa older than this phase, as with `Unlisted`.
+    Unshipped,
     /// A parallel stage's tickets are being merged and tested together.
     Integrate,
 }
@@ -753,6 +756,9 @@ pub struct PipelineState {
     /// On a `ship` stage: the tag of the git work it is waiting for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shipping: Option<String>,
+    /// Which ticket couldn't be shipped and why, while you decide whether to try again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_error: Option<String>,
     /// On a `ship` stage: the default branch, once the folder is ready for the first ticket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
@@ -786,6 +792,7 @@ impl PipelineState {
             list_error: None,
             awaiting: Vec::new(),
             shipping: None,
+            ship_error: None,
             default_branch: None,
             integration: None,
             archive: Vec::new(),
@@ -818,6 +825,7 @@ impl PipelineState {
         self.tickets = None;
         self.listing = None;
         self.list_error = None;
+        self.ship_error = None;
         self.awaiting = Vec::new();
         if per_ticket {
             self.integration = None;
@@ -828,6 +836,12 @@ impl PipelineState {
     pub fn list_failure(&self) -> String {
         let why = self.list_error.as_deref();
         why.unwrap_or("couldn't list tickets").to_string()
+    }
+
+    /// Which ticket couldn't be shipped and why, for the question and the log.
+    pub fn ship_failure(&self) -> String {
+        let why = self.ship_error.as_deref();
+        why.unwrap_or("couldn't open a pull request").to_string()
     }
 
     /// Takes the runs that were out, and those waiting for a worktree, to start them again.

@@ -16,6 +16,7 @@
 //!   moving a branch that is already shipped. An issue that had the `ready-for-agent` label
 //!   loses it: it isn't waiting for an agent any more. One worked without it keeps its labels.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
@@ -51,6 +52,34 @@ pub struct Shipped {
     pub url: String,
     /// Something that went wrong after the pull request was open (the label stayed).
     pub warning: Option<String>,
+}
+
+/// Why a ticket has no pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShipError {
+    /// Its work changed nothing, so shipping it again can't help.
+    NoChanges { ticket: u64 },
+    /// A git or `gh` step failed. That often passes (a rate limit, no network) or can be put
+    /// right, and [`ship`] is safe to repeat.
+    Failed(String),
+}
+
+impl fmt::Display for ShipError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoChanges { ticket } => write!(
+                f,
+                "#{ticket} left no changes, so there is no pull request to open"
+            ),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<String> for ShipError {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
 }
 
 /// The folder is ready for the first ticket.
@@ -96,7 +125,7 @@ impl Stashed {
 pub enum ShipAnswer {
     /// The folder is ready.
     Prepared(Result<Prepared, String>),
-    Shipped(Result<Shipped, String>),
+    Shipped(Result<Shipped, ShipError>),
 }
 
 /// The programs to run.
@@ -229,8 +258,9 @@ fn move_to_default(tools: &Tools, dir: &Path) -> Result<String, String> {
     Ok(default)
 }
 
-/// Commits, pushes and opens the pull request for a ticket's work.
-pub fn ship(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<Shipped, String> {
+/// Commits, pushes and opens the pull request for a ticket's work. Safe to repeat after any
+/// step failed: what is done already is found and kept.
+pub fn ship(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<Shipped, ShipError> {
     let n = req.ticket.to_string();
     let branch = branch_name(req.ticket);
     commit_ticket(tools, dir, req, &branch)?;
@@ -270,14 +300,16 @@ fn commit_ticket(tools: &Tools, dir: &Path, req: &ShipRequest, branch: &str) -> 
 }
 
 /// Pushes the ticket's branch, unless it has nothing the base branch lacks.
-fn push_branch(tools: &Tools, dir: &Path, req: &ShipRequest, branch: &str) -> Result<(), String> {
+fn push_branch(
+    tools: &Tools,
+    dir: &Path,
+    req: &ShipRequest,
+    branch: &str,
+) -> Result<(), ShipError> {
     let git = |args: &[&str]| run(&tools.git, dir, args);
     let range = format!("origin/{}..HEAD", req.base_branch);
     if git(&["rev-list", "--count", &range])? == "0" {
-        return Err(format!(
-            "#{} left no changes, so there is no pull request to open",
-            req.ticket
-        ));
+        return Err(ShipError::NoChanges { ticket: req.ticket });
     }
     git(&["push", "--quiet", "--set-upstream", "origin", branch])?;
     // The next ticket's commits must not move a branch that is already shipped.
@@ -351,7 +383,9 @@ impl Shipper {
     pub fn ship(&self, tag: String, dir: Result<PathBuf, String>, req: ShipRequest) {
         let (tools, tx) = (self.tools.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let answer = dir.and_then(|d| ship(&tools, &d, &req));
+            let answer = dir
+                .map_err(ShipError::from)
+                .and_then(|d| ship(&tools, &d, &req));
             let _ = tx.send((tag, ShipAnswer::Shipped(answer)));
         });
     }
@@ -531,6 +565,31 @@ mod tests {
     }
 
     #[test]
+    fn a_ship_step_that_failed_at_any_point_can_be_repeated() {
+        let (work, mut tools) = repo("again", "");
+        let working_gh = tools.gh.clone();
+        prepare(&tools, &work).unwrap();
+        fs::write(work.join("a.txt"), "a\n").unwrap();
+        let origin = git(&work, &["remote", "get-url", "origin"]);
+
+        // The push fails, then `gh`, then everything works.
+        git(&work, &["remote", "set-url", "origin", "/nowhere"]);
+        let err = ship(&tools, &work, &request(12, "main")).unwrap_err();
+        assert!(matches!(&err, ShipError::Failed(e) if e.starts_with("git push failed")));
+        git(&work, &["remote", "set-url", "origin", &origin]);
+        tools.gh = PathBuf::from("/no/such/gh");
+        let err = ship(&tools, &work, &request(12, "main")).unwrap_err();
+        assert!(matches!(&err, ShipError::Failed(e) if e.contains("/no/such/gh")));
+        tools.gh = working_gh;
+        let shipped = ship(&tools, &work, &request(12, "main")).unwrap();
+        assert_eq!(shipped.url, "https://github.com/o/r/pull/7");
+
+        let commits = git(&work, &["log", "--format=%s", "origin/main..HEAD"]);
+        assert_eq!(commits, "Ticket 12", "committed once");
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
     fn the_restore_command_never_names_the_stash_by_digits_alone() {
         let command = |commit: &str| {
             let stashed = Stashed {
@@ -599,7 +658,8 @@ mod tests {
         let (work, tools) = repo("refuse", "");
         assert_eq!(prepare(&tools, &work).unwrap().stashed, None);
         let err = ship(&tools, &work, &request(12, "main")).unwrap_err();
-        assert!(err.contains("#12 left no changes"), "{err}");
+        assert_eq!(err, ShipError::NoChanges { ticket: 12 });
+        assert!(err.to_string().contains("#12 left no changes"), "{err}");
         assert!(gh_calls(&work).is_empty());
         let _ = fs::remove_dir_all(work.parent().unwrap());
     }

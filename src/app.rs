@@ -20,7 +20,7 @@ use crate::{
         Standing, Thread, Ticket, TicketRun,
     },
     prompt::Prompt,
-    ship::{Prepared, ShipAnswer, Shipped},
+    ship::{Prepared, ShipAnswer, ShipError, Shipped},
     skills::{Skill, SkillIndex},
     studio_renderer::{IsometricAgent, WALK_SPEED},
     tickets::TicketList,
@@ -249,34 +249,46 @@ pub enum WorktreeAction {
 /// The request id of a `/pipeline` gate in the approval queue.
 const PIPELINE_GATE: &str = "pipeline-gate";
 
-/// What your Y and N do in a phase that asks you something.
+/// The question of a phase that asks you something, and what your Y and N do there.
 struct GateAnswers {
     phase: Phase,
+    /// Puts the question in the approval bar, also after a restart.
+    ask: fn(&mut App),
     yes: fn(&mut App),
     no: fn(&mut App),
 }
 
-/// Each phase that asks you, and what your answer does there. `[A]` answers Y once.
-const GATE_ANSWERS: [GateAnswers; 4] = [
+/// Each phase that asks you, its question, and what your answer does there. `[A]` answers Y once.
+const GATE_ANSWERS: [GateAnswers; 5] = [
     GateAnswers {
         phase: Phase::Gate,
+        ask: App::open_gate,
         yes: App::advance,
         no: |app| app.rejected(Phase::Gate),
     },
     GateAnswers {
         phase: Phase::Hold,
+        ask: App::open_hold,
         yes: App::go_on_anyway,
         no: |app| app.rejected(Phase::Hold),
     },
     GateAnswers {
         phase: Phase::Unlisted,
+        ask: App::ask_to_list_again,
         yes: App::begin_stage,
         no: App::give_up_listing,
     },
     GateAnswers {
         phase: Phase::Unlabelled,
+        ask: App::ask_to_work_unlabelled,
         yes: App::work_unlabelled_anyway,
         no: App::leave_out_unlabelled,
+    },
+    GateAnswers {
+        phase: Phase::Unshipped,
+        ask: App::ask_to_ship_again,
+        yes: App::ship_again,
+        no: App::give_up_shipping,
     },
 ];
 
@@ -2219,7 +2231,7 @@ impl App {
     fn resume_phase(&mut self, phase: Phase, stopped: Vec<Pending>) {
         match phase {
             Phase::Main | Phase::Review => self.resume_work(phase, stopped),
-            Phase::Gate | Phase::Hold | Phase::Unlisted | Phase::Unlabelled => {
+            Phase::Gate | Phase::Hold | Phase::Unlisted | Phase::Unlabelled | Phase::Unshipped => {
                 self.ask_again(phase)
             }
             Phase::Integrate => self.resume_integration(),
@@ -2228,11 +2240,8 @@ impl App {
 
     /// Puts the question the chain waited on back in the approval bar.
     fn ask_again(&mut self, phase: Phase) {
-        match phase {
-            Phase::Gate => self.open_gate(),
-            Phase::Unlisted => self.ask_to_list_again(),
-            Phase::Unlabelled => self.ask_to_work_unlabelled(),
-            _ => self.open_hold(),
+        if let Some(a) = GATE_ANSWERS.iter().find(|a| a.phase == phase) {
+            (a.ask)(self);
         }
     }
 
@@ -3929,18 +3938,62 @@ impl App {
         current.map(|t| t.ticket.clone())
     }
 
-    fn ticket_shipped(&mut self, answer: Result<Shipped, String>) {
+    fn ticket_shipped(&mut self, answer: Result<Shipped, ShipError>) {
         let Some(ticket) = self.shipping_ticket() else {
             return;
         };
         match answer {
             Ok(shipped) => self.pull_request_opened(&ticket, shipped),
-            Err(e) => self.fail_stage(format!(
-                "{}: couldn't open its pull request: {}",
-                ticket.heading(),
-                first_line(&e)
-            )),
+            Err(e) => self.not_shipped(&ticket, &e),
         }
+    }
+
+    /// A git or `gh` step that failed waits for you. A ticket that left no changes fails the
+    /// stage: trying again would end the same.
+    fn not_shipped(&mut self, ticket: &Ticket, error: &ShipError) {
+        let why = format!(
+            "{}: couldn't open its pull request: {}",
+            ticket.heading(),
+            on_one_line(&error.to_string())
+        );
+        if matches!(error, ShipError::NoChanges { .. }) {
+            return self.fail_stage(why);
+        }
+        if let Some(chain) = &mut self.chain {
+            chain.ship_error = Some(why);
+        }
+        self.ask_to_ship_again();
+    }
+
+    /// A finished ticket that couldn't be shipped waits for you: ending the chain would throw
+    /// away its work and review, which are paid for. Your Y repeats only the ship step, your N
+    /// fails the stage.
+    fn ask_to_ship_again(&mut self) {
+        let stage = self.unit_label(None);
+        let Some(chain) = &mut self.chain else { return };
+        chain.phase = Phase::Unshipped;
+        self.chain_changed = true;
+        let why = chain.ship_failure();
+        self.ask_at_gate(format!("Pipeline: {stage}: {why}. Try again?"));
+    }
+
+    /// Your Y on shipping the ticket again.
+    fn ship_again(&mut self) {
+        let Some(chain) = &mut self.chain else { return };
+        chain.phase = Phase::Main;
+        chain.ship_error = None;
+        self.chain_changed = true;
+        if self.parallel() {
+            self.after_integration();
+        } else {
+            self.continue_tickets();
+        }
+    }
+
+    /// Your N on shipping the ticket again.
+    fn give_up_shipping(&mut self) {
+        let Some(chain) = &self.chain else { return };
+        self.fail_stage(chain.ship_failure());
     }
 
     fn pull_request_opened(&mut self, ticket: &Ticket, shipped: Shipped) {
@@ -4272,7 +4325,7 @@ impl App {
     fn waiting_status(&self, chain: &PipelineState) -> String {
         match chain.phase {
             Phase::Integrate => integrating_status(chain),
-            Phase::Hold | Phase::Unlisted => {
+            Phase::Hold | Phase::Unlisted | Phase::Unshipped => {
                 format!("waiting for you on {}", self.asking_about(chain))
             }
             phase => phase_status(phase).to_string(),
@@ -4283,6 +4336,8 @@ impl App {
     fn asking_about(&self, chain: &PipelineState) -> &'static str {
         if chain.phase == Phase::Unlisted {
             "its ticket list"
+        } else if chain.phase == Phase::Unshipped {
+            "a ticket's pull request"
         } else if self.integration_asking().is_some() {
             "the integration"
         } else {
@@ -4845,6 +4900,14 @@ fn phase_status(phase: Phase) -> &'static str {
         Phase::Unlabelled => "asking about unlabelled tickets",
         _ => "waiting at the gate",
     }
+}
+
+/// All of a program's error on one line, without git's `hint:` lines. Git's reason isn't on
+/// its first line: a rejected push starts with `To <url>`.
+fn on_one_line(error: &str) -> String {
+    let lines = error.lines().map(str::trim);
+    let kept = lines.filter(|l| !l.is_empty() && !l.starts_with("hint:"));
+    kept.collect::<Vec<_>>().join(" ")
 }
 
 /// The first line of `text`, cut to fit one activity-log line.
@@ -6454,25 +6517,254 @@ role = "qa"
                 .contains("tdd failed: couldn't get the folder ready: couldn't tell origin's")
         }));
 
-        let mut app = ship_app();
-        let first = up_to_first_ticket(&mut app);
-        finish(&mut app, "dev", &first.2, true, "Login fixed.");
-        let review = runs_asked(&mut app);
-        finish(&mut app, "sec", &review[0].2, true, PASS);
-        let (tag, _) = ship_asked(&mut app);
+        // A ticket without changes has nothing to open, however often you try.
+        let (mut app, tag) = shipping_in_turn();
         app.apply_ship_answer(
             &tag,
-            ShipAnswer::Shipped(Err("git push failed: rejected".into())),
+            ShipAnswer::Shipped(Err(crate::ship::ShipError::NoChanges { ticket: 9 })),
         );
         assert!(app.chain.is_none());
-        assert!(
-            app.logs.iter().any(|l| l.text.contains(
-                "#9 Fix login: couldn't open its pull request: git push failed: rejected"
-            ))
-        );
+        assert_eq!(app.approval_count(), 0, "nothing to try again");
+        assert_eq!(statuses(&app), [Done, Failed, Pending]);
+        assert!(has_log(
+            &app,
+            "[Pipeline] tdd failed: #9 Fix login: couldn't open its pull request: #9 left no \
+             changes, so there is no pull request to open"
+        ));
         assert!(
             runs_asked(&mut app).is_empty(),
             "#12 doesn't start on a failed ticket"
+        );
+    }
+
+    /// `ship_app` with #9 worked and reviewed, and the tag of the ship step it waits for.
+    fn shipping_in_turn() -> (App, String) {
+        let mut app = ship_app();
+        let tag = ship_first_in_turn(&mut app);
+        (app, tag)
+    }
+
+    fn ship_first_in_turn(app: &mut App) -> String {
+        let first = up_to_first_ticket(app);
+        finish(app, "dev", &first.2, true, "Login fixed.");
+        let review = runs_asked(app);
+        finish(app, "sec", &review[0].2, true, PASS);
+        ship_asked(app).0
+    }
+
+    fn ship_pool_app() -> App {
+        let mut app = pool_app("");
+        app.stages[1].ship = true;
+        app
+    }
+
+    /// `ship_pool_app` with #1 and #2 integrated, and the tag of #1's ship step.
+    fn shipping_a_pool() -> (App, String) {
+        let mut app = ship_pool_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")].into()));
+        work_all(&mut app);
+        let asked = integration_asked(&mut app);
+        app.apply_worktree_answer(&asked[0].0, integrated(&[1, 2], None, Some(Ok(()))));
+        let tag = ships_asked(&mut app)[0].0.clone();
+        (app, tag)
+    }
+
+    const RATE_LIMIT: &str = "gh pr failed: GraphQL: API rate limit already exceeded";
+
+    fn unshipped(why: &str) -> crate::ship::ShipAnswer {
+        crate::ship::ShipAnswer::Shipped(Err(why.to_string().into()))
+    }
+
+    /// Both ways a stage ships, each with its app, its first ticket and that ticket's heading.
+    type Shipping = (fn() -> (App, String), fn() -> App, u64, &'static str);
+    const SHIPPING: [Shipping; 2] = [
+        (shipping_in_turn, ship_app, 9, "#9 Fix login"),
+        (shipping_a_pool, ship_pool_app, 1, "#1 A"),
+    ];
+
+    #[test]
+    fn a_ship_step_that_fails_asks_you_and_your_y_repeats_only_that_step() {
+        for (start, _, n, heading) in SHIPPING {
+            let (mut app, tag) = start();
+            app.apply_ship_answer(&tag, unshipped(RATE_LIMIT));
+            assert_eq!(statuses(&app), [Done, Active, Pending]);
+            assert_eq!(app.approval_count(), 1);
+            assert_eq!(
+                app.current_approval().unwrap().summary,
+                format!(
+                    "Pipeline: tdd: {heading}: couldn't open its pull request: {RATE_LIMIT}. \
+                     Try again?"
+                )
+            );
+            assert!(app.take_run_actions().is_empty(), "not before you answer");
+            command(&mut app, "/pipeline");
+            assert!(
+                app.last_log()
+                    .contains("is waiting for you on a ticket's pull request"),
+                "{}",
+                app.last_log()
+            );
+            // A late answer to the step that failed changes nothing.
+            app.apply_ship_answer(&tag, shipped(n, 1));
+            assert_eq!(app.approval_count(), 1);
+
+            app.approve(true);
+            let actions = app.take_run_actions();
+            assert!(
+                matches!(
+                    actions.as_slice(),
+                    [RunAction::Ticket(TicketAction::Ship { request, .. })] if request.ticket == n
+                ),
+                "no agent runs again: {actions:?}"
+            );
+            assert_eq!(app.approval_count(), 0);
+        }
+    }
+
+    #[test]
+    fn however_often_shipping_fails_your_y_asks_for_the_same_pull_request_and_goes_on() {
+        for (start, _, n, _) in SHIPPING {
+            let after = |failures: usize| {
+                let (mut app, mut tag) = start();
+                let mut asked = Vec::new();
+                for i in 0..failures {
+                    app.apply_ship_answer(&tag, unshipped(&format!("failure {i}")));
+                    let summary = &app.current_approval().unwrap().summary;
+                    assert!(summary.contains(&format!("failure {i}")), "{summary}");
+                    app.approve(true);
+                    let mut ships = ships_asked(&mut app);
+                    assert_eq!(ships.len(), 1);
+                    let ship = ships.remove(0);
+                    tag = ship.0;
+                    asked.push((ship.1, ship.2, ship.3, ship.4));
+                }
+                assert!(asked.windows(2).all(|w| w[0] == w[1]), "{asked:?}");
+                app.apply_ship_answer(&tag, shipped(n, 1));
+                let next: Vec<_> = ships_asked(&mut app).into_iter().map(|s| s.1).collect();
+                let runs: Vec<_> = runs_asked(&mut app)
+                    .into_iter()
+                    .map(|(agent, prompt, _)| (agent, prompt))
+                    .collect();
+                (runs, next)
+            };
+            let straight = after(0);
+            assert_eq!(straight.0.len() + straight.1.len(), 1, "the next ticket");
+            for failures in 1..5 {
+                assert_eq!(after(failures), straight, "after {failures} failures");
+            }
+        }
+    }
+
+    #[test]
+    fn your_n_on_a_ship_step_that_failed_fails_the_stage() {
+        for (start, _, _, heading) in SHIPPING {
+            let (mut app, tag) = start();
+            app.apply_ship_answer(&tag, unshipped(RATE_LIMIT));
+            app.approve(false);
+            assert!(app.chain.is_none());
+            assert_eq!(statuses(&app), [Done, Failed, Pending]);
+            assert!(has_log(
+                &app,
+                &format!(
+                    "[Pipeline] tdd failed: {heading}: couldn't open its pull request: {RATE_LIMIT}"
+                )
+            ));
+            assert!(app.take_run_actions().is_empty());
+
+            // `/pipeline stop` takes the question back.
+            let (mut app, tag) = start();
+            app.apply_ship_answer(&tag, unshipped(RATE_LIMIT));
+            command(&mut app, "/pipeline stop");
+            assert!(app.chain.is_none());
+            assert_eq!(app.approval_count(), 0);
+        }
+    }
+
+    #[test]
+    fn a_restart_asks_again_about_a_ship_step_that_failed_and_starts_nothing() {
+        for (start, new_app, n, _) in SHIPPING {
+            let (mut app, tag) = start();
+            app.apply_ship_answer(&tag, unshipped(RATE_LIMIT));
+            let question = app.current_approval().unwrap().summary.clone();
+
+            let mut app = restarted(&mut app, new_app, &format!("unshipped-{n}"));
+            assert_eq!(app.approval_count(), 1);
+            assert_eq!(app.current_approval().unwrap().summary, question);
+            assert!(app.take_run_actions().is_empty(), "nothing starts");
+            app.approve(true);
+            assert_eq!(ships_asked(&mut app)[0].1, n);
+            assert!(runs_asked(&mut app).is_empty(), "no agent runs again");
+
+            // Answered, the saved chain is one that an older Hakoniwa reads too.
+            let saved = app.take_chain_change().unwrap().unwrap();
+            let saved = serde_json::to_string(&saved).unwrap();
+            assert!(!saved.contains("unshipped"), "{saved}");
+            assert!(!saved.contains("ship_error"), "{saved}");
+        }
+    }
+
+    #[test]
+    fn a_ship_step_that_failed_after_a_failed_suite_asks_about_the_pull_request() {
+        let (mut app, tag) = shipping_a_pool();
+        let ig = app.chain.as_mut().unwrap().integration.as_mut().unwrap();
+        ig.test = Some("failed: 1 failed".into());
+        app.apply_ship_answer(&tag, unshipped(RATE_LIMIT));
+        command(&mut app, "/pipeline");
+        assert!(app.last_log().contains("on a ticket's pull request"));
+        let mut app = restarted(&mut app, ship_pool_app, "unshipped-suite");
+        let summary = &app.current_approval().unwrap().summary;
+        assert!(summary.contains(RATE_LIMIT), "{summary}");
+        app.approve(true);
+        assert_eq!(app.approval_count(), 0, "not asked about the suite again");
+        assert_eq!(ships_asked(&mut app)[0].1, 1);
+    }
+
+    #[test]
+    fn neither_auto_mode_nor_an_always_allow_rule_ships_again() {
+        let cfg = format!("[studio]\npermission_mode = \"auto\"\n{TICKET_APP}");
+        let mut app = App::from_config(&StudioConfig::parse_toml(&cfg).unwrap());
+        app.stages[1].ship = true;
+        for agent in ["dev", "*"] {
+            app.allow_rules.push(AllowRule {
+                agent: agent.into(),
+                pattern: AllowPattern::WorkspaceEdits,
+            });
+        }
+        let rules = app.allow_rules.len();
+        let tag = ship_first_in_turn(&mut app);
+        app.apply_ship_answer(&tag, unshipped(RATE_LIMIT));
+        app.on_tick_at(Instant::now() + Duration::from_secs(24 * 3600));
+        assert!(app.take_run_actions().is_empty(), "nothing starts");
+        assert_eq!(app.approval_count(), 1, "the question stays open");
+
+        // `[A]` tries once, and the next failure asks again.
+        assert!(!app.can_always_allow(app.current_approval().unwrap()));
+        app.approve_always();
+        assert_eq!(app.allow_rules.len(), rules, "no rule saved");
+        let (tag, _) = ship_asked(&mut app);
+        app.apply_ship_answer(&tag, unshipped(RATE_LIMIT));
+        assert_eq!(app.approval_count(), 1);
+        assert!(git_asked(&mut app).is_empty());
+    }
+
+    #[test]
+    fn a_rejected_push_is_asked_about_with_git_s_reason() {
+        let (mut app, tag) = shipping_in_turn();
+        app.apply_ship_answer(
+            &tag,
+            unshipped(
+                "git push failed: To github.com:o/r.git\n \
+                 ! [rejected] hakoniwa/issue-9 -> hakoniwa/issue-9 (fetch first)\n\
+                 error: failed to push some refs to 'github.com:o/r.git'\n\
+                 hint: Updates were rejected because the remote contains work",
+            ),
+        );
+        assert_eq!(
+            app.current_approval().unwrap().summary,
+            "Pipeline: tdd: #9 Fix login: couldn't open its pull request: git push failed: To \
+             github.com:o/r.git ! [rejected] hakoniwa/issue-9 -> hakoniwa/issue-9 (fetch first) \
+             error: failed to push some refs to 'github.com:o/r.git'. Try again?"
         );
     }
 

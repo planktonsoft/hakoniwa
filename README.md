@@ -486,7 +486,19 @@ On a `per_ticket` stage with one agent, `ship = true` finishes one issue before 
 4. Hakoniwa ships it. It creates branch `hakoniwa/issue-<n>` from what the agent left and commits any uncommitted changes. It then pushes the branch, opens a pull request with `gh` (title: the issue's title; body: `Closes #n`, what was done and the reviews), and removes the issue's `ready-for-agent` label (an issue worked without it keeps its labels). The log shows `#12 Add a parser: pull request https://…`.
 5. The next ticket starts on top of that commit, so it can use the earlier work. **The pull requests stack:** the second one goes into the first one's branch, and so on. Merge them in order. When you merge one and delete its branch, GitHub moves the next pull request onto `main`.
 
-The stage hands on each ticket's result with its pull request link. A git or `gh` failure (a rejected push, say) fails the stage and names the ticket. Pull requests already open stay open. A ticket that left no changes fails too, because there is nothing to open. After a restart, a ship step that was under way is repeated. An existing pull request for the branch is reused, not opened twice.
+The stage hands on each ticket's result with its pull request link. Pull requests already open stay open whatever happens later. A ticket that left no changes fails the stage, because there is nothing to open. After a restart, a ship step that was under way is repeated. An existing pull request for the branch is reused, not opened twice.
+
+When a git or `gh` step fails while shipping a finished ticket (GitHub's rate limit, no network, a rejected push), its work and review aren't lost. The approval bar gives the reason and asks:
+
+```
+Pipeline: tdd: #12 Add a parser: couldn't open its pull request: gh pr failed: GraphQL: API rate limit already exceeded. Try again?
+```
+
+- `Y` repeats only the ship step: no agent runs and nothing is reviewed again. If it fails again, you are asked again. `N` fails the stage, which ends the chain.
+- `[A]` tries once, like `Y`, and saves no rule. Neither `permission_mode = "auto"` nor an Always Allow rule answers the question, so a rate limit can't make it loop. Press `v` to read a long reason in full.
+- While it waits, `/pipeline` says it is `waiting for you on a ticket's pull request`, and `/pipeline stop` withdraws the question. After a restart, the same question is asked again and nothing starts. A chain saved while it waits can't be read by an older Hakoniwa.
+- The same goes for the pull requests a parallel stage opens after its integration, which isn't done again.
+- A failure before the first ticket starts (the folder can't be made ready) still fails the stage.
 
 ### A worktree per ticket (`[worktrees]`)
 
