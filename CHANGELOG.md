@@ -12,8 +12,11 @@ Each release's section here becomes its notes on the GitHub release.
 
 - A reviewed stage can set `nit_round = true`. Its reviewers then have a third verdict, `Verdict: pass with nits`, and the stage's agent gets those nits once, to fix each one or say why not, before the reviewers look again. The log and the agent's bubble name the nit round (`#12 Add a parser: nits → Mina`, `nit round · …`), and a review's digest says `passed with nits`. It takes no fix round, a second `pass with nits` passes, and no nit round starts once the budget is spent. Off by default, and refused on a stage without reviewers. With it off, prompts, verdicts and saved state are as before (#174).
 
+- `/pipeline --from <stage> <what to do>` starts at the stage with that name and skips the ones before it, so a ticket that is already written needn't pay for the spec and tickets stages. Skipped stages don't run, get no review and don't ask at their gate, and PIPELINE doesn't show them as done.
+
 ### Changed
 
+- `/pipeline` followed by an unknown `--flag` shows the usage. It used to start a chain with the flag as part of what to do.
 - When the open-issue list is cut short, each reason names its issue: `couldn't check #n: couldn't see every open issue (1000 or more)` (#166).
 - When `/pipeline` names an issue with no `ready-for-agent` ticket, the log says why it can't be worked: closed or a pull request, has or had sub-issues, labelled `wontfix`, `needs-info` or `ready-for-human`, blocked, or `gh` couldn't tell. It used to say only that it found no ticket. When nothing named can be worked, the "Try again?" question gives the reasons. A closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having none (#165).
 

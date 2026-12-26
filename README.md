@@ -427,6 +427,14 @@ Then type `/pipeline fix the login timeout` in the prompt bar. Each stage runs i
    - `r` or `/reviews` opens the REVIEWS window: for each reviewed stage and ticket, the first result, then every review and fix round in full, and how it stands (`REVIEWING`, `FIX 1/2`, `HELD`, `PASSED`, `ACCEPTED` when you let held work go on, `FAILED`, or `STOPPED`). It opens at the latest round, and `Y` / `N` answer from there, too. While you inspect an agent it shows only the threads that agent has a part in; `/reviews @agent` inspects one and opens it. The reviews stay until the next pipeline starts or you quit. While a pipeline runs, they are saved with it.
 3. At a `gate` stage, the approval bar asks whether to go on: `Y` starts the next stage, `N` stops the chain. On a stage with reviewers, `v` shows their latest reviews, nits included.
 
+### Starting at a later stage (`--from`)
+
+`/pipeline --from tdd #153` starts at the stage named `tdd` and skips the ones before it. Use it for a ticket that is already written, so you don't pay for a spec and tickets stage that have nothing to do.
+
+- The skipped stages don't run, aren't reviewed and don't ask at their gate. They needn't have an agent that can run. The PIPELINE panel shows them as `·`, never as done.
+- The first stage to run gets no result from the stage before it. The rest of the chain works as usual, also after a restart.
+- Write the stage's `name` as it is in `hakoniwa.toml`. An unknown name starts nothing, and the log lists the names.
+
 ### Working the backlog (`per_ticket = true`)
 
 A `per_ticket` stage can work your `ready-for-agent` issues in four ways:
@@ -565,7 +573,7 @@ Two limits apply across everything Hakoniwa runs:
 - **`[studio] max_parallel_runs`** caps the agent runs (pipeline and `/run`), `setup` and `teardown` commands, and the integration's suite, going at once. It defaults to half the machine's cores (at least one), since each ticket usually starts builds and tests of its own. Runs over it wait in order, and the log says `waiting: 4 runs already going (max_parallel_runs)`. Hakoniwa can't see free memory, so set it lower for memory-hungry projects.
 - **`[studio] budget_usd`**: once the runs' reported cost reaches it, no new ticket and no new fix round starts. What is out finishes. A review that would send work back is held instead, and a parallel stage then asks you, listing the tickets it didn't start (`budget spent: 2 tickets not started`). Cost only counts what the harnesses report.
 
-Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending, `▶` active, `✓` done or `✗` failed, and who is on it: the agents at work on it now, else the one whose event reported it, else those it is assigned to. A failed run fails its stage and stops the chain (except a pool's, see above). `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs (only the chain's: an agent's own `/run` prompts are left alone). The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
+Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending or skipped, `▶` active, `✓` done or `✗` failed, and who is on it: the agents at work on it now, else the one whose event reported it, else those it is assigned to. A failed run fails its stage and stops the chain (except a pool's, see above). `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs (only the chain's: an agent's own `/run` prompts are left alone). The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
 
 A `hakoniwa.toml` with its own `[[agents]]` and no `[[pipeline]]` has no stages: the PIPELINE panel is hidden and `/pipeline` says how to add some. Only the demo team, with no `[[agents]]` in the file, comes with the demo chain. Stages run through `/run` (see above), so every stage's agent needs a `harness` that Hakoniwa can start. Stages without a `role` are only shown, and `hakoniwa emit --stage` still updates them.
 
@@ -624,6 +632,7 @@ Keys are shortcuts until you open the prompt bar. While it is open, they type.
 - `/run @agent <prompt>`, `/resume @agent <prompt>`, `/cancel @agent`: start, continue or stop an agent's work (see below)
 - `/move <agent> <station>`, `/gate [agent]`, `/coffee`, `/quit` (plus custom agent `command`s); each also as `/hk:name`
 - `/pipeline <what to do>`, `/pipeline stop`: run the pipeline's stages in turn (see above)
+- `/pipeline --from <stage> <what to do>`: start at that stage and skip the ones before it
 - `/pipeline clean [--force]`: remove the ticket and integration worktrees left over
 - `/skill … @agent`: run a skill (see above) · typing `/` or `@` lists what fits: `↑`/`↓` choose, `Tab` fills it in
 - While typing: `←`/`→` move the cursor · `Ctrl+W` deletes the word before it · `Ctrl+U` deletes everything before it
