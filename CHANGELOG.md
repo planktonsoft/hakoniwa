@@ -37,6 +37,10 @@ Each release's section here becomes its notes on the GitHub release.
 - When the open-issue list is cut short, each reason names its issue: `couldn't check #n: couldn't see every open issue (1000 or more)` (#166).
 - When `/pipeline` names an issue with no `ready-for-agent` ticket, the log says why it can't be worked: closed or a pull request, has or had sub-issues, labelled `wontfix`, `needs-info` or `ready-for-human`, blocked, or `gh` couldn't tell. It used to say only that it found no ticket. When nothing named can be worked, the "Try again?" question gives the reasons. A closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having none (#165).
 
+### Fixed
+
+- An agent whose run is still going stays at its station however long it is quiet. A command that said nothing for `idle_lounge_secs` used to send it to the Lounge, and the log said `Idle, resting in the Lounge` while it was still working.
+
 ## [0.10.0] - 2026-12-24
 
 ### Added
