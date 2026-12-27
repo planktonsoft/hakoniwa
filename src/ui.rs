@@ -2771,7 +2771,7 @@ mod tests {
     fn the_help_lists_the_keys_and_the_commands() {
         let mut app = App::from_config(&StudioConfig::default());
         app.open_list(List::Help);
-        let tall = screen(&app, &mut renderer(), 120, 90);
+        let tall = screen(&app, &mut renderer(), 120, 96);
         for wanted in [
             "/ i : Enter",
             "Activity log",
@@ -2785,6 +2785,7 @@ mod tests {
             "show diff · show mina's diff · diff of mina",
             "asking you first",
             "stop pipeline · cancel pipeline",
+            "work on #67 · implement #67 and #68 · build issue 67",
         ] {
             assert!(tall.contains(wanted), "{wanted}: {tall}");
         }

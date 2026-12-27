@@ -36,6 +36,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 - Plain phrases that stop or delete something ask in the approval bar first, and name the exact command: `stop mina`, `cancel @mina`, `@mina stop` and `@mina cancel` ask `Run /cancel @mina?`, `stop pipeline` and `cancel pipeline` ask `Run /pipeline stop?`, and `clean worktrees` and `clean up worktrees` ask `Run /pipeline clean?`. `Y` runs the command as if you typed it then, and `N` runs nothing. No Always Allow rule answers, and the question waits behind older requests. A new question of this kind replaces the old one, and one about stopping the pipeline goes when that pipeline ends. A comma after a word now makes no difference in a phrase, so `@mina stop, please` asks, too (#197).
 
+- Plain phrases start a pipeline on the issues they name, and ask first: `work on #67`, `implement #67 and #68` and `build issue 67` ask `Run /pipeline --from tdd #67?`, with the first `per_ticket` stage, or `Run /pipeline #67?` when no stage is `per_ticket`. Only issues may follow, by number or link: `work on the parser` and `work on #67 but skip the tests` run nothing (#233).
+
 ### Changed
 
 - A warning about an issue that kept its `ready-for-agent` label after shipping is logged in full. It used to be cut at 72 characters (#202).

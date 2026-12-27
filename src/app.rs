@@ -50,7 +50,8 @@ pub enum RequestKind {
     Outside,
     /// The `/pipeline` chain, at a gate or about held work. Answered inside Hakoniwa.
     Pipeline,
-    /// A plain phrase that stops or deletes something: `Y` runs this command.
+    /// A plain phrase that stops or deletes something, or starts a pipeline: `Y` runs this
+    /// command.
     Phrase(String),
 }
 
@@ -1316,7 +1317,7 @@ impl App {
 
     /// What to say about a line that ran nothing (see [`crate::phrases::hint_for`]).
     fn hint(&self, line: &str) -> String {
-        match crate::phrases::hint_for(line, |name| self.is_agent(name)) {
+        match crate::phrases::hint_for(line, self.ticket_stage(), |name| self.is_agent(name)) {
             Hint::DidYouMean(commands) => format!("Did you mean {}?", commands.join(" or ")),
             Hint::NoText(name) => self.ask_for_text(&name),
             Hint::NotUnderstood => {
@@ -1407,11 +1408,12 @@ impl App {
     }
 
     /// A plain phrase (`show mina's diff`) runs the command it stands for, as Hakoniwa's own:
-    /// a skill of the same name doesn't get it. One that stops or deletes something asks you
-    /// first. The log teaches the command.
+    /// a skill of the same name doesn't get it. One that stops or deletes something, or
+    /// starts a pipeline, asks you first. The log teaches the command.
     fn phrase_command(&mut self, parts: &[&str]) -> bool {
         let line = parts.join(" ");
-        let command = crate::phrases::command_for(&line, |name| self.is_agent(name));
+        let command =
+            crate::phrases::command_for(&line, self.ticket_stage(), |name| self.is_agent(name));
         let Some(command) = command else {
             return false;
         };
@@ -1421,6 +1423,12 @@ impl App {
             return true;
         }
         self.run_line(&command.line)
+    }
+
+    /// The stage that works tickets: the first `per_ticket` one.
+    fn ticket_stage(&self) -> Option<&str> {
+        let stage = self.stages.iter().find(|stage| stage.per_ticket)?;
+        Some(&stage.name)
     }
 
     /// Runs a line that is one of Hakoniwa's own commands; `false` if it isn't one.
@@ -6146,7 +6154,8 @@ role = "reviewer"
         let mut hinted = 0;
         for line in lines {
             let mut app = team();
-            let stands_for = crate::phrases::command_for(&line, |name| app.is_agent(name));
+            let stands_for =
+                crate::phrases::command_for(&line, app.ticket_stage(), |name| app.is_agent(name));
             if line.starts_with('/') || line.is_empty() || stands_for.is_some() {
                 continue;
             }
@@ -6228,6 +6237,43 @@ role = "reviewer"
             let mut expected = vec![&approved[..]];
             expected.extend(typed.logs.iter().skip(before).map(|l| &l.text[..]));
             assert!(logged(&yes).ends_with(&expected), "{:?}", logged(&yes));
+        }
+    }
+
+    #[test]
+    fn a_phrase_about_issues_asks_and_only_y_starts_the_pipeline() {
+        for (app, line, short) in [
+            (
+                ticket_app as fn() -> App,
+                "work on #67",
+                "/pipeline --from tdd #67",
+            ),
+            (
+                ticket_app,
+                "Implement #67 and #68, please",
+                "/pipeline --from tdd #67 #68",
+            ),
+            (chain_app, "build issue 67", "/pipeline #67"),
+        ] {
+            let asked = || {
+                let mut app = app();
+                command(&mut app, line);
+                assert_eq!(questions(&app), [format!("Run {short}?")]);
+                assert!(app.chain.is_none() && app.take_run_actions().is_empty());
+                app
+            };
+            let mut no = asked();
+            no.approve(false);
+            assert!(no.chain.is_none() && did_nothing(&mut no), "{line}");
+
+            let (mut yes, mut typed) = (asked(), app());
+            yes.approve(true);
+            command(&mut typed, short);
+            assert!(yes.chain.is_some(), "{line}");
+            assert_eq!(statuses(&yes), statuses(&typed), "{line}");
+            assert_eq!(yes.last_log(), typed.last_log(), "{line}");
+            let started = |app: &App| app.chain.as_ref().map(|c| (c.first, c.input.clone()));
+            assert_eq!(started(&yes), started(&typed), "{line}");
         }
     }
 
@@ -6335,6 +6381,16 @@ role = "reviewer"
         app.approve(true);
         assert!(app.last_log().contains("can't clean while the chain runs"));
         assert!(app.take_run_actions().is_empty());
+
+        let mut app = pool_app("");
+        command(&mut app, "work on #67");
+        command(&mut app, "/pipeline build the parser");
+        app.take_run_actions();
+        app.approve(true);
+        let refused = "already running (spec); /pipeline stop first";
+        assert!(app.last_log().ends_with(refused), "{}", app.last_log());
+        assert!(app.take_run_actions().is_empty());
+        assert_eq!(app.chain.as_ref().unwrap().input, "build the parser");
     }
 
     #[test]
@@ -6415,7 +6471,7 @@ role = "reviewer"
         let lines = crate::phrases::tests::random_lines(20_000);
         let commands = lines
             .iter()
-            .filter_map(|l| crate::phrases::command_for(l, |_| true));
+            .filter_map(|l| crate::phrases::command_for(l, Some("tdd"), |_| true));
         let commands: HashSet<String> = commands.map(|c| c.line).collect();
         assert!(commands.len() > 50, "{commands:?}");
         for command in commands {

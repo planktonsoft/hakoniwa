@@ -7,19 +7,39 @@ use std::collections::BTreeSet;
 /// or just `67`. Any other number is only a number (`retry 3 times`). A link counts
 /// whatever its repository, as the project's own isn't known here.
 pub fn named_issues(input: &str) -> BTreeSet<u64> {
+    read(input).filter_map(|(_, issue)| issue).collect()
+}
+
+/// The issues [`named_issues`] finds in `text`, if it says nothing else: each word is an issue,
+/// or joins them (`issue`, `tickets`, `and`, `&`, a comma). None when it names no issue.
+pub fn only_issues(text: &str) -> Option<BTreeSet<u64>> {
+    let fits = |(word, issue): (&str, Option<u64>)| match issue {
+        Some(_) => is_one_issue(word),
+        None => is_noun(word) || is_joiner(word),
+    };
+    let named = named_issues(text);
+    (!named.is_empty() && read(text).all(fits)).then_some(named)
+}
+
+/// Each word of `input`, with the issue it names, if any.
+fn read(input: &str) -> impl Iterator<Item = (&str, Option<u64>)> {
     // Whether a bare number would be an issue's: after `issue`, or when it is all there is.
     let mut numbers_count = input.split_whitespace().count() == 1;
-    let mut named = BTreeSet::new();
-    for word in words(input) {
+    words(input).map(move |word| {
         let bare = || word.parse().ok().filter(|_| numbers_count);
-        match reference(word).or_else(bare) {
-            Some(n) => {
-                named.insert(n);
-            }
-            None => numbers_count = introduces_numbers(word, numbers_count),
+        let issue = reference(word).or_else(bare);
+        if issue.is_none() {
+            numbers_count = introduces_numbers(word, numbers_count);
         }
-    }
-    named
+        (word, issue)
+    })
+}
+
+/// Whether a `word` that names an issue says no more than that. `#67&#68` does, and only #67 is
+/// read from it. What follows the number in a link is part of the link.
+fn is_one_issue(word: &str) -> bool {
+    word.strip_prefix('#')
+        .is_none_or(|number| number.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// The issues an issue was filed under: its native `parent`, then the ones its `body` names.
@@ -67,11 +87,21 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 
 /// Whether bare numbers after `word` are issue numbers, given whether they were before it.
 fn introduces_numbers(word: &str, before: bool) -> bool {
-    match word.to_ascii_lowercase().as_str() {
-        "issue" | "issues" | "ticket" | "tickets" => true,
-        "and" | "&" => before,
-        _ => false,
-    }
+    is_noun(word) || (before && is_joiner(word))
+}
+
+/// Whether `word` says that what follows are issues.
+fn is_noun(word: &str) -> bool {
+    is_any(word, &["issue", "issues", "ticket", "tickets"])
+}
+
+/// Whether `word` joins one issue to the next.
+fn is_joiner(word: &str) -> bool {
+    is_any(word, &["and", "&"])
+}
+
+fn is_any(word: &str, of: &[&str]) -> bool {
+    of.iter().any(|known| word.eq_ignore_ascii_case(known))
 }
 
 /// The issue `word` refers to, as `#67` or a link.
@@ -291,6 +321,47 @@ mod tests {
         for (input, named) in cases {
             let found: Vec<u64> = named_issues(input).into_iter().collect();
             assert_eq!(&found, named, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_is_only_issues_when_every_word_is_one_or_joins_them() {
+        let cases: &[(&str, &[u64])] = &[
+            ("#67", &[67]),
+            ("67", &[67]),
+            ("issue 67", &[67]),
+            ("Ticket #67", &[67]),
+            ("#67, #68 and #69", &[67, 68, 69]),
+            ("#67,#68", &[67, 68]),
+            ("#68 & #67", &[67, 68]),
+            ("issues 12, 13 AND 14", &[12, 13, 14]),
+            ("https://github.com/o/r/issues/67", &[67]),
+            ("https://github.com/o/r/issues/67#issuecomment-1", &[67]),
+        ];
+        for (text, issues) in cases {
+            let found = only_issues(text).map(Vec::from_iter);
+            assert_eq!(found.as_deref(), Some(*issues), "{text:?}");
+        }
+        for text in [
+            "",
+            "issue",
+            "issues and tickets",
+            "the parser",
+            "#67 but skip the tests",
+            "not #67",
+            // `named_issues` finds only the first of these.
+            "#67 and 68",
+            "#67&#68",
+            "#67/#68",
+            "#67-fix-login",
+            "67 and 68",
+            "issue 67-68",
+            "other/repo#67",
+            "https://github.com/o/r/pull/67",
+            "#12ab34",
+            "#99999999999999999999999",
+        ] {
+            assert_eq!(only_issues(text), None, "{text:?}");
         }
     }
 }
