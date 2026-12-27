@@ -44,7 +44,7 @@ When reviewing a change, apply the project's `CODING_STANDARDS.md` if it has one
 - Rust (edition and minimum version in `Cargo.toml`), a single crate: a terminal UI that shows AI agents at work in a virtual office (ratatui, crossterm, tokio, toml_edit).
 - Format: `cargo fmt --all`. CI runs it with `--check`.
 - Lint: `cargo clippy --locked --all-targets -- -D warnings`; every warning fails.
-- Test: `cargo test --locked`. `opencode_plugin_fails_open` alone takes about 3 minutes.
+- Test: `cargo test --locked`.
 - Complexity gate: every function's CRAP score stays below 6. `scripts/crap-baseline.json` lists older functions over the limit; they may only get better. The `crap` job in `.github/workflows/ci.yml` has the commands and tool versions, and `scripts/crap.py` checks the report.
 - CI also checks dependencies (`cargo deny`, rules in `deny.toml`) and the workflows (`zizmor`).
 
