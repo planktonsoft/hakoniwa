@@ -963,6 +963,9 @@ fn keep_out_of_git(project: &Path, dir: &Path) -> Result<(), String> {
     // Git gives resolved paths, and the project may have been opened through a symlink.
     let top = resolved(Path::new(&top))?;
     let patterns = exclude_patterns(&top, dir)?;
+    if patterns.is_empty() {
+        return Ok(());
+    }
     crate::dispatch::exclude_from_git(&top, &patterns).map_err(failed)
 }
 
@@ -2084,6 +2087,30 @@ mod tests {
         for line in ["/outside", "/inside", "/plans/"] {
             assert_eq!(exclude.lines().filter(|l| *l == line).count(), 1, "{line}");
         }
+        for dir in [dir, other] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A team may share the link itself. Git then commits where it leads, and never the plans.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_git_tracks_takes_no_plans_along() {
+        let dir = repository("tracked-link");
+        let other = project("tracked-link-other");
+        let link = dir.join(".scratch");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        git(&dir, &["add", "--all"]);
+        git(&dir, &["commit", "-q", "-m", "link"]);
+        get_ready(&dir, &link).unwrap();
+        put(
+            &dir,
+            "auth",
+            vec![template(1, "A", "None", "ready-for-agent")],
+        );
+        git(&dir, &["add", "--all"]);
+        assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+        assert_eq!(git(&dir, &["ls-files"]), ".scratch");
         for dir in [dir, other] {
             let _ = fs::remove_dir_all(dir);
         }
