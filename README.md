@@ -116,6 +116,35 @@ skills = ["tdd"]             # optional: skills its runs get (see "Runs" below)
 
 Agents start out **resting** at their station and only show **working** once an event or command sends them somewhere. An agent that hears nothing for `idle_lounge_secs` walks to the Lounge, unless it is waiting at the Approval Gate. Its next event brings it back: to the station the event names or, if none, to its own station. An event from an id that isn't in `[[agents]]` (say `claude-review`) adds a character to the office. Its colours, hair, style and prop come from a hash of the id, so it looks the same every time. Set `auto_spawn_agents = false` to log `[warn] Unknown agent` instead.
 
+### Prices (`[pricing]`)
+
+Codex and Gemini CLI report tokens but no cost. Give their models a price, and Hakoniwa estimates what their runs cost, live as each turn completes (Gemini CLI says what it used once, at the end of a run):
+
+```toml
+[[agents]]
+id = "kai"
+harness = "codex"
+model = "my-model"           # needed: without it, Hakoniwa can't tell which price applies
+
+[pricing."my-model"]         # exactly as in the agent's `model`
+input = 1.0                  # USD per million input tokens (these are examples, not real prices)
+cached_input = 0.1           # optional: input read from the cache; without it, charged as `input`
+output = 8.0                 # USD per million output tokens
+```
+
+- Hakoniwa ships no prices. Look up your provider's, and update them when they change.
+- Names match exactly: `my-model` and `openai/my-model` are different models. An agent without a `model` stays unpriced, as Hakoniwa doesn't guess its harness's default.
+- Prices apply only to harnesses that report no cost. What Claude Code and OpenCode report is never replaced, even when it is $0.
+- Estimates count towards the header's total and `budget_usd`. In `.hakoniwa/runs.jsonl`, an estimated `cost_usd` comes with `cost_estimated: true`.
+
+What the Agent Card and the header show:
+
+| Marker | Meaning |
+| --- | --- |
+| `~$1.12` | Estimated from `[pricing]`. In the header (`~$3.40 · 310k tok`), at least part of the total is. |
+| `unpriced` | The agent used tokens, but their cost was neither reported nor estimated. It isn't known, which isn't the same as $0. |
+| `$0.40 excl. Codex` | The header's total leaves out usage of these harnesses, as it is unpriced. |
+
 ## Drive Agents Live (`hakoniwa emit` / JSONL Bridge)
 
 Any script, CLI wrapper, or coding-agent hook (Claude Code, Codex, Gemini, Git hooks) can control characters in real time while the TUI is running:
@@ -350,7 +379,7 @@ Before each run starts, the agent's `skills` are put where its harness reads ski
 
 - **Approvals:** the run gets Hakoniwa's hooks, permission requests included, so you answer every tool permission with `Y`/`N` in the approval bar. A request nobody answers in 120 seconds is denied, and Claude carries on without that tool. You don't need `hakoniwa connect` for this. If the project is connected too, its hooks stand down inside a run, so nothing shows up twice.
 - **One run per agent:** a prompt for a busy agent waits in its queue and starts when the current run ends.
-- **Sessions:** each run is recorded in `.hakoniwa/runs.jsonl` with its session id, result, exit code and cost (and for Codex, what its session has used, so a resumed run counts only its own tokens). `/resume` picks up the agent's last session, even after Hakoniwa restarts.
+- **Sessions:** each run is recorded in `.hakoniwa/runs.jsonl` with its session id, result, exit code and cost, reported or estimated (and for Codex, what its session has used, so a resumed run counts only its own tokens). `/resume` picks up the agent's last session, even after Hakoniwa restarts.
 - **Stopping:** `/cancel` stops the run and everything it started. Quitting Hakoniwa stops every run.
 
 The same from a terminal or script. It waits for the run and prints the result; the exit code is 0 when it succeeded:
@@ -583,7 +612,7 @@ reviewers = ["ren"]
 Two limits apply across everything Hakoniwa runs:
 
 - **`[studio] max_parallel_runs`** caps the agent runs (pipeline and `/run`), `setup` and `teardown` commands, and the integration's suite, going at once. It defaults to half the machine's cores (at least one), since each ticket usually starts builds and tests of its own. Runs over it wait in order, and the log says `waiting: 4 runs already going (max_parallel_runs)`. Hakoniwa can't see free memory, so set it lower for memory-hungry projects.
-- **`[studio] budget_usd`**: once the runs' reported cost reaches it, no new ticket and no new fix round starts. What is out finishes. A review that would send work back is held instead, and a parallel stage then asks you, listing the tickets it didn't start (`budget spent: 2 tickets not started`). Cost only counts what the harnesses report.
+- **`[studio] budget_usd`**: once the runs' cost, reported or [estimated](#prices-pricing), reaches it, no new ticket and no new fix round starts. What is out finishes. A review that would send work back is held instead, and a parallel stage then asks you, listing the tickets it didn't start (`budget spent: 2 tickets not started`). Unpriced usage doesn't count.
 
 Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending or skipped, `▶` active, `✓` done or `✗` failed, and who is on it: the agents at work on it now, else the one whose event reported it, else those it is assigned to. A failed run fails its stage and stops the chain (except a pool's, see above). `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs (only the chain's: an agent's own `/run` prompts are left alone). The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
 
@@ -663,7 +692,7 @@ Press `Tab` to inspect an agent, and again for the next one. The inspected agent
 - name, role and harness;
 - what it's doing, where, and for how long;
 - its branch and worktree, once a hook event or a `/run` has told Hakoniwa;
-- what its runs used: tokens, then the cost its harness reported (`12.4k in · 1.8k out · $0.42`). `in` leaves out input read from the cache; the header's total counts it. Claude Code and OpenCode report a cost. Codex and Gemini CLI report only tokens, so their usage is `unpriced`. Antigravity reports neither: `usage not reported`. The header's total names the harnesses with unpriced usage, which its dollars leave out: `$0.40 excl. Codex · 310k tok`;
+- what its runs used: tokens, then their cost (`12.4k in · 1.8k out · $0.42`). `in` leaves out input read from the cache; the header's total counts it. Claude Code and OpenCode report a cost. Codex and Gemini CLI report only tokens, so their cost is estimated (`~$0.42`) when [`[pricing]`](#prices-pricing) has a price for the agent's `model`, and `unpriced` otherwise. Antigravity reports neither: `usage not reported`. The header's total names the harnesses with unpriced usage, which its dollars leave out: `$0.40 excl. Codex · 310k tok`;
 - its `/run` state: running (and how many prompts are queued), or how the last run ended.
 
 Where that would leave fewer than 6 lines of log, only the last line of the card is shown. Below the card, the log shows only that agent's lines. `Esc` (or `Tab` past the last agent) goes back to everyone.

@@ -357,7 +357,7 @@ impl AgentInfo {
     /// not even $0, or it would count twice. Without a cost, the run is unpriced.
     fn run_finished(&mut self, rec: &RunRecord, harness: Option<Harness>) {
         self.last_run = Some(rec.clone());
-        let cost = Cost::reported(rec.cost_usd);
+        let cost = rec.cost();
         let streamed = std::mem::take(&mut self.cost_streamed);
         if cost == Cost::Unpriced || !streamed {
             let tokens = Tokens::default();
@@ -5390,6 +5390,7 @@ role = "reviewer"
             exit_code: Some(0),
             result: Some("All done".into()),
             cost_usd: None,
+            cost_estimated: false,
             session_tokens: None,
             error: None,
             tag: None,
@@ -5704,6 +5705,7 @@ role = "Ren"
                 exit_code: Some(if ok { 0 } else { 1 }),
                 result: ok.then(|| text.to_string()),
                 cost_usd: None,
+                cost_estimated: false,
                 session_tokens: None,
                 error: (!ok).then(|| text.to_string()),
                 tag: Some(tag.into()),
@@ -6031,6 +6033,7 @@ role = "Ren"
                 exit_code: None,
                 result: None,
                 cost_usd: None,
+                cost_estimated: false,
                 session_tokens: None,
                 error: None,
                 tag: Some(tag),
@@ -6062,6 +6065,7 @@ role = "Ren"
                 exit_code: Some(0),
                 result: Some("other".into()),
                 cost_usd: None,
+                cost_estimated: false,
                 session_tokens: None,
                 error: None,
                 tag: None,
@@ -7824,6 +7828,14 @@ role = "rev"
 
     #[test]
     fn once_the_budget_is_spent_a_pool_starts_no_new_ticket_or_fix_round() {
+        let usd = crate::usage::Usd::parse(1.5).unwrap();
+        for cost in [Cost::Reported(usd), Cost::Estimated(usd)] {
+            a_pool_stops_once_it_spent(cost);
+        }
+    }
+
+    /// A pool with a budget of $1 whose first run says it used `cost`, which is more.
+    fn a_pool_stops_once_it_spent(cost: Cost) {
         let mut app = pool_app("budget_usd = 1.0");
         let list = up_to_tickets(&mut app);
         app.apply_ticket_list(
@@ -7837,7 +7849,7 @@ role = "rev"
         app.apply_run_update(&crate::dispatch::RunUpdate::Usage {
             agent: "dev".into(),
             usage: UsageDelta {
-                cost: Cost::reported(Some(1.5)),
+                cost,
                 ..Default::default()
             },
         });
@@ -10139,6 +10151,7 @@ harness = "claude"
             exit_code: None,
             result: None,
             cost_usd: None,
+            cost_estimated: false,
             session_tokens: None,
             error: None,
             tag: None,
@@ -10167,6 +10180,7 @@ harness = "claude"
                 exit_code: Some(if ok { 0 } else { 2 }),
                 result: result.map(String::from),
                 cost_usd: None,
+                cost_estimated: false,
                 session_tokens: None,
                 error: error.map(String::from),
                 tag: None,
@@ -10721,6 +10735,7 @@ harness = "claude"
             exit_code: Some(0),
             result: None,
             cost_usd,
+            cost_estimated: false,
             session_tokens: None,
             error: None,
             tag: None,

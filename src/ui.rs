@@ -394,10 +394,16 @@ fn format_tokens(n: u64) -> String {
     }
 }
 
+/// The priced amount in dollars, after a `~` when any of it is estimated.
+fn dollars(u: &UsageTotal) -> String {
+    let mark = if u.estimated { "~" } else { "" };
+    format!("{mark}${:.2}", u.priced_usd())
+}
+
 /// The studio's dollars, and the harnesses they leave out. A budget is compared against them, so
 /// with one they show even at $0.
 fn format_spend(u: &UsageTotal, budget: Option<f64>) -> Option<String> {
-    let spend = format!("${:.2}{}", u.priced_usd(), excluded(u.unpriced));
+    let spend = format!("{}{}", dollars(u), excluded(u.unpriced));
     (u.priced_usd() > 0.0 || budget.is_some()).then_some(spend)
 }
 
@@ -1068,7 +1074,7 @@ fn card_usage(info: &AgentInfo) -> Option<String> {
         )
     });
     let unpriced = || (u.tokens.total() > 0).then(|| "unpriced".to_string());
-    let cost = u.priced.map(|usd| format!("${:.2}", usd.amount()));
+    let cost = u.priced.map(|_| dollars(u));
     let silent = || info.last_run.as_ref().map(|_| "usage not reported".into());
     joined([tokens, cost.or_else(unpriced)]).or_else(silent)
 }
@@ -1883,7 +1889,7 @@ mod tests {
     use super::*;
     use crate::config::StudioConfig;
     use crate::dispatch::RunUpdate;
-    use crate::usage::{Cost, Tokens, UsageDelta};
+    use crate::usage::{Cost, Tokens, UsageDelta, Usd};
     use ratatui::{Terminal, backend::TestBackend};
 
     /// Draws with half-blocks. `fixed_picker` alone would take iTerm2's image protocol when the
@@ -2136,6 +2142,7 @@ mod tests {
                 exit_code: Some(0),
                 result: Some("\nParser shipped".into()),
                 cost_usd: None,
+                cost_estimated: false,
                 session_tokens: None,
                 error: None,
                 tag: None,
@@ -2907,6 +2914,17 @@ mod tests {
         }
     }
 
+    /// A usage delta of `agent`: 12.4k tokens in and 1.8k out, for an estimated `usd`.
+    fn estimated(agent: &str, usd: f64) -> RunUpdate {
+        RunUpdate::Usage {
+            agent: agent.into(),
+            usage: UsageDelta {
+                tokens: Tokens::new(12_400, 0, 1_800),
+                cost: Cost::Estimated(Usd::parse(usd).unwrap()),
+            },
+        }
+    }
+
     /// The end of a run of `agent`, with the cost in its record.
     fn ended(agent: &str, cost_usd: Option<f64>) -> RunUpdate {
         RunUpdate::Finished(RunRecord {
@@ -2920,6 +2938,7 @@ mod tests {
             exit_code: Some(0),
             result: None,
             cost_usd,
+            cost_estimated: false,
             session_tokens: None,
             error: None,
             tag: None,
@@ -2965,6 +2984,38 @@ mod tests {
         assert_eq!(card(&app, "codex")[2], "12.4k in · 1.8k out · unpriced");
         let h = header(&app, 200);
         assert!(h.contains(" · $0.40 excl. Codex · 15.2k tok  "), "{h}");
+    }
+
+    #[test]
+    fn an_estimated_cost_is_marked_on_its_card_and_in_the_header() {
+        let mut app = mixed_team("");
+        app.apply_run_update(&used("claude", (1_000, 0), Some(2.28)));
+        app.apply_run_update(&estimated("codex", 1.12));
+        assert_eq!(card(&app, "codex")[2], "12.4k in · 1.8k out · ~$1.12");
+        assert_eq!(card(&app, "claude")[2], "1.0k in · 0 out · $2.28");
+        let h = header(&app, 200);
+        assert!(h.contains(" · ~$3.40 · 15.2k tok  "), "{h}");
+
+        // Part estimated, and part left out.
+        app.apply_run_update(&used("gemini", (800, 0), None));
+        let h = header(&app, 200);
+        assert!(h.contains(" · ~$3.40 excl. Gemini · 16.0k tok  "), "{h}");
+    }
+
+    #[test]
+    fn an_estimated_cost_colours_the_header_like_a_reported_one() {
+        for (usd, colour) in [
+            (3.9, None),
+            (4.0, Some(Color::Yellow)),
+            (5.0, Some(Color::Rgb(235, 95, 110))),
+        ] {
+            let mut app = mixed_team("budget_usd = 5.0");
+            app.apply_run_update(&estimated("codex", usd));
+            let p = palette(&app);
+            let spans = header_status(&app, &p);
+            let spend = spans.iter().find(|s| s.content.contains("~$")).unwrap();
+            assert_eq!(spend.style.fg, Some(colour.unwrap_or(p.dim)), "{usd}");
+        }
     }
 
     #[test]

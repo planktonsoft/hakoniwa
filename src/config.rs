@@ -693,6 +693,10 @@ impl UsdPerMillion {
             .filter(|v| v.is_finite() && *v >= 0.0)
             .map(Self)
     }
+
+    pub fn amount(self) -> f64 {
+        self.0
+    }
 }
 
 /// `[worktrees]`: where ticket worktrees go and how a new one is got ready.
