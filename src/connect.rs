@@ -470,7 +470,7 @@ fn add_to_roster(
     }
     if file.current.is_none() {
         let first = opts.targets.first().map(|t| agent_id(opts, *t));
-        next.push_str(&first.map(pipeline_example).unwrap_or_default());
+        next.push_str(&first.map(new_file_examples).unwrap_or_default());
     }
     apply(report, &file, next, opts.dry_run)
 }
@@ -664,7 +664,23 @@ const OUTFITS: [HexColor; 8] = [
     HexColor::from_rgb(230, 230, 120),
 ];
 
-/// Ends a `hakoniwa.toml` that `connect` creates, with `role` as the example stages' agent.
+/// Ends a `hakoniwa.toml` that `connect` creates: settings to uncomment, none of them set.
+fn new_file_examples(role: &str) -> String {
+    format!("{BUDGET_EXAMPLE}{}", pipeline_example(role))
+}
+
+/// How to set a budget. It says what counts, as a team on Codex may never reach one.
+const BUDGET_EXAMPLE: &str = "
+# To limit what runs spend, set a budget in USD. The header warns near it, and once it is
+# spent a pipeline starts no new ticket or fix round. Both count reported and estimated cost
+# (see `[pricing]` in the README). Unpriced usage isn't counted: the header and the stop
+# messages name the harnesses it leaves out, such as `excl. Codex`.
+#
+# [studio]
+# budget_usd = 20.0
+";
+
+/// Example `[[pipeline]]` stages, with `role` as their agent.
 /// Stages are the project's own choice, so `connect` writes none; this shows how to add them.
 fn pipeline_example(role: &str) -> String {
     let role = toml_string(role);
@@ -1221,8 +1237,16 @@ outfit = "#FF86B4"
             text.contains("# [[pipeline]]") && text.contains("# role = \"claude\""),
             "{text}"
         );
+        // It says what a budget counts, without setting one.
+        assert!(
+            text.contains("# budget_usd = 20.0")
+                && text.contains("reported and estimated cost")
+                && text.contains("Unpriced usage isn't counted"),
+            "{text}"
+        );
 
         let cfg = StudioConfig::load_file(&dir.join("hakoniwa.toml")).unwrap();
+        assert_eq!(cfg.budget_usd, None);
         assert!(
             cfg.pipeline.is_empty(),
             "no demo stages for a connected roster"

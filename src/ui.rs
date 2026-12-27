@@ -18,7 +18,7 @@ use crate::{
     dispatch::RunRecord,
     scene::Theme,
     studio_renderer::{AnimState, IsometricAgent, IsometricStudioRenderer},
-    usage::{UnpricedHarnesses, UsageTotal},
+    usage::UsageTotal,
 };
 
 /// Clickable screen regions recorded during rendering for mouse interaction.
@@ -403,16 +403,8 @@ fn dollars(u: &UsageTotal) -> String {
 /// The studio's dollars, and the harnesses they leave out. A budget is compared against them, so
 /// with one they show even at $0.
 fn format_spend(u: &UsageTotal, budget: Option<f64>) -> Option<String> {
-    let spend = format!("{}{}", dollars(u), excluded(u.unpriced));
+    let spend = format!("{}{}", dollars(u), u.unpriced.excluded(" ", ""));
     (u.priced_usd() > 0.0 || budget.is_some()).then_some(spend)
-}
-
-/// " excl. Codex, Gemini", or nothing when every harness's usage has a cost.
-fn excluded(unpriced: UnpricedHarnesses) -> String {
-    match unpriced.names().join(", ") {
-        names if names.is_empty() => names,
-        names => format!(" excl. {names}"),
-    }
 }
 
 /// The parts there are, on one line.

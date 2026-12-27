@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{ConfigError, Harness, PipelineStageConfig};
 use crate::skills::{Skill, SkillIndex, Source};
+use crate::usage::BudgetState;
 
 /// Version 2 added ticket worktrees, version 3 review threads; a version 1 file still loads.
 pub const STATE_VERSION: u32 = 3;
@@ -224,14 +225,18 @@ pub fn reviewers_of(reviews: &[(String, String)]) -> String {
     names.join(", ")
 }
 
-fn blocked(blocking: Vec<(String, String)>, budget_spent: bool) -> NextStep {
-    if budget_spent {
-        let by = reviewers_of(&blocking);
-        return NextStep::Hold(format!(
-            "blocked by {by}; no fix round, the budget is spent"
-        ));
+/// What follows a block with a fix round left: that round, unless the budget is spent.
+fn blocked(blocking: Vec<(String, String)>, budget: BudgetState) -> NextStep {
+    match budget {
+        BudgetState::NotSpent => NextStep::Fix(blocking),
+        BudgetState::Spent(unpriced) => {
+            let by = reviewers_of(&blocking);
+            let excl = unpriced.excluded(" (", ")");
+            NextStep::Hold(format!(
+                "blocked by {by}; no fix round, the budget{excl} is spent"
+            ))
+        }
     }
-    NextStep::Fix(blocking)
 }
 
 /// Why work is held after all `rounds` fix rounds it could get.
@@ -437,18 +442,15 @@ impl Review {
     ///   yet: the nit round;
     /// - otherwise it passes, with any nits.
     ///
-    /// While the budget is spent no fix round starts (you decide) and no nit round (it passes).
-    pub fn next_step(&self, stage: &PipelineStageConfig, budget_spent: bool) -> NextStep {
+    /// While the budget is spent no fix round starts (you decide, told which harnesses' usage
+    /// the budget leaves out) and no nit round (it passes).
+    pub fn next_step(&self, stage: &PipelineStageConfig, budget: BudgetState) -> NextStep {
         match self.judge() {
             Judgement::Unclear(who) => {
                 NextStep::Hold(format!("no verdict from {}", who.join(", ")))
             }
-            Judgement::Block(blocking) => {
-                self.after_block(blocking, stage.max_fix_rounds, budget_spent)
-            }
-            Judgement::Nits(nits) if self.nit_round_due(stage, budget_spent) => {
-                NextStep::Nits(nits)
-            }
+            Judgement::Block(blocking) => self.after_block(blocking, stage.max_fix_rounds, budget),
+            Judgement::Nits(nits) if self.nit_round_due(stage, budget) => NextStep::Nits(nits),
             Judgement::Nits(_) | Judgement::Pass => NextStep::Pass,
         }
     }
@@ -458,18 +460,18 @@ impl Review {
         &self,
         blocking: Vec<(String, String)>,
         max_rounds: u32,
-        budget_spent: bool,
+        budget: BudgetState,
     ) -> NextStep {
         if self.rounds >= max_rounds {
             return NextStep::Hold(still_blocked(&reviewers_of(&blocking), max_rounds));
         }
-        blocked(blocking, budget_spent)
+        blocked(blocking, budget)
     }
 
     /// Whether nits would get a nit round: the stage has them, the work had none yet, and
     /// the budget isn't spent.
-    fn nit_round_due(&self, stage: &PipelineStageConfig, budget_spent: bool) -> bool {
-        stage.nit_round && !self.nit_round && !budget_spent
+    fn nit_round_due(&self, stage: &PipelineStageConfig, budget: BudgetState) -> bool {
+        stage.nit_round && !self.nit_round && budget == BudgetState::NotSpent
     }
 
     /// The round's verdict, from the first of these that holds: a review without a verdict
@@ -2305,6 +2307,11 @@ mod tests {
         }
     }
 
+    /// A spent budget that leaves nothing out.
+    fn spent() -> BudgetState {
+        BudgetState::Spent(crate::usage::UnpricedHarnesses::default())
+    }
+
     #[test]
     fn a_reviews_next_step_respects_rounds_and_budget() {
         let with_findings = |findings: &[(&str, &str)], rounds: u32| Review {
@@ -2322,34 +2329,36 @@ mod tests {
         };
 
         assert_eq!(
-            with_findings(&[("Kai", "Verdict: pass")], 0).next_step(&rules(2, false), true),
+            with_findings(&[("Kai", "Verdict: pass")], 0).next_step(&rules(2, false), spent()),
             NextStep::Pass
         );
         assert_eq!(
             with_findings(&[("Kai", "no call"), ("Ren", "Verdict: block")], 0)
-                .next_step(&rules(2, false), false),
+                .next_step(&rules(2, false), BudgetState::NotSpent),
             NextStep::Hold("no verdict from Kai".into())
         );
 
         let blocked = with_findings(&[("Ren", "fix it\nVerdict: block")], 0);
         assert_eq!(
-            blocked.next_step(&rules(2, false), false),
+            blocked.next_step(&rules(2, false), BudgetState::NotSpent),
             NextStep::Fix(vec![("Ren".into(), "fix it\nVerdict: block".into())])
         );
         assert_eq!(
-            blocked.next_step(&rules(2, false), true),
+            blocked.next_step(&rules(2, false), spent()),
             NextStep::Hold("blocked by Ren; no fix round, the budget is spent".into())
         );
         assert_eq!(
-            blocked.next_step(&rules(0, false), false),
+            blocked.next_step(&rules(0, false), BudgetState::NotSpent),
             NextStep::Hold("blocked by Ren".into())
         );
         assert_eq!(
-            with_findings(&[("Ren", "Verdict: block")], 1).next_step(&rules(1, false), false),
+            with_findings(&[("Ren", "Verdict: block")], 1)
+                .next_step(&rules(1, false), BudgetState::NotSpent),
             NextStep::Hold("still blocked by Ren after 1 fix round".into())
         );
         assert_eq!(
-            with_findings(&[("Ren", "Verdict: block")], 2).next_step(&rules(2, false), false),
+            with_findings(&[("Ren", "Verdict: block")], 2)
+                .next_step(&rules(2, false), BudgetState::NotSpent),
             NextStep::Hold("still blocked by Ren after 2 fix rounds".into())
         );
     }
@@ -2357,9 +2366,17 @@ mod tests {
     /// The review decision as 0.10.0 made it, word for word but for `self` and the names:
     /// the spec a stage without a nit round must still follow.
     mod spec_0_10_0 {
-        use super::super::{
-            Judgement, NextStep, Review, Verdict, blocked, reviewers_of, still_blocked,
-        };
+        use super::super::{Judgement, NextStep, Review, Verdict, reviewers_of, still_blocked};
+
+        fn blocked(blocking: Vec<(String, String)>, budget_spent: bool) -> NextStep {
+            if budget_spent {
+                let by = reviewers_of(&blocking);
+                return NextStep::Hold(format!(
+                    "blocked by {by}; no fix round, the budget is spent"
+                ));
+            }
+            NextStep::Fix(blocking)
+        }
 
         pub fn verdict(reply: &str) -> Option<Verdict> {
             let line = reply.lines().rev().find_map(|line| {
@@ -2455,7 +2472,12 @@ mod tests {
                     .map(|i| (format!("r{i}"), REPLIES[rng.below(4) as usize].to_string()))
                     .collect();
                 let budget_spent = rng.below(4) == 0;
-                let next = review.next_step(&stage, budget_spent);
+                let budget = if budget_spent {
+                    spent()
+                } else {
+                    BudgetState::NotSpent
+                };
+                let next = review.next_step(&stage, budget);
                 if !stage.nit_round {
                     let spec = spec_0_10_0::next_step(&review, stage.max_fix_rounds, budget_spent);
                     assert_eq!(next, spec, "{review:?}");
@@ -2497,21 +2519,34 @@ mod tests {
         };
         let off = PipelineStageConfig::named("tdd", crate::config::StageStatus::Pending);
         let nits = vec![("Kai".to_string(), reply.to_string())];
-        assert_eq!(review.next_step(&on, false), NextStep::Nits(nits));
-        assert_eq!(review.next_step(&off, false), NextStep::Pass);
-        assert_eq!(review.next_step(&on, true), NextStep::Pass, "budget spent");
+        assert_eq!(
+            review.next_step(&on, BudgetState::NotSpent),
+            NextStep::Nits(nits)
+        );
+        assert_eq!(
+            review.next_step(&off, BudgetState::NotSpent),
+            NextStep::Pass
+        );
+        assert_eq!(
+            review.next_step(&on, spent()),
+            NextStep::Pass,
+            "budget spent"
+        );
         let had_one = Review {
             nit_round: true,
             ..review.clone()
         };
-        assert_eq!(had_one.next_step(&on, false), NextStep::Pass);
+        assert_eq!(
+            had_one.next_step(&on, BudgetState::NotSpent),
+            NextStep::Pass
+        );
         // A nit round needs no fix round left.
         let no_fixes = PipelineStageConfig {
             max_fix_rounds: 0,
             ..on.clone()
         };
         assert!(matches!(
-            review.next_step(&no_fixes, false),
+            review.next_step(&no_fixes, BudgetState::NotSpent),
             NextStep::Nits(_)
         ));
     }

@@ -191,6 +191,24 @@ impl UnpricedHarnesses {
         let reports = COST_REPORTS.iter().zip(self.0);
         reports.filter(|(_, on)| *on).map(|(r, _)| r.name).collect()
     }
+
+    /// "excl. Codex, Gemini" between `before` and `after`, or nothing at all when there are
+    /// none, so a message with nothing left out reads as if there were no such thing.
+    pub fn excluded(self, before: &str, after: &str) -> String {
+        match self.names().join(", ") {
+            names if names.is_empty() => names,
+            names => format!("{before}excl. {names}{after}"),
+        }
+    }
+}
+
+/// Where the runs' spend stands against `[studio] budget_usd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BudgetState {
+    /// Some of it is left, or no budget is set.
+    NotSpent,
+    /// The priced amount reached it, leaving out the usage of these harnesses.
+    Spent(UnpricedHarnesses),
 }
 
 /// The sum of usage: the tokens, the priced amount (reported plus estimated cost, in USD),
@@ -242,6 +260,16 @@ impl UsageTotal {
     /// The priced amount: $0 when nothing has a cost.
     pub fn priced_usd(&self) -> f64 {
         self.priced.map_or(0.0, Usd::amount)
+    }
+
+    /// A budget, in USD, is spent once the priced amount reaches it: reported and estimated
+    /// cost both count. Unpriced usage doesn't, however much there is, but a spent budget says
+    /// whose it leaves out. Amounts are compared as they are, not rounded to cents.
+    pub fn against(&self, budget: Option<f64>) -> BudgetState {
+        match budget {
+            Some(b) if self.priced_usd() >= b => BudgetState::Spent(self.unpriced),
+            _ => BudgetState::NotSpent,
+        }
     }
 }
 
@@ -324,6 +352,31 @@ mod tests {
                 let left_out: Vec<_> = left_out.map(|(_, name)| *name).collect();
                 assert_eq!(total.unpriced.names(), left_out);
                 assert_eq!(total.estimated, estimated);
+            }
+        }
+    }
+
+    #[test]
+    fn unpriced_usage_never_changes_whether_a_budget_is_spent_only_what_it_leaves_out() {
+        let codex = |cost| {
+            let tokens = Tokens::new(1_000_000_000, 0, 0);
+            UsageTotal::of(UsageDelta { tokens, cost }, Some(Harness::Codex))
+        };
+        for (cents, spent) in [(0, false), (499, false), (500, true), (501, true)] {
+            let usd = Usd::parse(f64::from(cents) / 100.0).unwrap();
+            for cost in [Cost::Reported(usd), Cost::Estimated(usd)] {
+                let mut total = codex(cost);
+                let check = |names: &[&str], total: UsageTotal| match total.against(Some(5.0)) {
+                    BudgetState::NotSpent => assert!(!spent, "{cents}"),
+                    BudgetState::Spent(unpriced) => {
+                        assert!(spent, "{cents}");
+                        assert_eq!(unpriced.names(), names);
+                    }
+                };
+                check(&[], total);
+                total.add(codex(Cost::Unpriced));
+                check(&["Codex"], total);
+                assert_eq!(total.against(None), BudgetState::NotSpent, "no budget");
             }
         }
     }
