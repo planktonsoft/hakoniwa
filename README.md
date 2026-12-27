@@ -562,15 +562,31 @@ A feature's name has only `a-z`, `0-9` and `-`. A ticket's file starts with its 
 **Which tickets are worked, and when:**
 
 - Blockers come first, then lower numbers.
-- A blocker counts as finished once it is `done` or `closed`. One that the same stage works first counts too, where tickets build on each other (`per_ticket` without `[worktrees]`). With a pool, or with `[worktrees]`, it doesn't.
+- A blocker counts as finished once it is `done` or `closed`. One that the same stage works first counts too, where tickets build on each other (`per_ticket` without `[worktrees]`, or one agent with `ship = true`). With a pool, or with `[worktrees]` and no `ship`, it doesn't.
 - A ticket that can't start is skipped, and the log says why: `ticket 2 is blocked by ticket 1 (shipped, so mark it done once it is merged)`. So is one whose `Blocked by:` can't be read, and one in a cycle.
 - A status nobody knows, or two tickets with one number, stops the list when you named that feature. The approval bar names the file: fix it, then `Y` lists again. When you named none, that feature is passed over, and the log says why. So is a folder whose name can't be a feature's.
 
-**After the work:** set each merged ticket to `Status: done` yourself. Hakoniwa doesn't change ticket files, so a ticket left `ready-for-agent` is worked again by the next `/pipeline`.
+**After the work:** set each merged ticket to `Status: done` yourself, as Hakoniwa doesn't see merges. Without `ship = true` it doesn't change ticket files, so a ticket left `ready-for-agent` is worked again by the next `/pipeline`.
+
+**With `ship = true`**, each ticket gets a GitHub pull request, as an issue does (see *Shipping tickets*), with these differences:
+
+- Its branch is `hakoniwa/plan-<feature>-<n>`, and its commit ends with `Plan: <feature> ticket <n>`.
+- The description opens with ``Plan: `<feature>` (ticket <n>).`` and holds the ticket's text, as nobody can see the file on GitHub.
+- It links to no issue and closes none. References such as `#5`, `Closes owner/repo#5` or a link to an issue, in the ticket, its title or an agent's words, get an invisible character that GitHub doesn't read across. The ticket file keeps them as they were. A commit message that an agent writes itself isn't changed.
+- No issue or label is touched. The ticket's file is changed instead: its status becomes `shipped`, and the lines `PR: <url>` and `Branch: <branch>` go below it. Nothing else in the file changes.
+
+  ```markdown
+  **Status:** shipped
+  PR: https://github.com/you/app/pull/7
+  Branch: hakoniwa/plan-auth-2
+  ```
+
+- **From `shipped` to `done`:** once you have merged the pull request, set the status to `done`. Until then later pipelines skip the ticket and those that wait for it.
+- If the file can't be changed, the pipeline goes on, and the log has a warning with the reason, the file and the three lines. Set them by hand. Otherwise the next `/pipeline` works the ticket again, and its push is normally rejected while the old branch exists.
 
 **The files stay out of git.** Before a pipeline starts, Hakoniwa makes `plans_dir` and adds it to `.git/info/exclude`, so agents' commits don't take the plans along. If git already tracks files in it, the pipeline doesn't start, and the log says how to untrack them. It also means these files have **no history, no backup and no sharing**: a deleted ticket is gone, and nobody else sees it. Keep a copy elsewhere if that matters.
 
-With `[worktrees]`, a local ticket's worktree is `plan-<feature>-<n>` on branch `hakoniwa/plan-<feature>-<n>`, and `HAKONIWA_TICKET` is its number. `ship = true` isn't supported with local tickets yet: it is refused at startup.
+With `[worktrees]`, a local ticket's worktree is `plan-<feature>-<n>` on branch `hakoniwa/plan-<feature>-<n>`, and `HAKONIWA_TICKET` is its number.
 
 **Agents that work in a `worktree`** write specs and tickets outside their own folder. Prompts give the full path, and Hakoniwa passes each harness its flag for one more folder:
 
@@ -588,7 +604,7 @@ To work without tickets at all, start from the configurations in [`examples/`](e
 
 ### Shipping tickets (`ship = true`)
 
-On a `per_ticket` stage with one agent, `ship = true` finishes one issue before starting the next (a pool ships differently: see *Several agents on one stage*):
+On a `per_ticket` stage with one agent, `ship = true` finishes one issue before starting the next (a pool ships differently: see *Several agents on one stage*). Local tickets ship the same way, with other names and descriptions: see *Local tickets*.
 
 1. Before the first ticket, Hakoniwa stashes anything uncommitted in the stage's agent's folder (its `worktree`, or the project). Usually that's files an earlier stage's agent left in a shared folder. They are kept, not lost, and they don't end up in the first ticket's pull request. The log names the files and the command to get them back (`git -C <folder> stash apply <commit>`). Hakoniwa then fetches and moves the folder to `origin/<default branch>` (detached), so the work starts from an up-to-date base.
 2. The agent works on the ticket. Its prompt says Hakoniwa does the git work: it may commit, but doesn't switch branches, push or open a pull request.

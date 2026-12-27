@@ -561,7 +561,7 @@ mod tests {
     use super::*;
     use crate::{
         app::Overlay,
-        ship::ShipRequest,
+        ship::{Afterwards, ShipRequest},
         worktrees::{Base, CleanRequest, IntegrateRequest, Removal, WorktreeRequest},
     };
     use crossterm::event::KeyCode;
@@ -914,11 +914,13 @@ role = "dev"
                 tag: tag.into(),
                 agent: agent.clone(),
                 request: ShipRequest {
-                    ticket: 1,
+                    ticket: "#1".into(),
+                    branch: "hakoniwa/issue-1".into(),
+                    trailer: "Refs #1".into(),
                     title: "One".into(),
                     body: String::new(),
                     base_branch: "main".into(),
-                    remove_label: true,
+                    afterwards: Afterwards::KeepLabels,
                 },
                 folder,
             })

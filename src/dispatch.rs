@@ -3362,6 +3362,240 @@ esac"#,
         let _ = fs::remove_dir_all(&origin);
     }
 
+    /// A `gh` that opens pull requests and refuses everything about issues, after `first`.
+    fn gh_without_issues(dir: &Path, first: &str) {
+        let script = r#"
+printf '%s\n' "$*" >> "$(dirname "$0")/gh-calls.log"
+case "$1 $2" in
+  issue*) echo 'no issues here' >&2; exit 1 ;;
+  'pr create') echo "https://github.com/o/r/pull/$6" | sed 's|hakoniwa/plan-auth-||' ;;
+esac"#;
+        crate::tickets::tests::fake_gh(dir, &format!("{first}{script}"));
+    }
+
+    /// Writes ticket `n` of the feature `auth`, and returns its file.
+    fn put_ticket(dir: &Path, n: u64, title: &str, blocked_by: &str) -> PathBuf {
+        let folder = dir.join(".scratch/auth/issues");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(format!("{n:02}-ticket.md"));
+        let text = format!(
+            "# {n:02}: {title}\n\nCloses #5.\n\n**Blocked by:** {blocked_by}\n\n\
+             **Status:** ready-for-agent\n"
+        );
+        fs::write(&file, text).unwrap();
+        file
+    }
+
+    /// Everything git and GitHub were told: commit messages, branches, and calls to `gh`.
+    fn told_to_github(dir: &Path) -> String {
+        let git = |args: &[&str]| git(dir, args).unwrap();
+        let calls = fs::read_to_string(dir.join("gh-calls.log")).unwrap();
+        let commits = git(&["log", "--branches", "--format=%B"]);
+        let branches = git(&["branch", "--format=%(refname:short)"]);
+        [calls, commits, branches].join("\n")
+    }
+
+    fn assert_no_issue_told(told: &str) {
+        let is_issue = |part: &str| part.starts_with(|c: char| c.is_ascii_digit());
+        assert!(!told.split('#').skip(1).any(is_issue), "{told}");
+        assert!(!told.lines().any(|l| l.starts_with("issue ")), "{told}");
+    }
+
+    const SHIP_LOCAL: &str = r#"
+[studio]
+tickets = "local"
+
+[worktrees]
+port_base = 46000
+
+[[agents]]
+id = "dev"
+name = "Mina"
+role = "dev"
+harness = "claude"
+
+[[agents]]
+id = "kai"
+name = "Kai"
+harness = "claude"
+
+[[pipeline]]
+name = "tdd"
+role = "dev"
+per_ticket = true
+ship = true
+"#;
+
+    #[test]
+    fn local_tickets_ship_stacked_and_what_waits_for_one_starts_once_it_is_done() {
+        use crate::config::StageStatus::Done;
+        let dir = temp_dir("ship-local");
+        let origin = repo_with_origin(&dir);
+        gh_without_issues(&dir, "");
+        let first = put_ticket(&dir, 1, "Fix #5", "None");
+        let second = put_ticket(&dir, 2, "Add retry", "1");
+        let (app, prompts) = drive_pipeline(&dir, SHIP_LOCAL, "auth", true);
+        assert_eq!(app.pipeline[0].status, Done, "{:?}", app.logs);
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+
+        let g = |args: &[&str]| git(&dir, args).unwrap();
+        let stack = "origin/main..origin/hakoniwa/plan-auth-2";
+        assert_eq!(
+            g(&["log", "--format=%B", stack]),
+            "Add retry\n\nPlan: auth ticket 2\n\nFix #\u{200b}5\n\nPlan: auth ticket 1"
+        );
+        assert_eq!(
+            g(&["diff", "--name-only", "origin/main", "hakoniwa/plan-auth-2"]),
+            "work-log.txt"
+        );
+        let told = told_to_github(&dir);
+        assert_no_issue_told(&told);
+        assert!(told.contains("pr create --base main --head hakoniwa/plan-auth-1"));
+        assert!(told.contains("pr create --base hakoniwa/plan-auth-1 --head hakoniwa/plan-auth-2"));
+        assert!(told.contains(
+            "Plan: `auth` (ticket 2).\n\nStacked on ticket 1, https://github.com/o/r/pull/1 "
+        ));
+        for (n, file) in [(1, &first), (2, &second)] {
+            let text = fs::read_to_string(file).unwrap();
+            let end = format!(
+                "**Status:** shipped\nPR: https://github.com/o/r/pull/{n}\n\
+                 Branch: hakoniwa/plan-auth-{n}\n"
+            );
+            assert!(text.ends_with(&end), "{text}");
+            assert!(text.contains("Closes #5."), "the file keeps its words");
+        }
+
+        // The next run leaves both alone, and what waits for them until you say it is merged.
+        put_ticket(&dir, 3, "Cap tries", "2");
+        let (app, prompts) = drive_pipeline(&dir, SHIP_LOCAL, "auth", false);
+        assert_eq!(prompts, [] as [String; 0]);
+        let blocked =
+            "ticket 3 is blocked by ticket 2 (shipped, so mark it done once it is merged)";
+        assert!(
+            app.logs.iter().any(|l| l.text.contains(blocked)),
+            "{:?}",
+            app.logs
+        );
+        let text = fs::read_to_string(&second).unwrap();
+        fs::write(&second, text.replace("shipped", "done")).unwrap();
+        let (app, prompts) = drive_pipeline(&dir, SHIP_LOCAL, "auth", true);
+        assert_eq!(app.pipeline[0].status, Done, "{:?}", app.logs);
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("auth ticket 3: Cap tries"));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&origin);
+    }
+
+    #[test]
+    fn a_pools_local_tickets_ship_once_integrated_then_clean_removes_only_ours() {
+        let dir = temp_dir("ship-local-pool");
+        let origin = repo_with_origin(&dir);
+        let g = |args: &[&str]| git(&dir, args).unwrap();
+        fs::write(dir.join(".fake-writes-own"), "").unwrap();
+        g(&["add", ".fake-writes-own"]);
+        g(&["commit", "-qm", "own"]);
+        g(&["push", "-q", "origin", "main"]);
+        gh_without_issues(&dir, "");
+        put_ticket(&dir, 1, "Fix #5", "None");
+        put_ticket(&dir, 2, "Add retry", "None");
+        let pool = SHIP_LOCAL
+            .replace(
+                "role = \"dev\"\nper_ticket",
+                "role = [\"dev\", \"kai\"]\nper_ticket",
+            )
+            .replace("port_base = 46000", "port_base = 47000\ntest = \"true\"");
+        let (mut app, _) = drive_pipeline(&dir, &pool, "auth", true);
+        let done = crate::config::StageStatus::Done;
+        assert_eq!(app.pipeline[0].status, done, "{:?}", app.logs);
+        assert_eq!(
+            g(&[
+                "log",
+                "--merges",
+                "--reverse",
+                "--format=%s",
+                "hakoniwa/integration"
+            ]),
+            "Merge ticket 1 (hakoniwa/plan-auth-1)\nMerge ticket 2 (hakoniwa/plan-auth-2)"
+        );
+        let told = told_to_github(&dir);
+        assert_no_issue_told(&told);
+        for n in [1, 2] {
+            let opened = format!("pr create --base main --head hakoniwa/plan-auth-{n} ");
+            assert!(told.contains(&opened), "{told}");
+            let branch = format!("origin/hakoniwa/plan-auth-{n}");
+            assert_eq!(
+                g(&["diff", "--name-only", "origin/main", &branch]),
+                format!("work-{n}.txt")
+            );
+            let file = dir.join(format!(".scratch/auth/issues/{n:02}-ticket.md"));
+            assert!(
+                fs::read_to_string(file)
+                    .unwrap()
+                    .contains("**Status:** shipped\n")
+            );
+        }
+        assert!(told.contains("Merge in this order: ticket 1, ticket 2. The full suite passed"));
+
+        // One a stopped run left, and one of yours.
+        for name in ["plan-auth-9", "plan-mine"] {
+            g(&[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &format!(".worktrees/{name}"),
+            ]);
+        }
+        app.input.set("/pipeline clean");
+        app.submit_command();
+        for action in app.take_run_actions() {
+            let crate::app::RunAction::Worktree(crate::app::WorktreeAction::Clean {
+                request, ..
+            }) = action
+            else {
+                panic!("{action:?}")
+            };
+            crate::worktrees::clean_now(&ship_tools(&dir), &request).unwrap();
+        }
+        let left = fs::read_dir(dir.join(".worktrees")).unwrap();
+        let left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["plan-mine"]);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&origin);
+    }
+
+    #[test]
+    fn a_ticket_file_that_cant_be_marked_is_a_full_warning_and_the_pipeline_goes_on() {
+        let dir = temp_dir("ship-local-unmarked");
+        let origin = repo_with_origin(&dir);
+        let first = put_ticket(&dir, 1, "Fix login", "None");
+        put_ticket(&dir, 2, "Add retry", "1");
+        // Somebody moves the first ticket's file while its pull request opens.
+        gh_without_issues(&dir, &format!("rm -f '{}'", first.display()));
+        let toml = SHIP_LOCAL.replace("46000", "48000");
+        let (app, prompts) = drive_pipeline(&dir, &toml, "auth", true);
+        let done = crate::config::StageStatus::Done;
+        assert_eq!(app.pipeline[0].status, done, "{:?}", app.logs);
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        let warnings: Vec<&str> = app
+            .logs
+            .iter()
+            .map(|l| l.text.as_str())
+            .filter(|t| t.starts_with("[warn] "))
+            .collect();
+        let [warning] = warnings[..] else {
+            panic!("{warnings:?}")
+        };
+        let by_hand = format!(
+            "Set these lines in {} by hand, or it is worked again: `Status: shipped`, \
+             `PR: https://github.com/o/r/pull/1`, `Branch: hakoniwa/plan-auth-1`",
+            first.display()
+        );
+        assert!(warning.ends_with(&by_hand), "{warning}");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&origin);
+    }
+
     #[test]
     fn a_per_ticket_stage_runs_each_ticket_through_a_fake_harness_and_gh() {
         use crate::config::StageStatus::{Done, Failed};
