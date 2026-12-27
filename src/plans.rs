@@ -181,11 +181,13 @@ fn starts_comments(line: &str) -> bool {
     heading(line).is_some_and(|h| h.eq_ignore_ascii_case("comments"))
 }
 
-/// The backticks or tildes a line starts a code block with, or ends one.
+/// The backticks or tildes a line starts a code block with, or ends one. A line such as
+/// `` ```code``` is new `` does neither: its backticks are closed on the line itself.
 fn fence_mark(line: &str) -> Option<&str> {
     let line = line.trim_start();
     let run = |c: char| &line[..line.len() - line.trim_start_matches(c).len()];
-    [run('`'), run('~')].into_iter().find(|m| m.len() >= 3)
+    let is_mark = |m: &&str| m.len() >= 3 && !(m.starts_with('`') && line[m.len()..].contains('`'));
+    [run('`'), run('~')].into_iter().find(is_mark)
 }
 
 /// Whether `line`, starting with `mark`, ends the code block that `open` started.
@@ -501,6 +503,8 @@ pub struct Query {
     /// `plans_dir`, as a full path.
     pub dir: PathBuf,
     pub input: String,
+    /// The stage that works the tickets, to say how to start it for one feature.
+    pub stage: String,
 }
 
 /// Which of the `features` the input names.
@@ -799,7 +803,7 @@ fn blockers_first(mut tickets: Vec<Ticket>) -> Vec<Ticket> {
 /// that is an error that names them, as only you know which is meant.
 pub fn list(query: &Query) -> Result<TicketList, String> {
     match find_named(query)? {
-        Named::Nothing => sole(&query.dir),
+        Named::Nothing => sole(&query.dir, &query.stage),
         Named::Feature(feature) => list_feature(&query.dir, feature, None),
         Named::Tickets(feature, files) => list_feature(&query.dir, feature, Some(&files)),
     }
@@ -832,8 +836,8 @@ pub fn list_kept(query: &Query) -> Result<TicketList, String> {
     list(query)
 }
 
-/// The ready tickets of the only feature that has any.
-fn sole(dir: &Path) -> Result<TicketList, String> {
+/// The ready tickets for `stage` of the only feature that has any.
+fn sole(dir: &Path, stage: &str) -> Result<TicketList, String> {
     let ready = ready_plans(dir)?;
     match ready.as_slice() {
         [] => Ok(TicketList::default()),
@@ -842,7 +846,7 @@ fn sole(dir: &Path) -> Result<TicketList, String> {
             let names: Vec<String> = several.iter().map(|p| p.feature.to_string()).collect();
             Err(format!(
                 "several features have {READY_LABEL} tickets: {}. Name one: /pipeline --from \
-                 <stage> <feature>",
+                 {stage} <feature>",
                 names.join(", ")
             ))
         }
@@ -957,14 +961,36 @@ fn keep_out_of_git(project: &Path, dir: &Path) -> Result<(), String> {
     };
     let top = crate::dispatch::git(project, &["rev-parse", "--show-toplevel"]).map_err(failed)?;
     // Git gives resolved paths, and the project may have been opened through a symlink.
-    let real = |path: &Path| path.canonicalize().map_err(unreadable(path));
-    let (top, dir) = (real(Path::new(&top))?, real(dir)?);
-    let Ok(inside) = dir.strip_prefix(&top) else {
-        return Ok(()); // outside the repository
+    let top = resolved(Path::new(&top))?;
+    let patterns = exclude_patterns(&top, dir)?;
+    crate::dispatch::exclude_from_git(&top, &patterns).map_err(failed)
+}
+
+fn resolved(path: &Path) -> Result<PathBuf, String> {
+    path.canonicalize().map_err(unreadable(path))
+}
+
+/// What git must ignore in the repository at `top` to leave `dir` alone: the folder, and the
+/// symlink to it. Nothing for what is outside the repository.
+fn exclude_patterns(top: &Path, dir: &Path) -> Result<Vec<String>, String> {
+    let mut patterns = Vec::from_iter(link_in(top, dir)?.map(|link| exclude_pattern(&link)));
+    if let Ok(inside) = resolved(dir)?.strip_prefix(top) {
+        let inside = inside.to_string_lossy();
+        check_untracked(top, &inside)?;
+        patterns.push(exclude_pattern(&inside) + "/"); // only a folder
+    }
+    Ok(patterns)
+}
+
+/// Where `dir` is in the repository at `top`, when it is a symlink there. Git sees the link
+/// itself as a file, wherever it leads.
+fn link_in(top: &Path, dir: &Path) -> Result<Option<String>, String> {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Ok(None);
     };
-    let inside = inside.to_string_lossy();
-    check_untracked(&top, &inside)?;
-    crate::dispatch::exclude_from_git(&top, &[exclude_pattern(&inside)]).map_err(failed)
+    let link = resolved(parent)?.join(name);
+    let inside = link.strip_prefix(top).ok().filter(|_| link.is_symlink());
+    Ok(inside.map(|path| path.to_string_lossy().into_owned()))
 }
 
 /// Whether git tracks nothing in the folder `inside` the repository at `top`.
@@ -987,11 +1013,11 @@ fn check_untracked(top: &Path, inside: &str) -> Result<(), String> {
     }
 }
 
-/// The `.git/info/exclude` line for the folder `inside` the repository: `/.scratch/`.
+/// The `.git/info/exclude` line for the path `inside` the repository: `/.scratch`.
 fn exclude_pattern(inside: &str) -> String {
     let special = |c: char| ['\\', '*', '?', '['].contains(&c);
     let escape = |c: char| special(c).then_some('\\').into_iter().chain([c]);
-    format!("/{}/", inside.chars().flat_map(escape).collect::<String>())
+    format!("/{}", inside.chars().flat_map(escape).collect::<String>())
 }
 
 /// Gets the plans' folder ready off the UI thread.
@@ -1127,6 +1153,17 @@ mod tests {
                 Some(Status::Wontfix),
             ),
             ("# A\n## Comments\nStatus: done", "A", None),
+            // Code in a line isn't a block, though a block's first line may name a language.
+            (
+                "# A\n```code``` is new\nStatus: done",
+                "A",
+                Some(Status::Done),
+            ),
+            (
+                "# A\n~~~ `sh`\nStatus: done\n~~~\nStatus: wontfix",
+                "A",
+                Some(Status::Wontfix),
+            ),
         ] {
             assert_eq!(
                 read("03-add-retry.md", text),
@@ -1322,6 +1359,7 @@ mod tests {
                 project: "/my work/p".into(),
                 dir: "/my work/p/.scratch".into(),
                 input: input.into(),
+                stage: "tdd".into(),
             };
             named(&query, &features)
         };
@@ -1768,7 +1806,7 @@ mod tests {
         assert_eq!(
             app.current_approval().unwrap().summary,
             "Pipeline: tdd couldn't list tickets: several features have ready-for-agent tickets: \
-             auth, login. Name one: /pipeline --from <stage> <feature>. Try again?"
+             auth, login. Name one: /pipeline --from tdd <feature>. Try again?"
         );
         // Named, it is worked, also from a later stage and by a path.
         for input in [
@@ -2027,6 +2065,30 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_plans_is_kept_out_of_git_wherever_it_leads() {
+        use std::os::unix::fs::symlink;
+        let dir = repository("exclude-link");
+        let other = project("exclude-link-other");
+        fs::create_dir_all(dir.join("plans")).unwrap();
+        for (name, target) in [("outside", &other), ("inside", &dir.join("plans"))] {
+            symlink(target, dir.join(name)).unwrap();
+            for _ in 0..2 {
+                get_ready(&dir, &dir.join(name)).unwrap();
+            }
+            fs::write(dir.join(name).join("spec.md"), "x").unwrap();
+            assert_eq!(git(&dir, &["status", "--porcelain"]), "", "{name}");
+        }
+        let exclude = fs::read_to_string(dir.join(".git/info/exclude")).unwrap();
+        for line in ["/outside", "/inside", "/plans/"] {
+            assert_eq!(exclude.lines().filter(|l| *l == line).count(), 1, "{line}");
+        }
+        for dir in [dir, other] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
     #[test]
     fn a_git_failure_names_the_plans_folder_and_the_cause() {
         let dir = project("broken-git");
@@ -2071,6 +2133,12 @@ mod tests {
         command(&mut app, "/pipeline go");
         command(&mut app, "/pipeline go");
         assert!(logged(&app, "already starting"));
+        command(&mut app, "/pipeline");
+        assert!(logged(
+            &app,
+            "starting, once its plans' folder is ready: go"
+        ));
+        assert!(!logged(&app, "usage:"));
         command(&mut app, "/pipeline stop");
         assert!(go_on(&mut app).is_empty());
         assert!(logged(&app, "stopped before it started"));
@@ -2091,6 +2159,7 @@ mod tests {
             project: dir.clone(),
             dir: dir.join(".scratch"),
             input: "go".into(),
+            stage: "tdd".into(),
         };
         let e = list(&query).unwrap_err();
         assert!(e.starts_with("'My_Auth' can't be a feature's name"), "{e}");

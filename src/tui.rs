@@ -936,6 +936,7 @@ role = "dev"
                     project: dir.clone(),
                     dir: dir.join(".scratch"),
                     input: String::new(),
+                    stage: "tdd".into(),
                 }),
             }),
             RunAction::Ticket(TicketAction::ReadyPlans {
