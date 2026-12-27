@@ -171,6 +171,7 @@ impl Office {
     fn open(opts: Options, paths: RunPaths) -> Self {
         let mut app = App::from_config(&opts.cfg);
         app.set_project_dir(paths.project.clone());
+        app.home_dir = paths.home.clone();
         app.load_allow_rules(opts.rules);
         app.skills = SkillIndex::discover(&paths.project, paths.home.as_deref());
         let source = match opts.demo {
@@ -582,7 +583,7 @@ mod tests {
         };
         let paths = RunPaths {
             project: dir.to_path_buf(),
-            home: None,
+            home: Some(dir.join("home")),
             ..RunPaths::from_config(&cfg).unwrap()
         };
         let opts = Options {
@@ -634,6 +635,14 @@ mod tests {
             .map(|s| every.due(start + Duration::from_secs(s)))
             .to_vec();
         assert_eq!(due, [true, false, true, false, true]);
+    }
+
+    #[test]
+    fn the_app_learns_the_folders_that_pull_requests_hide() {
+        let dir = temp_dir("folders");
+        let office = open(&dir, None);
+        assert_eq!(office.app.home_dir, Some(dir.join("home")));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
