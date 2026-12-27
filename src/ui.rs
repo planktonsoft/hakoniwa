@@ -1886,11 +1886,10 @@ mod tests {
     use crate::usage::{Cost, Tokens, UsageDelta};
     use ratatui::{Terminal, backend::TestBackend};
 
+    /// Draws with half-blocks. `fixed_picker` alone would take iTerm2's image protocol when the
+    /// tests run in iTerm2.
     fn renderer() -> IsometricStudioRenderer {
-        IsometricStudioRenderer::with_picker(
-            &StudioConfig::default(),
-            crate::studio_renderer::fixed_picker(1, 2),
-        )
+        IsometricStudioRenderer::from_config(&StudioConfig::default())
     }
 
     #[test]
@@ -3399,10 +3398,7 @@ mod snapshots {
             app.zoom = zoom;
             for night in [false, true] {
                 app.midnight_mode = night;
-                let mut r = IsometricStudioRenderer::with_picker(
-                    &StudioConfig::default(),
-                    crate::studio_renderer::fixed_picker(1, 2),
-                );
+                let mut r = IsometricStudioRenderer::from_config(&StudioConfig::default());
                 let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
                 term.draw(|f| draw(f, &app, &mut r)).unwrap();
                 let theme = if night { "night" } else { "day" };
