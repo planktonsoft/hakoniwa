@@ -2034,7 +2034,9 @@ mod tests {
         let plans = dir.join(".scratch");
         let e = get_ready(&dir, &plans).unwrap_err();
         assert!(e.contains(&plans.display().to_string()), "{e}");
-        assert!(e.contains("not a git repository"), "{e}");
+        // Git words its reason differently from version to version.
+        let cause = "git rev-parse --show-toplevel failed: fatal: ";
+        assert!(e.contains(cause), "{e}");
         let _ = fs::remove_dir_all(dir);
     }
 
