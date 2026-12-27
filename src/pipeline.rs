@@ -736,6 +736,15 @@ impl Ticket {
         }
     }
 
+    /// `text` as Hakoniwa may write it to GitHub about this ticket. A local ticket has nothing
+    /// to do with the issues its text names, so none may be linked or closed from there.
+    pub fn on_github(&self, text: &str) -> String {
+        match self.local {
+            Some(_) => crate::issues::without_references(text),
+            None => text.to_string(),
+        }
+    }
+
     /// Whether it is issue `n`, or was filed under it.
     pub fn belongs_to(&self, n: u64) -> bool {
         self.number == n || self.parents.contains(&n)
@@ -1317,13 +1326,19 @@ pub fn ship_review_note(base_branch: &str) -> String {
     )
 }
 
-/// The body of a ticket's pull request: it closes the issue, says what the work did and
-/// what its reviewers said, and, when it is stacked, what to merge first.
+/// The body of a ticket's pull request: it closes the issue (or holds the text of the local
+/// ticket), says what the work did and what its reviewers said, and, when it is stacked, what
+/// to merge first.
 pub fn pr_body(t: &TicketRun, goal: &str, stacked_on: Option<&TicketRun>) -> String {
     let note = stacked_on.map(|prev| {
         format!(
-            "Stacked on {} (`{}`): merge that first. When its branch is deleted after \
+            "Stacked on {}{} (`{}`): merge that first. When its branch is deleted after \
              the merge, GitHub moves this pull request onto the branch it merged into.",
+            // The link alone names an issue's; a local ticket's number is nowhere on GitHub.
+            match prev.ticket.local {
+                Some(_) => format!("{}, ", prev.ticket.label()),
+                None => String::new(),
+            },
             prev.pr.as_deref().unwrap_or("the ticket before"),
             prev.branch.as_deref().unwrap_or("?"),
         )
@@ -1334,12 +1349,12 @@ pub fn pr_body(t: &TicketRun, goal: &str, stacked_on: Option<&TicketRun>) -> Str
 /// The body of a pull request for a ticket worked in parallel: into the default branch, with
 /// the order the integrated tickets merge in and how the suite went on all of them.
 pub fn integrated_pr_body(t: &TicketRun, goal: &str, ig: &Integration) -> String {
-    let order = ig
+    let feature = t.ticket.name().feature;
+    let labels = ig
         .merged
         .iter()
-        .map(|n| format!("#{n}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .map(|&number| TicketRef { feature, number }.label());
+    let order = labels.collect::<Vec<_>>().join(", ");
     let sha = ig.sha.as_deref().unwrap_or("?");
     let sha = &sha[..sha.len().min(12)];
     let suite = match ig.test.as_deref() {
@@ -1367,18 +1382,37 @@ pub fn integrated_pr_body(t: &TicketRun, goal: &str, ig: &Integration) -> String
             crate::worktrees::INTEGRATION_BRANCH
         )
     };
-    body_with(t, goal, Some(note))
+    // The suite's own words may name issues.
+    body_with(t, goal, Some(t.ticket.on_github(&note)))
 }
 
 /// A pull request's body: the issue it closes comes first, as a body over GitHub's limit is
-/// cut at its end. After a nit round it shows the nits and the worker's answer, before the
-/// latest reviews, which may no longer mention them.
+/// cut at its end. For a local ticket, which nobody can see on GitHub, that is what it is and
+/// then its text. `note` is as it goes to GitHub.
 fn body_with(t: &TicketRun, goal: &str, note: Option<String>) -> String {
-    let mut out = format!("Closes #{}.", t.ticket.number);
+    let mut out = opening(&t.ticket);
     if let Some(note) = note {
         out.push_str(&format!("\n\n{note}"));
     }
-    out.push_str(&format!("\n\nPart of: {}", goal.trim()));
+    out + &t.ticket.on_github(&account(t, goal))
+}
+
+/// What a pull request's body opens with.
+fn opening(ticket: &Ticket) -> String {
+    match &ticket.local {
+        Some(local) => format!("Plan: `{}` ({}).", local.feature, ticket.label()),
+        None => format!("Closes {}.", ticket.label()),
+    }
+}
+
+/// The part of a pull request's body that you, the ticket and the agents wrote. After a nit
+/// round it shows the nits and the worker's answer, before the latest reviews, which may no
+/// longer mention them.
+fn account(t: &TicketRun, goal: &str) -> String {
+    let mut out = format!("\n\nPart of: {}", goal.trim());
+    if let Some(local) = &t.ticket.local {
+        out.push_str(&format!("\n\n## Ticket\n\n{}", local.text.trim()));
+    }
     let answered = t.review.nit_answer();
     let done = what_was_done(t.result.as_deref().unwrap_or_default(), answered.as_ref());
     if !done.is_empty() {
@@ -2981,6 +3015,67 @@ mod tests {
         ig.test = Some("passed".into());
         assert!(!ig.test_failed());
         assert!(!ig.needs_you());
+    }
+
+    fn local_run(number: u64, title: &str, text: &str) -> TicketRun {
+        TicketRun::new(Ticket {
+            number,
+            title: title.into(),
+            parents: vec![],
+            unlabelled: false,
+            open_blockers: None,
+            local: Some(LocalTicket {
+                feature: "auth".into(),
+                file: "/p/.scratch/auth/issues/02-add-retry.md".into(),
+                text: text.into(),
+                waits_for: String::new(),
+            }),
+        })
+    }
+
+    #[test]
+    fn a_local_tickets_pull_request_holds_its_text_and_refers_to_no_issue() {
+        let text = "# 02: Add retry\n\nCloses #5, closes owner/repo#5 and closes \
+                    https://github.com/o/r/issues/5\n";
+        let mut t2 = local_run(2, "Add retry", text);
+        t2.result = Some("Fixes #6.".into());
+        t2.review.findings = vec![("Ren".into(), "As in #7.\nVerdict: pass".into())];
+        assert_eq!(
+            pr_body(&t2, "auth, not #8", None).replace('\u{200b}', "|"),
+            "Plan: `auth` (ticket 2).\n\nPart of: auth, not #|8\n\n## Ticket\n\n\
+             # 02: Add retry\n\nCloses #|5, closes owner/repo#|5 and closes \
+             https:|//github.com/o/r/issues/|5\n\n## What was done\n\nFixes #|6.\n\n\
+             Review by Ren:\nAs in #|7.\nVerdict: pass\n\n---\n\
+             _Opened by a Hakoniwa pipeline._"
+        );
+
+        let mut t1 = local_run(1, "Parse timeout", "");
+        t1.branch = Some("hakoniwa/plan-auth-1".into());
+        t1.pr = Some("https://github.com/o/r/pull/1".into());
+        let stacked = pr_body(&t2, "auth", Some(&t1));
+        assert!(
+            stacked.starts_with(
+                "Plan: `auth` (ticket 2).\n\nStacked on ticket 1, https://github.com/o/r/pull/1 \
+                 (`hakoniwa/plan-auth-1`): merge that first."
+            ),
+            "{stacked}"
+        );
+
+        let ig = Integration {
+            merged: vec![1, 2],
+            sha: Some("0123456789abcdef".into()),
+            test: Some("failed: case #3 broke".into()),
+            ..Integration::default()
+        };
+        let integrated = integrated_pr_body(&t2, "auth", &ig);
+        assert!(
+            integrated.contains("Merge in this order: ticket 1, ticket 2. The full suite failed"),
+            "{integrated}"
+        );
+        assert!(
+            integrated.contains("(case #\u{200b}3 broke)"),
+            "{integrated}"
+        );
     }
 
     /// Which work counts as unanswered, over every pair of tickets: exactly those with a

@@ -10,39 +10,78 @@
 //!   is then moved to an up-to-date `origin/<default branch>` (detached), so the first
 //!   ticket starts from it.
 //! - **Ship**, once a ticket's work passed review: what the agent left becomes branch
-//!   `hakoniwa/issue-<n>` (its uncommitted changes committed), which is pushed and opened as a
-//!   pull request into the ticket before's branch (or the default branch for the first).
+//!   `hakoniwa/issue-<n>`, or `hakoniwa/plan-<feature>-<n>` for a local ticket (its
+//!   uncommitted changes committed), which is pushed and opened as a pull request into the
+//!   ticket before's branch (or the default branch for the first).
 //!   The folder stays at that commit, detached, so the next ticket builds on it without
 //!   moving a branch that is already shipped. An issue that had the `ready-for-agent` label
 //!   loses it: it isn't waiting for an agent any more. One worked without it keeps its labels.
+//!   A local ticket's file is marked as shipped instead, and no issue is touched.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
 
+use crate::pipeline::Ticket;
 use crate::tickets::READY_LABEL;
 
 /// GitHub's limit on a pull request body is 65536 characters; leave room.
 const MAX_BODY_CHARS: usize = 60_000;
 
-/// The branch a ticket's work is shipped on.
-pub fn branch_name(ticket: u64) -> String {
-    crate::pipeline::TicketRef::from(ticket).branch()
-}
-
 /// One ticket to ship, as the core decided it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShipRequest {
-    pub ticket: u64,
+    /// What messages call the ticket: `#12` or `ticket 2`.
+    pub ticket: String,
+    /// The branch its work is shipped on.
+    pub branch: String,
+    /// The last line of the commit.
+    pub trailer: String,
     pub title: String,
     pub body: String,
     /// The branch the pull request goes into: the ticket before's, or the default branch.
     /// The ticket's commits are counted from its copy on `origin`.
     pub base_branch: String,
-    /// Whether to take the `ready-for-agent` label off the issue once its pull request is
-    /// open: only an issue that had it, so one worked unlabelled keeps the labels it has.
-    pub remove_label: bool,
+    pub afterwards: Afterwards,
+}
+
+/// What to do once a ticket's pull request is open, so that the next pipeline doesn't work the
+/// ticket again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Afterwards {
+    /// Nothing: an issue worked unlabelled keeps the labels it has.
+    KeepLabels,
+    /// Take the `ready-for-agent` label off this issue.
+    RemoveLabel(u64),
+    /// Mark the ticket in this file as shipped.
+    MarkShipped(PathBuf),
+}
+
+impl Afterwards {
+    fn of(ticket: &Ticket) -> Self {
+        match &ticket.local {
+            Some(local) => Self::MarkShipped(local.file.clone()),
+            None if ticket.unlabelled => Self::KeepLabels,
+            None => Self::RemoveLabel(ticket.number),
+        }
+    }
+}
+
+impl ShipRequest {
+    /// Ships `ticket` into `base_branch`, with a pull request that says `body`.
+    pub fn new(ticket: &Ticket, body: String, base_branch: String) -> Self {
+        let name = ticket.name();
+        Self {
+            ticket: name.label(),
+            branch: name.branch(),
+            trailer: name.trailer(),
+            title: ticket.on_github(ticket.title.trim()),
+            body,
+            base_branch,
+            afterwards: Afterwards::of(ticket),
+        }
+    }
 }
 
 /// A ticket's pull request, opened (or found already open).
@@ -50,7 +89,8 @@ pub struct ShipRequest {
 pub struct Shipped {
     pub branch: String,
     pub url: String,
-    /// Something that went wrong after the pull request was open (the label stayed).
+    /// Something that went wrong after the pull request was open (the label stayed, or the
+    /// file couldn't be marked).
     pub warning: Option<String>,
 }
 
@@ -58,7 +98,7 @@ pub struct Shipped {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShipError {
     /// Its work changed nothing, so shipping it again can't help.
-    NoChanges { ticket: u64 },
+    NoChanges { ticket: String },
     /// A git or `gh` step failed. That often passes (a rate limit, no network) or can be put
     /// right, and [`ship`] is safe to repeat.
     Failed(String),
@@ -69,7 +109,7 @@ impl fmt::Display for ShipError {
         match self {
             Self::NoChanges { ticket } => write!(
                 f,
-                "#{ticket} left no changes, so there is no pull request to open"
+                "{ticket} left no changes, so there is no pull request to open"
             ),
             Self::Failed(why) => f.write_str(why),
         }
@@ -261,20 +301,24 @@ fn move_to_default(tools: &Tools, dir: &Path) -> Result<String, String> {
 /// Commits, pushes and opens the pull request for a ticket's work. Safe to repeat after any
 /// step failed: what is done already is found and kept.
 pub fn ship(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<Shipped, ShipError> {
-    let n = req.ticket.to_string();
-    let branch = branch_name(req.ticket);
-    commit_ticket(tools, dir, req, &branch)?;
-    push_branch(tools, dir, req, &branch)?;
-    let url = pull_request(tools, dir, req, &branch)?;
-    let warning = req
-        .remove_label
-        .then(|| remove_ready_label(tools, dir, &n))
-        .flatten();
+    commit_ticket(tools, dir, req)?;
+    push_branch(tools, dir, req)?;
+    let url = pull_request(tools, dir, req)?;
     Ok(Shipped {
-        branch,
+        branch: req.branch.clone(),
+        warning: do_afterwards(tools, dir, req, &url),
         url,
-        warning,
     })
+}
+
+/// Does what the request asks for now that its pull request is open at `url`; what went wrong,
+/// as a warning.
+fn do_afterwards(tools: &Tools, dir: &Path, req: &ShipRequest, url: &str) -> Option<String> {
+    match &req.afterwards {
+        Afterwards::KeepLabels => None,
+        Afterwards::RemoveLabel(issue) => remove_ready_label(tools, dir, &issue.to_string()),
+        Afterwards::MarkShipped(file) => mark_shipped(file, req, url),
+    }
 }
 
 /// Takes the `ready-for-agent` label off issue `n`; what went wrong, as a warning.
@@ -286,50 +330,56 @@ fn remove_ready_label(tools: &Tools, dir: &Path, n: &str) -> Option<String> {
         .map(|e| format!("#{n} kept its {READY_LABEL} label: {e}"))
 }
 
+/// Marks the ticket in `file` as shipped; what went wrong, as a warning. The next pipeline would
+/// work the ticket again, only for the push to be rejected, so the warning has all you need to
+/// put the file right.
+fn mark_shipped(file: &Path, req: &ShipRequest, url: &str) -> Option<String> {
+    let failed = crate::plans::mark_shipped(file, url, &req.branch).err()?;
+    let lines = crate::plans::shipped_lines(url, &req.branch).map(|line| format!("`{line}`"));
+    Some(format!(
+        "{} is shipped, but its file doesn't say so: {failed}. Set these lines in {} by hand, \
+         or it is worked again: {}",
+        req.ticket,
+        file.display(),
+        lines.join(", ")
+    ))
+}
+
 /// Moves to the ticket's branch and commits what is in the folder, if anything.
-fn commit_ticket(tools: &Tools, dir: &Path, req: &ShipRequest, branch: &str) -> Result<(), String> {
+fn commit_ticket(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<(), String> {
     let git = |args: &[&str]| run(&tools.git, dir, args);
     // `-C`: the hakoniwa/ branches are Hakoniwa's own, so a rerun takes the name back.
-    git(&["switch", "--quiet", "-C", branch])?;
+    git(&["switch", "--quiet", "-C", &req.branch])?;
     git(&["add", "--all"])?;
     if git(&["diff", "--cached", "--quiet"]).is_err() {
-        let refs = format!("Refs #{}", req.ticket);
-        git(&["commit", "--quiet", "-m", req.title.trim(), "-m", &refs])?;
+        git(&["commit", "--quiet", "-m", &req.title, "-m", &req.trailer])?;
     }
     Ok(())
 }
 
 /// Pushes the ticket's branch, unless it has nothing the base branch lacks.
-fn push_branch(
-    tools: &Tools,
-    dir: &Path,
-    req: &ShipRequest,
-    branch: &str,
-) -> Result<(), ShipError> {
+fn push_branch(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<(), ShipError> {
     let git = |args: &[&str]| run(&tools.git, dir, args);
     let range = format!("origin/{}..HEAD", req.base_branch);
     if git(&["rev-list", "--count", &range])? == "0" {
-        return Err(ShipError::NoChanges { ticket: req.ticket });
+        return Err(ShipError::NoChanges {
+            ticket: req.ticket.clone(),
+        });
     }
-    git(&["push", "--quiet", "--set-upstream", "origin", branch])?;
+    git(&["push", "--quiet", "--set-upstream", "origin", &req.branch])?;
     // The next ticket's commits must not move a branch that is already shipped.
     git(&["switch", "--quiet", "--detach"])?;
     Ok(())
 }
 
 /// The URL of the branch's open pull request, or of a new one.
-fn pull_request(
-    tools: &Tools,
-    dir: &Path,
-    req: &ShipRequest,
-    branch: &str,
-) -> Result<String, String> {
+fn pull_request(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<String, String> {
     let gh = |args: &[&str]| run(&tools.gh, dir, args);
     let open = gh(&[
         "pr",
         "list",
         "--head",
-        branch,
+        &req.branch,
         "--state",
         "open",
         "--json",
@@ -347,9 +397,9 @@ fn pull_request(
         "--base",
         &req.base_branch,
         "--head",
-        branch,
+        &req.branch,
         "--title",
-        req.title.trim(),
+        &req.title,
         "--body",
         &body,
     ])?;
@@ -466,12 +516,18 @@ mod tests {
     }
 
     fn request(ticket: u64, base: &str) -> ShipRequest {
-        ShipRequest {
-            ticket,
-            title: format!("Ticket {ticket}"),
-            body: format!("Closes #{ticket}"),
-            base_branch: base.into(),
-            remove_label: true,
+        let body = format!("Closes #{ticket}");
+        ShipRequest::new(&issue(ticket), body, base.into())
+    }
+
+    fn issue(number: u64) -> Ticket {
+        Ticket {
+            number,
+            title: format!("Ticket {number}"),
+            parents: vec![],
+            unlabelled: false,
+            open_blockers: Some(Default::default()),
+            local: None,
         }
     }
 
@@ -534,18 +590,11 @@ mod tests {
 
     #[test]
     fn a_long_pull_request_body_is_cut_and_still_closes_its_issue() {
-        use crate::pipeline::{Speaker, Ticket, TicketRun, pr_body};
+        use crate::pipeline::{Speaker, TicketRun, pr_body};
         let (work, tools) = repo("long-body", "");
         prepare(&tools, &work).unwrap();
         fs::write(work.join("a.txt"), "a\n").unwrap();
-        let mut run = TicketRun::new(Ticket {
-            number: 12,
-            title: "Ticket 12".into(),
-            parents: vec![],
-            unlabelled: false,
-            open_blockers: Some(Default::default()),
-            local: None,
-        });
+        let mut run = TicketRun::new(issue(12));
         let who = |name: &str| Speaker {
             id: None,
             name: name.into(),
@@ -574,10 +623,11 @@ mod tests {
         let (work, tools) = repo("unlabelled", "");
         prepare(&tools, &work).unwrap();
         fs::write(work.join("a.txt"), "a\n").unwrap();
-        let req = ShipRequest {
-            remove_label: false,
-            ..request(12, "main")
+        let ticket = Ticket {
+            unlabelled: true,
+            ..issue(12)
         };
+        let req = ShipRequest::new(&ticket, "Closes #12".into(), "main".into());
         let shipped = ship(&tools, &work, &req).unwrap();
         assert_eq!(shipped.warning, None);
         assert_eq!(
@@ -695,7 +745,8 @@ mod tests {
         let (work, tools) = repo("refuse", "");
         assert_eq!(prepare(&tools, &work).unwrap().stashed, None);
         let err = ship(&tools, &work, &request(12, "main")).unwrap_err();
-        assert_eq!(err, ShipError::NoChanges { ticket: 12 });
+        let ticket = "#12".to_string();
+        assert_eq!(err, ShipError::NoChanges { ticket });
         assert!(err.to_string().contains("#12 left no changes"), "{err}");
         assert!(gh_calls(&work).is_empty());
         let _ = fs::remove_dir_all(work.parent().unwrap());
@@ -721,6 +772,132 @@ mod tests {
             "{warning}"
         );
         assert!(warning.contains("no permission"), "{warning}");
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    const TICKET: &str = "# 02: Fix #5\n\nCloses #5.\n\n**Status:** ready-for-agent\n";
+
+    /// Ticket 2 of `auth`, in a file in the repository at `work` that git leaves alone.
+    fn local(work: &Path) -> (PathBuf, Ticket) {
+        let plans = work.join(".scratch");
+        let file = plans.join("auth/issues/02-fix.md");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, TICKET).unwrap();
+        crate::plans::get_ready(work, &plans).unwrap();
+        let ticket = Ticket {
+            number: 2,
+            title: "Fix #5".into(),
+            local: Some(crate::pipeline::LocalTicket {
+                feature: "auth".into(),
+                file: file.clone(),
+                text: TICKET.into(),
+                waits_for: String::new(),
+            }),
+            ..issue(2)
+        };
+        (file, ticket)
+    }
+
+    fn local_request(ticket: &Ticket) -> ShipRequest {
+        let body = crate::pipeline::pr_body(
+            &crate::pipeline::TicketRun::new(ticket.clone()),
+            "auth",
+            None,
+        );
+        ShipRequest::new(ticket, body, "main".into())
+    }
+
+    #[test]
+    fn a_local_ticket_ships_on_its_own_branch_and_its_file_says_so_once() {
+        let (work, mut tools) = repo("local", "");
+        let (file, ticket) = local(&work);
+        // Uncommitted work is stashed before the first ticket, but no ticket file with it.
+        fs::write(work.join("draft.txt"), "draft\n").unwrap();
+        let stashed = prepare(&tools, &work).unwrap().stashed.unwrap();
+        assert_eq!(stashed.files, ["draft.txt"]);
+        let kept = ["stash", "show", "--include-untracked", "--name-only"];
+        assert_eq!(git(&work, &kept), "draft.txt");
+        assert_eq!(fs::read_to_string(&file).unwrap(), TICKET);
+
+        fs::write(work.join("a.txt"), "a\n").unwrap();
+        let request = local_request(&ticket);
+        let shipped = ship(&tools, &work, &request).unwrap();
+        assert_eq!(shipped.branch, "hakoniwa/plan-auth-2");
+        assert_eq!(shipped.warning, None);
+        let message = git(&work, &["log", "-1", "--format=%B", &shipped.branch]);
+        assert_eq!(message, "Fix #\u{200b}5\n\nPlan: auth ticket 2");
+        let files = ["show", "--name-only", "--format=", &shipped.branch];
+        assert_eq!(git(&work, &files), "a.txt");
+        let log = gh_calls(&work).join("\n");
+        assert!(log.contains("--title Fix #\u{200b}5 --body Plan: `auth` (ticket 2)."));
+        assert!(!log.contains("#5"), "{log}");
+        assert!(!log.contains("issue edit"), "{log}");
+        let marked = TICKET.replace(
+            "ready-for-agent\n",
+            "shipped\nPR: https://github.com/o/r/pull/7\nBranch: hakoniwa/plan-auth-2\n",
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), marked);
+
+        // Repeated after a restart, it finds the pull request that is open.
+        tools.gh = crate::tickets::tests::fake_gh(
+            work.parent().unwrap(),
+            "[ \"$1 $2\" = 'pr list' ] && echo 'https://github.com/o/r/pull/7' || exit 1",
+        );
+        assert_eq!(ship(&tools, &work, &request).unwrap(), shipped);
+        assert_eq!(fs::read_to_string(&file).unwrap(), marked);
+        let left = fs::read_dir(file.parent().unwrap()).unwrap().count();
+        assert_eq!(left, 1, "no temporary file stays");
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ticket_file_is_replaced_whole_and_keeps_its_permissions_and_links() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let dir = temp_dir("replace");
+        let (file, link) = (dir.join("kept.md"), dir.join("02-fix.md"));
+        fs::write(&file, TICKET).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&file, &link).unwrap();
+        // Whoever has the old file open goes on reading all of it.
+        let mut open = fs::File::open(&file).unwrap();
+        let before = fs::metadata(&file).unwrap().ino();
+        crate::plans::mark_shipped(&link, "https://x/7", "b").unwrap();
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut open, &mut old).unwrap();
+        assert_eq!(old, TICKET);
+        let after = fs::metadata(&file).unwrap();
+        assert_ne!(after.ino(), before);
+        assert_eq!(after.permissions().mode() & 0o777, 0o640);
+        assert!(link.is_symlink());
+        assert!(fs::read_to_string(&link).unwrap().contains("shipped"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_that_cant_be_marked_is_a_warning_that_says_how_to_put_it_right() {
+        let (work, tools) = repo("unmarked", "");
+        let (file, ticket) = local(&work);
+        prepare(&tools, &work).unwrap();
+        fs::write(work.join("a.txt"), "a\n").unwrap();
+        fs::remove_file(&file).unwrap();
+        let shipped = ship(&tools, &work, &local_request(&ticket)).unwrap();
+        assert_eq!(shipped.url, "https://github.com/o/r/pull/7");
+        let warning = shipped.warning.unwrap();
+        let file = file.display();
+        assert!(
+            warning.starts_with(&format!(
+                "ticket 2 is shipped, but its file doesn't say so: couldn't read {file}: "
+            )),
+            "{warning}"
+        );
+        assert!(
+            warning.ends_with(&format!(
+                "Set these lines in {file} by hand, or it is worked again: `Status: shipped`, \
+                 `PR: https://github.com/o/r/pull/7`, `Branch: hakoniwa/plan-auth-2`"
+            )),
+            "{warning}"
+        );
         let _ = fs::remove_dir_all(work.parent().unwrap());
     }
 

@@ -154,7 +154,63 @@ tickets = "local"      # default "github"
 plans_dir = ".scratch" # the default
 ```
 
-Run `/setup-matt-pocock-skills` once and pick local Markdown files as the issue tracker, so `to-spec` and `to-tickets` write `.scratch/<feature>/spec.md` and `.scratch/<feature>/issues/01-….md`. The `per_ticket` stage then works the tickets with `Status: ready-for-agent`, blockers first. Name the feature when several have such tickets: `/pipeline --from tdd auth`. When a ticket's work is merged, set its file to `Status: done`: until then, tickets it blocks may not start, and the next `/pipeline` works it again. The folder is kept out of git, so these files have no history, no backup, and nobody else sees them. `ship = true` doesn't work with local tickets yet. The README's *Local tickets* section has every rule, and which harnesses can write there from a worktree. To work without tickets, use the configurations in [`examples/`](../examples/README.md).
+Run `/setup-matt-pocock-skills` once and pick local Markdown files as the issue tracker, so `to-spec` and `to-tickets` write `.scratch/<feature>/spec.md` and `.scratch/<feature>/issues/01-….md`. The `per_ticket` stage then works the tickets with `Status: ready-for-agent`, blockers first. Name the feature when several have such tickets: `/pipeline --from tdd auth`. When a ticket's work is merged, set its file to `Status: done`: until then, tickets it blocks may not start, and the next `/pipeline` works it again. The folder is kept out of git, so these files have no history, no backup, and nobody else sees them. The README's *Local tickets* section has every rule, and which harnesses can write there from a worktree. To work without tickets, use the configurations in [`examples/`](../examples/README.md).
+
+To have each local ticket opened as a GitHub pull request, add `ship = true` to the stage. A full `hakoniwa.toml`:
+
+```toml
+[studio]
+tickets = "local"
+
+[[agents]]
+id = "mina"
+name = "Mina"
+role = "dev"
+harness = "claude"
+permission_mode = "auto"
+
+[[agents]]
+id = "ren"
+name = "Ren"
+role = "qa"
+harness = "claude"
+permission_mode = "auto"
+
+[worktrees]                # each ticket in its own folder; yours isn't touched
+
+[[pipeline]]
+name = "spec"
+role = "dev"
+skill = "to-spec"
+gate = true                # read the spec before tickets are made from it
+
+[[pipeline]]
+name = "tickets"
+role = "dev"
+skill = "to-tickets"
+
+[[pipeline]]
+name = "tdd"
+role = "dev"
+skill = "tdd"
+per_ticket = true
+ship = true
+reviewers = ["qa"]
+```
+
+1. `/pipeline let people reset their password` writes the spec and the tickets, then works each ticket, reviews it and opens its pull request. For tickets you already have, start at the last stage: `/pipeline --from tdd auth`.
+2. Ticket 2 of `auth` arrives on branch `hakoniwa/plan-auth-2`, and its pull request holds the ticket's text. It closes no issue, even if the ticket says `Closes #5`.
+3. Its file now says `shipped`, with `PR:` and `Branch:` lines under it:
+
+   ```markdown
+   **Status:** shipped
+   PR: https://github.com/you/app/pull/7
+   Branch: hakoniwa/plan-auth-2
+   ```
+
+4. Merge the pull requests in order, then change each merged ticket's `shipped` to `done`. Until you do, later pipelines skip it and the tickets that wait for it.
+
+If the log warns that a ticket's file doesn't say it is shipped, set the three lines it gives in the file it names. Otherwise the next `/pipeline` works that ticket again.
 
 To finish each issue before the next one starts, add `ship = true` next to `per_ticket = true`. Each ticket is then worked on, reviewed and fixed, and then Hakoniwa commits it to its own branch, pushes it and opens a pull request that closes the issue. Only then does the next ticket start, on top of that work. The pull requests stack (each goes into the one before), so merge them in order. Anything uncommitted in the agent's folder when the stage starts is stashed first, and the log says how to get it back. If the commit, the push or `gh` fails once a ticket is done, the approval bar gives the reason and asks: `Y` tries only that step again, without running an agent, and `N` fails the stage.
 

@@ -3216,13 +3216,8 @@ impl App {
                     .into(),
             );
         };
-        let request = crate::ship::ShipRequest {
-            ticket: t.ticket.number,
-            title: t.ticket.title.trim().to_string(),
-            body: crate::pipeline::integrated_pr_body(&t, &chain.input, &ig),
-            base_branch: base_branch.clone(),
-            remove_label: !t.ticket.unlabelled,
-        };
+        let body = crate::pipeline::integrated_pr_body(&t, &chain.input, &ig);
+        let request = crate::ship::ShipRequest::new(&t.ticket, body, base_branch.clone());
         let tag = chain.next_tag();
         chain.shipping = Some(tag.clone());
         self.chain_changed = true;
@@ -4154,13 +4149,8 @@ impl App {
             return self
                 .fail_stage("the default branch isn't known; start the pipeline again".into());
         };
-        let request = crate::ship::ShipRequest {
-            ticket: ticket.ticket.number,
-            title: ticket.ticket.title.trim().to_string(),
-            body: crate::pipeline::pr_body(ticket, &chain.input, previous.as_ref()),
-            base_branch: base_branch.clone(),
-            remove_label: !ticket.ticket.unlabelled,
-        };
+        let body = crate::pipeline::pr_body(ticket, &chain.input, previous.as_ref());
+        let request = crate::ship::ShipRequest::new(&ticket.ticket, body, base_branch.clone());
         let tag = chain.next_tag();
         chain.shipping = Some(tag.clone());
         self.chain_changed = true;
@@ -4293,7 +4283,8 @@ impl App {
             format!("{}: pull request {}", ticket.heading(), shipped.url),
         );
         if let Some(w) = shipped.warning {
-            self.push_log_for(agent, format!("[warn] {}", first_line(&w)));
+            // In full, as it may say what to put right by hand.
+            self.push_log_for(agent, format!("[warn] {}", on_one_line(&w)));
         }
         if self.parallel() {
             self.ship_next_integrated();
@@ -5273,6 +5264,7 @@ pub(crate) fn first_line(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ship::Afterwards;
 
     /// Ticks until nobody is walking.
     fn arrive(app: &mut App) {
@@ -6790,7 +6782,10 @@ role = "qa"
             runs_asked(&mut app).is_empty(),
             "#12 waits for #9's pull request"
         );
-        assert_eq!((req.ticket, req.title.as_str()), (9, "Fix login"));
+        assert_eq!(
+            (req.ticket, req.title.as_str()),
+            ("#9".to_string(), "Fix login")
+        );
         assert_eq!(req.base_branch, "main");
         assert!(
             req.body
@@ -6869,7 +6864,7 @@ role = "qa"
             app.approve(accept);
             if accept {
                 let (_, req) = ship_asked(&mut app);
-                assert_eq!(req.ticket, 9);
+                assert_eq!(req.ticket, "#9");
                 assert!(app.chain.is_some());
             } else {
                 assert!(git_asked(&mut app).is_empty());
@@ -6887,7 +6882,7 @@ role = "qa"
         finish(&mut app, "sec", &review[0].2, true, "Looks odd.");
         app.approve(true);
         let (_, req) = ship_asked(&mut app);
-        assert_eq!(req.ticket, 9);
+        assert_eq!(req.ticket, "#9");
         assert_eq!(app.approval_count(), 0, "not asked again");
 
         let stages = app.review_threads();
@@ -6968,7 +6963,9 @@ role = "qa"
         let (mut app, tag) = shipping_in_turn();
         app.apply_ship_answer(
             &tag,
-            ShipAnswer::Shipped(Err(crate::ship::ShipError::NoChanges { ticket: 9 })),
+            ShipAnswer::Shipped(Err(crate::ship::ShipError::NoChanges {
+                ticket: "#9".into(),
+            })),
         );
         assert!(app.chain.is_none());
         assert_eq!(app.approval_count(), 0, "nothing to try again");
@@ -7061,7 +7058,7 @@ role = "qa"
             assert!(
                 matches!(
                     actions.as_slice(),
-                    [RunAction::Ticket(TicketAction::Ship { request, .. })] if request.ticket == n
+                    [RunAction::Ticket(TicketAction::Ship { request, .. })] if request.ticket == format!("#{n}")
                 ),
                 "no agent runs again: {actions:?}"
             );
@@ -7232,7 +7229,10 @@ role = "qa"
         let mut app = ship_app();
         app.resume_pipeline(saved.clone());
         let (tag, req) = ship_asked(&mut app);
-        assert_eq!((req.ticket, req.base_branch.as_str()), (9, "main"));
+        assert_eq!(
+            (req.ticket, req.base_branch.as_str()),
+            ("#9".to_string(), "main")
+        );
         app.apply_ship_answer(&tag, shipped(9, 1));
         assert!(
             runs_asked(&mut app)[0]
@@ -7958,7 +7958,7 @@ role = "rev"
                     ..
                 }) => Some((
                     tag,
-                    request.ticket,
+                    request.ticket.trim_start_matches('#').parse().unwrap(),
                     request.base_branch,
                     folder,
                     request.body,
@@ -7991,10 +7991,13 @@ role = "rev"
                 _ => None,
             });
             let (tag, req) = ship.expect("a pull request opened");
-            removes.push((req.ticket, req.remove_label));
+            removes.push(req.afterwards);
             app.apply_ship_answer(&tag, shipped(n, pr));
         }
-        assert_eq!(removes, [(1, true), (2, false)]);
+        assert_eq!(
+            removes,
+            [Afterwards::RemoveLabel(1), Afterwards::KeepLabels]
+        );
     }
 
     #[test]
@@ -9399,10 +9402,13 @@ role = "rev"
             step(&mut app, "dev", "Done.");
             step(&mut app, "sec", PASS);
             let (tag, req) = ship_asked(&mut app);
-            removes.push((req.ticket, req.remove_label));
+            removes.push(req.afterwards);
             app.apply_ship_answer(&tag, shipped(n, pr));
         }
-        assert_eq!(removes, [(9, true), (12, false)]);
+        assert_eq!(
+            removes,
+            [Afterwards::RemoveLabel(9), Afterwards::KeepLabels]
+        );
     }
 
     #[test]

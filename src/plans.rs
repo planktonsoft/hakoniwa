@@ -9,9 +9,9 @@
 //! Reading and choosing tickets is pure: [`Plan::read`] turns a feature's files into tickets,
 //! [`named`] says which of them the pipeline's input is about, and [`Plan::choose`] picks and
 //! orders those to work. [`list`] reads the files and [`get_ready`] keeps them out of git; the
-//! app core asks for both, and [`Keeper`] does the latter off the UI thread. Whether an open
-//! blocker keeps a chosen ticket from starting is [`crate::guards::startable`]'s to say, as for
-//! issues.
+//! app core asks for both, and [`Keeper`] does the latter off the UI thread. Once a ticket's
+//! pull request is open, [`mark_shipped`] says so in its file. Whether an open blocker keeps a
+//! chosen ticket from starting is [`crate::guards::startable`]'s to say, as for issues.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -22,6 +22,9 @@ use std::sync::mpsc;
 use crate::guards::Skip;
 use crate::pipeline::{LocalTicket, OpenBlockers, Ticket, TicketRef};
 use crate::tickets::{READY_LABEL, TicketList};
+
+/// What some editors start a file with. It says nothing.
+const BOM: char = '\u{feff}';
 
 /// The longest name a feature may have.
 const MAX_FEATURE: usize = 64;
@@ -164,7 +167,7 @@ fn said_lines(text: &str) -> Vec<(usize, &str)> {
 fn lines_out_of_code(text: &str) -> Vec<(usize, &str)> {
     let mut fence: Option<&str> = None;
     let mut said = Vec::new();
-    for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+    for (i, line) in text.trim_start_matches(BOM).lines().enumerate() {
         let mark = fence_mark(line);
         match fence {
             None => {
@@ -961,6 +964,157 @@ fn is_ticket_name(name: &str) -> bool {
     name.ends_with(".md") && !name.starts_with('.')
 }
 
+/// What a ticket's file says once its pull request is open: each key with its value.
+type ShippedFields<'a> = [(&'static str, &'a str); 3];
+
+fn shipped_fields<'a>(url: &'a str, branch: &'a str) -> ShippedFields<'a> {
+    [
+        ("Status", Status::Shipped.name()),
+        ("PR", url),
+        ("Branch", branch),
+    ]
+}
+
+/// The lines [`mark_shipped`] gives a ticket's file, to set them by hand when it can't.
+pub fn shipped_lines(url: &str, branch: &str) -> [String; 3] {
+    shipped_fields(url, branch).map(|(key, value)| format!("{key}: {value}"))
+}
+
+/// Says in a ticket's `file` that its pull request is open at `url`, from `branch`. Safe to
+/// repeat. The next pipeline then leaves the ticket alone until you say it is merged.
+pub fn mark_shipped(file: &Path, url: &str, branch: &str) -> Result<(), String> {
+    // A link to the file goes on leading to it.
+    let file = resolved(file)?;
+    let text = fs::read_to_string(&file).map_err(unreadable(&file))?;
+    replace(&file, &with_fields(&text, &shipped_fields(url, branch)))
+        .map_err(|e| format!("couldn't write {}: {e}", file.display()))
+}
+
+/// Writes `text` next to `file` and renames it into place, so nobody reads half a ticket.
+fn replace(file: &Path, text: &str) -> std::io::Result<()> {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    // Hidden, so it is never taken for a ticket.
+    let new = file.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let written = fs::write(&new, text)
+        .and_then(|()| fs::set_permissions(&new, fs::metadata(file)?.permissions()))
+        .and_then(|()| fs::rename(&new, file));
+    if written.is_err() {
+        // What went wrong before is what counts; there may be no such file.
+        let _ = fs::remove_file(&new);
+    }
+    written
+}
+
+/// A ticket's `text` with `fields` set where [`read_file`] looks for them, and otherwise as it
+/// was. Readings chosen:
+/// - a field that is there keeps its line, with the Markdown around its value. Only the first
+///   line of each counts, and none in a code block or under `## Comments`.
+/// - the others are added below the status. Without a status line, all of that goes under the
+///   title, or on top when there is none.
+fn with_fields(text: &str, fields: &ShippedFields) -> String {
+    let body = text.trim_start_matches(BOM);
+    let said = said_lines(body);
+    let mut lines: Vec<String> = body.split_inclusive('\n').map(String::from).collect();
+    let mut missing = Vec::new();
+    for (key, value) in fields {
+        match place_of(key, &said) {
+            Some(at) => lines[at - 1] = with_value(&lines[at - 1], key, value),
+            None => missing.push(format!("{key}: {value}")),
+        }
+    }
+    let bom = &text[..text.len() - body.len()];
+    format!("{bom}{}", with_missing(&lines, &said, missing))
+}
+
+/// The number of the line where a ticket's `key` is, if it has one.
+fn place_of(key: &str, said: &[(usize, &str)]) -> Option<usize> {
+    let line = said.iter().find(|(_, line)| holds(line, key));
+    line.map(|(at, _)| *at)
+}
+
+/// `lines` with the `missing` fields where a ticket has them: below its status, or set apart
+/// when it has none.
+fn with_missing(lines: &[String], said: &[(usize, &str)], missing: Vec<String>) -> String {
+    if let Some(at) = place_of("status", said) {
+        return with_lines(lines, at, &missing);
+    }
+    let at = above_fields(said);
+    with_lines(lines, at, &set_apart(missing, lines, at))
+}
+
+/// Whether `line` is where a ticket's `key` is. A bullet such as `- PR: the parser` may be one
+/// of its blockers, but the reader takes a status from one.
+fn holds(line: &str, key: &str) -> bool {
+    let is_status = key.eq_ignore_ascii_case("status");
+    field(line, key).is_some() && (is_status || !is_bullet(line))
+}
+
+/// How many lines go before a ticket's first fields: those up to its title, or none without one.
+fn above_fields(said: &[(usize, &str)]) -> usize {
+    // Under a `# Blocked by` heading, they would come between that and the blockers.
+    let is_title = |line: &str| line.starts_with("# ") && blocked_by(line).is_none();
+    let title = said.iter().find(|(_, line)| is_title(line));
+    title.map_or(0, |(at, _)| *at)
+}
+
+/// `block`, to go after the first `at` of `lines`, with a blank line on each side that has text.
+fn set_apart(block: Vec<String>, lines: &[String], at: usize) -> Vec<String> {
+    let gap = |line: Option<&String>| {
+        let text = line.filter(|line| !line.trim().is_empty());
+        text.map(|_| String::new())
+    };
+    let above = gap(lines[..at].last());
+    above
+        .into_iter()
+        .chain(block)
+        .chain(gap(lines.get(at)))
+        .collect()
+}
+
+/// How a text with these `lines` ends each, going by the first.
+fn line_end(lines: &[String]) -> &'static str {
+    match lines.first() {
+        Some(line) if line.ends_with("\r\n") => "\r\n",
+        _ => "\n",
+    }
+}
+
+/// `lines` with the `added` ones after the first `at`, ended as the text's own are.
+fn with_lines(lines: &[String], at: usize, added: &[String]) -> String {
+    let end = line_end(lines);
+    let (before, after) = (lines[..at].concat(), lines[at..].concat());
+    let added: String = added.iter().map(|line| format!("{line}{end}")).collect();
+    if added.is_empty() || before.is_empty() || before.ends_with('\n') {
+        return before + &added + &after;
+    }
+    // The text ends without a line end, and still does.
+    before + end + added.trim_end_matches(end)
+}
+
+/// `line` with `value` in place of its field's own, and the Markdown around that kept.
+fn with_value(line: &str, key: &str, value: &str) -> String {
+    let content = line.trim_end_matches(['\r', '\n']);
+    let end = &line[content.len()..];
+    let (name, rest) = content.split_once(':').unwrap_or((content, ""));
+    let is_mark = |c: char| c.is_whitespace() || ['*', '`', '_'].contains(&c);
+    let old = rest.trim_matches(is_mark);
+    // Without a space after it, `**PR:**` would no longer be read as bold.
+    let blank = format!("{} ", rest.trim_end());
+    let (before, after) = match rest.split_once(old) {
+        Some(around) if !old.is_empty() => around,
+        _ => (blank.as_str(), ""),
+    };
+    let new = format!("{name}:{before}{value}{after}");
+    // Where marks would be read as part of the value, or the value's own as marks.
+    let reads_back = field(&new, key).as_deref() == Some(value);
+    let new = if reads_back {
+        new
+    } else {
+        format!("{key}: {value}")
+    };
+    new + end
+}
+
 /// What every agent of a pipeline is told: where the plans are (`dir`), and where the `ticket`
 /// it works on is. Full paths, as it may work in another folder.
 pub fn prompt_note(dir: Option<&Path>, ticket: Option<&Ticket>) -> String {
@@ -1623,6 +1777,168 @@ mod tests {
         let list = plan.unwrap().choose(None).unwrap();
         let order: Vec<u64> = list.tickets.iter().map(|t| t.number).collect();
         assert_eq!(order, [2, 3, 1]);
+    }
+
+    const URL: &str = "https://github.com/o/r/pull/7";
+    const BRANCH: &str = "hakoniwa/plan-auth-2";
+
+    fn shipped(text: &str) -> String {
+        with_fields(text, &shipped_fields(URL, BRANCH))
+    }
+
+    /// `PR:` and `Branch:` as they are written, each line ended by `end`.
+    fn links(end: &str) -> String {
+        format!("PR: {URL}{end}Branch: {BRANCH}{end}")
+    }
+
+    #[test]
+    fn a_shipped_tickets_status_changes_where_it_is_read_and_keeps_its_markdown() {
+        let links = links("\n");
+        let block = format!("Status: shipped\n{links}");
+        for (before, after) in [
+            (
+                "# A\n\n**Status:** ready-for-agent\n\n- [ ] B\n",
+                format!("# A\n\n**Status:** shipped\n{links}\n- [ ] B\n"),
+            ),
+            (
+                "Status: ready-for-agent\n",
+                format!("Status: shipped\n{links}"),
+            ),
+            (
+                "- __Status__ : `needs-triage` \n",
+                format!("- __Status__ : `shipped` \n{links}"),
+            ),
+            (
+                "**Status: ready-for-agent**\nB\n",
+                format!("**Status: shipped**\n{links}B\n"),
+            ),
+            // Examples and conversations say nothing about the ticket.
+            (
+                "# A\n```\nStatus: done\n```\nStatus: ready-for-agent\n## Comments\nStatus: done\n",
+                format!(
+                    "# A\n```\nStatus: done\n```\nStatus: shipped\n{links}## Comments\nStatus: done\n"
+                ),
+            ),
+            // None that counts: under the title, or else on top.
+            ("# A\n\nB\n", format!("# A\n\n{block}\nB\n")),
+            ("# A\nB\n", format!("# A\n\n{block}\nB\n")),
+            (
+                "# A\n\n```\nStatus: done\n```\n\n## Comments\n\n**Status:** done\n",
+                format!(
+                    "# A\n\n{block}\n```\nStatus: done\n```\n\n## Comments\n\n**Status:** done\n"
+                ),
+            ),
+            (
+                "# Blocked by\n- 1\n",
+                format!("{block}\n# Blocked by\n- 1\n"),
+            ),
+            (
+                "\u{feff}## Comments\n",
+                format!("\u{feff}{block}\n## Comments\n"),
+            ),
+            ("", block.clone()),
+            // Without a last line end, none is added.
+            (
+                "Status: ready-for-agent",
+                format!("Status: shipped\n{}", links.trim_end()),
+            ),
+            ("# A", format!("# A\n\n{}", block.trim_end())),
+        ] {
+            assert_eq!(shipped(before), after, "{before}");
+        }
+        let windows = shipped("# A\r\n**Status:** ready-for-agent\r\nB\r\n");
+        let expected = format!("# A\r\n**Status:** shipped\r\n{}B\r\n", self::links("\r\n"));
+        assert_eq!(windows, expected);
+    }
+
+    #[test]
+    fn a_ticket_shipped_again_keeps_one_line_of_each_and_no_blocker_is_taken_for_one() {
+        let old = "**Status:** ready-for-agent\n**Branch:** `old`\n\n**PR:** https://x/1\nB\n";
+        let again = format!("**Status:** shipped\n**Branch:** `{BRANCH}`\n\n**PR:** {URL}\nB\n");
+        assert_eq!(shipped(old), again);
+        // A line left blank to be filled in.
+        let blank = "Status: done\n**PR:**\nBranch:\n";
+        let filled = format!("Status: shipped\n**PR:** {URL}\nBranch: {BRANCH}\n");
+        assert_eq!(shipped(blank), filled);
+        assert_eq!(shipped(&blank.replace(":**\n", ":** \n")), filled);
+        // Markdown would be read into these values, so the line is written plainly.
+        let fields = shipped_fields("https://github.com/o/a__b/pull/7", "b");
+        let odd = with_fields("Status: done\nPR: `x`_\nBranch: x\n", &fields);
+        assert_eq!(
+            odd,
+            "Status: shipped\nPR: https://github.com/o/a__b/pull/7\nBranch: b\n"
+        );
+        let blocker = "Status: ready-for-agent\n## Blocked by\n- PR: the parser\n";
+        assert!(shipped(blocker).ends_with("## Blocked by\n- PR: the parser\n"));
+    }
+
+    /// Texts put together from random lines around a status line, or without one. What must
+    /// change is known from how each was put together, not from reading it.
+    #[test]
+    fn shipping_changes_nothing_else_over_random_texts() {
+        const LINES: [&str; 14] = [
+            "",
+            "# A title",
+            "## Notes",
+            "Some words, `code` and *marks*: more é",
+            "- [ ] A criterion",
+            "- PR: the parser",
+            "  indented  ",
+            "```\nStatus: done\nPR: x\n```",
+            "~~~sh\n# no title\nBranch: x\n~~~",
+            "```code``` is new",
+            "Blocked by: 1\n",
+            "## Blocked by\n\n- 2",
+            "Statuses: many",
+            "---",
+        ];
+        const STATUS_LINES: [(&str, &str); 4] = [
+            ("**Status:** ready-for-agent", "**Status:** shipped"),
+            ("Status: ready-for-agent", "Status: shipped"),
+            ("- **Status**: `needs-triage`", "- **Status**: `shipped`"),
+            ("status:READY-FOR-AGENT  ", "status:shipped  "),
+        ];
+        let mut random = Random(0xF11E);
+        for _ in 0..5000 {
+            let end = ["\n", "\r\n"][random.below(2) as usize];
+            let mut some = |most: u64| -> String {
+                let count = random.below(most);
+                let lines = (0..count).map(|_| LINES[random.below(14) as usize]);
+                lines.map(|l| l.replace('\n', end) + end).collect()
+            };
+            let (top, below) = (some(6), some(6));
+            let comments = format!("## Comments{end}Status: done{end}PR: y{end}{}", some(3));
+            let comments = ["", &comments][random.below(2) as usize];
+            let read = |text: &str| read_file("02-b.md", text.into()).unwrap().unwrap();
+
+            let (old, new) = STATUS_LINES[random.below(4) as usize];
+            let text = format!("{top}{old}{end}{below}{comments}");
+            let out = shipped(&text);
+            let links = links(end);
+            assert_eq!(out, format!("{top}{new}{end}{links}{below}{comments}"));
+            assert_eq!(read(&out).status, Some(Status::Shipped), "{out}");
+            assert_eq!(read(&out).blocked_by, read(&text).blocked_by, "{out}");
+            assert_eq!(shipped(&out), out, "again");
+
+            // With no status line, one block is added, and the rest reads as it did.
+            let text = format!("{top}{below}{comments}");
+            let out = shipped(&text);
+            let block = format!("Status: shipped{end}{links}");
+            // An empty text has no line end to go by.
+            let block = if text.is_empty() { out.clone() } else { block };
+            let (before, after) = out.split_once(&block).expect(&out);
+            let kept = |cut: &str, rest: &str| format!("{cut}{rest}") == text;
+            let cut = before.strip_suffix(end).unwrap_or(before);
+            let rest = after.strip_prefix(end).unwrap_or(after);
+            assert!(
+                kept(before, after) || kept(cut, after) || kept(before, rest) || kept(cut, rest),
+                "{text:?} {out:?}"
+            );
+            assert_eq!(read(&out).status, Some(Status::Shipped), "{out}");
+            assert_eq!(read(&out).title, read(&text).title, "{out}");
+            assert_eq!(read(&out).blocked_by, read(&text).blocked_by, "{out}");
+            assert_eq!(shipped(&out), out, "again");
+        }
     }
 
     // Whole pipelines, over real files.

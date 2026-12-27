@@ -616,18 +616,6 @@ fn parse_plans_dir(tbl: &Table) -> Result<Option<PathBuf>, ConfigError> {
     Ok(Some(dir))
 }
 
-/// Local tickets can be worked, but not shipped yet (#202).
-fn check_local_tickets(cfg: &mut StudioConfig, _: &Table, _: &str) -> Result<(), ConfigError> {
-    let ships = cfg.pipeline.iter().position(|s| s.ship);
-    match ships.filter(|_| cfg.tickets == TicketSource::Local) {
-        Some(i) => Err(ConfigError::new(format!(
-            "pipeline[{i}].ship isn't supported yet with studio.tickets = \"local\"; leave ship \
-             out, or use tickets = \"github\""
-        ))),
-        None => Ok(()),
-    }
-}
-
 /// `permission_mode`: what the runs Hakoniwa starts may do without asking.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PermissionMode {
@@ -1006,7 +994,6 @@ const SECTIONS: &[Key<StudioConfig>] = &[
         Ok(())
     },
     check_parallel_stages,
-    check_local_tickets,
     |cfg, doc, _| {
         cfg.permission_mode = studio_permission_mode(doc, &cfg.agents)?;
         Ok(())
@@ -1957,19 +1944,6 @@ mod tests {
             let e = read(studio).unwrap_err().to_string();
             assert!(e.contains(why), "{studio}: {e}");
         }
-    }
-
-    #[test]
-    fn shipping_local_tickets_is_refused_until_it_is_supported() {
-        let read = |tickets: &str| {
-            StudioConfig::parse_toml(&format!(
-                "[studio]\ntickets = \"{tickets}\"\n\
-                 [[pipeline]]\nname = \"tdd\"\nper_ticket = true\nship = true\n"
-            ))
-        };
-        assert!(read("github").is_ok());
-        let e = read("local").unwrap_err().to_string();
-        assert!(e.contains("pipeline[0].ship isn't supported yet"), "{e}");
     }
 
     #[test]
