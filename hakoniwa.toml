@@ -153,5 +153,6 @@ nit_round = true
 [[pipeline]]
 name = "qa"
 role = "ren"
-prompt = "Check what the earlier stages built against the goal: run the tests and try it out. Don't change the code; report what fails."
+# A copy of the app started for the try-out keeps running after the run ends, unless Ren stops it.
+prompt = "Check what the earlier stages built against the goal: run the tests and try it out. Don't change the code; report what fails. Before you finish, stop every program you started, by its process ID, and check it's gone. Leave programs you didn't start alone: the user's own Hakoniwa may be running."
 gate = true   # you read the QA report before anything is merged
