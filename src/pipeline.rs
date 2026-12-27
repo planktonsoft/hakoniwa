@@ -429,6 +429,17 @@ impl Review {
         ];
     }
 
+    /// Which run of its kind starts now, from 1: a fix run's fix round, or for a review the
+    /// round after the fix rounds done. The review after a nit round is in the round of the
+    /// one before it. A piece of work is worked once and has one nit round at most.
+    pub fn round_of(&self, kind: RunKind) -> u32 {
+        match kind {
+            RunKind::Work | RunKind::Nits => 1,
+            RunKind::Review => self.rounds + 1,
+            RunKind::Fix => self.rounds,
+        }
+    }
+
     /// No reviewer still has to answer for it.
     pub fn settled(&self) -> bool {
         self.passed || self.accepted || self.held.is_some()
@@ -749,6 +760,10 @@ impl TicketRun {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipelineState {
     pub v: u32,
+    /// When it started, in Unix milliseconds, kept across restarts. `None` in a state saved
+    /// before pipelines had one: such a pipeline isn't recorded in `metrics.jsonl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
     /// What `/pipeline <input>` was started with.
     pub input: String,
     /// The current stage, as an index into the configured stages.
@@ -812,6 +827,7 @@ impl PipelineState {
     pub fn new(input: &str) -> Self {
         Self {
             v: STATE_VERSION,
+            id: None,
             input: input.trim().to_string(),
             stage: 0,
             first: 0,
@@ -845,10 +861,12 @@ impl PipelineState {
         }
     }
 
-    /// A new tag for a run of the current stage.
+    /// A new tag for a run of the current stage. With the pipeline's id in it, no other
+    /// pipeline's run has the same.
     pub fn next_tag(&mut self) -> String {
         self.serial += 1;
-        format!("{TAG_PREFIX}{}:{}", self.stage, self.serial)
+        let id = self.id.map_or(String::new(), |id| format!("{id}:"));
+        format!("{TAG_PREFIX}{id}{}:{}", self.stage, self.serial)
     }
 
     /// Forgets the stage before's work, for the next one. A stage that works tickets makes

@@ -20,6 +20,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 - Each run in `.hakoniwa/runs.jsonl` says when it started (`started_at_ms`), how long it took (`duration_ms`) and how long it queued before that, behind its agent's current run or `max_parallel_runs` (`queued_ms`). Files from an older version still load (#191).
 
+- What happens in each pipeline is kept in `.hakoniwa/metrics.jsonl`, one line an event: its start and end, each run, verdict and question, your answers, integrations and pull requests. The file stays when the pipeline ends, and is never trimmed. A pipeline's run tags now have its id in them (`pipeline:<id>:<stage>:<serial>`), so each run in `runs.jsonl` can be matched to its pipeline. A pipeline saved by an older version goes on, but isn't recorded (#192).
+
 ### Changed
 
 - When a git or `gh` step fails while a `ship` stage ships a finished ticket (GitHub's rate limit, no network, a rejected push), the approval bar gives the reason and asks whether to try again. `Y` repeats only the ship step, with no agent run and no review, and `N` fails the stage. It used to fail the stage at once, and running the pipeline again paid for the whole ticket twice. This covers tickets shipped one at a time and the pull requests opened after a parallel stage's integration. Neither `permission_mode = "auto"` nor an Always Allow rule answers it, and a restart asks it again. A ticket that left no changes still fails the stage. A chain saved while it waits can't be read by an older Hakoniwa; chains saved by an older one still load.

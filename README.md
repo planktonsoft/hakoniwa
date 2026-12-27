@@ -616,6 +616,21 @@ Two limits apply across everything Hakoniwa runs:
 
 Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending or skipped, `▶` active, `✓` done or `✗` failed, and who is on it: the agents at work on it now, else the one whose event reported it, else those it is assigned to. A failed run fails its stage and stops the chain (except a pool's, see above). `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs (only the chain's: an agent's own `/run` prompts are left alone). The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
 
+What happens in each pipeline is appended to `.hakoniwa/metrics.jsonl`, next to the events file, and stays there when the pipeline ends. The file is never trimmed, so delete it when you no longer want it. Each line is one event, with `v`, the pipeline's id (`pipeline`: when it started, in Unix milliseconds, or one more than the last id where that is later), when it was recorded (`at_ms`) and its `kind`:
+
+| `kind` | When | Other fields |
+|---|---|---|
+| `started` | `/pipeline` starts | `input`, `from` (the stage it starts at), `stages` (each with `name`, `agents`, `reviewers`, `max_fix_rounds`, `nit_round`, `per_ticket` and `ship`) |
+| `run` | a run is handed to its agent | `tag`, `stage`, `ticket` (on a `per_ticket` stage), `agent`, `run_kind` (`work`, `review`, `fix` or `nits`), `round` (the fix round of a `fix`; for a `review`, one more than the fix rounds done; else 1) |
+| `verdict` | a reviewer answers | `tag` (its run's), `verdict` (`pass`, `pass_with_nits`, `block`, or `none` when the answer has none) |
+| `asked` | the pipeline asks you something | `stage`, `phase` (`gate`, `hold`, `unlisted`, `unlabelled` or `unshipped`) |
+| `answered` | you answer it | `answer` (`yes`, `no`, or `stopped` when `/pipeline stop` withdrew it) |
+| `integrated` | an integration ends | `stage`, `merged`, `conflict` (the `ticket` and its `paths`, if one conflicted), `tests` (`passed` or `failed`, left out when the suite didn't run) |
+| `shipped` | a ticket's pull request is open | `ticket` |
+| `ended` | the pipeline ends | `outcome` (`completed`, `failed` or `stopped`; your `N` at a gate or on held work is `stopped`) |
+
+A run's `tag` is also in its line in `.hakoniwa/runs.jsonl`, which says how long it took. After a restart the pipeline keeps its id, an open question is `asked` again, and runs that were out start again under new tags. An integration that couldn't be made has no `integrated`. A pipeline saved by a version without this log goes on, but isn't recorded. When the file can't be written, the pipeline goes on, and the log says so once per session. `--demo` and `--replay` write nothing to it.
+
 A `hakoniwa.toml` with its own `[[agents]]` and no `[[pipeline]]` has no stages: the PIPELINE panel is hidden and `/pipeline` says how to add some. Only the demo team, with no `[[agents]]` in the file, comes with the demo chain. Stages run through `/run` (see above), so every stage's agent needs a `harness` that Hakoniwa can start. Stages without a `role` are only shown, and `hakoniwa emit --stage` still updates them.
 
 ## Skills (`/name`)

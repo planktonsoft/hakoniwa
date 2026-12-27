@@ -273,7 +273,12 @@ pub fn append_decision(path: &Path, decision: &WireDecision) -> Result<(), Confi
     append_json_line(path, decision, "decision")
 }
 
-fn append_json_line<T: Serialize>(path: &Path, value: &T, label: &str) -> Result<(), ConfigError> {
+/// Appends `value` as one line; `label` names it in an error.
+pub fn append_json_line<T: Serialize>(
+    path: &Path,
+    value: &T,
+    label: &str,
+) -> Result<(), ConfigError> {
     create_parent(path)?;
     let mut line = serde_json::to_string(value)
         .map_err(|e| ConfigError::with_cause(format!("failed to serialize {label}"), e))?;

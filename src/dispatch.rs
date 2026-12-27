@@ -2212,7 +2212,7 @@ fn print_result(agent: &str, rec: &RunRecord) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -2359,7 +2359,8 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
         fake_bin(dir, "fake-opencode", script)
     }
 
-    fn paths(dir: &Path) -> RunPaths {
+    /// Paths in `dir`, with a stand-in for each harness.
+    pub(crate) fn paths(dir: &Path) -> RunPaths {
         RunPaths {
             project: dir.to_path_buf(),
             events: dir.join(".hakoniwa/events.jsonl"),

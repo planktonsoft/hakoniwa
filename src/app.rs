@@ -15,6 +15,7 @@ use crate::{
     dispatch::{RunRecord, RunUpdate},
     events::{StudioEvent, WIRE_VERSION, WireDecision},
     guards::Skip,
+    metrics::{Answered, Entry, Event, Given, Outcome, StageSetup},
     pipeline::{
         Exchange, NextStep, NoStart, Pending, Phase, PipelineState, RunKind, Speaker, StageThreads,
         Standing, Thread, Ticket, TicketRun,
@@ -430,6 +431,12 @@ pub struct App {
     pub chain: Option<PipelineState>,
     /// The chain changed since [`App::take_chain_change`].
     chain_changed: bool,
+    /// The time the shell last passed in, in Unix milliseconds.
+    unix_time: u64,
+    /// The id of the last pipeline started or picked up; 0 before the first.
+    last_pipeline: u64,
+    /// What happened in pipelines since [`App::take_pipeline_events`].
+    pipeline_events: Vec<Entry>,
     /// The last chain's review threads, once it ended, until the next starts.
     ended_threads: Vec<StageThreads>,
 }
@@ -629,6 +636,9 @@ impl App {
             chain: None,
             ended_threads: Vec::new(),
             chain_changed: false,
+            unix_time: 0,
+            last_pipeline: 0,
+            pipeline_events: Vec::new(),
             run_status: Vec::new(),
         };
         for line in ready {
@@ -639,6 +649,11 @@ impl App {
 
     pub fn set_project_dir(&mut self, dir: PathBuf) {
         self.project_dir = dir;
+    }
+
+    /// Tells the app the time, in Unix milliseconds: a pipeline's id is when it started.
+    pub fn set_unix_time(&mut self, now: u64) {
+        self.unix_time = now;
     }
 
     pub fn on_tick(&mut self) {
@@ -1882,6 +1897,18 @@ impl App {
         std::mem::take(&mut self.chain_changed).then(|| self.chain.clone())
     }
 
+    /// What happened in pipelines since the last call, in order, for `metrics.jsonl`.
+    pub fn take_pipeline_events(&mut self) -> Vec<Entry> {
+        std::mem::take(&mut self.pipeline_events)
+    }
+
+    /// Records `event` for the running chain, unless it was saved before chains had an id.
+    fn record_event(&mut self, event: Event) {
+        if let Some(pipeline) = self.chain.as_ref().and_then(|c| c.id) {
+            self.pipeline_events.push(Entry { pipeline, event });
+        }
+    }
+
     fn pipeline_log(&mut self, agent: Option<usize>, msg: String) {
         self.push_log_for(agent, format!("[Pipeline] {msg}"));
     }
@@ -2193,9 +2220,48 @@ impl App {
             self.set_stage_status(i, StageStatus::Pending);
         }
         self.log_start(first, input);
-        self.chain = Some(PipelineState::starting_at(first, input));
+        self.chain = Some(PipelineState {
+            id: Some(self.new_pipeline_id()),
+            ..PipelineState::starting_at(first, input)
+        });
         self.ended_threads.clear();
+        self.record_start();
         self.begin_stage();
+    }
+
+    /// A pipeline's id: the time now, or one more than the last id, where that is later. So
+    /// two started in one millisecond differ, also after the clock was set back.
+    fn new_pipeline_id(&mut self) -> u64 {
+        self.last_pipeline = self.unix_time.max(self.last_pipeline + 1);
+        self.last_pipeline
+    }
+
+    fn record_start(&mut self) {
+        let Some(chain) = &self.chain else { return };
+        let started = Event::Started {
+            input: chain.input.clone(),
+            from: self.stages[chain.first].name.clone(),
+            stages: self.stages.iter().map(|s| self.stage_setup(s)).collect(),
+        };
+        self.record_event(started);
+    }
+
+    /// `stage` as `metrics.jsonl` describes it. An agent goes by its id, as it does in a run.
+    /// One that isn't there, on a stage that is skipped, goes by what the config calls it.
+    fn stage_setup(&self, stage: &PipelineStageConfig) -> StageSetup {
+        let id = |who: &String| {
+            let found = self.resolve_agent(who);
+            found.map_or_else(|_| who.clone(), |idx| self.agents[idx].id.clone())
+        };
+        StageSetup {
+            name: stage.name.clone(),
+            agents: stage.workers().iter().map(id).collect(),
+            reviewers: stage.reviewers.iter().map(id).collect(),
+            max_fix_rounds: stage.max_fix_rounds,
+            nit_round: stage.nit_round,
+            per_ticket: stage.per_ticket,
+            ship: stage.ship,
+        }
     }
 
     fn log_start(&mut self, first: usize, input: &str) {
@@ -2209,6 +2275,7 @@ impl App {
 
     /// Picks up a chain saved before a restart, at the step it was on.
     pub fn resume_pipeline(&mut self, mut state: PipelineState) {
+        self.last_pipeline = self.last_pipeline.max(state.id.unwrap_or(0));
         if state.stage >= self.stages.len() {
             return self.pipeline_log(
                 None,
@@ -2649,17 +2716,28 @@ impl App {
         folder: Option<PathBuf>,
         env: Vec<(String, String)>,
     ) -> Option<String> {
+        let round = self.review_of(ticket).map_or(1, |r| r.round_of(kind));
         let chain = self.chain.as_mut()?;
         let tag = chain.next_tag();
+        let agent = self.agents[idx].id.clone();
+        let run = Event::Run {
+            tag: tag.clone(),
+            stage: self.stages[chain.stage].name.clone(),
+            ticket,
+            agent: agent.clone(),
+            run_kind: kind,
+            round,
+        };
         chain.waiting.push(Pending {
             tag: tag.clone(),
-            agent: self.agents[idx].id.clone(),
+            agent,
             prompt: prompt.clone(),
             kind: Some(kind),
             ticket,
             folder: folder.clone(),
         });
         self.chain_changed = true;
+        self.record_event(run);
         self.request_tagged_run(idx, prompt, false, Some(tag.clone()), folder, env);
         Some(tag)
     }
@@ -2852,6 +2930,7 @@ impl App {
 
     fn integrated(&mut self, done: Integrated) {
         let stage = self.unit_label(None);
+        self.record_event(Event::integrated(stage.clone(), &done));
         let Some(chain) = &mut self.chain else { return };
         let Some(ig) = &mut chain.integration else {
             return;
@@ -3476,10 +3555,20 @@ impl App {
         let (kind, ticket) = self.run_role(&run);
         let by = self.speaker(&run.agent);
         if ok {
-            self.stage_run_done(kind, ticket, by, text.unwrap_or_default());
+            let text = text.unwrap_or_default();
+            self.record_verdict(kind, run.tag, &text);
+            self.stage_run_done(kind, ticket, by, text);
         } else {
             let why = text.as_deref().map_or("no reason given", first_line);
             self.stage_run_failed(kind, ticket, by, why);
+        }
+    }
+
+    /// Records what a reviewer answered in the run tagged `tag`. Other runs give no verdict.
+    fn record_verdict(&mut self, kind: RunKind, tag: String, text: &str) {
+        if kind == RunKind::Review {
+            let verdict = Given::from(crate::pipeline::verdict(text));
+            self.record_event(Event::Verdict { tag, verdict });
         }
     }
 
@@ -4011,6 +4100,9 @@ impl App {
 
     fn pull_request_opened(&mut self, ticket: &Ticket, shipped: Shipped) {
         let agent = self.chain_agent();
+        self.record_event(Event::Shipped {
+            ticket: ticket.number,
+        });
         if let Some(t) = self.ticket_mut(Some(ticket.number)) {
             t.branch = Some(shipped.branch);
             t.pr = Some(shipped.url.clone());
@@ -4144,6 +4236,11 @@ impl App {
         // Ticket titles and reviews go into it.
         let summary = crate::sanitize::visible(&summary);
         let i = chain.stage;
+        let asked = Event::Asked {
+            stage: self.stages[i].name.clone(),
+            phase: chain.phase,
+        };
+        self.record_event(asked);
         let agent_idx = self.stage_agent(i).ok();
         if let Some(idx) = agent_idx {
             self.agents[idx].is_alert = true;
@@ -4174,7 +4271,13 @@ impl App {
         };
         let answers = GATE_ANSWERS.iter().find(|a| a.phase == phase);
         if let Some(a) = answers {
-            (if accepted { a.yes } else { a.no })(self);
+            let (answer, go_on) = if accepted {
+                (Answered::Yes, a.yes)
+            } else {
+                (Answered::No, a.no)
+            };
+            self.record_event(Event::Answered { answer });
+            go_on(self);
         }
     }
 
@@ -4193,7 +4296,7 @@ impl App {
             None,
             format!("stopped: {name}{of} was rejected at the gate"),
         );
-        self.end_chain();
+        self.end_chain(Outcome::Stopped);
     }
 
     /// Your Y on held work.
@@ -4274,7 +4377,7 @@ impl App {
             let n = self.stages.len() - first;
             self.pipeline_log(None, format!("done: all {n} stages finished"));
             self.push_notification(format!("Pipeline finished ({n} stages)"));
-            return self.end_chain();
+            return self.end_chain(Outcome::Completed);
         }
         if let Some(chain) = &mut self.chain {
             // `begin_stage` forgets the stage's review, so it is kept first.
@@ -4292,7 +4395,7 @@ impl App {
         self.pipeline_log(None, format!("{name} failed: {why}"));
         self.push_notification(format!("Pipeline {name} failed: {}", first_line(&why)));
         self.cancel_chain_runs();
-        self.end_chain();
+        self.end_chain(Outcome::Failed);
     }
 
     pub fn stop_pipeline(&mut self) {
@@ -4304,8 +4407,18 @@ impl App {
         let name = self.stages[i].name.clone();
         self.pipeline_log(None, format!("stopped at {name}"));
         self.cancel_chain_runs();
-        self.withdraw_approval(PIPELINE_GATE);
-        self.end_chain();
+        self.withdraw_question();
+        self.end_chain(Outcome::Stopped);
+    }
+
+    /// Takes back the question the chain waits on, if it asks one now.
+    fn withdraw_question(&mut self) {
+        let phase = self.chain.as_ref().map(|c| c.phase);
+        if GATE_ANSWERS.iter().any(|a| Some(a.phase) == phase) {
+            let answer = Answered::Stopped;
+            self.record_event(Event::Answered { answer });
+            self.withdraw_approval(PIPELINE_GATE);
+        }
     }
 
     fn pipeline_status(&mut self) {
@@ -4382,7 +4495,8 @@ impl App {
     }
 
     /// Ends the chain, keeping its review threads for the session.
-    fn end_chain(&mut self) {
+    fn end_chain(&mut self, outcome: Outcome) {
+        self.record_event(Event::Ended { outcome });
         self.ended_threads = self.review_threads();
         self.chain = None;
         self.chain_changed = true;
@@ -6122,7 +6236,7 @@ role = "Ren"
         assert_eq!(
             app.take_run_actions(),
             [RunAction::Agent(AgentAction::CancelRun {
-                tag: "pipeline:0:1".into()
+                tag: "pipeline:1:0:1".into()
             })]
         );
         assert!(app.chain.is_none());
@@ -10992,5 +11106,501 @@ harness = "claude"
         ));
         app.close_overlay();
         assert!(!app.has_overlay());
+    }
+
+    // What a pipeline records in `metrics.jsonl`.
+
+    /// The events recorded since the last call, each in a few words. A run's tag is left out.
+    fn story(app: &mut App) -> Vec<String> {
+        let entries = app.take_pipeline_events().into_iter();
+        entries.map(|e| in_words(e.event)).collect()
+    }
+
+    fn in_words(event: Event) -> String {
+        let of = |ticket: Option<u64>| ticket.map_or(String::new(), |n| format!(" #{n}"));
+        match event {
+            Event::Started { input, from, .. } => format!("started {input} at {from}"),
+            Event::Run {
+                stage,
+                ticket,
+                agent,
+                run_kind,
+                round,
+                ..
+            } => format!("{stage}{} {run_kind:?} {round} by {agent}", of(ticket)),
+            Event::Verdict { verdict, .. } => format!("verdict {verdict:?}"),
+            Event::Asked { stage, phase } => format!("asked {stage} {phase:?}"),
+            Event::Answered { answer } => format!("answered {answer:?}"),
+            Event::Integrated {
+                merged,
+                conflict,
+                tests,
+                ..
+            } => {
+                let conflict = conflict.map(|c| (c.ticket, c.paths.join(",")));
+                format!("integrated {merged:?} {conflict:?} {tests:?}")
+            }
+            Event::Shipped { ticket } => format!("shipped #{ticket}"),
+            Event::Ended { outcome } => format!("ended {outcome:?}"),
+        }
+    }
+
+    #[test]
+    fn a_plain_pipeline_records_its_start_each_run_and_question_and_its_end() {
+        let mut app = chain_app();
+        app.set_unix_time(1_000);
+        command(&mut app, "/pipeline fix login");
+        step(&mut app, "dev", "Spec.");
+        step(&mut app, "sec", PASS);
+        app.approve(true);
+        step(&mut app, "dev", "Built.");
+        step(&mut app, "qa", "Works.");
+        assert!(app.chain.is_none());
+        assert_eq!(
+            story(&mut app),
+            [
+                "started fix login at spec",
+                "spec Work 1 by dev",
+                "spec Review 1 by sec",
+                "verdict Pass",
+                "asked spec Gate",
+                "answered Yes",
+                "tdd Work 1 by dev",
+                "test Work 1 by qa",
+                "ended Completed",
+            ]
+        );
+    }
+
+    /// The tags of the runs recorded since the last call.
+    fn run_tags(app: &mut App) -> Vec<String> {
+        let entries = app.take_pipeline_events().into_iter();
+        let tags = entries.filter_map(|e| match e.event {
+            Event::Run { tag, .. } => Some(tag),
+            _ => None,
+        });
+        tags.collect()
+    }
+
+    #[test]
+    fn a_pipelines_start_says_how_every_stage_was_set_up() {
+        let mut app = loop_app(r#"["security"]"#, "max_fix_rounds = 1\nnit_round = true");
+        // A skipped stage may name nobody.
+        app.stages[0].role = Some("nobody".into());
+        command(&mut app, "/pipeline --from test #42");
+        let started = app.take_pipeline_events().remove(0).event;
+        let setup = |name: &str, who: &str, reviewers: &[&str], max_fix_rounds| StageSetup {
+            name: name.into(),
+            agents: vec![who.into()],
+            reviewers: reviewers.iter().map(|r| r.to_string()).collect(),
+            max_fix_rounds,
+            nit_round: name == "build",
+            per_ticket: false,
+            ship: false,
+        };
+        assert_eq!(
+            started,
+            Event::Started {
+                input: "#42".into(),
+                from: "test".into(),
+                stages: vec![
+                    setup("build", "nobody", &["sec"], 1),
+                    setup("test", "qa", &[], app.stages[1].max_fix_rounds),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn a_block_a_fix_and_a_nit_round_are_recorded_in_order_with_their_tags() {
+        let mut app = loop_app(r#"["security"]"#, "nit_round = true");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        let review = app.chain.as_ref().unwrap().waiting[0].tag.clone();
+        step(&mut app, "sec", "Bug.\nVerdict: block");
+        let verdicts: Vec<Event> = app
+            .pipeline_events
+            .iter()
+            .map(|e| e.event.clone())
+            .collect();
+        assert!(
+            verdicts.contains(&Event::Verdict {
+                tag: review,
+                verdict: Given::Block
+            }),
+            "{verdicts:?}"
+        );
+        step(&mut app, "dev", "Fixed.");
+        step(&mut app, "sec", "Typo.\nVerdict: pass with nits");
+        step(&mut app, "dev", "Renamed.");
+        step(&mut app, "sec", "Hmm.");
+        assert_eq!(
+            story(&mut app),
+            [
+                "started add login at build",
+                "build Work 1 by dev",
+                "build Review 1 by sec",
+                "verdict Block",
+                "build Fix 1 by dev",
+                "build Review 2 by sec",
+                "verdict PassWithNits",
+                "build Nits 1 by dev",
+                "build Review 2 by sec",
+                "verdict None",
+                "asked build Hold",
+            ]
+        );
+    }
+
+    #[test]
+    fn tickets_worked_one_at_a_time_are_recorded_up_to_each_pull_request() {
+        let (mut app, ship) = shipping_in_turn();
+        app.apply_ship_answer(&ship, shipped(9, 1));
+        step(&mut app, "dev", "Parser added.");
+        step(&mut app, "sec", PASS);
+        let ship = ship_asked(&mut app).0;
+        app.apply_ship_answer(&ship, shipped(12, 2));
+        let told = story(&mut app);
+        assert_eq!(
+            told[2..],
+            [
+                "tdd #9 Work 1 by dev",
+                "tdd #9 Review 1 by sec",
+                "verdict Pass",
+                "shipped #9",
+                "tdd #12 Work 1 by dev",
+                "tdd #12 Review 1 by sec",
+                "verdict Pass",
+                "shipped #12",
+                "asked tdd Gate",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pool_records_each_integration_a_conflict_and_the_suite() {
+        let mut app = ship_pool_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")].into()));
+        work_all(&mut app);
+        let asked = integration_asked(&mut app);
+        let conflict = Some((2, "src/app.rs"));
+        app.apply_worktree_answer(&asked[0].0, integrated(&[1], conflict, None));
+        app.approve(true);
+        let asked = integration_asked(&mut app);
+        let failed = Some(Err("2 tests".to_string()));
+        app.apply_worktree_answer(&asked[0].0, integrated(&[1], None, failed));
+        app.approve(true);
+        let ship = ships_asked(&mut app)[0].0.clone();
+        app.apply_ship_answer(&ship, shipped(1, 5));
+        assert_eq!(
+            story(&mut app),
+            [
+                "started build the parser at spec",
+                "spec Work 1 by dev",
+                "tdd #1 Work 1 by dev",
+                "tdd #2 Work 1 by kai",
+                "tdd #1 Review 1 by rev",
+                "tdd #2 Review 1 by rev",
+                "verdict Pass",
+                "verdict Pass",
+                r#"integrated [1] Some((2, "src/app.rs")) None"#,
+                "asked tdd Hold",
+                "answered Yes",
+                "integrated [1] None Some(Failed)",
+                "asked tdd Hold",
+                "answered Yes",
+                "shipped #1",
+                "test Work 1 by rev",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pool_records_an_integration_whose_suite_passed_and_asks_nothing() {
+        let mut app = ship_pool_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")].into()));
+        work_all(&mut app);
+        let asked = integration_asked(&mut app);
+        story(&mut app);
+        app.apply_worktree_answer(&asked[0].0, integrated(&[1, 2], None, Some(Ok(()))));
+        assert_eq!(story(&mut app), ["integrated [1, 2] None Some(Passed)"]);
+    }
+
+    /// Each kind of question a pipeline asks, just opened, with how your N ends the pipeline
+    /// (`None`: it goes on) and an app like it.
+    type Question = (fn() -> App, fn() -> App, Phase, Option<Outcome>);
+    const QUESTIONS: [Question; 8] = [
+        (at_gate, gated_app, Phase::Gate, Some(Outcome::Stopped)),
+        (at_hold, gated_app, Phase::Hold, Some(Outcome::Stopped)),
+        (at_conflict, pool, Phase::Hold, Some(Outcome::Stopped)),
+        (
+            at_unlisted,
+            ticket_app,
+            Phase::Unlisted,
+            Some(Outcome::Failed),
+        ),
+        (
+            at_unlabelled,
+            ticket_app,
+            Phase::Unlabelled,
+            Some(Outcome::Failed),
+        ),
+        (
+            asked_about_two_of_three,
+            ticket_app,
+            Phase::Unlabelled,
+            None,
+        ),
+        (
+            at_unshipped_in_turn,
+            ship_app,
+            Phase::Unshipped,
+            Some(Outcome::Failed),
+        ),
+        (
+            at_unshipped_pool,
+            ship_pool_app,
+            Phase::Unshipped,
+            Some(Outcome::Failed),
+        ),
+    ];
+
+    fn pool() -> App {
+        pool_app("")
+    }
+
+    fn gated_app() -> App {
+        loop_app(r#"["security"]"#, "gate = true")
+    }
+
+    fn reviewed_with(reply: &str) -> App {
+        let mut app = gated_app();
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        step(&mut app, "sec", reply);
+        app
+    }
+
+    fn at_gate() -> App {
+        reviewed_with(PASS)
+    }
+
+    fn at_hold() -> App {
+        reviewed_with("Unsure.")
+    }
+
+    fn at_conflict() -> App {
+        let mut app = pool();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")].into()));
+        work_all(&mut app);
+        let tag = integration_asked(&mut app)[0].0.clone();
+        app.apply_worktree_answer(&tag, integrated(&[1], Some((2, "a.rs")), None));
+        app
+    }
+
+    fn at_unlisted() -> App {
+        let mut app = ticket_app();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Err("API rate limit exceeded".into()));
+        app
+    }
+
+    fn at_unlabelled() -> App {
+        let mut app = ticket_app();
+        let list = up_to_tickets_of(&mut app, "#42");
+        app.apply_ticket_list(&list, Ok(vec![unlabelled(42, "Fix the login")].into()));
+        app
+    }
+
+    fn unshipped_from((mut app, tag): (App, String)) -> App {
+        app.apply_ship_answer(&tag, unshipped(RATE_LIMIT));
+        app
+    }
+
+    fn at_unshipped_in_turn() -> App {
+        unshipped_from(shipping_in_turn())
+    }
+
+    fn at_unshipped_pool() -> App {
+        unshipped_from(shipping_a_pool())
+    }
+
+    #[test]
+    fn each_kind_of_question_is_recorded_as_asked_and_then_as_you_answered_it() {
+        for (i, (asking, _, phase, after_no)) in QUESTIONS.into_iter().enumerate() {
+            let asked = |app: &mut App| {
+                let told = story(app);
+                let last = told.last().unwrap();
+                assert!(last.starts_with("asked "), "{i}: {told:?}");
+                assert!(last.ends_with(&format!(" {phase:?}")), "{i}: {told:?}");
+                assert!(
+                    !told.iter().any(|t| t.starts_with("answered")),
+                    "{i}: {told:?}"
+                );
+            };
+            let mut app = asking();
+            asked(&mut app);
+            app.approve(true);
+            let told = story(&mut app);
+            assert_eq!(told[0], "answered Yes", "{i}");
+            assert!(
+                !told[1..].iter().any(|t| t.starts_with("a")),
+                "{i}: {told:?}"
+            );
+
+            let mut app = asking();
+            asked(&mut app);
+            app.approve(false);
+            let told = story(&mut app);
+            assert_eq!(told[0], "answered No", "{i}");
+            match after_no {
+                Some(outcome) => assert_eq!(told[1..], [format!("ended {outcome:?}")], "{i}"),
+                None => assert!(app.chain.is_some(), "{i}"),
+            }
+
+            let mut app = asking();
+            asked(&mut app);
+            command(&mut app, "/pipeline stop");
+            assert_eq!(
+                story(&mut app),
+                ["answered Stopped", "ended Stopped"],
+                "{i}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_restart_at_a_question_asks_it_again_in_the_same_pipeline() {
+        for (i, (asking, new_app, phase, _)) in QUESTIONS.into_iter().enumerate() {
+            let mut app = asking();
+            let id = app.chain.as_ref().unwrap().id;
+            let mut app = restarted(&mut app, new_app, &format!("asked-again-{i}"));
+            assert_eq!(app.chain.as_ref().unwrap().id, id);
+            let entries = app.take_pipeline_events();
+            let ids: Vec<_> = entries.iter().map(|e| Some(e.pipeline)).collect();
+            assert_eq!(ids, [id], "{i}: {entries:?}");
+            assert!(
+                matches!(&entries[0].event, Event::Asked { phase: p, .. } if *p == phase),
+                "{i}: {entries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_or_stopped_pipeline_with_runs_out_ends_once_and_hears_no_more_of_them() {
+        for (stop, outcome) in [(true, "ended Stopped"), (false, "ended Failed")] {
+            let mut app = loop_app(r#"["security", "qa"]"#, "");
+            command(&mut app, "/pipeline add login");
+            step(&mut app, "dev", "Done.");
+            let runs = runs_asked(&mut app);
+            assert_eq!(runs.len(), 2);
+            story(&mut app);
+            if stop {
+                command(&mut app, "/pipeline stop");
+            } else {
+                finish(&mut app, "sec", &runs[0].2, false, "no credit");
+            }
+            for (agent, _, tag) in &runs {
+                finish(&mut app, agent, tag, true, PASS);
+            }
+            command(&mut app, "/pipeline stop");
+            assert_eq!(story(&mut app), [outcome]);
+        }
+    }
+
+    #[test]
+    fn a_review_run_that_failed_in_a_pool_records_no_verdict() {
+        let mut app = pool();
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A")].into()));
+        ready_all(&mut app);
+        step(&mut app, "dev", "Done.");
+        story(&mut app);
+        let review = runs_asked(&mut app)[0].2.clone();
+        finish(&mut app, "rev", &review, false, "no credit");
+        assert_eq!(story(&mut app), ["asked tdd Hold"]);
+    }
+
+    #[test]
+    fn a_run_waiting_for_its_worktree_is_recorded_once_it_is_handed_over() {
+        use crate::worktrees::{Failure, WorktreeAnswer};
+        let waiting = || {
+            let mut app = worktree_app();
+            let list = up_to_tickets(&mut app);
+            app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login")].into()));
+            assert_eq!(run_tags(&mut app).len(), 1, "only the spec stage's");
+            let tag = worktrees_asked(&mut app)[0].0.clone();
+            (app, tag)
+        };
+        // Its slot's port is taken: it goes on waiting, on the next slot.
+        let (mut app, tag) = waiting();
+        let busy = WorktreeAnswer::Ready(Err(Failure::PortBusy(3000)));
+        app.apply_worktree_answer(&tag, busy);
+        assert_eq!(story(&mut app), Vec::<String>::new());
+        ready_all(&mut app);
+        let handed_over = runs_asked(&mut app);
+        assert_eq!(run_tags(&mut app), [handed_over[0].2.clone()]);
+
+        let (mut app, tag) = waiting();
+        let failed = WorktreeAnswer::Ready(Err(Failure::Error("make: no rule".into())));
+        app.apply_worktree_answer(&tag, failed);
+        assert_eq!(story(&mut app), ["ended Failed"]);
+    }
+
+    #[test]
+    fn a_restart_goes_on_with_the_same_pipeline_under_new_run_tags() {
+        let mut app = gated_app();
+        app.set_unix_time(5_000);
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        let before = run_tags(&mut app);
+        assert_eq!(before, ["pipeline:5000:0:1", "pipeline:5000:0:2"]);
+        let mut app = restarted(&mut app, gated_app, "same-pipeline");
+        let entries = app.pipeline_events.clone();
+        assert!(entries.iter().all(|e| e.pipeline == 5_000), "{entries:?}");
+        assert_eq!(run_tags(&mut app), ["pipeline:5000:0:3"]);
+
+        // Restarted with the clock set back: the next pipeline is still another one.
+        command(&mut app, "/pipeline stop");
+        app.set_unix_time(4_000);
+        command(&mut app, "/pipeline again");
+        assert_eq!(run_tags(&mut app), ["pipeline:5001:0:1"]);
+    }
+
+    #[test]
+    fn pipelines_of_one_session_never_share_an_id_whatever_the_clock_does() {
+        let mut app = gated_app();
+        let ids = [7_000, 7_000, 3_000, 7_001, 9_000].map(|now| {
+            app.set_unix_time(now);
+            command(&mut app, "/pipeline add login");
+            command(&mut app, "/pipeline stop");
+            app.take_pipeline_events()[0].pipeline
+        });
+        assert_eq!(ids, [7_000, 7_001, 7_002, 7_003, 9_000]);
+    }
+
+    #[test]
+    fn a_pipeline_saved_by_an_older_version_goes_on_unrecorded() {
+        let saved = r#"{"v":3,"input":"add login","stage":0,"phase":"main","outputs":[],
+            "waiting":[{"tag":"pipeline:0:1","agent":"dev","prompt":"Go.","kind":"work"}],
+            "serial":1}"#;
+        let dir = std::env::temp_dir().join(format!("hakoniwa-no-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pipeline.json");
+        std::fs::write(&path, saved).unwrap();
+        let old = crate::pipeline::load(&path).unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+
+        let mut app = gated_app();
+        app.resume_pipeline(old);
+        step(&mut app, "dev", "Done.");
+        step(&mut app, "sec", PASS);
+        app.approve(true);
+        step(&mut app, "qa", "Works.");
+        assert!(app.last_log().contains("done: all 2 stages finished"));
+        assert_eq!(story(&mut app), Vec::<String>::new());
     }
 }
