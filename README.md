@@ -881,11 +881,23 @@ Some commands can also be typed in plain words. No LLM reads them: each phrase b
 | the same with `reviews` | `/reviews [@mina]` |
 | `pipeline status`, `show pipeline` | `/pipeline` |
 
-- The whole line must match: `show diff of the parser` runs nothing. Any line that isn't a phrase is only logged.
+- The whole line must match: `show diff of the parser` runs nothing. A line that isn't a phrase runs nothing, and gets [a hint](#hints).
 - Case, spaces, `the`, `please`, and a full stop or `!` at the end make no difference. What an agent is asked to do is passed on as you typed it.
 - Agents are named as in commands: by id, name or role. Only an `@` at the start, or right after `ask`, `resume` or `continue`, starts work, so `why did @ren block this?` and `mina fix the test` start nothing.
-- `@mina stop` and `@mina cancel` run nothing: use `/cancel @mina`. With more words, as in `@mina stop logging tokens`, it is a prompt.
+- `@mina stop` and `@mina cancel` run nothing: the hint names `/cancel @mina`. With more words, as in `@mina stop logging tokens`, it is a prompt.
 - An agent's own `command` and lines that start with `/` come first. A phrase always runs Hakoniwa's own command, even when a skill has the same name.
+
+#### Hints
+
+When a plain line isn't a phrase, Hakoniwa logs it (`> shwo diff`) and says below it what you probably meant. A hint never runs anything. Press `↑` in the prompt bar to bring the line back and correct it.
+
+| You typed | Hint |
+| --- | --- |
+| `shwo diff`: a phrase with a typo | `Did you mean /diff?` |
+| `@mina`: an agent, but nothing to do | `What should Mina do? Add it after @mina` |
+| `the login page is slow`: nothing close | `Not understood. Start with @agent to give someone work, or press / for commands.` |
+
+Each word of a phrase may have one typo: a letter missing, added or changed, or two neighbours swapped. When several commands are equally close, the hint names them all. A line about an agent you don't have gets no suggestion.
 
 ## Activity Log & Agent Inspector
 
