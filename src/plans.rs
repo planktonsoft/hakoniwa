@@ -561,7 +561,7 @@ fn inside(query: &Query, word: &str) -> Option<PathBuf> {
 }
 
 /// `path` with its `.` and `..` followed.
-fn tidy(path: &Path) -> PathBuf {
+pub(crate) fn tidy(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     // `components` leaves out each `.` but a first one.
     for part in path.components() {

@@ -23,7 +23,8 @@ use crate::{
         Standing, Thread, Ticket, TicketRun,
     },
     prompt::Prompt,
-    ship::{Prepared, ShipAnswer, ShipError, Shipped},
+    ship::{Prepared, ShipAnswer, ShipError, ShipRequest, Shipped},
+    short_paths::Folders,
     skills::{Skill, SkillIndex},
     studio_renderer::{IsometricAgent, WALK_SPEED},
     tickets::TicketList,
@@ -240,7 +241,7 @@ pub enum TicketAction {
     Ship {
         tag: String,
         agent: String,
-        request: crate::ship::ShipRequest,
+        request: ShipRequest,
         /// The ticket's own worktree, when it has one, in place of `agent`'s folder.
         folder: Option<PathBuf>,
     },
@@ -442,6 +443,8 @@ pub struct App {
     diff_requests: Vec<PathBuf>,
     /// Project root used to resolve relative worktree paths.
     project_dir: PathBuf,
+    /// Your home folder, whose path no pull request shows.
+    pub home_dir: Option<PathBuf>,
     /// `[worktrees]`: `per_ticket` tickets get worktrees of their own.
     worktrees: Option<WorktreesConfig>,
     /// `[studio] plans_dir`, when tickets are local.
@@ -662,6 +665,7 @@ impl App {
             overlay: Overlay::None,
             diff_requests: Vec::new(),
             project_dir: PathBuf::from("."),
+            home_dir: None,
             worktrees: cfg.worktrees.clone(),
             plans: cfg.local_plans().map(Path::to_path_buf),
             starting: None,
@@ -3354,7 +3358,7 @@ impl App {
             .and_then(|a| self.find_agent_index(a))
             .or(stage_agent);
         let agent = idx.map_or_else(String::new, |i| self.agents[i].id.clone());
-        let Some(chain) = &mut self.chain else { return };
+        let Some(chain) = &self.chain else { return };
         let Some(ig) = chain.integration.clone() else {
             return;
         };
@@ -3366,7 +3370,8 @@ impl App {
             );
         };
         let body = crate::pipeline::integrated_pr_body(&t, &chain.input, &ig);
-        let request = crate::ship::ShipRequest::new(&t.ticket, body, base_branch.clone());
+        let request = self.ship_request(&t, &body, &base_branch);
+        let Some(chain) = &mut self.chain else { return };
         let tag = chain.next_tag();
         chain.shipping = Some(tag.clone());
         self.chain_changed = true;
@@ -4286,9 +4291,26 @@ impl App {
         }
     }
 
+    /// What to ship `t` with. Its description, `body`, shows no folder of this machine.
+    fn ship_request(&self, t: &TicketRun, body: &str, base_branch: &str) -> ShipRequest {
+        let body = self.folders_of(t).shorten(body);
+        ShipRequest::new(&t.ticket, body, base_branch.to_string())
+    }
+
+    /// The folders `t` can have been worked, reviewed or integrated in, and your home folder.
+    fn folders_of(&self, t: &TicketRun) -> Folders {
+        let integration = self.chain.as_ref().and_then(|c| c.integration.clone());
+        let integrated_in = integration.and_then(|ig| ig.worktree);
+        let worktrees = t.worktree.clone().into_iter().chain(integrated_in);
+        // Without a worktree of its own, a ticket is worked in its agents' folders.
+        let agents = (0..self.agents.len()).map(|idx| self.agent_dir(idx));
+        let repository = worktrees.chain(agents).chain([self.project_dir.clone()]);
+        Folders::new(repository, self.home_dir.as_deref())
+    }
+
     /// Asks the shell to commit, push and open the pull request for `ticket`.
     fn ship_current(&mut self, idx: usize, ticket: &TicketRun) {
-        let Some(chain) = &mut self.chain else { return };
+        let Some(chain) = &self.chain else { return };
         let previous = chain.last_shipped().cloned();
         let Some(base_branch) = previous
             .as_ref()
@@ -4299,7 +4321,8 @@ impl App {
                 .fail_stage("the default branch isn't known; start the pipeline again".into());
         };
         let body = crate::pipeline::pr_body(ticket, &chain.input, previous.as_ref());
-        let request = crate::ship::ShipRequest::new(&ticket.ticket, body, base_branch.clone());
+        let request = self.ship_request(ticket, &body, &base_branch);
+        let Some(chain) = &mut self.chain else { return };
         let tag = chain.next_tag();
         chain.shipping = Some(tag.clone());
         self.chain_changed = true;
@@ -7343,7 +7366,7 @@ role = "qa"
         }
     }
 
-    fn ship_asked(app: &mut App) -> (String, crate::ship::ShipRequest) {
+    fn ship_asked(app: &mut App) -> (String, ShipRequest) {
         match git_asked(app).as_slice() {
             [
                 RunAction::Ticket(TicketAction::Ship {
@@ -10955,6 +10978,82 @@ reviewers = ["security", "qa"]
                 "round 1 Kai pass with nits: Name it `parse`.",
             ]]
         );
+    }
+
+    #[test]
+    fn a_pull_request_shows_no_folder_of_this_machine_but_the_log_does() {
+        let mut app = ship_app();
+        app.set_project_dir("/Users/me/app".into());
+        app.home_dir = Some("/Users/me".into());
+        let sec = app.find_agent_index("sec").unwrap();
+        app.info[sec].worktree = Some("../reviews".into());
+        let first = up_to_first_ticket(&mut app);
+        let done = "Fixed /Users/me/app/src/a.rs:10, see /Users/me/notes.txt.";
+        finish(&mut app, "dev", &first.2, true, done);
+        let logged = app.logs.iter().any(|l| l.text.contains(done));
+        assert!(logged, "the log keeps the paths, which work here");
+        let review = "[src/a.rs](file:///Users/me/reviews/src/a.rs#L10) is fine.\nVerdict: pass";
+        step(&mut app, "sec", review);
+        let (_, req) = ship_asked(&mut app);
+        let fixed = "Fixed src/a.rs:10, see ~/notes.txt.";
+        assert!(req.body.contains(fixed), "{}", req.body);
+        let reviewed = "Review by Kai:\nsrc/a.rs#L10 is fine.";
+        assert!(req.body.contains(reviewed), "{}", req.body);
+    }
+
+    #[test]
+    fn a_long_description_is_made_short_before_it_is_cut() {
+        let mut app = ship_app();
+        app.set_project_dir("/Users/me/app".into());
+        let first = up_to_first_ticket(&mut app);
+        let done = "/Users/me/app/src/a.rs\n".repeat(10_000);
+        finish(&mut app, "dev", &first.2, true, &done);
+        step(&mut app, "sec", PASS);
+        // `ship` cuts the body of the request.
+        let (_, req) = ship_asked(&mut app);
+        assert_eq!(req.body.matches("src/a.rs\n").count(), 10_000);
+        assert!(!req.body.contains("/Users/me"));
+    }
+
+    #[test]
+    fn a_local_tickets_pull_request_shows_no_folder_of_this_machine() {
+        let mut app = ship_app();
+        app.set_project_dir("/Users/me/app".into());
+        let first = up_to_first_ticket(&mut app);
+        let run = app.chain.as_mut().unwrap().ticket_mut(9).unwrap();
+        run.ticket.local = Some(crate::pipeline::LocalTicket {
+            feature: "auth".into(),
+            file: "/Users/me/app/.scratch/auth/issues/9.md".into(),
+            text: "Start at /Users/me/app/src/a.rs.".into(),
+            waits_for: String::new(),
+        });
+        finish(&mut app, "dev", &first.2, true, "Done.");
+        step(&mut app, "sec", PASS);
+        let (_, req) = ship_asked(&mut app);
+        let ticket = "## Ticket\n\nStart at src/a.rs.";
+        assert!(req.body.contains(ticket), "{}", req.body);
+    }
+
+    #[test]
+    fn an_integrated_pull_request_shows_no_folder_of_the_worktrees() {
+        let mut app = pool_app("");
+        app.stages[1].ship = true;
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A")].into()));
+        work_all(&mut app);
+        let asked = integration_asked(&mut app);
+        let failed = format!("{IG}/src/a.rs:4: no such field");
+        app.apply_worktree_answer(&asked[0].0, integrated(&[1], None, Some(Err(failed))));
+        app.approve(true);
+        let own = "/elsewhere/issue-1";
+        let run = app.chain.as_mut().unwrap().ticket_mut(1).unwrap();
+        run.worktree = Some(own.into());
+        run.result = Some(format!("Fixed {own}/src/b.rs."));
+        let _ = git_asked(&mut app);
+        app.ship_next_integrated();
+        let (_, _, _, _, body) = ships_asked(&mut app).remove(0);
+        assert!(body.contains("(src/a.rs:4: no such field)"), "{body}");
+        assert!(body.contains("Fixed src/b.rs."), "{body}");
     }
 
     #[test]

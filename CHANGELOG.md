@@ -52,6 +52,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 ### Fixed
 
+- A pull request's description no longer shows full paths of the machine the pipeline ran on, with your account name and folders in them. A path in the project or one of the ticket's worktrees becomes the path in the repository, and any other in your home folder starts with `~`. A link to a local file, which worked for nobody else, becomes its text and path: `the parser (src/plans.rs#L10)`. Logs, prompts and the reviews window keep the full paths. Pull requests that are open already aren't changed (#231).
+
 - The output window shows an agent's reply in its own lines, wrapped to the window. A reply that Gemini or Antigravity sends in pieces used to get a line for each piece, with words cut in two, and a long line was cut off at the window's edge.
 
 - An agent whose run is still going stays at its station however long it is quiet. A command that said nothing for `idle_lounge_secs` used to send it to the Lounge, and the log said `Idle, resting in the Lounge` while it was still working.

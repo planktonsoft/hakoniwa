@@ -26,6 +26,7 @@ mod prompt;
 mod sanitize;
 mod scene;
 mod ship;
+mod short_paths;
 mod skills;
 mod studio_renderer;
 mod tickets;
