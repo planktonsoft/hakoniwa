@@ -22,6 +22,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 - What happens in each pipeline is kept in `.hakoniwa/metrics.jsonl`, one line an event: its start and end, each run, verdict and question, your answers, integrations and pull requests. The file stays when the pipeline ends, and is never trimmed. A pipeline's run tags now have its id in them (`pipeline:<id>:<stage>:<serial>`), so each run in `runs.jsonl` can be matched to its pipeline. A pipeline saved by an older version goes on, but isn't recorded (#192).
 
+- `hakoniwa metrics [<id>]` shows where the last pipeline's time went, or that of the pipeline with that id: how long it took, agent time split into work, reviews, fixes and nit rounds, time queued, time spent waiting for you, how many reviews blocked, and how many fix and nit rounds ran. It also works for a pipeline that failed, was stopped or hasn't ended (#193).
+
 ### Changed
 
 - A `per_ticket` stage no longer starts a `ready-for-agent` ticket that an open issue blocks (GitHub's native issue dependencies). The log says `#216 is blocked by 1 open issue`, as it already did for a named issue without the label. It used to run such a ticket, which could build nothing. A blocker the same stage works first doesn't count where tickets build on each other (`per_ticket` alone, or `ship` one at a time); with a pool, or `[worktrees]` without `ship`, it does. The blockers come with the ticket list, so there are no extra `gh` calls. With a `gh` too old to list them (before 2.94), labelled tickets run as before, with a warning.

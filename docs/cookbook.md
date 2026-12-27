@@ -207,6 +207,14 @@ Every stage gets your input as the chain's goal. Give a stage a `skill` or a `pr
 
 When the earlier stages have nothing left to do, such as for a ticket that is already written, start at a later one: `/pipeline --from tdd #153`. The stages before `tdd` are skipped.
 
+To see where a pipeline's time went, run this in the project folder, also while it is still going:
+
+```bash
+hakoniwa metrics
+```
+
+It shows how long the last pipeline took, how long its agents spent on work, reviews, fixes and nit rounds, how long runs queued, how long it waited for your `Y` or `N`, and how many reviews blocked. That helps you choose `max_fix_rounds`, `nit_round` and `max_parallel_runs`. For an earlier pipeline, add its id, the `pipeline` number in `.hakoniwa/metrics.jsonl`: `hakoniwa metrics 1798270200000`. The README explains [each figure](../README.md#where-a-pipelines-time-went-hakoniwa-metrics).
+
 Until you add stages, there is no PIPELINE panel, and `/pipeline` tells you to add some.
 
 ## 8. Use skills

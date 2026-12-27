@@ -1,6 +1,7 @@
 mod allow;
 mod app;
 mod assets;
+mod clock;
 mod config;
 mod connect;
 mod demo;
@@ -41,8 +42,8 @@ use std::{
 
 use config::{ConfigError, StudioConfig};
 use events::{
-    AgentCommand, CliCommand, SetupCommand, append_wire_event, cli_usage, parse_cli_args,
-    resolve_events_path,
+    AgentCommand, CliCommand, MetricsOptions, SetupCommand, ShowCommand, append_wire_event,
+    cli_usage, parse_cli_args, resolve_events_path,
 };
 
 #[tokio::main]
@@ -69,10 +70,7 @@ fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 
 fn run_command(command: CliCommand) -> Result<(), Box<dyn Error>> {
     match command {
-        CliCommand::Help => {
-            print!("{}", cli_usage());
-            Ok(())
-        }
+        CliCommand::Show(command) => show(command).map_err(Into::into),
         CliCommand::Setup(command) => set_up(command).map_err(Into::into),
         CliCommand::Agent(command) => run_for_agent(command).map_err(Into::into),
         CliCommand::RunTui {
@@ -113,6 +111,29 @@ fn run_for_agent(command: AgentCommand) -> Result<(), ConfigError> {
             Ok(())
         }
     }
+}
+
+fn show(command: ShowCommand) -> Result<(), ConfigError> {
+    match command {
+        ShowCommand::Help => {
+            print!("{}", cli_usage());
+            Ok(())
+        }
+        ShowCommand::Metrics(opts) => show_metrics(opts),
+    }
+}
+
+/// Prints the figures of one pipeline.
+fn show_metrics(opts: MetricsOptions) -> Result<(), ConfigError> {
+    let events_file = resolve_events_path(None, opts.config_path.as_deref())?;
+    let recorded = metrics::Recorded::read(&events_file)?;
+    for note in &recorded.skipped {
+        eprintln!("hakoniwa metrics: {note}");
+    }
+    let figures = recorded.figures(opts.id)?;
+    let started = clock::DateTime::local(figures.started_at_ms / 1000);
+    print!("{}", metrics::report(&figures, &started.to_string()));
+    Ok(())
 }
 
 /// Never fails the agent: reads what it can, and always answers with valid JSON.

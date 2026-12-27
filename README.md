@@ -643,6 +643,37 @@ A run's `tag` is also in its line in `.hakoniwa/runs.jsonl`, which says how long
 
 A `hakoniwa.toml` with its own `[[agents]]` and no `[[pipeline]]` has no stages: the PIPELINE panel is hidden and `/pipeline` says how to add some. Only the demo team, with no `[[agents]]` in the file, comes with the demo chain. Stages run through `/run` (see above), so every stage's agent needs a `harness` that Hakoniwa can start. Stages without a `role` are only shown, and `hakoniwa emit --stage` still updates them.
 
+### Where a pipeline's time went (`hakoniwa metrics`)
+
+`hakoniwa metrics` adds up what was recorded about one pipeline, and draws no conclusions:
+
+```text
+$ hakoniwa metrics
+#42 and #45 · completed · 2 pull requests
+Started 2026-12-26 14:30, took 1h 12m
+
+Agent time      58m   (9 runs)
+  work          31m   (3 runs)
+  review        15m   (4 runs)
+  fix           12m   (2 runs)
+Queued           2m
+Waited for you  14m   (2 questions, longest 11m)
+
+Reviews: 4, of which 2 blocked · fix rounds: 2 · nit rounds: 0
+```
+
+It shows the last pipeline. `hakoniwa metrics <id>` shows an earlier one, by its `pipeline` in `metrics.jsonl`. It reads `metrics.jsonl` and `runs.jsonl` next to the `events_file` of `./hakoniwa.toml`, or of the file given with `--config`.
+
+- **Started** is in local time, and **took** is the clock time from start to end, including time Hakoniwa was closed. A pipeline that hasn't ended says `not ended` instead, with its figures so far.
+- **Agent time** adds up how long its runs took. Runs side by side in a pool each count in full, so it can be more than *took*. Waiting for a permission answer during a run counts as agent time, not as waiting for you. A run whose time isn't recorded, such as one still going or one stopped while it queued, is counted as `not timed`.
+- **Queued** adds up how long runs waited to start, behind their agent's current run or `max_parallel_runs`. It isn't part of agent time.
+- **Waited for you** adds up how long the pipeline's own questions waited for your `Y` or `N`. A question asked again after a restart is one question, from when it was first asked. One you haven't answered yet is counted, but its time isn't.
+- **Reviews** counts the reviews that were given; a review run that failed or was interrupted gave none. A **fix round** or **nit round** that ran again after a restart is still one round.
+
+These don't add up to *took*: git work, worktree setup and the integration's suite are in none of them. If the clock was set back during a pipeline, no time is negative, and waiting for you is never more than *took*.
+
+Lines it can't read are skipped, and stderr says how many. With nothing recorded, or an id it doesn't know, it says so on stderr and exits with 1.
+
 ## Skills (`/name`)
 
 Skills are folders with a `SKILL.md`, in the Agent Skills format that Claude Code, Gemini CLI and Antigravity all read. Type one in the prompt bar like a command, and add `@agent` or `@role` for who should do it. With no `@`, it goes to the agent you're inspecting (`Tab`):
