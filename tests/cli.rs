@@ -144,17 +144,18 @@ fn agents_commands_answer_and_exit_as_promised() {
     assert_eq!(run.status.code(), Some(1));
 }
 
-#[test]
-fn metrics_shows_the_last_pipeline_or_the_one_you_name() {
-    let project = Project::new("metrics");
-    let fails = |args: &[&str], problem: &str| {
-        let out = project.run(args, "");
-        assert_eq!(out.status.code(), Some(1), "{args:?}");
-        assert_eq!(stdout(&out), "", "{args:?}");
-        assert!(stderr(&out).contains(problem), "{}", stderr(&out));
-    };
-    fails(&["metrics"], "no pipeline is recorded in");
+/// Runs `args`, which must exit with 1, say `problem` on stderr and print nothing on stdout.
+fn fails(project: &Project, args: &[&str], problem: &str) {
+    let out = project.run(args, "");
+    assert_eq!(out.status.code(), Some(1), "{args:?}");
+    assert_eq!(stdout(&out), "", "{args:?}");
+    assert!(stderr(&out).contains(problem), "{}", stderr(&out));
+}
 
+/// Records pipeline 1000, which completed, then 200000, which hasn't ended and has a hostile
+/// input. `office.toml` says where. Two lines of `metrics.jsonl` and one of `runs.jsonl` can't
+/// be read.
+fn record_pipelines(project: &Project) {
     // Not in the default folder: the files are next to the configured events file.
     let state = project.0.join("state");
     fs::create_dir_all(&state).unwrap();
@@ -171,6 +172,20 @@ fn metrics_shows_the_last_pipeline_or_the_one_you_name() {
 cut off
 "#;
     fs::write(state.join("runs.jsonl"), runs).unwrap();
+}
+
+/// Says how many lines of each file [`record_pipelines`] wrote were skipped.
+fn assert_skipped_are_counted(out: &Output) {
+    let skipped = stderr(out);
+    assert!(skipped.contains("skipped 2 lines"), "{skipped}");
+    assert!(skipped.contains("skipped 1 line "), "{skipped}");
+}
+
+#[test]
+fn metrics_shows_the_last_pipeline_or_the_one_you_name() {
+    let project = Project::new("metrics");
+    fails(&project, &["metrics"], "no pipeline is recorded in");
+    record_pipelines(&project);
 
     let last = project.run(&["metrics", "--config", "office.toml"], "");
     assert!(last.status.success(), "{}", stderr(&last));
@@ -179,9 +194,7 @@ cut off
         shown.starts_with("evil ⟨U+202E⟩input · not ended\n"),
         "{shown}"
     );
-    let skipped = stderr(&last);
-    assert!(skipped.contains("skipped 2 lines"), "{skipped}");
-    assert!(skipped.contains("skipped 1 line "), "{skipped}");
+    assert_skipped_are_counted(&last);
 
     let first = project.run(&["metrics", "1000", "-c", "office.toml"], "");
     let shown = stdout(&first);
@@ -189,7 +202,63 @@ cut off
     assert!(shown.contains(", took 2m\n"), "{shown}");
     assert!(shown.contains("Agent time      1m   (1 run)\n"), "{shown}");
     assert!(shown.contains("Queued          3s\n"), "{shown}");
-    fails(&["metrics", "7", "-c", "office.toml"], "no pipeline 7 in");
+    let unknown = ["metrics", "7", "-c", "office.toml"];
+    fails(&project, &unknown, "no pipeline 7 in");
+}
+
+#[test]
+fn metrics_lists_every_pipeline_newest_first() {
+    let project = Project::new("metrics-list");
+    fails(
+        &project,
+        &["metrics", "--list"],
+        "no pipeline is recorded in",
+    );
+    record_pipelines(&project);
+
+    let list = project.run(&["metrics", "--list", "-c", "office.toml"], "");
+    assert!(list.status.success(), "{}", stderr(&list));
+    assert_skipped_are_counted(&list);
+    let shown = stdout(&list);
+    let lines: Vec<&str> = shown.lines().collect();
+    assert_eq!(lines.len(), 2, "{shown}");
+    assert!(lines[0].starts_with("200000  19"), "{shown}");
+    assert!(lines[0].contains("  not ended  "), "{shown}");
+    assert!(lines[0].ends_with("  evil ⟨U+202E⟩input"), "{shown}");
+    assert!(lines[1].starts_with("  1000  19"), "{shown}");
+    assert!(lines[1].ends_with("  completed  2m  #42"), "{shown}");
+}
+
+#[test]
+fn metrics_prints_json_for_one_pipeline_and_for_the_list() {
+    let project = Project::new("metrics-json");
+    for args in [&["metrics", "--json"][..], &["metrics", "--list", "--json"]] {
+        fails(&project, args, "no pipeline is recorded in");
+    }
+    record_pipelines(&project);
+    let unknown = ["metrics", "7", "--json", "-c", "office.toml"];
+    fails(&project, &unknown, "no pipeline 7 in");
+
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = project.run(&[args, &["--json", "-c", "office.toml"]].concat(), "");
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_skipped_are_counted(&out);
+        let shown = stdout(&out);
+        assert!(!shown.contains(['\u{1b}', '\u{202e}']), "{shown}");
+        serde_json::from_str(&shown).unwrap()
+    };
+    let first = json(&["metrics", "1000"]);
+    assert_eq!(first["v"], 1);
+    assert_eq!(first["pipeline"], 1000);
+    assert_eq!(first["took_ms"], 120_000);
+    assert_eq!(first["agent"]["work"]["ms"], 60_000);
+    assert_eq!(first["queued_ms"], 3_000);
+    let last = json(&["metrics"]);
+    assert_eq!(last["input"], "evil ⟨U+202E⟩input");
+    assert_eq!(
+        json(&["metrics", "--list"]),
+        serde_json::json!([last, first])
+    );
 }
 
 #[test]

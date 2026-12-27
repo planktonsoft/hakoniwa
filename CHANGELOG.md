@@ -24,6 +24,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 - `hakoniwa metrics [<id>]` shows where the last pipeline's time went, or that of the pipeline with that id: how long it took, agent time split into work, reviews, fixes and nit rounds, time queued, time spent waiting for you, how many reviews blocked, and how many fix and nit rounds ran. It also works for a pipeline that failed, was stopped or hasn't ended (#193).
 
+- `hakoniwa metrics --list` shows every recorded pipeline, newest first: its id, start, outcome, how long it took and its input. `--json` prints the figures of a pipeline for a script, with times in milliseconds and a `v`; with `--list` it prints an array with those of every pipeline (#216).
+
 - `[studio] tickets = "local"` makes a `per_ticket` stage work ticket files instead of GitHub issues: those in `.scratch/<feature>/issues/`, as the `to-spec` and `to-tickets` skills write them. `plans_dir` sets another folder. Name a feature with `/pipeline auth` or a path to it; otherwise the only one with `ready-for-agent` tickets is worked. Tickets run blockers first, and each one skipped is logged with its reason (`ticket 2 is blocked by ticket 1 (shipped, so mark it done once it is merged)`). Set a ticket to `Status: done` yourself once it is merged. The folder is kept out of git, so its files have no history, backup or sharing. Agents in a worktree may write to it, where their harness has a flag for that. `ship = true` isn't supported with local tickets yet. The default is `"github"`, which changes nothing (#201). To work without tickets, see the configurations in [`examples/`](examples/README.md) (#188).
 
 ### Changed

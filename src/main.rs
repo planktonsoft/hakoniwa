@@ -43,7 +43,7 @@ use std::{
 
 use config::{ConfigError, StudioConfig};
 use events::{
-    AgentCommand, CliCommand, MetricsOptions, SetupCommand, ShowCommand, append_wire_event,
+    AgentCommand, CliCommand, MetricsOptions, SetupCommand, ShowCommand, Which, append_wire_event,
     cli_usage, parse_cli_args, resolve_events_path,
 };
 
@@ -124,17 +124,39 @@ fn show(command: ShowCommand) -> Result<(), ConfigError> {
     }
 }
 
-/// Prints the figures of one pipeline.
+/// Prints the figures of one pipeline, or a list of them all.
 fn show_metrics(opts: MetricsOptions) -> Result<(), ConfigError> {
     let events_file = resolve_events_path(None, opts.config_path.as_deref())?;
     let recorded = metrics::Recorded::read(&events_file)?;
     for note in &recorded.skipped {
         eprintln!("hakoniwa metrics: {note}");
     }
-    let figures = recorded.figures(opts.id)?;
-    let started = clock::DateTime::local(figures.started_at_ms / 1000);
-    print!("{}", metrics::report(&figures, &started.to_string()));
-    Ok(())
+    let shown = if opts.json {
+        metrics_json(&recorded, opts.which)
+    } else {
+        metrics_text(&recorded, opts.which)
+    };
+    shown.map(|shown| print!("{shown}"))
+}
+
+fn metrics_text(recorded: &metrics::Recorded, which: Which) -> Result<String, ConfigError> {
+    Ok(match which {
+        Which::One(id) => metrics::report(&recorded.figures(id)?, local_time),
+        Which::All => metrics::list(&recorded.all()?, local_time),
+    })
+}
+
+fn metrics_json(recorded: &metrics::Recorded, which: Which) -> Result<String, ConfigError> {
+    let json = match which {
+        Which::One(id) => metrics::json(&recorded.figures(id)?),
+        Which::All => recorded.all()?.iter().map(metrics::json).collect(),
+    };
+    Ok(format!("{json}\n"))
+}
+
+/// `unix_ms` as local date and time.
+fn local_time(unix_ms: u64) -> String {
+    clock::DateTime::local(unix_ms / 1000).to_string()
 }
 
 /// Never fails the agent: reads what it can, and always answers with valid JSON.
