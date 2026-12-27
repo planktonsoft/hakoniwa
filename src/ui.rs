@@ -12,7 +12,7 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
-    app::{AgentInfo, App, ApprovalRequest, List, LogEntry, Overlay, Zoom},
+    app::{AgentInfo, App, ApprovalRequest, List, LogEntry, Overlay, RequestKind, Zoom},
     config::{StageStatus, Station},
     diff::{DiffLine, DiffLineKind},
     dispatch::RunRecord,
@@ -1211,10 +1211,26 @@ fn approval_keys(app: &App, req: &ApprovalRequest, w: usize) -> Vec<BarText> {
     if app.typing {
         return vec![(None, "  [Esc] to answer ".to_string())];
     }
+    if matches!(req.kind, RequestKind::Phrase(_)) {
+        return phrase_keys(w);
+    }
     if app.can_change_scope(req) {
         return scope_keys(app, req, w);
     }
     one_scope_keys(app.can_always_allow(req), w)
+}
+
+/// The keys for a plain phrase's question: whether to run its command.
+fn phrase_keys(w: usize) -> Vec<BarText> {
+    if w >= 80 {
+        key_bar(&[
+            ("  ", 'Y', " run"),
+            ("  ", 'N', " cancel"),
+            ("  ", 'v', " view"),
+        ])
+    } else {
+        key_bar(&[(" ", 'Y', ""), ("/", 'N', ""), ("/", 'v', "")])
+    }
 }
 
 /// The keys for a request without a scope to change; `[A]` only if it can `always` be allowed.
@@ -1325,9 +1341,11 @@ fn approval_line(
     Line::from(spans)
 }
 
-/// What the request is for, in `room` columns: the branch, too, if it fits.
+/// What the request is for, in `room` columns: the branch, too, if it fits. A phrase's question
+/// is about no branch.
 fn asked_for(req: &ApprovalRequest, room: usize) -> String {
-    if room > req.summary.chars().count() + req.branch.chars().count() + 4 {
+    let about_branch = !matches!(req.kind, RequestKind::Phrase(_));
+    if about_branch && room > req.summary.chars().count() + req.branch.chars().count() + 4 {
         format!(" {} ({})", req.summary, req.branch)
     } else {
         format!(" {}", truncate(&req.summary, room.saturating_sub(1)))
@@ -1521,6 +1539,8 @@ fn help_lines(app: &App, width: usize, p: &Palette) -> Vec<Line<'static>> {
     lines.extend(commands.flat_map(|c| help_row(&c.text, &c.detail, width, p)));
     lines.push(Line::default());
     lines.extend(help_section(&crate::help::PHRASES, width, p));
+    lines.push(Line::default());
+    lines.extend(help_section(&crate::help::ASKING, width, p));
     lines
 }
 
@@ -1536,7 +1556,8 @@ fn help_section(section: &crate::help::Section, width: usize, p: &Palette) -> Ve
 
 /// `name`, and beside it what it does, wrapped under itself.
 fn help_row(name: &str, what: &str, width: usize, p: &Palette) -> Vec<Line<'static>> {
-    let column = 15.min(width / 2);
+    // Wide enough for the longest of our own names, `/pipeline clean`.
+    let column = 16.min(width / 2);
     let name = truncate(name, column.saturating_sub(1));
     let gap = " ".repeat(column.saturating_sub(name.width()));
     let names = std::iter::once(name + &gap).chain(std::iter::repeat(" ".repeat(column)));
@@ -1708,10 +1729,10 @@ fn diff_title(title: &str, loading: bool, branch: &str) -> String {
 }
 
 fn diff_keys(app: &App) -> &'static str {
-    if app.current_approval().is_some() {
-        " ↑↓/PgUp/PgDn scroll · [r] refresh · [Y]/[N]/[A] gate · [d]/[Esc] close "
-    } else {
-        " ↑↓/PgUp/PgDn scroll · [r] refresh · [d]/[Esc] close "
+    match app.current_approval().map(|req| app.can_always_allow(req)) {
+        Some(true) => " ↑↓/PgUp/PgDn scroll · [r] refresh · [Y]/[N]/[A] gate · [d]/[Esc] close ",
+        Some(false) => " ↑↓/PgUp/PgDn scroll · [r] refresh · [Y]/[N] gate · [d]/[Esc] close ",
+        None => " ↑↓/PgUp/PgDn scroll · [r] refresh · [d]/[Esc] close ",
     }
 }
 
@@ -2695,6 +2716,42 @@ mod tests {
     }
 
     #[test]
+    fn a_phrases_question_names_its_command_and_offers_to_run_or_cancel() {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.input.set("stop mina");
+        app.submit_command();
+        for (w, wanted) in [
+            (160, "Run /cancel @mina?  [Y] run  [N] cancel  [v] view"),
+            (80, "Run /cancel @mina?  [Y] run  [N] cancel  [v] view"),
+            (60, "Run /cancel @mina? [Y]/[N]/[v]"),
+        ] {
+            let s = screen(&app, &mut renderer(), w, 48);
+            assert!(s.contains(wanted), "{w}: {s}");
+            assert!(!s.contains("[A]"), "{w}: {s}");
+        }
+        app.open_requests();
+        let s = screen(&app, &mut renderer(), 160, 48);
+        assert!(!s.contains("Branch:"), "{s}");
+    }
+
+    #[test]
+    fn the_diffs_keys_offer_always_only_for_a_request_that_can_be_a_rule() {
+        let mut app = App::from_config(&StudioConfig::default());
+        app.input.set("stop mina");
+        app.submit_command();
+        app.open_diff_for(None);
+        let s = screen(&app, &mut renderer(), 160, 48);
+        assert!(s.contains("[Y]/[N] gate"), "{s}");
+
+        let mut app = asked(
+            r#"{"request_id":"r1","agent":"mina","approval":"Wants to test","tool":"Bash","command":"cargo test"}"#,
+        );
+        app.open_diff_for(None);
+        let s = screen(&app, &mut renderer(), 160, 48);
+        assert!(s.contains("[Y]/[N]/[A] gate"), "{s}");
+    }
+
+    #[test]
     fn the_help_lists_the_keys_and_the_commands() {
         let mut app = App::from_config(&StudioConfig::default());
         app.open_list(List::Help);
@@ -2710,6 +2767,8 @@ mod tests {
             "/tdd",
             "In plain words",
             "show diff · show mina's diff · diff of mina",
+            "asking you first",
+            "stop pipeline · cancel pipeline",
         ] {
             assert!(tall.contains(wanted), "{wanted}: {tall}");
         }
@@ -2721,7 +2780,7 @@ mod tests {
         // The last row can be scrolled to on a small screen.
         app.scroll_overlay(isize::MIN);
         let small = screen(&app, &mut renderer(), 60, 16);
-        assert!(small.contains("pipeline status"), "{small}");
+        assert!(small.contains("clean worktrees"), "{small}");
         // However narrow, nothing breaks.
         for w in 1..40 {
             screen(&app, &mut renderer(), w, 16);

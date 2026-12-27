@@ -880,12 +880,25 @@ Some commands can also be typed in plain words. No LLM reads them: each phrase b
 | the same with `output` or `logs` | `/output [@mina]` |
 | the same with `reviews` | `/reviews [@mina]` |
 | `pipeline status`, `show pipeline` | `/pipeline` |
+| `stop mina`, `cancel @mina`, `@mina stop`, `@mina cancel` | `/cancel @mina` ([asks first](#phrases-that-ask-first)) |
+| `stop pipeline`, `cancel pipeline` | `/pipeline stop` ([asks first](#phrases-that-ask-first)) |
+| `clean worktrees`, `clean up worktrees` | `/pipeline clean` ([asks first](#phrases-that-ask-first)) |
 
 - The whole line must match: `show diff of the parser` runs nothing. A line that isn't a phrase runs nothing, and gets [a hint](#hints).
-- Case, spaces, `the`, `please`, and a full stop or `!` at the end make no difference. What an agent is asked to do is passed on as you typed it.
+- Case, spaces, `the`, `please`, and a comma, full stop or `!` after a word make no difference. What an agent is asked to do is passed on as you typed it.
 - Agents are named as in commands: by id, name or role. Only an `@` at the start, or right after `ask`, `resume` or `continue`, starts work, so `why did @ren block this?` and `mina fix the test` start nothing.
-- `@mina stop` and `@mina cancel` run nothing: the hint names `/cancel @mina`. With more words, as in `@mina stop logging tokens`, it is a prompt.
+- `@mina stop` and `@mina stop, please` ask whether to cancel Mina's run. With more words, as in `@mina stop logging tokens`, it is a prompt. `ask @mina to stop` runs nothing: the hint names `/cancel @mina`.
 - An agent's own `command` and lines that start with `/` come first. A phrase always runs Hakoniwa's own command, even when a skill has the same name.
+
+#### Phrases that ask first
+
+A phrase that stops or deletes something only asks, in the approval bar, and shows the exact command: `Run /cancel @mina?`
+
+- `Y` runs the command as if you typed it then, so what changed while it waited counts. `N` runs nothing.
+- Only you answer it: no Always Allow rule or event does. `[A]` isn't offered: pressing it runs the command once and saves no rule. Your answer isn't written to the decisions file.
+- It waits behind the requests that were there before it. `Y` answers those first, and the log says how many there are.
+- There is one such question at a time: a new one replaces the old. `Run /pipeline stop?` is withdrawn when the pipeline ends, so a late `Y` can't stop the next one.
+- `/pipeline clean --force` has no phrase, as it can delete work. The `/` commands themselves don't ask.
 
 #### Hints
 

@@ -27,6 +27,8 @@ struct Phrase {
     words: &'static [Part],
     end: End,
     command: &'static str,
+    /// Whether you are asked before the command runs, because it stops or deletes something.
+    asks: bool,
 }
 
 const fn phrase(words: &'static [Part], end: End, command: &'static str) -> Phrase {
@@ -34,10 +36,21 @@ const fn phrase(words: &'static [Part], end: End, command: &'static str) -> Phra
         words,
         end,
         command,
+        asks: false,
     }
 }
 
-const PHRASES: [Phrase; 18] = [
+/// A phrase that is the whole line, and asks before its command runs.
+const fn asking(words: &'static [Part], command: &'static str) -> Phrase {
+    Phrase {
+        words,
+        end: Line,
+        command,
+        asks: true,
+    }
+}
+
+const PHRASES: [Phrase; 26] = [
     phrase(&[Mention], Prompt, "/run"),
     phrase(&[Word("ask"), Mention, Word("to")], Prompt, "/run"),
     phrase(&[Word("resume"), Mention], Prompt, "/resume"),
@@ -56,27 +69,56 @@ const PHRASES: [Phrase; 18] = [
     phrase(&[Word("reviews"), Word("of"), Agent], Line, "/reviews"),
     phrase(&[Word("pipeline"), Word("status")], Line, "/pipeline"),
     phrase(&[Word("show"), Word("pipeline")], Line, "/pipeline"),
+    // Before the ones that name an agent: `stop pipeline` is never about an agent.
+    asking(&[Word("stop"), Word("pipeline")], "/pipeline stop"),
+    asking(&[Word("cancel"), Word("pipeline")], "/pipeline stop"),
+    asking(&[Word("clean"), Word("worktrees")], "/pipeline clean"),
+    asking(
+        &[Word("clean"), Word("up"), Word("worktrees")],
+        "/pipeline clean",
+    ),
+    asking(&[Word("stop"), Agent], "/cancel"),
+    asking(&[Word("cancel"), Agent], "/cancel"),
+    asking(&[Mention, Word("stop")], "/cancel"),
+    asking(&[Mention, Word("cancel")], "/cancel"),
 ];
 
 /// Words that make no difference to what a line means.
 const FILLERS: [&str; 2] = ["the", "please"];
 
+/// Punctuation that makes no difference after a word, or on its own.
+const PUNCTUATION: [char; 3] = [',', '.', '!'];
+
 /// Orders to stop an agent. Alone they are no prompt: the agent would start a run to read them.
 const STOPS: [&str; 2] = ["stop", "cancel"];
 
+/// The `/` command that a phrase stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Command {
+    /// As you would type it, with its arguments.
+    pub line: String,
+    /// Whether you are asked before it runs.
+    pub asks: bool,
+}
+
 /// The `/` command a plain line stands for, or none.
 ///
-/// The whole line must be one of [`PHRASES`]. Case, spaces, [`FILLERS`], and full stops or `!`
-/// at the end make no difference, except in a prompt, which is passed on as typed. A prompt
+/// The whole line must be one of [`PHRASES`]. Case, spaces, [`FILLERS`] and [`PUNCTUATION`]
+/// after a word make no difference, except in a prompt, which is passed on as typed. A prompt
 /// needs a word that isn't a filler, and must be more than one of [`STOPS`]. The agent is
-/// written as `@name`, whether or not there is one: the command says so if there isn't.
-pub fn command_for(line: &str) -> Option<String> {
+/// written as `@name`, also when `is_agent` doesn't know it: the command says so then. But if
+/// the line is also a typo away from a phrase that names no such stranger, it stands for
+/// nothing: `stop pipelin` isn't about an agent called `pipelin`.
+pub fn command_for(line: &str, is_agent: impl Fn(&str) -> bool) -> Option<Command> {
     let readings = PHRASES.iter().filter_map(|phrase| phrase.read(line));
     let mut exact = readings.filter(|reading| reading.typos == 0);
-    exact.find_map(|reading| match reading.meaning {
-        Meaning::Command(command) => Some(command),
+    let (agent, command) = exact.find_map(|reading| match reading.meaning {
+        Meaning::Command(command) => Some((reading.agent, command)),
         Meaning::NoText | Meaning::Stop => None,
-    })
+    })?;
+    let stranger = agent.is_some_and(|name| !is_agent(name));
+    let typo = stranger && matches!(hint_for(line, is_agent), Hint::DidYouMean(_));
+    (!typo).then_some(command)
 }
 
 /// What to say about a line that is no phrase.
@@ -131,8 +173,8 @@ struct Reading<'a> {
 }
 
 enum Meaning {
-    /// This command, with its arguments.
-    Command(String),
+    /// This command.
+    Command(Command),
     /// Work for an agent, without saying what.
     NoText,
     /// Work for an agent, but the text is only one of [`STOPS`].
@@ -149,7 +191,7 @@ impl<'a> Reading<'a> {
     /// The command to suggest.
     fn suggestion(&self) -> Option<String> {
         match &self.meaning {
-            Meaning::Command(command) => Some(command.clone()),
+            Meaning::Command(command) => Some(command.line.clone()),
             Meaning::Stop => self.agent.map(|agent| format!("/cancel @{agent}")),
             Meaning::NoText => None,
         }
@@ -159,16 +201,13 @@ impl<'a> Reading<'a> {
 impl Phrase {
     /// `line` as this phrase, if each word is the phrase's or one typo away from it.
     fn read<'a>(&self, line: &'a str) -> Option<Reading<'a>> {
-        let typed: Vec<&str> = line.split_whitespace().collect();
-        let ending = |c: char| c.is_whitespace() || ['.', '!'].contains(&c);
-        // The same words as `typed`, except that some may be missing at the end.
-        let said: Vec<&str> = line.trim_end_matches(ending).split_whitespace().collect();
-        let start = (0, None, &said[..]);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let start = (0, None, &words[..]);
         let (typos, agent, rest) =
             self.words
                 .iter()
-                .try_fold(start, |(typos, agent, said), part| {
-                    let (word, rest) = next_word(said)?;
+                .try_fold(start, |(typos, agent, words), part| {
+                    let (word, rest) = next_word(words)?;
                     let (more, named) = part.read(word)?;
                     Some((typos + more, named.or(agent), rest))
                 })?;
@@ -176,8 +215,11 @@ impl Phrase {
         let command = format!("{}{argument}", self.command);
         let meaning = match self.end {
             Line if next_word(rest).is_some() => return None,
-            Line => Meaning::Command(command),
-            Prompt => work(&command, rest, &typed[said.len() - rest.len()..]),
+            Line => Meaning::Command(Command {
+                line: command,
+                asks: self.asks,
+            }),
+            Prompt => work(&command, rest, self.asks),
         };
         Some(Reading {
             typos,
@@ -187,13 +229,15 @@ impl Phrase {
     }
 }
 
-/// What a phrase that gives an agent work means with these words after it. `typed` are the
-/// same words, with the punctuation at the end.
-fn work(command: &str, words: &[&str], typed: &[&str]) -> Meaning {
+/// What a phrase that gives an agent work means with these words after it.
+fn work(command: &str, words: &[&str], asks: bool) -> Meaning {
     match next_word(words) {
         None => Meaning::NoText,
         Some((word, rest)) if is_stop(word) && next_word(rest).is_none() => Meaning::Stop,
-        Some(_) => Meaning::Command(format!("{command} {}", typed.join(" "))),
+        Some(_) => Meaning::Command(Command {
+            line: format!("{command} {}", words.join(" ")),
+            asks,
+        }),
     }
 }
 
@@ -246,10 +290,12 @@ fn is_filler(word: &str) -> bool {
     FILLERS.iter().any(|filler| is(word, filler))
 }
 
-/// Splits off the first word that isn't a filler.
+/// Splits off the first word that isn't a filler, without the punctuation after it.
 fn next_word<'a, 'b>(words: &'b [&'a str]) -> Option<(&'a str, &'b [&'a str])> {
-    let at = words.iter().position(|w| !is_filler(w))?;
-    Some((words[at], &words[at + 1..]))
+    let bare = |word: &'a str| word.trim_end_matches(PUNCTUATION);
+    let says_something = |word: &&'a str| !bare(word).is_empty() && !is_filler(bare(word));
+    let at = words.iter().position(says_something)?;
+    Some((bare(words[at]), &words[at + 1..]))
 }
 
 fn is_stop(word: &str) -> bool {
@@ -263,11 +309,50 @@ pub(crate) mod tests {
     /// Lines of random words, most of them words that phrases are made of. A small seeded
     /// generator (xorshift) picks them, so the laws need no new dependency.
     pub(crate) fn random_lines(count: usize) -> Vec<String> {
-        const WORDS: [&str; 36] = [
-            "show", "Show", "diff", "output", "logs", "reviews", "of", "pipeline", "status", "ask",
-            "to", "resume", "continue", "@mina", "@Ren", "@nobody", "@", "mina", "mina's",
-            "@mina's", "'s", "the", "please", "stop", "cancel", "stop!", "diff.", "!", "fix",
-            "/diff", "/", "--from", "shwo", "dif", "outptu", "@kai",
+        const WORDS: [&str; 43] = [
+            "show",
+            "Show",
+            "diff",
+            "output",
+            "logs",
+            "reviews",
+            "of",
+            "pipeline",
+            "status",
+            "ask",
+            "to",
+            "resume",
+            "continue",
+            "@mina",
+            "@Ren",
+            "@nobody",
+            "@",
+            "mina",
+            "mina's",
+            "@mina's",
+            "'s",
+            "the",
+            "please",
+            "stop",
+            "cancel",
+            "stop!",
+            "diff.",
+            "!",
+            "fix",
+            "/diff",
+            "/",
+            "--from",
+            "shwo",
+            "dif",
+            "outptu",
+            "@kai",
+            "clean",
+            "up",
+            "worktrees",
+            ",",
+            "stop,",
+            "please,",
+            "pipelin",
         ];
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
         let mut below = |n: usize| {
@@ -282,6 +367,11 @@ pub(crate) mod tests {
                 words.join(" ")
             })
             .collect()
+    }
+
+    /// The command of a line, whoever it names.
+    fn command_line(line: &str) -> Option<String> {
+        command_for(line, |_| true).map(|command| command.line)
     }
 
     #[test]
@@ -310,8 +400,18 @@ pub(crate) mod tests {
             ("reviews of mina", "/reviews @mina"),
             ("pipeline status", "/pipeline"),
             ("show pipeline", "/pipeline"),
+            ("stop mina", "/cancel @mina"),
+            ("stop @mina", "/cancel @mina"),
+            ("cancel mina", "/cancel @mina"),
+            ("cancel @mina", "/cancel @mina"),
+            ("@mina stop", "/cancel @mina"),
+            ("@mina cancel", "/cancel @mina"),
+            ("stop pipeline", "/pipeline stop"),
+            ("cancel pipeline", "/pipeline stop"),
+            ("clean worktrees", "/pipeline clean"),
+            ("clean up worktrees", "/pipeline clean"),
         ] {
-            assert_eq!(command_for(line).as_deref(), Some(command), "{line}");
+            assert_eq!(command_line(line).as_deref(), Some(command), "{line}");
         }
     }
 
@@ -324,8 +424,21 @@ pub(crate) mod tests {
             ("show MINA'S diff", "/diff @MINA"),
             ("Pipeline status !", "/pipeline"),
             ("Please ask @mina to add a test", "/run @mina add a test"),
+            ("show diff, please", "/diff"),
+            (
+                "@mina, fix the test, please",
+                "/run @mina fix the test, please",
+            ),
+            ("Please STOP the pipeline!", "/pipeline stop"),
+            ("clean up the worktrees, please.", "/pipeline clean"),
+            ("please, stop @mina", "/cancel @mina"),
+            ("@mina please STOP!", "/cancel @mina"),
+            ("@mina stop please", "/cancel @mina"),
+            ("@mina stop, please", "/cancel @mina"),
+            ("@mina stop , please !", "/cancel @mina"),
+            ("@mina, cancel. Please.", "/cancel @mina"),
         ] {
-            assert_eq!(command_for(line).as_deref(), Some(command), "{line}");
+            assert_eq!(command_line(line).as_deref(), Some(command), "{line}");
         }
     }
 
@@ -339,8 +452,9 @@ pub(crate) mod tests {
                 "/run @mina stop logging tokens",
             ),
             ("resume @mina the review.", "/resume @mina the review."),
+            ("@mina stop, then rebase", "/run @mina stop, then rebase"),
         ] {
-            assert_eq!(command_for(line).as_deref(), Some(command), "{line}");
+            assert_eq!(command_line(line).as_deref(), Some(command), "{line}");
         }
     }
 
@@ -362,11 +476,17 @@ pub(crate) mod tests {
             "@mina",
             "@mina!",
             "@ fix the test",
-            "@mina stop",
-            "@mina cancel",
-            "@mina please STOP!",
             "ask @mina to stop",
             "resume @mina cancel",
+            "don't stop mina",
+            "stop mina and ren",
+            "stop, please!",
+            "cancel",
+            "stop @",
+            "clean",
+            "clean up",
+            "clean worktrees --force",
+            "clean up the parser",
             "show diff of the parser",
             "show",
             "show me",
@@ -381,7 +501,7 @@ pub(crate) mod tests {
             "/diff",
             "/show diff",
         ] {
-            assert_eq!(command_for(line), None, "{line}");
+            assert_eq!(command_line(line), None, "{line}");
         }
     }
 
@@ -389,7 +509,8 @@ pub(crate) mod tests {
     fn starts_work(line: &str) -> bool {
         let mut words = line
             .split_whitespace()
-            .filter(|w| !["the", "please"].contains(w));
+            .map(|w| w.trim_end_matches([',', '.', '!']))
+            .filter(|w| !["", "the", "please"].contains(w));
         let first = words.next().unwrap_or_default();
         let named = if ["ask", "resume", "continue"].contains(&first) {
             words.next().unwrap_or_default()
@@ -403,22 +524,71 @@ pub(crate) mod tests {
     fn laws_a_slash_line_never_matches_and_only_a_mention_in_its_place_starts_work() {
         let mut matched = 0;
         for line in random_lines(20_000) {
-            assert_eq!(command_for(&format!("/{line}")), None, "/{line}");
-            let Some(command) = command_for(&line) else {
+            assert_eq!(command_line(&format!("/{line}")), None, "/{line}");
+            let Some(command) = command_line(&line) else {
                 continue;
             };
             matched += 1;
             assert!(!line.starts_with('/'), "{line}");
             let works = ["/run ", "/resume "].iter().any(|c| command.starts_with(c));
-            assert_eq!(works, starts_work(&line), "{line} → {command}");
+            let expected = starts_work(&line) && !stops_or_cleans(&line);
+            assert_eq!(works, expected, "{line} → {command}");
         }
         assert!(matched > 500, "the lines must reach the phrases: {matched}");
     }
 
+    /// Whether the line is one of the ticket's phrases (#197) that stop or delete something.
+    fn stops_or_cleans(line: &str) -> bool {
+        let line = line.to_lowercase();
+        let words = line.split_whitespace();
+        let words = words.map(|w| w.trim_end_matches([',', '.', '!']));
+        let words: Vec<&str> = words
+            .filter(|w| !["", "the", "please"].contains(w))
+            .collect();
+        match words[..] {
+            ["clean", "worktrees"] | ["clean", "up", "worktrees"] => true,
+            ["stop" | "cancel", agent] => !["@", "'s", "@'s"].contains(&agent),
+            [agent, "stop" | "cancel"] => agent.len() > 1 && agent.starts_with('@'),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn law_only_the_phrases_that_stop_or_clean_do_so_and_they_always_ask() {
+        let mut asked = 0;
+        for line in random_lines(50_000) {
+            let command = command_for(&line, |_| true);
+            let asks = command.as_ref().is_some_and(|c| c.asks);
+            let risky = command
+                .is_some_and(|c| c.line.starts_with("/cancel") || c.line.starts_with("/pipeline "));
+            assert_eq!(risky, stops_or_cleans(&line), "{line}");
+            assert_eq!(asks, risky, "{line}");
+            asked += usize::from(asks);
+        }
+        assert!(asked > 200, "the lines must reach the phrases: {asked}");
+    }
+
+    #[test]
+    fn a_stranger_whose_name_is_a_typo_of_a_phrase_is_no_agent() {
+        for (line, meant) in [
+            ("stop pipelin", "/pipeline stop"),
+            ("cancel the pipleine", "/pipeline stop"),
+        ] {
+            assert_eq!(command_for(line, is_agent), None, "{line}");
+            assert_eq!(hint(line), did_you_mean(&[meant]), "{line}");
+            // Unless there is one.
+            assert!(command_line(line).unwrap().starts_with("/cancel @pip"));
+        }
+        let nobody = command_for("stop nobody", is_agent).unwrap();
+        assert_eq!(nobody.line, "/cancel @nobody", "the command warns");
+    }
+
+    fn is_agent(name: &str) -> bool {
+        ["mina", "ren"].contains(&&*name.to_ascii_lowercase())
+    }
+
     fn hint(line: &str) -> Hint {
-        hint_for(line, |name| {
-            ["mina", "ren"].contains(&&*name.to_ascii_lowercase())
-        })
+        hint_for(line, is_agent)
     }
 
     fn did_you_mean(commands: &[&str]) -> Hint {
@@ -441,8 +611,12 @@ pub(crate) mod tests {
             ("aks @mina to fix the test.", "/run @mina fix the test."),
             ("ask @mina ot fix the test", "/run @mina fix the test"),
             ("reusme @mina add a test", "/resume @mina add a test"),
+            ("sotp mina", "/cancel @mina"),
+            ("cancle @mina", "/cancel @mina"),
+            ("stpo the pipeline", "/pipeline stop"),
+            ("claen up worktres", "/pipeline clean"),
         ] {
-            assert_eq!(command_for(line), None, "{line}");
+            assert_eq!(command_for(line, is_agent), None, "{line}");
             assert_eq!(hint(line), did_you_mean(&[command]), "{line}");
         }
     }
@@ -450,12 +624,19 @@ pub(crate) mod tests {
     #[test]
     fn law_two_swapped_letters_in_any_word_of_a_phrase_hint_at_its_command() {
         let mut swapped = 0;
-        let rows = crate::help::PHRASES.1.iter();
+        let sections = [crate::help::PHRASES, crate::help::ASKING];
+        let rows = sections.iter().flat_map(|section| section.1);
         let phrases = rows.flat_map(|(_, phrases)| phrases.split(" · "));
         for phrase in phrases {
-            let command = command_for(phrase).unwrap();
+            let command = command_line(phrase).unwrap();
             let letters: Vec<char> = phrase.chars().collect();
-            let prompt = phrase.find('<').unwrap_or(phrase.len());
+            // Any word after a leading `@mina` is a prompt, so `@mina sotp` gives it as work.
+            let end = if phrase.starts_with('@') {
+                0
+            } else {
+                phrase.len()
+            };
+            let prompt = phrase.find('<').unwrap_or(end);
             let agent = phrase.find("@mina").or(phrase.find("mina"));
             for at in 1..prompt {
                 let (a, b) = (letters[at - 1], letters[at]);
@@ -466,7 +647,7 @@ pub(crate) mod tests {
                 let mut line = letters.clone();
                 line.swap(at - 1, at);
                 let line: String = line.iter().collect();
-                assert_eq!(command_for(&line), None, "{line}");
+                assert_eq!(command_for(&line, is_agent), None, "{line}");
                 assert_eq!(hint(&line), did_you_mean(&[&command]), "{line}");
                 swapped += 1;
             }
@@ -508,9 +689,8 @@ pub(crate) mod tests {
     #[test]
     fn stopping_an_agent_hints_at_cancel() {
         for line in [
-            "@mina stop",
-            "@mina cancel!",
             "ask @mina to stop",
+            "ask @mina to cancel!",
             "resume @mina please stop",
         ] {
             assert_eq!(hint(line), did_you_mean(&["/cancel @mina"]), "{line}");
