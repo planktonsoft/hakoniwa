@@ -242,8 +242,22 @@ fn numbered(text: &str) -> Option<(u64, &str)> {
 fn after_separator(rest: &str) -> &str {
     let bracketed = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')'));
     let title = bracketed
+        .filter(|t| is_balanced(t))
         .unwrap_or_else(|| rest.trim_start_matches(|c| c != '(' && AFTER_NUMBER.contains(&c)));
     title.trim()
+}
+
+/// Whether no bracket closes in `text` that didn't open in it, as one does in `a) and (b`.
+fn is_balanced(text: &str) -> bool {
+    let mut open = 0;
+    text.chars().all(|c| {
+        open += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        open >= 0
+    })
 }
 
 /// `text` without the word `ticket` in front.
@@ -905,7 +919,8 @@ fn entries_of(path: &Path) -> Result<Vec<(String, PathBuf)>, String> {
 fn features(dir: &Path) -> Result<(BTreeSet<Feature>, Vec<String>), String> {
     let entries = entries_of(dir)?.into_iter();
     let found = entries.filter_map(|(name, path)| feature_at(&name, &path).transpose());
-    let (features, misnamed) = apart(found);
+    let (features, mut misnamed) = apart(found);
+    misnamed.sort(); // a folder lists its entries in any order
     Ok((features.into_iter().collect(), misnamed))
 }
 
@@ -1263,6 +1278,9 @@ mod tests {
             ("1) Add a parser", "Add a parser"),
             ("ticket 1 (Add a parser)", "Add a parser"),
             ("ticket 1 (Support foo())", "Support foo()"),
+            ("1 (Fix) it (now)", "(Fix) it (now)"),
+            ("1 (Fix()) and (test)", "(Fix()) and (test)"),
+            ("01: -v flag", "-v flag"),
         ] {
             let read = read_file("01-x.md", format!("# {heading}")).unwrap();
             assert_eq!(read.unwrap().title, title, "{heading}");
@@ -2126,6 +2144,19 @@ mod tests {
             assert!(logged(&app, warning), "{warning}");
         }
         assert!(logged(&app, "tdd: no ready-for-agent tickets"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn misnamed_folders_are_named_in_order() {
+        let names: Vec<String> = (10..40).map(|n| format!("My_{n}")).collect();
+        let dir = project("misnamed-order");
+        for name in names.iter().rev() {
+            fs::create_dir_all(dir.join(name).join("issues")).unwrap();
+        }
+        let (_, misnamed) = features(&dir).unwrap();
+        let expected: Vec<String> = names.iter().map(|n| bad_name(n)).collect();
+        assert_eq!(misnamed, expected);
         let _ = fs::remove_dir_all(dir);
     }
 
