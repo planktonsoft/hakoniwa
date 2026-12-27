@@ -1,5 +1,7 @@
 //! What runs used: their tokens, and a cost that says where it came from (see `GLOSSARY.md`).
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::Harness;
 
 /// An amount in US dollars: finite and never negative, since only [`Usd::parse`] builds one.
@@ -42,25 +44,62 @@ impl Cost {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Token counts that mean the same whatever harness ran: each token is in exactly one of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tokens {
-    pub input: u64,
-    pub output: u64,
-    pub cached: u64,
+    uncached_input: u64,
+    cached_input: u64,
+    output: u64,
 }
 
 impl Tokens {
-    pub fn total(self) -> u64 {
-        self.input
-            .saturating_add(self.output)
-            .saturating_add(self.cached)
+    pub fn new(uncached_input: u64, cached_input: u64, output: u64) -> Self {
+        Self {
+            uncached_input,
+            cached_input,
+            output,
+        }
     }
 
-    fn plus(self, other: Self) -> Self {
+    /// For a harness whose `input` already includes what was read from the cache.
+    pub fn with_cache_in_input(input: u64, cached_input: u64, output: u64) -> Self {
+        Self::new(input.saturating_sub(cached_input), cached_input, output)
+    }
+
+    /// Input that wasn't read from the cache.
+    pub fn uncached_input(self) -> u64 {
+        self.uncached_input
+    }
+
+    pub fn output(self) -> u64 {
+        self.output
+    }
+
+    pub fn total(self) -> u64 {
+        self.uncached_input
+            .saturating_add(self.cached_input)
+            .saturating_add(self.output)
+    }
+
+    /// What a running count added since it stood at `earlier`. One that went down in any figure
+    /// started again from zero (Codex's can when it compacts a session), so all of it is new.
+    pub fn since(self, earlier: Self) -> Self {
+        self.minus(earlier).unwrap_or(self)
+    }
+
+    fn minus(self, other: Self) -> Option<Self> {
+        Some(Self {
+            uncached_input: self.uncached_input.checked_sub(other.uncached_input)?,
+            cached_input: self.cached_input.checked_sub(other.cached_input)?,
+            output: self.output.checked_sub(other.output)?,
+        })
+    }
+
+    pub fn plus(self, other: Self) -> Self {
         Self {
-            input: self.input.saturating_add(other.input),
+            uncached_input: self.uncached_input.saturating_add(other.uncached_input),
+            cached_input: self.cached_input.saturating_add(other.cached_input),
             output: self.output.saturating_add(other.output),
-            cached: self.cached.saturating_add(other.cached),
         }
     }
 }
@@ -204,11 +243,8 @@ mod tests {
         };
         let mut delta = || {
             let amount = usd(f64::from(next(8)) / 4.0);
-            let tokens = Tokens {
-                input: next(5_000).into(),
-                output: next(5_000).into(),
-                cached: next(5_000).into(),
-            };
+            let mut count = || next(5_000).into();
+            let tokens = Tokens::new(count(), count(), count());
             let cost = [
                 Cost::Reported(amount),
                 Cost::Estimated(amount),
@@ -260,6 +296,26 @@ mod tests {
                 assert_eq!(total.unpriced.names(), left_out);
                 assert_eq!(total.estimated, estimated);
             }
+        }
+    }
+
+    #[test]
+    fn a_running_count_adds_up_to_where_it_ends_and_one_that_went_down_starts_again() {
+        for seed in 0..500 {
+            let turns = random_usage(seed, 6).into_iter().map(|(d, _)| d.tokens);
+            let (mut stood_at, mut added) = (Tokens::default(), Tokens::default());
+            for turn in turns {
+                let now = stood_at.plus(turn);
+                assert_eq!(now.since(stood_at), turn);
+                added = added.plus(now.since(stood_at));
+                stood_at = now;
+            }
+            assert_eq!(added, stood_at);
+        }
+        let before = Tokens::new(200, 800, 50);
+        for restarted in [(199, 900, 60), (300, 799, 60), (300, 900, 49)] {
+            let now = Tokens::new(restarted.0, restarted.1, restarted.2);
+            assert_eq!(now.since(before), now);
         }
     }
 

@@ -349,6 +349,7 @@ mod tests {
             exit_code: Some(0),
             result: Some(text.to_string()),
             cost_usd: None,
+            session_tokens: None,
             error: None,
             tag,
         }));

@@ -5390,6 +5390,7 @@ role = "reviewer"
             exit_code: Some(0),
             result: Some("All done".into()),
             cost_usd: None,
+            session_tokens: None,
             error: None,
             tag: None,
         };
@@ -5703,6 +5704,7 @@ role = "Ren"
                 exit_code: Some(if ok { 0 } else { 1 }),
                 result: ok.then(|| text.to_string()),
                 cost_usd: None,
+                session_tokens: None,
                 error: (!ok).then(|| text.to_string()),
                 tag: Some(tag.into()),
             },
@@ -6029,6 +6031,7 @@ role = "Ren"
                 exit_code: None,
                 result: None,
                 cost_usd: None,
+                session_tokens: None,
                 error: None,
                 tag: Some(tag),
             },
@@ -6059,6 +6062,7 @@ role = "Ren"
                 exit_code: Some(0),
                 result: Some("other".into()),
                 cost_usd: None,
+                session_tokens: None,
                 error: None,
                 tag: None,
             },
@@ -10135,6 +10139,7 @@ harness = "claude"
             exit_code: None,
             result: None,
             cost_usd: None,
+            session_tokens: None,
             error: None,
             tag: None,
         }));
@@ -10162,6 +10167,7 @@ harness = "claude"
                 exit_code: Some(if ok { 0 } else { 2 }),
                 result: result.map(String::from),
                 cost_usd: None,
+                session_tokens: None,
                 error: error.map(String::from),
                 tag: None,
             })
@@ -10715,6 +10721,7 @@ harness = "claude"
             exit_code: Some(0),
             result: None,
             cost_usd,
+            session_tokens: None,
             error: None,
             tag: None,
         };
@@ -10824,11 +10831,7 @@ harness = "claude"
         app.apply_run_update(&RunUpdate::Usage {
             agent: "mina".into(),
             usage: UsageDelta {
-                tokens: Tokens {
-                    input: 1500,
-                    output: 300,
-                    cached: 200,
-                },
+                tokens: Tokens::new(1500, 200, 300),
                 cost: Cost::reported(Some(0.12)),
             },
         });

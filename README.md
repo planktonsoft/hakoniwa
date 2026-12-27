@@ -350,7 +350,7 @@ Before each run starts, the agent's `skills` are put where its harness reads ski
 
 - **Approvals:** the run gets Hakoniwa's hooks, permission requests included, so you answer every tool permission with `Y`/`N` in the approval bar. A request nobody answers in 120 seconds is denied, and Claude carries on without that tool. You don't need `hakoniwa connect` for this. If the project is connected too, its hooks stand down inside a run, so nothing shows up twice.
 - **One run per agent:** a prompt for a busy agent waits in its queue and starts when the current run ends.
-- **Sessions:** each run is recorded in `.hakoniwa/runs.jsonl` with its session id, result, exit code and cost. `/resume` picks up the agent's last session, even after Hakoniwa restarts.
+- **Sessions:** each run is recorded in `.hakoniwa/runs.jsonl` with its session id, result, exit code and cost (and for Codex, what its session has used, so a resumed run counts only its own tokens). `/resume` picks up the agent's last session, even after Hakoniwa restarts.
 - **Stopping:** `/cancel` stops the run and everything it started. Quitting Hakoniwa stops every run.
 
 The same from a terminal or script. It waits for the run and prints the result; the exit code is 0 when it succeeded:
@@ -663,7 +663,7 @@ Press `Tab` to inspect an agent, and again for the next one. The inspected agent
 - name, role and harness;
 - what it's doing, where, and for how long;
 - its branch and worktree, once a hook event or a `/run` has told Hakoniwa;
-- what its runs used: tokens, then the cost its harness reported (`12.4k in · 1.8k out · $0.42`). Claude Code and OpenCode report a cost. Codex and Gemini CLI report only tokens, so their usage is `unpriced`. Antigravity reports neither: `usage not reported`. The header's total names the harnesses with unpriced usage, which its dollars leave out: `$0.40 excl. Codex · 310k tok`;
+- what its runs used: tokens, then the cost its harness reported (`12.4k in · 1.8k out · $0.42`). `in` leaves out input read from the cache; the header's total counts it. Claude Code and OpenCode report a cost. Codex and Gemini CLI report only tokens, so their usage is `unpriced`. Antigravity reports neither: `usage not reported`. The header's total names the harnesses with unpriced usage, which its dollars leave out: `$0.40 excl. Codex · 310k tok`;
 - its `/run` state: running (and how many prompts are queued), or how the last run ended.
 
 Where that would leave fewer than 6 lines of log, only the last line of the card is shown. Below the card, the log shows only that agent's lines. `Esc` (or `Tab` past the last agent) goes back to everyone.
