@@ -17,7 +17,7 @@ use serde::Deserialize;
 use crate::app::first_line;
 use crate::guards::{OPEN_LIMIT, OpenIssue, Record, Skip};
 use crate::issues::parents_of;
-use crate::pipeline::{Ticket, choose_tickets, without_tickets};
+use crate::pipeline::{OpenBlockers, Ticket, choose_tickets, without_tickets};
 
 /// Overrides the `gh` program Hakoniwa lists tickets with.
 pub const GH_BIN_ENV: &str = "HAKONIWA_GH_BIN";
@@ -32,10 +32,12 @@ pub fn gh_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("gh"))
 }
 
-/// What to ask `gh` about each issue.
-const FIELDS: &str = "number,title,body,parent";
-/// The same for a `gh` older than sub-issues, which refuses a field it doesn't know.
-const OLD_FIELDS: &str = "number,title,body";
+/// What to ask `gh` about each issue. `blockedBy` comes with the list, so a large backlog
+/// costs no request per ticket.
+const FIELDS: &str = "number,title,body,parent,url,blockedBy";
+/// The same for a `gh` older than issue dependencies, then for one older than sub-issues too:
+/// each refuses a field it doesn't know.
+const OLDER_FIELDS: [&str; 2] = ["number,title,body,parent", "number,title,body"];
 /// What to ask about each open issue when looking up named ones, and for an older `gh`.
 const OPEN_FIELDS: &str = "number,title,body,labels,parent";
 const OLD_OPEN_FIELDS: &str = "number,title,body,labels";
@@ -239,11 +241,20 @@ fn parse_record(json: &str) -> Result<Record, String> {
 /// Lists the open `ready-for-agent` issues of the repo in `project`. An error carries
 /// `gh`'s own message (not installed, not logged in, not a GitHub repo, …).
 pub fn list_ready(gh: &Path, project: &Path) -> Result<Vec<Ticket>, String> {
-    let json = match run_gh(gh, project, &gh_args(FIELDS)) {
-        Err(e) if e.contains("Unknown JSON field") => run_gh(gh, project, &gh_args(OLD_FIELDS)),
-        listed => listed,
-    }?;
-    parse_list(&json)
+    let mut listed = run_gh(gh, project, &gh_args(FIELDS));
+    for fields in OLDER_FIELDS {
+        if listed.as_ref().is_err_and(|e| lacks_field(e)) {
+            listed = run_gh(gh, project, &gh_args(fields));
+        }
+    }
+    parse_list(&listed?)
+}
+
+/// Whether `gh` failed over a field that it, or the GitHub server it asked, is too old for.
+fn lacks_field(error: &str) -> bool {
+    ["Unknown JSON field", "doesn't exist on type"]
+        .iter()
+        .any(|m| error.contains(m))
 }
 
 /// What `gh` printed for `args`, or its message when it failed.
@@ -273,7 +284,7 @@ fn run_gh(gh: &Path, project: &Path, args: &[String]) -> Result<String, String> 
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// `gh issue list --json` output, with [`FIELDS`] or [`OLD_FIELDS`].
+/// `gh issue list --json` output, with [`FIELDS`] or one of the [`OLDER_FIELDS`].
 fn parse_list(json: &str) -> Result<Vec<Ticket>, String> {
     #[derive(Deserialize)]
     struct Parent {
@@ -287,6 +298,10 @@ fn parse_list(json: &str) -> Result<Vec<Ticket>, String> {
         body: String,
         #[serde(default)]
         parent: Option<Parent>,
+        #[serde(default)]
+        url: String,
+        #[serde(default, rename = "blockedBy")]
+        blocked_by: Option<Blockers>,
     }
     let issues: Vec<Issue> =
         serde_json::from_str(json).map_err(|e| format!("couldn't read gh's issue list: {e}"))?;
@@ -297,8 +312,35 @@ fn parse_list(json: &str) -> Result<Vec<Ticket>, String> {
             title: i.title,
             parents: parents_of(i.parent.map(|p| p.number), &i.body),
             unlabelled: false,
+            open_blockers: i.blocked_by.map(|b| open_blockers(&i.url, &b.nodes)),
         })
         .collect())
+}
+
+/// An issue's `blockedBy` in `gh`'s JSON: closed blockers are in it too. `gh` asks for 50,
+/// the most GitHub lets an issue have.
+#[derive(Deserialize)]
+struct Blockers {
+    nodes: Vec<Blocker>,
+}
+
+#[derive(Deserialize)]
+struct Blocker {
+    number: u64,
+    state: String,
+    url: String,
+}
+
+/// The open ones of the `blockers` of the issue at `url`.
+fn open_blockers(url: &str, blockers: &[Blocker]) -> OpenBlockers {
+    let repo = |url: &str| url.rsplit_once("/issues/").map(|(r, _)| r.to_lowercase());
+    let open = blockers.iter().filter(|b| b.state != "CLOSED");
+    let (here, elsewhere): (Vec<&Blocker>, Vec<&Blocker>) =
+        open.partition(|b| repo(&b.url) == repo(url));
+    OpenBlockers {
+        here: here.iter().map(|b| b.number).collect(),
+        elsewhere: elsewhere.len(),
+    }
 }
 
 /// Lists tickets off the UI thread.
@@ -392,12 +434,14 @@ pub(crate) mod tests {
                     title: "Add a parser".into(),
                     parents: vec![],
                     unlabelled: false,
+                    open_blockers: None,
                 },
                 Ticket {
                     number: 9,
                     title: "Fix login".into(),
                     parents: vec![],
                     unlabelled: false,
+                    open_blockers: None,
                 },
             ]
         );
@@ -455,6 +499,58 @@ echo '[{"number":12,"title":"T","body":"Part of #7"}]'"##,
         );
         assert_eq!(list_ready(&gh, &dir).unwrap()[0].parents, [7]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_ready_tickets_open_blockers_come_with_the_list() {
+        let blockers = |issue: &str| {
+            parse_list(&format!("[{issue}]")).unwrap()[0]
+                .open_blockers
+                .clone()
+        };
+        let blocked_by = |nodes: &str| {
+            blockers(&format!(
+                r#"{{"number":1,"title":"T","url":"https://github.com/o/r/issues/1","blockedBy":{{"nodes":[{nodes}],"totalCount":1}}}}"#
+            ))
+        };
+        let of = |here: &[u64], elsewhere| {
+            Some(OpenBlockers {
+                here: here.to_vec(),
+                elsewhere,
+            })
+        };
+        let node = |n: u64, state: &str, repo: &str| {
+            format!(
+                r#"{{"number":{n},"state":"{state}","url":"https://github.com/{repo}/issues/{n}"}}"#
+            )
+        };
+        assert_eq!(blocked_by(""), of(&[], 0));
+        assert_eq!(blocked_by(&node(5, "OPEN", "o/r")), of(&[5], 0));
+        assert_eq!(blocked_by(&node(5, "CLOSED", "o/r")), of(&[], 0));
+        // Another repository's #5 isn't this one's.
+        assert_eq!(blocked_by(&node(5, "OPEN", "o/other")), of(&[], 1));
+        assert_eq!(blockers(r#"{"number":1,"title":"T"}"#), None);
+    }
+
+    #[test]
+    fn a_gh_or_server_too_old_for_blockers_still_gives_parents() {
+        for error in [
+            r#"Unknown JSON field: "blockedBy""#,
+            "GraphQL: Field 'blockedBy' doesn't exist on type 'Issue'",
+        ] {
+            let dir = temp_dir("no-blockers");
+            let ready = format!(
+                r##"case "$*" in *blockedBy*) echo "{}" >&2; exit 1;; esac
+echo '[{{"number":12,"title":"T","parent":{{"number":7}}}}]'"##,
+                error.replace('"', r#"\""#)
+            );
+            let gh = recording_gh(&dir, &ready, "exit 1", "exit 1");
+            let tickets = list_ready(&gh, &dir).unwrap();
+            assert_eq!(tickets[0].parents, [7], "{error}");
+            assert_eq!(tickets[0].open_blockers, None, "{error}");
+            assert_eq!(calls(&dir).len(), 2, "{error}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -544,6 +640,7 @@ esac"#
                 title: "Fix login".into(),
                 parents: vec![2],
                 unlabelled: true,
+                open_blockers: Some(OpenBlockers::default()),
             }
         );
         assert!(list.skips.is_empty());

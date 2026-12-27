@@ -14,7 +14,7 @@ use crate::{
     diff::{DiffLine, DiffResult},
     dispatch::{RunRecord, RunUpdate},
     events::{StudioEvent, WIRE_VERSION, WireDecision},
-    guards::Skip,
+    guards::{Decision, Skip},
     metrics::{Answered, Entry, Event, Given, Outcome, StageSetup},
     pipeline::{
         Exchange, NextStep, NoStart, Pending, Phase, PipelineState, RunKind, Speaker, StageThreads,
@@ -2552,7 +2552,8 @@ impl App {
         std::mem::take(&mut chain.awaiting)
     }
 
-    /// Works the `tickets` chosen for the issues the chain's input names.
+    /// Works the `tickets` you chose from those of the issues the chain's input names. One whose
+    /// blocker you left out can't start; when none can, the stage fails.
     fn work_chosen(&mut self, tickets: Vec<Ticket>) {
         let idx = match self.worker(None) {
             Ok(idx) => idx,
@@ -2561,14 +2562,20 @@ impl App {
         let input = self.chain.as_ref().map_or("", |c| c.input.as_str());
         let named: Vec<u64> = crate::issues::named_issues(input).into_iter().collect();
         let whose = format!(" for {}", crate::pipeline::ticket_list(&named));
-        self.work_tickets(idx, tickets, &whose);
+        let decided = crate::guards::startable(tickets, self.tickets_stack());
+        if decided.tickets.is_empty() {
+            return self.fail_stage(reasons(&decided.skips));
+        }
+        self.warn_of(&decided.skips);
+        self.work_tickets(idx, decided.tickets, &whose);
     }
 
     /// Works the tickets the chain is about: those of the issues its input names, or all of
     /// them when it names none. When it names some and none can be worked, it asks you,
     /// giving the skipped issues' reasons: neither another issue's ticket nor nothing at all
     /// is what you asked for. When some it named aren't labelled `ready-for-agent`, it asks
-    /// you whether to work them before starting any.
+    /// you whether to work them before starting any. A ticket with an open blocker isn't
+    /// worked (see [`crate::guards::startable`]).
     fn take_tickets(&mut self, list: TicketList) -> Result<(), String> {
         let idx = self.worker(None)?;
         let input = self.chain.as_ref().map_or("", |c| c.input.as_str());
@@ -2576,17 +2583,52 @@ impl App {
         let mut tickets = crate::pipeline::choose_tickets(list.tickets, &named);
         tickets.sort_by_key(|t| t.number);
         tickets.dedup_by_key(|t| t.number);
+        let mut decided = crate::guards::startable(tickets, self.tickets_stack());
         if named.is_empty() {
-            self.work_tickets(idx, tickets, "");
+            self.work_backlog(idx, decided);
         } else {
-            self.work_named(idx, tickets, &named, list.skips);
+            // A parent named with its child is worked through the child: no warning for it.
+            let covered = |s: &Skip| decided.tickets.iter().any(|t| t.belongs_to(s.number));
+            let uncovered = list.skips.into_iter().filter(|s| !covered(s));
+            decided.skips.extend(uncovered);
+            decided.skips.sort_by_key(|s| s.number);
+            self.work_named(idx, decided.tickets, &named, decided.skips);
         }
         Ok(())
     }
 
+    /// Whether each of the stage's tickets starts from the work of those before it: in its
+    /// agent's one folder, or from the last one's branch when it ships them in turn.
+    fn tickets_stack(&self) -> bool {
+        self.stage()
+            .is_some_and(|s| !s.parallel() && (s.ship || self.worktrees.is_none()))
+    }
+
+    /// Works the whole backlog's tickets that can start. With none, the stage is done.
+    fn work_backlog(&mut self, idx: usize, decided: Decision) {
+        if !decided.tickets.is_empty() {
+            self.warn_of(&decided.skips);
+            return self.work_tickets(idx, decided.tickets, "");
+        }
+        let label = crate::tickets::READY_LABEL;
+        let none = match decided.skips.as_slice() {
+            [] => format!("no {label} tickets"),
+            skips => format!("no {label} tickets to start: {}", reasons(skips)),
+        };
+        let stage = self.unit_label(None);
+        self.pipeline_log(Some(idx), format!("{stage}: {none}"));
+        self.nothing_to_do(none);
+    }
+
+    fn warn_of(&mut self, skips: &[Skip]) {
+        let stage = self.unit_label(None);
+        for skip in skips {
+            self.pipeline_log(None, format!("[warn] {stage}: {}", skip.reason));
+        }
+    }
+
     /// Goes on with the `tickets` chosen for the `named` issues: it warns of each of the
-    /// `skips` that no chosen ticket belongs to, then works them, or first asks you when some
-    /// of them aren't labelled.
+    /// `skips`, then works them, or first asks you when some of them aren't labelled.
     fn work_named(
         &mut self,
         idx: usize,
@@ -2597,16 +2639,10 @@ impl App {
         let all: Vec<u64> = named.iter().copied().collect();
         let all = crate::pipeline::ticket_list(&all);
         if tickets.is_empty() {
-            let reasons: Vec<&str> = skips.iter().map(|s| s.reason.as_str()).collect();
-            let reasons = reasons.join("; ");
+            let reasons = reasons(&skips);
             return self.ask_about_list(format!("found nothing to work for {all}: {reasons}"));
         }
-        let stage = self.unit_label(None);
-        // A parent named with its child is worked through the child: no warning for it.
-        let covered = |s: &&Skip| tickets.iter().any(|t| t.belongs_to(s.number));
-        for skip in skips.iter().filter(|s| !covered(s)) {
-            self.pipeline_log(None, format!("[warn] {stage}: {}", skip.reason));
-        }
+        self.warn_of(&skips);
         if tickets.iter().any(|t| t.unlabelled) {
             return self.ask_about_unlabelled(tickets);
         }
@@ -2625,26 +2661,27 @@ impl App {
     /// agent's permission mode or an Always Allow rule never covers a pipeline gate.
     fn ask_to_work_unlabelled(&mut self) {
         let stage = self.unit_label(None);
+        let stacks = self.tickets_stack();
         let Some(chain) = &mut self.chain else { return };
         chain.phase = Phase::Unlabelled;
         self.chain_changed = true;
-        let question = crate::pipeline::unlabelled_question(&chain.awaiting);
+        let (unlabelled, ready): (Vec<Ticket>, Vec<Ticket>) =
+            chain.awaiting.iter().cloned().partition(|t| t.unlabelled);
+        // Your N also leaves out what the unlabelled ones block.
+        let left = crate::guards::startable(ready, stacks).tickets;
+        let question = crate::pipeline::unlabelled_question(&unlabelled, &left);
         self.ask_at_gate(format!("Pipeline: {stage}: {question}"));
     }
 
     /// Starts on `tickets`; `whose` says in the log which issues they are for.
     fn work_tickets(&mut self, idx: usize, tickets: Vec<Ticket>, whose: &str) {
         let stage = self.unit_label(None);
-        let label = crate::tickets::READY_LABEL;
-        if tickets.is_empty() {
-            let none = format!("no {label} tickets");
-            self.pipeline_log(Some(idx), format!("{stage}: {none}"));
-            self.nothing_to_do(none);
-        } else {
-            let count = tickets_counted(&tickets, whose);
-            self.pipeline_log(Some(idx), format!("{stage}: {count}"));
-            self.start_tickets(idx, tickets);
+        if let Some(unknown) = crate::guards::unknown_blockers(&tickets) {
+            self.pipeline_log(None, format!("[warn] {stage}: {unknown}"));
         }
+        let count = tickets_counted(&tickets, whose);
+        self.pipeline_log(Some(idx), format!("{stage}: {count}"));
+        self.start_tickets(idx, tickets);
     }
 
     fn nothing_to_do(&mut self, why: String) {
@@ -5007,6 +5044,12 @@ fn is_heading(line: &str) -> bool {
     rest.len() < line.len() && (rest.is_empty() || rest.starts_with(' '))
 }
 
+/// Why each of `skips` isn't worked, in one line.
+fn reasons(skips: &[Skip]) -> String {
+    let reasons: Vec<&str> = skips.iter().map(|s| s.reason.as_str()).collect();
+    reasons.join("; ")
+}
+
 /// How many `tickets` start, for the issues `whose` names, and how many of them aren't
 /// labelled: `2 ready-for-agent tickets for #67`, `1 ticket for #42 (not labelled
 /// ready-for-agent)`, or `2 tickets for #42, #67 (1 not labelled ready-for-agent)`.
@@ -5168,6 +5211,7 @@ mod tests {
                 title: "A".into(),
                 parents: vec![],
                 unlabelled: false,
+                open_blockers: Some(Default::default()),
             };
             app.apply_ticket_list(&listing, Ok(vec![ticket].into()));
             assert!(
@@ -6955,6 +6999,7 @@ role = "qa"
             title: title.into(),
             parents: Vec::new(),
             unlabelled: false,
+            open_blockers: Some(Default::default()),
         }
     }
 
@@ -8623,6 +8668,164 @@ role = "rev"
                 app.logs
             );
         }
+    }
+
+    /// `ticket_app` on `input` with the list a stand-in `gh` gives it: `ready` is what `gh
+    /// issue list` answers for the `ready-for-agent` issues.
+    fn listed_by_gh(test: &str, input: &str, ready: &str) -> App {
+        let dir = std::env::temp_dir().join(format!("hakoniwa-app-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gh = crate::tickets::tests::fake_gh(&dir, &format!("printf '%s' '{ready}'"));
+        let mut app = ticket_app();
+        let list = up_to_tickets_of(&mut app, input);
+        let named = crate::issues::named_issues(input);
+        let tickets = crate::tickets::list_tickets(&gh, &dir, &named);
+        std::fs::remove_dir_all(&dir).unwrap();
+        app.apply_ticket_list(&list, tickets);
+        app
+    }
+
+    /// #216, labelled `ready-for-agent` and blocked by the open #193, as `gh` lists it.
+    const BLOCKED_216: &str = r#"[{"number":216,"title":"Show times","url":"https://github.com/o/r/issues/216","blockedBy":{"nodes":[{"number":193,"state":"OPEN","url":"https://github.com/o/r/issues/193"}],"totalCount":1}}]"#;
+
+    #[test]
+    fn a_named_labelled_ticket_with_an_open_blocker_isnt_started() {
+        let mut app = listed_by_gh("named-blocked", "#216", BLOCKED_216);
+        assert!(runs_asked(&mut app).is_empty());
+        assert_eq!(
+            app.current_approval().unwrap().summary,
+            "Pipeline: tdd found nothing to work for #216: #216 is blocked by 1 open issue. \
+             Try again?"
+        );
+    }
+
+    #[test]
+    fn a_backlog_works_its_unblocked_tickets_and_says_what_blocks_the_others() {
+        let free = r#"{"number":220,"title":"Fix login","url":"https://github.com/o/r/issues/220","blockedBy":{"nodes":[{"number":7,"state":"CLOSED","url":"https://github.com/o/r/issues/7"}],"totalCount":1}},"#;
+        let both = BLOCKED_216.replacen('[', &format!("[{free}"), 1);
+        let mut app = listed_by_gh("backlog-blocked", "the backlog", &both);
+        assert_eq!(prompts_asked(&mut app), ["/tdd #220 Fix login"]);
+        for line in [
+            "[Pipeline] [warn] tdd: #216 is blocked by 1 open issue",
+            "[Pipeline] tdd: 1 ready-for-agent ticket",
+        ] {
+            assert!(has_log(&app, line), "{line}: {:?}", app.logs);
+        }
+    }
+
+    #[test]
+    fn a_backlog_whose_every_ticket_is_blocked_is_done_and_says_why() {
+        let mut app = listed_by_gh("all-blocked", "the backlog", BLOCKED_216);
+        assert!(runs_asked(&mut app).is_empty());
+        let none = "no ready-for-agent tickets to start: #216 is blocked by 1 open issue";
+        assert!(has_log(&app, &format!("[Pipeline] tdd: {none}")));
+        app.approve(true);
+        let test = runs_asked(&mut app);
+        assert!(test[0].1.contains(none), "{}", test[0].1);
+    }
+
+    /// `t`, blocked by the open issues `by`.
+    fn blocked(t: Ticket, by: &[u64]) -> Ticket {
+        Ticket {
+            open_blockers: Some(crate::pipeline::OpenBlockers {
+                here: by.to_vec(),
+                elsewhere: 0,
+            }),
+            ..t
+        }
+    }
+
+    #[test]
+    fn a_blocker_in_the_same_run_lets_a_ticket_start_only_where_tickets_stack() {
+        let worktrees = || Some(crate::config::WorktreesConfig::default());
+        // (ship, worktrees, max_parallel, whether #12 is worked after #9)
+        let cases = [
+            (false, None, None, true),
+            (true, None, None, true),
+            (true, worktrees(), None, true),
+            (false, worktrees(), None, false),
+            (false, worktrees(), Some(2), false),
+            (true, worktrees(), Some(2), false),
+        ];
+        for (ship, worktrees, max_parallel, worked) in cases {
+            let case = format!("ship {ship}, {worktrees:?}, {max_parallel:?}");
+            let mut app = ticket_app();
+            app.worktrees = worktrees;
+            app.stages[1].ship = ship;
+            app.stages[1].max_parallel = max_parallel;
+            let list = up_to_tickets(&mut app);
+            let tickets = vec![blocked(ticket(12, "B"), &[9]), ticket(9, "A")];
+            app.apply_ticket_list(&list, Ok(tickets.into()));
+            let started = app.chain.as_ref().unwrap().tickets.as_ref().unwrap();
+            let numbers: Vec<u64> = started.iter().map(|t| t.ticket.number).collect();
+            assert_eq!(
+                numbers,
+                if worked { vec![9, 12] } else { vec![9] },
+                "{case}"
+            );
+            let why = "[Pipeline] [warn] tdd: #12 is blocked by 1 open issue";
+            assert_eq!(has_log(&app, why), !worked, "{case}");
+        }
+    }
+
+    #[test]
+    fn leaving_out_an_unlabelled_blocker_leaves_out_what_it_blocks() {
+        let asked = |others: Vec<Ticket>| {
+            let mut app = ticket_app();
+            let list = up_to_tickets_of(&mut app, "#5, #12 and #14");
+            let mut tickets = vec![unlabelled(5, "A"), blocked(ticket(12, "B"), &[5])];
+            tickets.extend(others);
+            app.apply_ticket_list(&list, Ok(tickets.into()));
+            app
+        };
+        let why = "#12 is blocked by 1 open issue";
+
+        let mut app = asked(vec![ticket(14, "C")]);
+        assert_eq!(
+            app.current_approval().unwrap().summary,
+            "Pipeline: tdd: #5 A isn't labelled ready-for-agent. Work it anyway? N works only #14."
+        );
+        app.approve(false);
+        assert_eq!(prompts_asked(&mut app), ["/tdd #14 C"]);
+        assert!(has_log(&app, &format!("[Pipeline] [warn] tdd: {why}")));
+
+        let mut app = asked(vec![]);
+        app.approve(true);
+        assert_eq!(prompts_asked(&mut app), ["/tdd #5 A", "/tdd #12 B"]);
+
+        let mut app = asked(vec![]);
+        app.approve(false);
+        assert!(runs_asked(&mut app).is_empty());
+        assert!(app.chain.is_none(), "the stage failed");
+        assert!(
+            app.logs.iter().any(|l| l.text.contains(why)),
+            "{:?}",
+            app.logs
+        );
+    }
+
+    #[test]
+    fn a_blocked_ticket_is_logged_even_when_a_ticket_filed_under_it_is_worked() {
+        let mut app = ticket_app();
+        let list = up_to_tickets_of(&mut app, "#10");
+        let tickets = vec![blocked(ticket(10, "A"), &[3]), child(11, "B", 10)];
+        app.apply_ticket_list(&list, Ok(tickets.into()));
+        assert_eq!(prompts_asked(&mut app), ["/tdd #11 B"]);
+        assert!(has_log(
+            &app,
+            "[Pipeline] [warn] tdd: #10 is blocked by 1 open issue"
+        ));
+    }
+
+    #[test]
+    fn a_ticket_whose_blockers_arent_known_is_worked_with_a_warning() {
+        let old = r#"[{"number":9,"title":"Fix login"}]"#;
+        let mut app = listed_by_gh("unknown-blockers", "the backlog", old);
+        assert_eq!(prompts_asked(&mut app), ["/tdd #9 Fix login"]);
+        assert!(has_log(
+            &app,
+            "[Pipeline] [warn] tdd: couldn't tell whether #9 is blocked; working it anyway"
+        ));
     }
 
     /// A ticket its input named, picked up without the `ready-for-agent` label.

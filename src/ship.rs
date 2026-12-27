@@ -543,6 +543,7 @@ mod tests {
             title: "Ticket 12".into(),
             parents: vec![],
             unlabelled: false,
+            open_blockers: Some(Default::default()),
         });
         let who = |name: &str| Speaker {
             id: None,
