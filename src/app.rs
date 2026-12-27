@@ -2514,6 +2514,7 @@ impl App {
             project: self.project_dir.clone(),
             dir,
             input: input.clone(),
+            stage: stage.to_string(),
         });
         // `#67` is an issue, which names nothing among local tickets.
         let named = match local {
@@ -2545,7 +2546,7 @@ impl App {
     /// The current stage's prompt for agent `idx`, on `ticket`.
     fn ticket_prompt_for(&self, idx: usize, ticket: &Ticket) -> String {
         let prompt = self.stage_prompt_for(idx, &ticket.heading());
-        prompt + &self.plans_note(Some(ticket.number))
+        prompt + &crate::plans::prompt_note(self.plans_dir().as_deref(), Some(ticket))
     }
 
     /// What a prompt about a piece of the stage's work says about local tickets; nothing when
@@ -4621,17 +4622,22 @@ impl App {
     }
 
     fn pipeline_status(&mut self) {
-        let status = self.chain.as_ref().map(|chain| {
-            format!(
+        let status = match (&self.chain, &self.starting) {
+            (Some(chain), _) => format!(
                 "{} ({}/{}) is {}: {}",
                 self.stages[chain.stage].name,
                 chain.stage + 1,
                 self.stages.len(),
                 self.doing(chain),
                 chain.input
-            )
-        });
-        self.pipeline_log(None, status.unwrap_or_else(|| PIPELINE_USAGE.into()));
+            ),
+            (None, Some(starting)) => format!(
+                "starting, once its plans' folder is ready: {}",
+                starting.input
+            ),
+            (None, None) => PIPELINE_USAGE.to_string(),
+        };
+        self.pipeline_log(None, status);
     }
 
     /// What the chain does now, after "is".
