@@ -689,7 +689,7 @@ impl App {
     }
 
     /// Advances one frame at time `now`: moves walking agents, expires speech bubbles, and
-    /// sends agents that have been quiet for `idle_lounge_secs` to the Lounge.
+    /// sends agents that aren't running and have been quiet for `idle_lounge_secs` to the Lounge.
     pub fn on_tick_at(&mut self, now: Instant) {
         self.clock = now;
         self.tick = self.tick.wrapping_add(1);
@@ -716,10 +716,16 @@ impl App {
     }
 
     /// Whether the agent has been quiet for `timeout`, and has nothing to wait for where it is.
+    /// A running agent never is: a long command can say nothing for minutes. One whose prompts
+    /// only wait for their turn isn't running.
     fn is_idle(&self, idx: usize, timeout: Duration) -> bool {
         let agent = &self.agents[idx];
         let quiet = self.clock.saturating_duration_since(self.last_active[idx]) >= timeout;
-        quiet && !agent.is_alert && agent.station != Station::Lounge
+        let running = self
+            .run_status
+            .get(idx)
+            .is_some_and(|&(running, _)| running);
+        quiet && !running && !agent.is_alert && agent.station != Station::Lounge
     }
 
     /// What all agents used since Hakoniwa started: their tokens, their reported and estimated
@@ -11035,6 +11041,28 @@ harness = "claude"
         ));
         settle(&mut app, secs(t0, 600));
         assert_eq!(app.agents[2].station, Station::ApprovalGate);
+    }
+
+    /// A long command can say nothing for minutes, so quiet alone doesn't mean idle.
+    #[test]
+    fn a_running_agent_rests_only_once_its_run_has_ended_and_it_stays_quiet() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let t0 = Instant::now();
+        app.on_tick_at(t0);
+        app.apply_event(event(r#"{"agent":"ren","station":"ServerRack"}"#));
+        app.run_status = vec![(false, 0), (false, 1), (true, 0)];
+
+        settle(&mut app, secs(t0, 600));
+        assert_eq!(app.agents[2].station, Station::ServerRack);
+        // Prompts that only wait don't keep an agent at its desk.
+        assert_eq!(app.agents[1].station, Station::Lounge);
+
+        finish(&mut app, "ren", "", true, "Done.");
+        app.run_status[2] = (false, 0);
+        settle(&mut app, secs(t0, 719));
+        assert_eq!(app.agents[2].station, Station::ServerRack);
+        settle(&mut app, secs(t0, 721));
+        assert_eq!(app.agents[2].station, Station::Lounge);
     }
 
     #[test]
