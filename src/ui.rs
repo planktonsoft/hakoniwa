@@ -1586,9 +1586,7 @@ fn output_modal<'a>(
         size: (86, 80),
         title: output_title(&agent.name, output.len(), scroll, follow),
         keys: " ↑↓/PgUp/PgDn scroll · End live · [o]/[Esc] close ",
-        page: Box::new(move |space| {
-            output_lines(agent, output, scroll, space.height as usize, p).into()
-        }),
+        page: Box::new(move |space| output_lines(agent, output, scroll, space, p).into()),
         scroll: None,
     })
 }
@@ -1647,7 +1645,7 @@ fn request_facts(
     lines
 }
 
-fn rows(texts: Vec<String>, style: Style) -> impl Iterator<Item = Line<'static>> {
+fn rows(texts: Vec<String>, style: Style) -> impl DoubleEndedIterator<Item = Line<'static>> {
     texts
         .into_iter()
         .map(move |text| Line::from(Span::styled(text, style)))
@@ -1686,14 +1684,14 @@ fn output_title(name: &str, lines: usize, scroll: usize, follow: bool) -> String
     format!(" OUTPUT · {name} ({lines} lines{state}) ")
 }
 
-/// The output's last `height` lines, or those ending `scroll` lines above.
-fn output_lines<'a>(
+/// The end of the output, or of what is `scroll` lines above it, wrapped to fill `space`.
+fn output_lines(
     agent: &IsometricAgent,
-    output: &'a VecDeque<String>,
+    output: &VecDeque<String>,
     scroll: usize,
-    height: usize,
+    space: Size,
     p: &Palette,
-) -> Vec<Line<'a>> {
+) -> Vec<Line<'static>> {
     if output.is_empty() {
         let text = format!(
             "No live stream output captured yet for {}. Start a run with /run @{} <prompt>.",
@@ -1702,9 +1700,27 @@ fn output_lines<'a>(
         return vec![Line::from(Span::styled(text, fg(p.dim)))];
     }
     let end = output.len().saturating_sub(scroll);
-    let shown = output.range(end.saturating_sub(height)..end);
+    // From the bottom up, so only the lines that are seen get wrapped.
+    let from_bottom = output.range(..end).rev().flat_map(|line| {
+        let texts = wrap_indented(line, space.width as usize);
+        rows(texts, output_style(line, p)).rev()
+    });
+    let mut shown: Vec<Line> = from_bottom.take(space.height as usize).collect();
+    shown.reverse();
     shown
-        .map(|l| Line::from(Span::styled(l.as_str(), output_style(l, p))))
+}
+
+/// `text` as it is when it fits, or else in rows that keep its indent, so that a list in a
+/// reply still reads as one.
+fn wrap_indented(text: &str, width: usize) -> Vec<String> {
+    if text.width() <= width {
+        return vec![text.to_string()];
+    }
+    let words = text.trim_start_matches(' ');
+    let indent = " ".repeat((text.len() - words.len()).min(width / 2));
+    let rows = wrap_words(words, width - indent.len());
+    rows.into_iter()
+        .map(|row| format!("{indent}{row}"))
         .collect()
 }
 
@@ -3249,6 +3265,29 @@ mod tests {
             let letters = |s: &str| s.replace(' ', "");
             assert_eq!(letters(&rows.concat()), letters(&text));
         }
+    }
+
+    #[test]
+    fn a_long_output_line_wraps_to_the_window() {
+        let mut app = App::from_config(&StudioConfig::default());
+        let words: Vec<String> = (0..60).map(|k| format!("word{k}")).collect();
+        app.info[0].output = [words.join(" "), "the last line".into()].into();
+        app.open_output_for(0);
+        let shown = screen(&app, &mut renderer(), 80, 36);
+        for word in words.iter().map(String::as_str).chain(["the last line"]) {
+            assert!(shown.contains(word), "{word}: {shown}");
+        }
+    }
+
+    #[test]
+    fn wrapped_output_keeps_its_indent_and_a_short_line_its_spaces() {
+        assert_eq!(wrap_indented("a   b", 5), ["a   b"]);
+        assert_eq!(
+            wrap_indented("  - one two three", 9),
+            ["  - one", "  two", "  three"]
+        );
+        // An indent wider than the window leaves room for the words.
+        assert_eq!(wrap_indented("        ab cd", 4), ["  ab", "  cd"]);
     }
 
     #[test]

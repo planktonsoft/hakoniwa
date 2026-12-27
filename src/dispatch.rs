@@ -415,8 +415,10 @@ struct Profile {
     first_turn_covers_session: bool,
     /// Shows an item of its stream in the office, as its hooks would.
     wire_event: fn(&str, &StreamItem) -> Option<WireEvent>,
-    /// It sends whole messages, not pieces of one, and may end without saying so.
+    /// It sends whole messages, not pieces of one.
     whole_messages: bool,
+    /// Its turn may end without a line that says so.
+    may_end_silently: bool,
     /// What `hakoniwa run` says about a run of it. `None`: its permission requests come to
     /// the gate.
     headless: Option<&'static str>,
@@ -437,7 +439,8 @@ const PROFILES: [Profile; 5] = [
         first_turn_covers_session: false,
         // Its runs have real hooks.
         wire_event: |_, _| None,
-        whole_messages: false,
+        whole_messages: true,
+        may_end_silently: false,
         headless: None,
     },
     Profile {
@@ -451,6 +454,7 @@ const PROFILES: [Profile; 5] = [
         first_turn_covers_session: false,
         wire_event: |agent, item| GEMINI_HOOKS.wire_event(agent, item),
         whole_messages: false,
+        may_end_silently: false,
         headless: Some("Gemini CLI runs headless, so it denies any tool call that needs approval"),
     },
     Profile {
@@ -464,6 +468,7 @@ const PROFILES: [Profile; 5] = [
         first_turn_covers_session: false,
         wire_event: agy_wire_event,
         whole_messages: false,
+        may_end_silently: false,
         headless: Some(
             "Antigravity runs headless without asking: its tools run as its own permission \
              settings allow, and the gate isn't used",
@@ -480,6 +485,7 @@ const PROFILES: [Profile; 5] = [
         first_turn_covers_session: true,
         wire_event: |agent, item| CODEX_HOOKS.wire_event(agent, item),
         whole_messages: true,
+        may_end_silently: true,
         headless: Some(
             "Codex CLI runs headless via `codex exec --json` using its configured sandbox policy",
         ),
@@ -495,6 +501,7 @@ const PROFILES: [Profile; 5] = [
         first_turn_covers_session: false,
         wire_event: |agent, item| OPENCODE_HOOKS.wire_event(agent, item),
         whole_messages: true,
+        may_end_silently: true,
         headless: Some("OpenCode runs headless via `opencode run --format json`"),
     },
 ];
@@ -1171,6 +1178,11 @@ pub enum RunUpdate {
         agent: String,
         line: String,
     },
+    /// More of the last [`Self::Output`] line came: `line` is all of it so far.
+    OutputGrew {
+        agent: String,
+        line: String,
+    },
     /// Token/cost usage delta from a running agent's stream.
     Usage {
         agent: String,
@@ -1194,6 +1206,7 @@ impl RunUpdate {
             | Self::Capped { agent, .. }
             | Self::Started { agent, .. }
             | Self::Output { agent, .. }
+            | Self::OutputGrew { agent, .. }
             | Self::Usage { agent, .. }
             | Self::Failed { agent, .. } => agent,
         }
@@ -1265,6 +1278,58 @@ impl Drop for CapGuard {
     }
 }
 
+/// What to show for a piece of a run's stream.
+#[derive(Clone, Debug, PartialEq)]
+enum Shown {
+    Line(String),
+    /// The last line again, now longer.
+    Grew(String),
+}
+
+impl Shown {
+    fn update(self, agent: String) -> RunUpdate {
+        match self {
+            Self::Line(line) => RunUpdate::Output { agent, line },
+            Self::Grew(line) => RunUpdate::OutputGrew { agent, line },
+        }
+    }
+}
+
+/// Text that comes in pieces, shown as it comes. A new line starts only where the text has a
+/// line break, wherever the pieces were cut. Blank lines and spaces at a line's end aren't shown.
+#[derive(Default)]
+struct LiveText {
+    /// The line that may still grow.
+    open: String,
+}
+
+impl LiveText {
+    fn add(&mut self, piece: &str) -> Vec<Shown> {
+        let parts = piece.split_inclusive('\n');
+        parts.filter_map(|part| self.add_to_line(part)).collect()
+    }
+
+    /// Takes in text with no line break, except maybe at its end.
+    fn add_to_line(&mut self, part: &str) -> Option<Shown> {
+        let before = self.open.trim_end().len();
+        self.open.push_str(part);
+        let line = self.open.trim_end().to_string();
+        if part.ends_with('\n') {
+            self.end_line();
+        }
+        match before {
+            _ if line.len() == before => None,
+            0 => Some(Shown::Line(line)),
+            _ => Some(Shown::Grew(line)),
+        }
+    }
+
+    /// What comes next starts a new line.
+    fn end_line(&mut self) {
+        self.open.clear();
+    }
+}
+
 enum Msg {
     Line(u64, String),
     Eof(u64),
@@ -1315,6 +1380,8 @@ struct Active {
     result: Option<RunResult>,
     /// The answer so far, since the last tool call.
     answer: String,
+    /// The same text, as the output shows it.
+    live: LiveText,
     /// Accumulated token/cost usage for this run.
     usage: UsageTotal,
     /// What its whole session has used so far, once a turn has said so.
@@ -1356,8 +1423,8 @@ impl Active {
         UsageDelta { tokens, ..usage }
     }
 
-    /// Takes in an item of the run's stream, and returns the lines to show for it.
-    fn hear(&mut self, item: StreamItem) -> Vec<String> {
+    /// Takes in an item of the run's stream, and returns what to show for it.
+    fn hear(&mut self, item: StreamItem) -> Vec<Shown> {
         if let StreamItem::Session(s)
         | StreamItem::Result(RunResult {
             session_id: Some(s),
@@ -1371,16 +1438,25 @@ impl Active {
         lines
     }
 
-    fn shown(&self, item: &StreamItem) -> Vec<String> {
+    fn shown(&mut self, item: &StreamItem) -> Vec<Shown> {
         match item {
-            StreamItem::Tool { name, input } => vec![format_tool_output(name, input)],
-            StreamItem::Notice(n) => vec![format!("⚠ {n}")],
+            StreamItem::Tool { name, input } => self.own_line(format_tool_output(name, input)),
+            StreamItem::Notice(n) => self.own_line(format!("⚠ {n}")),
             _ => {
                 let said = self.said(item).unwrap_or_default();
-                let lines = said.lines().filter(|l| !l.trim().is_empty());
-                lines.map(str::to_string).collect()
+                let shown = self.live.add(&said);
+                if Profile::of(self.harness()).whole_messages {
+                    self.live.end_line();
+                }
+                shown
             }
         }
+    }
+
+    /// A line that isn't part of the answer, so the answer goes on below it.
+    fn own_line(&mut self, line: String) -> Vec<Shown> {
+        self.live.end_line();
+        vec![Shown::Line(line)]
     }
 
     /// The text to show for an item: a piece of the answer as it comes, or all of it at the
@@ -1660,12 +1736,9 @@ impl Dispatcher {
         if let Some(usage) = usage {
             a.usage.add(UsageTotal::of(usage, Some(harness)));
         }
-        let lines = a.hear(item);
+        let shown = a.hear(item).into_iter();
         self.updates
-            .extend(lines.into_iter().map(|line| RunUpdate::Output {
-                agent: agent.clone(),
-                line,
-            }));
+            .extend(shown.map(|shown| shown.update(agent.clone())));
         self.updates
             .extend(usage.map(|usage| RunUpdate::Usage { agent, usage }));
     }
@@ -1839,6 +1912,7 @@ impl Dispatcher {
             session_id: session,
             result: None,
             answer: String::new(),
+            live: LiveText::default(),
             usage: UsageTotal::default(),
             session_tokens: None,
             emitted_text: false,
@@ -1901,7 +1975,7 @@ impl Dispatcher {
         if let Some(cap) = &self.cap {
             cap.give_back();
         }
-        let silent = Profile::of(a.harness()).whole_messages && !a.emitted_stop;
+        let silent = Profile::of(a.harness()).may_end_silently && !a.emitted_stop;
         let rec = record(a, status);
         if silent {
             let event = turn_ended(&rec.agent, rec.ok);
@@ -3687,6 +3761,74 @@ prompt = "Run the tests."
                 _ => None,
             })
             .collect()
+    }
+
+    /// The output lines these updates leave on screen.
+    fn output(updates: &[RunUpdate]) -> Vec<&str> {
+        let mut lines = Vec::new();
+        for update in updates {
+            match update {
+                RunUpdate::Output { line, .. } => lines.push(line.as_str()),
+                RunUpdate::OutputGrew { line, .. } => {
+                    *lines.last_mut().expect("a line to grow") = line.as_str();
+                }
+                _ => {}
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn an_answer_in_pieces_is_shown_in_its_own_lines() {
+        let dir = temp_dir("pieces");
+        let mut d = Dispatcher::new(paths(&dir), true);
+        for (harness, said) in [
+            (Harness::Gemini, ["Let me look.", "All done."]),
+            (Harness::Antigravity, ["Let me check.", "All green."]),
+        ] {
+            let mut run = spec("ren", "check it");
+            run.harness = Some(harness);
+            d.submit(run);
+            let updates = settle(&mut d, 1);
+            let lines = output(&updates);
+            assert_eq!([lines[0], lines[2]], said, "{lines:?}");
+            assert!(lines[1].starts_with("[tool]"), "{lines:?}");
+            assert_eq!(lines.len(), 3, "{lines:?}");
+        }
+        let mut run = spec("ren", "review it");
+        run.harness = Some(Harness::Codex);
+        d.submit(run);
+        let updates = settle(&mut d, 1);
+        let lines = output(&updates);
+        let whole = ["Looks fine overall.", "Verdict: block"];
+        assert!(whole.iter().all(|m| lines.contains(m)), "{lines:?}");
+    }
+
+    /// However a text is cut into pieces, its own lines are shown, without the blank ones.
+    #[test]
+    fn where_a_text_is_cut_changes_no_line() {
+        let mut seed = 7_u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % n
+        };
+        for _ in 0..5_000 {
+            let letters: Vec<&str> = (0..next(30))
+                .map(|_| ["a", "語", " ", "\n", "\r\n"][next(5) as usize])
+                .collect();
+            let mut live = LiveText::default();
+            let mut updates = Vec::new();
+            let mut rest = letters.as_slice();
+            while !rest.is_empty() {
+                let (piece, after) = rest.split_at((1 + next(6) as usize).min(rest.len()));
+                let shown = live.add(&piece.concat()).into_iter();
+                updates.extend(shown.map(|s| s.update("ren".into())));
+                rest = after;
+            }
+            let text = letters.concat();
+            let wanted = text.lines().map(str::trim_end).filter(|l| !l.is_empty());
+            assert_eq!(output(&updates), wanted.collect::<Vec<_>>(), "{text:?}");
+        }
     }
 
     fn calls(dir: &Path) -> Vec<Vec<String>> {

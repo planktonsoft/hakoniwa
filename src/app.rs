@@ -1878,24 +1878,35 @@ impl App {
     /// Logs what happened to a run, records live output, and updates token/cost telemetry.
     pub fn apply_run_update(&mut self, update: &RunUpdate) {
         match update {
-            RunUpdate::Output { agent, line } => self.run_said(agent, line),
-            RunUpdate::Usage { agent, usage } => {
-                if let Some(i) = self.find_agent_index(agent) {
-                    self.info[i].used(*usage, self.agents[i].harness);
-                }
-            }
+            RunUpdate::Output { agent, line } => self.run_said(agent, line, false),
+            RunUpdate::OutputGrew { agent, line } => self.run_said(agent, line, true),
+            RunUpdate::Usage { agent, usage } => self.run_used(agent, *usage),
             _ => self.run_moved_on(update),
         }
     }
 
-    /// A line of a run's live output.
-    fn run_said(&mut self, agent: &str, line: &str) {
+    /// What a run says it used as it goes.
+    fn run_used(&mut self, agent: &str, usage: UsageDelta) {
+        if let Some(i) = self.find_agent_index(agent) {
+            self.info[i].used(usage, self.agents[i].harness);
+        }
+    }
+
+    /// A line of a run's live output; `grew` when it is the last one, now longer.
+    fn run_said(&mut self, agent: &str, line: &str, grew: bool) {
         let Some(i) = self.find_agent_index(agent) else {
             return;
         };
         self.touch(i);
-        self.info[i].push_output(crate::sanitize::display(line));
-        self.keep_output_in_view(i);
+        let shown = crate::sanitize::display(line);
+        // Made safe as a whole each time, as an escape sequence can be cut in two as well.
+        match self.info[i].output.back_mut().filter(|_| grew) {
+            Some(last) => *last = shown,
+            None => {
+                self.info[i].push_output(shown);
+                self.keep_output_in_view(i);
+            }
+        }
         if self.agents[i].station != Station::Lounge {
             self.set_bubble(i, line);
         }
@@ -12103,6 +12114,23 @@ harness = "claude"
         app.apply_run_update(&finished);
         app.apply_run_update(&finished);
         assert_eq!(app.total_usage().priced_usd(), 1.0);
+    }
+
+    #[test]
+    fn a_line_that_grows_stays_one_line_and_is_drawn_clean() {
+        use crate::dispatch::RunUpdate;
+        let mut app = App::from_config(&StudioConfig::default());
+        let (agent, line) = ("mina".to_string(), "earlier".to_string());
+        app.apply_run_update(&RunUpdate::Output { agent, line });
+        let (agent, line) = ("mina".to_string(), "All \x1b[3".to_string());
+        app.apply_run_update(&RunUpdate::Output { agent, line });
+        app.open_output_for(1);
+        app.scroll_overlay(1);
+        let (agent, line) = ("mina".to_string(), "All \x1b[31mgreen.".to_string());
+        app.apply_run_update(&RunUpdate::OutputGrew { agent, line });
+        assert_eq!(app.info[1].output, ["earlier", "All green."]);
+        assert!(matches!(app.overlay, Overlay::Output { scroll: 1, .. }));
+        assert_eq!(app.info[1].bubble.as_ref().unwrap().text, "All green.");
     }
 
     #[test]
