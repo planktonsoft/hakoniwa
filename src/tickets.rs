@@ -67,6 +67,8 @@ pub struct TicketList {
     pub skips: Vec<Skip>,
     /// With local tickets: what the input named (`auth`), or `None` when it named none.
     pub about: Option<String>,
+    /// With local tickets, and none named: why each feature that was passed over can't be read.
+    pub unread: Vec<String>,
 }
 
 /// A list of only these ready tickets, as tests hand the app.
@@ -101,7 +103,7 @@ pub fn list_tickets(
     Ok(TicketList {
         tickets,
         skips: decision.skips,
-        about: None,
+        ..TicketList::default()
     })
 }
 
