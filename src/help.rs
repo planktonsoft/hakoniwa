@@ -1,5 +1,5 @@
-//! What the help window says about the keys. The commands describe themselves (see
-//! [`crate::app::App::command_help`]).
+//! What the help window says about the keys and the plain phrases. The commands describe
+//! themselves (see [`crate::app::App::command_help`]).
 
 /// A heading, and its keys with what they do. Keys that do the same share a row, with spaces
 /// between them.
@@ -77,3 +77,39 @@ pub const SECTIONS: [Section; 4] = [
         ],
     ),
 ];
+
+/// Commands, and the plain phrases that stand for them, with ` · ` between those.
+pub const PHRASES: Section = (
+    "In plain words",
+    &[
+        ("/run", "@mina <text> · ask @mina to <text>"),
+        ("/resume", "resume @mina <text> · continue @mina <text>"),
+        ("/diff", "show diff · show mina's diff · diff of mina"),
+        (
+            "/output",
+            "show output · show mina's output · output of mina · show logs · show mina's logs · logs of mina",
+        ),
+        (
+            "/reviews",
+            "show reviews · show mina's reviews · reviews of mina",
+        ),
+        ("/pipeline", "pipeline status · show pipeline"),
+    ],
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_phrase_in_the_help_stands_for_the_command_beside_it() {
+        assert!(!PHRASES.1.is_empty());
+        for (command, phrases) in PHRASES.1 {
+            for phrase in phrases.split(" · ") {
+                let stands_for = crate::phrases::command_for(phrase);
+                let verb = stands_for.as_deref().and_then(|c| c.split(' ').next());
+                assert_eq!(verb, Some(*command), "{phrase}");
+            }
+        }
+    }
+}

@@ -1499,15 +1499,11 @@ fn list_modal<'a>(app: &'a App, list: List, scroll: Option<usize>, p: &'a Palett
     }
 }
 
-/// Every key, then every command, in rows of `width` columns.
+/// Every key, then every command, then the plain phrases, in rows of `width` columns.
 fn help_lines(app: &App, width: usize, p: &Palette) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    for (title, keys) in crate::help::SECTIONS {
-        lines.push(Line::from(Span::styled(title, bold(p.accent))));
-        lines.extend(
-            keys.iter()
-                .flat_map(|(keys, what)| help_row(keys, what, width, p)),
-        );
+    for section in &crate::help::SECTIONS {
+        lines.extend(help_section(section, width, p));
         lines.push(Line::default());
     }
     let keyed = app.agents.iter().filter_map(|a| Some((a.hotkey?, &a.name)));
@@ -1523,7 +1519,19 @@ fn help_lines(app: &App, width: usize, p: &Palette) -> Vec<Line<'static>> {
     lines.push(Line::from(Span::styled("Commands", bold(p.accent))));
     let commands = app.command_help().into_iter();
     lines.extend(commands.flat_map(|c| help_row(&c.text, &c.detail, width, p)));
+    lines.push(Line::default());
+    lines.extend(help_section(&crate::help::PHRASES, width, p));
     lines
+}
+
+/// A section's heading, then its rows.
+fn help_section(section: &crate::help::Section, width: usize, p: &Palette) -> Vec<Line<'static>> {
+    let (title, rows) = section;
+    let heading = Line::from(Span::styled(*title, bold(p.accent)));
+    let rows = rows
+        .iter()
+        .flat_map(|(name, what)| help_row(name, what, width, p));
+    std::iter::once(heading).chain(rows).collect()
 }
 
 /// `name`, and beside it what it does, wrapped under itself.
@@ -2674,6 +2682,8 @@ mod tests {
             "@agent <prompt> · start an agent's work",
             "/<skill>",
             "/tdd",
+            "In plain words",
+            "show diff · show mina's diff · diff of mina",
         ] {
             assert!(tall.contains(wanted), "{wanted}: {tall}");
         }
@@ -2685,7 +2695,7 @@ mod tests {
         // The last row can be scrolled to on a small screen.
         app.scroll_overlay(isize::MIN);
         let small = screen(&app, &mut renderer(), 60, 16);
-        assert!(small.contains("/qa"), "{small}");
+        assert!(small.contains("pipeline status"), "{small}");
         // However narrow, nothing breaks.
         for w in 1..40 {
             screen(&app, &mut renderer(), w, 16);

@@ -30,6 +30,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 - `ship = true` works with `tickets = "local"`: each ticket file gets a GitHub pull request from `hakoniwa/plan-<feature>-<n>`, stacked or integrated as for issues. Its description opens with ``Plan: `auth` (ticket 2).`` and holds the ticket's text. It links to no issue and closes none: a `Closes #5` in the ticket is broken with an invisible character there. No issue is touched. The file's status becomes `shipped`, with `PR:` and `Branch:` lines below it. Set it to `done` once the pull request is merged. If the file can't be changed, the pipeline goes on, and a warning gives the lines to set by hand (#202).
 
+- The prompt bar understands some plain phrases, each for a command that already exists: `@mina fix the flaky test` and `ask @mina to …` (`/run`), `resume @mina …` and `continue @mina …` (`/resume`), `show mina's diff` and `diff of mina` (`/diff`), the same with `output`, `logs` or `reviews`, and `pipeline status` or `show pipeline` (`/pipeline`). The log says which command ran: `> show mina's diff → /diff @mina`. The whole line must match, and only an `@` at its start, or right after `ask`, `resume` or `continue`, starts work. `@mina stop` and `@mina cancel` run nothing. Any other line is only logged, as before, and lines that start with `/` work as before (#196).
+
 ### Changed
 
 - A warning about an issue that kept its `ready-for-agent` label after shipping is logged in full. It used to be cut at 72 characters (#202).

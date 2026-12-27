@@ -18,6 +18,7 @@ mod keys;
 mod metrics;
 mod micro_studio;
 mod notify;
+mod phrases;
 mod pipeline;
 mod plans;
 mod policy;
