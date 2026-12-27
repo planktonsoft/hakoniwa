@@ -238,15 +238,26 @@ fn numbered(text: &str) -> Option<(u64, &str)> {
 }
 
 /// `rest` without what sets it apart from the number in front: brackets around all of it, or
-/// the separators it starts with. Its end is the title's own, as in `: Support foo()`.
+/// the separator it starts with. The rest is the title's own, as in `: .env support (new)`.
 fn after_separator(rest: &str) -> &str {
-    // In `(a) and (b)` the first bracket closes before the end.
-    let is_pair = |t: &&str| t.find(')').is_none_or(|end| t[..end].contains('('));
     let inner = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')'));
-    inner.filter(is_pair).map_or_else(
-        || rest.trim_start_matches(|c| c == ' ' || (c != '(' && AFTER_NUMBER.contains(&c))),
-        str::trim,
-    )
+    let title = inner
+        .filter(|t| is_balanced(t))
+        .unwrap_or_else(|| rest.trim_start_matches(|c| c != '(' && AFTER_NUMBER.contains(&c)));
+    title.trim()
+}
+
+/// Whether no bracket closes in `text` that didn't open in it, as one does in `a) and (b`.
+fn is_balanced(text: &str) -> bool {
+    let mut open = 0;
+    text.chars().all(|c| {
+        open += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        open >= 0
+    })
 }
 
 /// `text` without the word `ticket` in front.
@@ -327,14 +338,22 @@ fn blocked_by(line: &str) -> Option<String> {
     is_key.then(|| rest.trim_start().trim_start_matches(':').trim().to_string())
 }
 
-/// The fields a ticket file has besides `Blocked by`. Only these end a `Blocked by` section:
-/// another `word: text` line in it, such as `Also: ticket 2`, may name a blocker.
-const OTHER_FIELDS: [&str; 4] = ["status", "type", "pr", "branch"];
+/// The fields that may follow a `Blocked by` section. Only these end it: another `word: text`
+/// line in it, such as `Also: ticket 2`, may name a blocker.
+const FIELDS_AFTER: [&str; 3] = ["type", "pr", "branch"];
 
-/// Whether a line is still in the `Blocked by` section above it.
+/// Whether a line is still in the `Blocked by` section above it. An entry of its list is,
+/// whatever it starts with: `- PR: the parser` may name a blocker.
 fn in_section(line: &str) -> bool {
-    let is_field = || OTHER_FIELDS.iter().any(|key| field(line, key).is_some());
-    heading(line).is_none() && !is_rule(line) && !is_field()
+    let is_field = |key: &&str| field(line, key).is_some();
+    let is_field_after = !is_bullet(line) && FIELDS_AFTER.iter().any(is_field);
+    let ends = [
+        heading(line).is_some(),
+        is_rule(line),
+        is_field(&"status"),
+        is_field_after,
+    ];
+    !ends.contains(&true)
 }
 
 /// `---`, `***` or `* * *`: a line across the page, such as the one above a footer.
@@ -1117,6 +1136,7 @@ mod tests {
             ("# 3 (Fix it)\n", "Fix it", None),
             ("# 3 (Fix it())\n", "Fix it()", None),
             ("# 3 (Fix) it (now)\n", "(Fix) it (now)", None),
+            ("# 3 (Fix()) and (test)\n", "(Fix()) and (test)", None),
             ("# 03) Fix it\n", "Fix it", None),
             // No heading: the file's name.
             ("Status: shipped", "Add retry", Some(Status::Shipped)),
@@ -1143,6 +1163,8 @@ mod tests {
             "Add retry (with backoff)",
             "Support foo()",
             "(Re)load it",
+            ".env support",
+            "-v flag",
             "Say why.",
             "Wait for it...",
             "Read a trailing -",
@@ -1252,6 +1274,10 @@ mod tests {
             // Nothing before the rule, or a line that may name another blocker.
             "## Blocked by\n\n---\n- 1",
             "## Blocked by\n- 1\n\nAlso: ticket 2",
+            // An entry of the list is a blocker, whatever it starts with.
+            "## Blocked by\n- 1\n- PR: the parser",
+            "## Blocked by\n- 1\n* Branch: the parser",
+            "## Blocked by\n- 1\n- Type: the parser",
         ] {
             assert_eq!(blockers(text), None, "{text}");
         }
