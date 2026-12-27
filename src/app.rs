@@ -17,6 +17,7 @@ use crate::{
     events::{StudioEvent, WIRE_VERSION, WireDecision},
     guards::{Decision, Skip},
     metrics::{Answered, Entry, Event, Given, Outcome, StageSetup},
+    phrases::Hint,
     pipeline::{
         Exchange, NextStep, NoStart, Pending, Phase, PipelineState, RunKind, Speaker, StageThreads,
         Standing, Thread, Ticket, TicketRun,
@@ -999,6 +1000,15 @@ impl App {
         }
     }
 
+    /// Whether an agent has this id, name or role; several may share the role.
+    fn is_agent(&self, name: &str) -> bool {
+        let named = |a: &IsometricAgent| {
+            let names = [&a.id, &a.name, &a.role];
+            names.iter().any(|n| n.eq_ignore_ascii_case(name))
+        };
+        self.agents.iter().any(named)
+    }
+
     /// Adds a log line. A line that starts with `[Name]` (an agent's name or id) belongs
     /// to that agent, so it shows when the agent is focused.
     pub fn push_log(&mut self, msg: String) {
@@ -1271,7 +1281,8 @@ impl App {
         self.push_log(format!("[{}] {msg}", self.agents[idx].name));
     }
 
-    /// Does what the prompt says, and goes back to the shortcuts.
+    /// Does what the prompt says, and goes back to the shortcuts. A line that says nothing
+    /// Hakoniwa knows runs nothing: it is logged with a hint.
     pub fn submit_command(&mut self) {
         self.typing = false;
         let cmd = self.input.send();
@@ -1281,7 +1292,30 @@ impl App {
         let parts: Vec<&str> = cmd.split_whitespace().collect();
         if !COMMANDS.iter().any(|run| run(self, &parts)) {
             self.push_log(format!("> {cmd}"));
+            self.push_log(self.hint(&cmd));
         }
+    }
+
+    /// What to say about a line that ran nothing (see [`crate::phrases::hint_for`]).
+    fn hint(&self, line: &str) -> String {
+        match crate::phrases::hint_for(line, |name| self.is_agent(name)) {
+            Hint::DidYouMean(commands) => format!("Did you mean {}?", commands.join(" or ")),
+            Hint::NoText(name) => self.ask_for_text(&name),
+            Hint::NotUnderstood => {
+                "Not understood. Start with @agent to give someone work, or press / for commands."
+                    .into()
+            }
+        }
+    }
+
+    /// Asks what the agent `name` should do, or says why there is no such agent.
+    fn ask_for_text(&self, name: &str) -> String {
+        let ask = |idx: usize| {
+            let agent = &self.agents[idx].name;
+            format!("What should {agent} do? Add it after @{name}")
+        };
+        let found = self.resolve_agent(&format!("@{name}"));
+        found.map_or_else(|why| why, ask)
     }
 
     /// An agent's own command (`/tdd #2`, `/tdd #2 @qa`): an agent with a harness gets it as
@@ -5942,25 +5976,63 @@ role = "reviewer"
         }
     }
 
+    const NOT_UNDERSTOOD: &str =
+        "Not understood. Start with @agent to give someone work, or press / for commands.";
+
+    /// Nothing was started, shown or asked.
+    fn did_nothing(app: &mut App) -> bool {
+        app.take_run_actions().is_empty() && !app.has_overlay() && app.approvals.is_empty()
+    }
+
     #[test]
-    fn a_line_that_is_no_phrase_is_only_logged() {
-        let mut app = team();
-        for line in [
-            "@mina",
-            "@mina stop",
-            "@mina cancel",
-            "why did @ren block this?",
-            "mina fix the test",
-            "resume @mina",
-            "resume mina",
+    fn a_line_that_is_no_phrase_is_logged_with_a_hint_and_runs_nothing() {
+        for (line, hint) in [
+            ("shwo diff", "Did you mean /diff?"),
+            ("show mina's dif", "Did you mean /diff @mina?"),
+            // Several agents have this role, so the command will ask for one of them.
+            ("shwo reviewer's logs", "Did you mean /output @reviewer?"),
+            ("aks @mina to fix it", "Did you mean /run @mina fix it?"),
+            ("@mina", "What should Mina do? Add it after @mina"),
+            ("@dev!", "What should Mina do? Add it after @dev"),
+            ("resume @mina", "What should Mina do? Add it after @mina"),
+            ("@nobody", "[warn] Unknown agent '@nobody'"),
+            ("@mina stop", "Did you mean /cancel @mina?"),
+            ("@mina cancel", "Did you mean /cancel @mina?"),
+            ("shwo nobody's diff", NOT_UNDERSTOOD),
+            ("why did @ren block this?", NOT_UNDERSTOOD),
+            ("mina fix the test", NOT_UNDERSTOOD),
+            ("resume mina", NOT_UNDERSTOOD),
             // An agent has this role.
-            "continue the reviewer",
-            "show diff of the parser",
+            ("continue the reviewer", NOT_UNDERSTOOD),
+            ("show diff of the parser", NOT_UNDERSTOOD),
+            ("the login page is slow", NOT_UNDERSTOOD),
         ] {
+            let mut app = team();
             command(&mut app, line);
-            assert_eq!(app.last_log(), format!("> {line}"));
-            assert!(app.take_run_actions().is_empty() && !app.has_overlay());
+            assert_eq!(logged(&app), [&format!("> {line}"), hint]);
+            assert!(did_nothing(&mut app), "{line}");
+            app.edit(|input| input.older());
+            assert_eq!(app.input.around_cursor(), (line, ""), "↑ brings it back");
         }
+    }
+
+    #[test]
+    fn law_a_line_that_is_no_phrase_runs_and_asks_nothing() {
+        let lines = crate::phrases::tests::random_lines(5_000);
+        let mut hinted = 0;
+        for line in lines {
+            let slash = line.starts_with('/');
+            if slash || line.is_empty() || crate::phrases::command_for(&line).is_some() {
+                continue;
+            }
+            let mut app = team();
+            command(&mut app, &line);
+            assert_eq!(logged(&app)[0], format!("> {line}"));
+            assert_eq!(logged(&app).len(), 2, "one hint: {line}");
+            assert!(did_nothing(&mut app), "{line}");
+            hinted += usize::from(app.last_log().starts_with("Did you mean"));
+        }
+        assert!(hinted > 20, "the lines must reach the hints: {hinted}");
     }
 
     #[test]
@@ -6006,7 +6078,7 @@ role = "reviewer"
         command(&mut app, "/code-review @Kai");
         assert!(app.last_log().contains("Kai has no harness"));
         command(&mut app, "just words");
-        assert_eq!(app.last_log(), "> just words");
+        assert_eq!(logged(&app).iter().rev().nth(1), Some(&"> just words"));
         assert!(app.take_run_actions().is_empty());
     }
 

@@ -1816,6 +1816,13 @@ fn draw_prompt(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     }
 }
 
+/// What the empty prompt bar says while the keys are shortcuts, the first that fits. The last
+/// one fits the narrowest window that is drawn.
+const HOW_TO_TYPE: [&str; 2] = [
+    "Press Enter to type, / for commands and skills",
+    "Enter to type, / for commands",
+];
+
 /// While the keys are shortcuts: how to type, or the line that waits.
 fn draw_closed_prompt(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let mut block = rounded(p.border);
@@ -1826,7 +1833,8 @@ fn draw_closed_prompt(f: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let line = if let Some(work) = stopping {
         Span::styled(format!("Press q again to quit: {work}"), fg(Color::Yellow))
     } else if draft.is_empty() {
-        Span::styled("Press / for commands and skills", fg(p.dim))
+        let fits = HOW_TO_TYPE.iter().find(|text| text.width() <= room);
+        Span::styled(*fits.unwrap_or(&""), fg(p.dim))
     } else {
         let keys = Line::from(Span::styled(" [i] edit · [Esc] clear ", fg(p.dim)));
         block = block.title_bottom(keys.right_aligned());
@@ -2534,6 +2542,20 @@ mod tests {
     }
 
     #[test]
+    fn the_closed_prompt_bar_says_how_to_type_in_as_much_as_fits() {
+        let app = App::from_config(&StudioConfig::default());
+        for (width, wanted) in [
+            (50, "› Press Enter to type, / for commands and skills│"),
+            (49, "› Enter to type, / for commands "),
+            // The narrowest window that is drawn.
+            (40, "› Enter to type, / for commands "),
+        ] {
+            let s = screen(&app, &mut renderer(), width, 24);
+            assert!(s.contains(wanted), "{width}: {s}");
+        }
+    }
+
+    #[test]
     fn the_prompt_and_header_say_whether_keys_type() {
         let mut app = App::from_config(&StudioConfig::default());
         let mut r = renderer();
@@ -2542,9 +2564,13 @@ mod tests {
             assert!(wanted.iter().all(|w| s.contains(w)), "{wanted:?}: {s}");
             assert!(!not.iter().any(|w| s.contains(w)), "{not:?}: {s}");
         };
-        shows(&app, &["Press / for", "[q] quit"], &["▏", "[Enter] send"]);
+        shows(
+            &app,
+            &["Press Enter to type, / for commands and skills", "[q] quit"],
+            &["▏", "[Enter] send"],
+        );
         app.typing = true;
-        shows(&app, &["▏", "[Enter] send"], &["Press / for", "[q] quit"]);
+        shows(&app, &["▏", "[Enter] send"], &["Press Enter", "[q] quit"]);
         app.input.set("half a line");
         app.typing = false;
         shows(&app, &["› half a line", "[Esc] clear"], &["▏", "Press"]);
