@@ -233,12 +233,20 @@ fn numbered(text: &str) -> Option<(u64, &str)> {
     let end = text.find(|c: char| !c.is_ascii_digit())?;
     let number = number(&text[..end])?;
     let rest = text[end..].trim_start();
-    rest.starts_with(AFTER_NUMBER).then(|| {
-        (
-            number,
-            rest.trim_matches(|c| c == ' ' || AFTER_NUMBER.contains(&c)),
-        )
-    })
+    rest.starts_with(AFTER_NUMBER)
+        .then(|| (number, after_separator(rest)))
+}
+
+/// `rest` without what sets it apart from the number in front: brackets around all of it, or
+/// the separators it starts with. Its end is the title's own, as in `: Support foo()`.
+fn after_separator(rest: &str) -> &str {
+    // In `(a) and (b)` the first bracket closes before the end.
+    let is_pair = |t: &&str| t.find(')').is_none_or(|end| t[..end].contains('('));
+    let inner = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')'));
+    inner.filter(is_pair).map_or_else(
+        || rest.trim_start_matches(|c| c == ' ' || (c != '(' && AFTER_NUMBER.contains(&c))),
+        str::trim,
+    )
 }
 
 /// `text` without the word `ticket` in front.
@@ -319,15 +327,27 @@ fn blocked_by(line: &str) -> Option<String> {
     is_key.then(|| rest.trim_start().trim_start_matches(':').trim().to_string())
 }
 
+/// The fields a ticket file has besides `Blocked by`. Only these end a `Blocked by` section:
+/// another `word: text` line in it, such as `Also: ticket 2`, may name a blocker.
+const OTHER_FIELDS: [&str; 4] = ["status", "type", "pr", "branch"];
+
 /// Whether a line is still in the `Blocked by` section above it.
 fn in_section(line: &str) -> bool {
-    heading(line).is_none() && field(line, "status").is_none()
+    let is_field = || OTHER_FIELDS.iter().any(|key| field(line, key).is_some());
+    heading(line).is_none() && !is_rule(line) && !is_field()
+}
+
+/// `---`, `***` or `* * *`: a line across the page, such as the one above a footer.
+fn is_rule(line: &str) -> bool {
+    let marks: String = line.split_whitespace().collect();
+    let all = |mark: char| marks.chars().all(|c| c == mark);
+    marks.len() >= 3 && ['-', '*', '_'].into_iter().any(all)
 }
 
 fn is_bullet(line: &str) -> bool {
     let markers = ["- ", "* ", "+ "];
     let line = line.trim_start();
-    markers.iter().any(|m| line.starts_with(m)) && !is_checkbox(line)
+    markers.iter().any(|m| line.starts_with(m)) && !is_checkbox(line) && !is_rule(line)
 }
 
 /// `- [ ] An acceptance criterion`.
@@ -338,12 +358,17 @@ fn is_checkbox(line: &str) -> bool {
 }
 
 /// Whether a line goes on with the `Blocked by:` paragraph above it: it isn't blank, a heading,
-/// a criterion or another field, such as `Type: task`.
+/// a rule, a criterion or another field, such as `Type: task`.
 fn goes_on(line: &str) -> bool {
     let word = |k: &str| !k.is_empty() && k.chars().all(|c| c.is_alphabetic() || c == ' ');
     let is_field = || plain(line).split_once(':').is_some_and(|(k, _)| word(k));
-    let ends = line.trim().is_empty() || heading(line).is_some() || is_checkbox(line);
-    !ends && (is_bullet(line) || !is_field())
+    let ends = [
+        line.trim().is_empty(),
+        heading(line).is_some(),
+        is_checkbox(line),
+        is_rule(line),
+    ];
+    !ends.contains(&true) && (is_bullet(line) || !is_field())
 }
 
 /// The separate texts in `first` and the `lines` after it: each bullet, and each paragraph
@@ -924,7 +949,12 @@ pub fn get_ready(project: &Path, dir: &Path) -> Result<(), String> {
 /// Has the repository `project` is in ignore `dir`, so no commit or stash takes the plans
 /// along. Git goes on with files it already tracks, so any in there are an error.
 fn keep_out_of_git(project: &Path, dir: &Path) -> Result<(), String> {
-    let failed = |e| format!("couldn't keep the plans out of git: {e}");
+    let failed = |e| {
+        format!(
+            "couldn't keep the plans in {} out of git: {e}",
+            dir.display()
+        )
+    };
     let top = crate::dispatch::git(project, &["rev-parse", "--show-toplevel"]).map_err(failed)?;
     // Git gives resolved paths, and the project may have been opened through a symlink.
     let real = |path: &Path| path.canonicalize().map_err(unreadable(path));
@@ -1083,6 +1113,11 @@ mod tests {
             // Not this ticket's number.
             ("# 3 retries\n", "3 retries", None),
             ("# 4: Fix it\n", "4: Fix it", None),
+            // Only brackets around the whole title go with the number.
+            ("# 3 (Fix it)\n", "Fix it", None),
+            ("# 3 (Fix it())\n", "Fix it()", None),
+            ("# 3 (Fix) it (now)\n", "(Fix) it (now)", None),
+            ("# 03) Fix it\n", "Fix it", None),
             // No heading: the file's name.
             ("Status: shipped", "Add retry", Some(Status::Shipped)),
             // Examples and conversations say nothing about the ticket.
@@ -1100,6 +1135,52 @@ mod tests {
             );
         }
         assert_eq!(read("3.md", "").0, "untitled");
+    }
+
+    #[test]
+    fn a_title_is_the_same_with_and_without_its_number() {
+        for title in [
+            "Add retry (with backoff)",
+            "Support foo()",
+            "(Re)load it",
+            "Say why.",
+            "Wait for it...",
+            "Read a trailing -",
+        ] {
+            for number in ["", "3: ", "03. ", "Ticket 3 — ", "3 - ", "3) "] {
+                let text = format!("# {number}{title}");
+                let read = read_file("03-x.md", text.clone()).unwrap().unwrap();
+                assert_eq!(read.title, title, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_follows_the_blockers_changes_nothing() {
+        for said in [
+            "## Blocked by\n\nNone",
+            "## Blocked by\n\n- 1\n- 02: Add retry, with backoff",
+            "## Blocked by: 3",
+            "Blocked by: 1, 2",
+            "Blocked by:\n- 1\n- 3",
+        ] {
+            let alone = blockers(said);
+            assert!(alone.is_some(), "{said}");
+            for after in [
+                "---\n_Generated by Claude Code_",
+                "***",
+                "* * *\n2",
+                " ___ ",
+                "PR: 12",
+                "**Branch:** plan-auth-9",
+                "Type: task",
+            ] {
+                for gap in ["\n", "\n\n"] {
+                    let text = format!("{said}{gap}{after}\n");
+                    assert_eq!(blockers(&text), alone, "{text}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1168,6 +1249,9 @@ mod tests {
             "Blocked by the parser",
             "Blocked by: 1\n[02](02-add-retry.md)",
             "Blocked by:\n- 1\n- [02](02-add-retry.md)",
+            // Nothing before the rule, or a line that may name another blocker.
+            "## Blocked by\n\n---\n- 1",
+            "## Blocked by\n- 1\n\nAlso: ticket 2",
         ] {
             assert_eq!(blockers(text), None, "{text}");
         }
@@ -1941,6 +2025,17 @@ mod tests {
         for dir in [dir, other] {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn a_git_failure_names_the_plans_folder_and_the_cause() {
+        let dir = project("broken-git");
+        fs::write(dir.join(".git"), "gitdir: /nowhere/at/all\n").unwrap();
+        let plans = dir.join(".scratch");
+        let e = get_ready(&dir, &plans).unwrap_err();
+        assert!(e.contains(&plans.display().to_string()), "{e}");
+        assert!(e.contains("not a git repository"), "{e}");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
