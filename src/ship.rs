@@ -28,7 +28,7 @@ const MAX_BODY_CHARS: usize = 60_000;
 
 /// The branch a ticket's work is shipped on.
 pub fn branch_name(ticket: u64) -> String {
-    format!("hakoniwa/issue-{ticket}")
+    crate::pipeline::TicketRef::from(ticket).branch()
 }
 
 /// One ticket to ship, as the core decided it.
@@ -544,6 +544,7 @@ mod tests {
             parents: vec![],
             unlabelled: false,
             open_blockers: Some(Default::default()),
+            local: None,
         });
         let who = |name: &str| Speaker {
             id: None,

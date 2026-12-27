@@ -1,7 +1,8 @@
 //! Lists the tickets a `per_ticket` pipeline stage works through (#33): the project's open
 //! GitHub issues labelled `ready-for-agent`, through `gh`. When the chain's input names an
 //! issue none of them covers, it also looks that issue up, to say why it can't be worked
-//! (#165, decided by [`crate::guards`]).
+//! (#165, decided by [`crate::guards`]). With `tickets = "local"` it lists ticket files instead,
+//! which [`crate::plans`] reads.
 //!
 //! The app core never runs `gh`. It asks for a list with
 //! [`crate::app::TicketAction::List`]; the shell calls [`Lister::request`], and hands
@@ -64,6 +65,8 @@ fn open_args(fields: &str) -> Vec<String> {
 pub struct TicketList {
     pub tickets: Vec<Ticket>,
     pub skips: Vec<Skip>,
+    /// With local tickets: what the input named (`auth`), or `None` when it named none.
+    pub about: Option<String>,
 }
 
 /// A list of only these ready tickets, as tests hand the app.
@@ -72,7 +75,7 @@ impl From<Vec<Ticket>> for TicketList {
     fn from(tickets: Vec<Ticket>) -> Self {
         Self {
             tickets,
-            skips: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -90,7 +93,7 @@ pub fn list_tickets(
     if missing.is_empty() {
         return Ok(TicketList {
             tickets,
-            skips: Vec::new(),
+            ..TicketList::default()
         });
     }
     let decision = look_up(gh, project, &missing);
@@ -98,6 +101,7 @@ pub fn list_tickets(
     Ok(TicketList {
         tickets,
         skips: decision.skips,
+        about: None,
     })
 }
 
@@ -313,6 +317,7 @@ fn parse_list(json: &str) -> Result<Vec<Ticket>, String> {
             parents: parents_of(i.parent.map(|p| p.number), &i.body),
             unlabelled: false,
             open_blockers: i.blocked_by.map(|b| open_blockers(&i.url, &b.nodes)),
+            local: None,
         })
         .collect())
 }
@@ -343,7 +348,7 @@ fn open_blockers(url: &str, blockers: &[Blocker]) -> OpenBlockers {
     }
 }
 
-/// Lists tickets off the UI thread.
+/// Lists tickets off the UI thread, from `gh` or from files.
 pub struct Lister {
     gh: PathBuf,
     project: PathBuf,
@@ -368,6 +373,14 @@ impl Lister {
         let (gh, project, tx) = (self.gh.clone(), self.project.clone(), self.tx.clone());
         std::thread::spawn(move || {
             let _ = tx.send((tag, list_tickets(&gh, &project, &named)));
+        });
+    }
+
+    /// Starts listing the ticket files `query` is about, as [`Lister::request`] does issues.
+    pub fn request_local(&self, tag: String, query: crate::plans::Query) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((tag, crate::plans::list_kept(&query)));
         });
     }
 
@@ -435,6 +448,7 @@ pub(crate) mod tests {
                     parents: vec![],
                     unlabelled: false,
                     open_blockers: None,
+                    local: None,
                 },
                 Ticket {
                     number: 9,
@@ -442,6 +456,7 @@ pub(crate) mod tests {
                     parents: vec![],
                     unlabelled: false,
                     open_blockers: None,
+                    local: None,
                 },
             ]
         );
@@ -641,6 +656,7 @@ esac"#
                 parents: vec![2],
                 unlabelled: true,
                 open_blockers: Some(OpenBlockers::default()),
+                local: None,
             }
         );
         assert!(list.skips.is_empty());

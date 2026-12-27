@@ -87,6 +87,9 @@ pub struct RunSpec {
     pub folder: Option<PathBuf>,
     /// Extra environment for the harness, on top of `HAKONIWA_AGENT_ID` and `HAKONIWA_RUN_ID`.
     pub env: Vec<(String, String)>,
+    /// `[studio] plans_dir`, when tickets are local: the run may write there too, wherever it
+    /// runs. Relative to the project, unless it is a full path.
+    pub plans: Option<PathBuf>,
     /// Skills the agent's harness must see in that folder (`[[agents]] skills`).
     pub skills: Vec<String>,
     pub prompt: String,
@@ -123,6 +126,7 @@ pub fn spec_for(cfg: &StudioConfig, agent_id: &str, prompt: String, resume: Resu
         worktree: agent.and_then(|a| a.worktree.clone()),
         folder: None,
         env: Vec::new(),
+        plans: cfg.local_plans().map(Path::to_path_buf),
         skills: agent.map(|a| a.skills.clone()).unwrap_or_default(),
         prompt,
         resume,
@@ -337,6 +341,28 @@ pub fn opencode_args(spec: &RunSpec, session: Option<&str>) -> Vec<String> {
     }
     args.push(spec.prompt.clone());
     args
+}
+
+/// The flag that lets a run of `harness` write to one more folder. OpenCode has none: by
+/// default it lets a run write anywhere, and otherwise asks its own `external_directory` rule.
+fn folder_flag(harness: Harness) -> Option<&'static str> {
+    match harness {
+        Harness::Claude | Harness::Antigravity | Harness::Codex => Some("--add-dir"),
+        Harness::Gemini => Some("--include-directories"),
+        Harness::OpenCode => None,
+    }
+}
+
+/// Lets the run that `args` starts also write to `dir`, as far as its harness has a flag for
+/// it. How much it may write there is still up to its permission mode or sandbox.
+fn allow_folder(harness: Harness, args: &mut Vec<String>, dir: &Path) {
+    let Some(flag) = folder_flag(harness) else {
+        return;
+    };
+    // Codex takes it after `exec`, but not after `resume`. Joined with `=`, as Claude Code
+    // would take what follows for more folders.
+    let at = usize::from(harness == Harness::Codex);
+    args.insert(at, format!("{flag}={}", dir.display()));
 }
 
 /// What a run's final `result` line says.
@@ -1100,7 +1126,7 @@ fn missing_lines(text: &str, lines: &[String]) -> Option<String> {
     Some(if unfinished { "\n" } else { "" }.to_string() + &missing)
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, ConfigError> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, ConfigError> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -1781,7 +1807,11 @@ impl Dispatcher {
         let run_id = format!("{}-{:x}-{serial}", spec.agent_id, std::process::id());
         let bin = (profile.bin)(&self.paths);
         let mut cmd = Command::new(bin);
-        cmd.args((profile.args)(spec, session.as_deref(), &self.paths))
+        let mut args = (profile.args)(spec, session.as_deref(), &self.paths);
+        if let Some(plans) = &spec.plans {
+            allow_folder(harness, &mut args, &self.paths.project.join(plans));
+        }
+        cmd.args(args)
             .current_dir(cwd)
             .env("HAKONIWA_AGENT_ID", &spec.agent_id)
             .env(RUN_ENV, &run_id)
@@ -2381,6 +2411,52 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
         }
     }
 
+    #[test]
+    fn a_run_may_write_to_the_plans_where_its_harness_has_a_flag_for_it() {
+        let args = |harness, session: Option<&str>| {
+            let mut args = match harness {
+                Harness::Claude => claude_args(&spec("a", "go"), session, "{}"),
+                Harness::Gemini => gemini_args(&spec("a", "go"), session),
+                Harness::Antigravity => agy_args(&spec("a", "go"), session),
+                Harness::Codex => codex_args(&spec("a", "go"), session),
+                Harness::OpenCode => opencode_args(&spec("a", "go"), session),
+            };
+            allow_folder(harness, &mut args, Path::new("/p/.scratch"));
+            args
+        };
+        let flag = "--add-dir=/p/.scratch";
+        assert_eq!(args(Harness::Claude, None)[..2], [flag, "-p"]);
+        assert_eq!(args(Harness::Antigravity, None)[0], flag);
+        assert_eq!(args(Harness::Codex, None)[..2], ["exec", flag]);
+        assert_eq!(
+            args(Harness::Codex, Some("s"))[..3],
+            ["exec", flag, "resume"]
+        );
+        assert_eq!(
+            args(Harness::Gemini, None)[0],
+            "--include-directories=/p/.scratch"
+        );
+        assert_eq!(
+            args(Harness::OpenCode, None),
+            opencode_args(&spec("a", "go"), None)
+        );
+    }
+
+    #[test]
+    fn a_run_from_a_config_with_local_tickets_gets_the_plans_full_path() {
+        let dir = temp_dir("plans-flag");
+        let toml =
+            "[studio]\ntickets = \"local\"\n[[agents]]\nid = \"dev\"\nharness = \"claude\"\n";
+        let cfg = StudioConfig::parse_toml(toml).unwrap();
+        let mut d = Dispatcher::new(paths(&dir), false);
+        d.submit(spec_for(&cfg, "dev", "go".into(), Resume::New));
+        settle(&mut d, 1);
+        let calls = fs::read_to_string(dir.join("calls.log")).unwrap();
+        let flag = format!("arg=--add-dir={}", dir.join(".scratch").display());
+        assert!(calls.lines().any(|l| l == flag), "{calls}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn spec(agent: &str, prompt: &str) -> RunSpec {
         RunSpec {
             agent_id: agent.to_string(),
@@ -2392,6 +2468,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
             worktree: None,
             folder: None,
             env: Vec::new(),
+            plans: None,
             skills: Vec::new(),
             prompt: prompt.to_string(),
             resume: Resume::New,
@@ -2471,7 +2548,15 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
                     }
                     // Each worktree is made at once here, so nothing is left to cancel.
                     RunAction::CancelWorktree { .. } => {}
-                    RunAction::Ticket(TicketAction::List { tag, named }) => {
+                    RunAction::Ticket(TicketAction::ReadyPlans { tag, project, dir }) => {
+                        app.apply_plans_ready(&tag, crate::plans::get_ready(&project, &dir));
+                    }
+                    RunAction::Ticket(TicketAction::List {
+                        tag,
+                        local: Some(query),
+                        ..
+                    }) => app.apply_ticket_list(&tag, crate::plans::list_kept(&query)),
+                    RunAction::Ticket(TicketAction::List { tag, named, .. }) => {
                         let list = crate::tickets::list_tickets(&dir.join("fake-gh"), dir, &named);
                         app.apply_ticket_list(&tag, list);
                     }

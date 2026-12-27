@@ -206,8 +206,20 @@ pub enum AgentAction {
 pub enum TicketAction {
     /// List the open `ready-for-agent` issues for a `per_ticket` stage, looking up the
     /// `named` issues none of them covers, and hand the list back with
-    /// [`App::apply_ticket_list`] and this tag.
-    List { tag: String, named: BTreeSet<u64> },
+    /// [`App::apply_ticket_list`] and this tag. With `local`, list the ticket files it asks
+    /// about instead.
+    List {
+        tag: String,
+        named: BTreeSet<u64>,
+        local: Option<crate::plans::Query>,
+    },
+    /// Get the folder of local tickets ready (see [`crate::plans::get_ready`]) before a
+    /// pipeline starts. The answer comes back with [`App::apply_plans_ready`] and this tag.
+    ReadyPlans {
+        tag: String,
+        project: PathBuf,
+        dir: PathBuf,
+    },
     /// Get `agent`'s folder ready for a `ship` stage's first ticket. The answer comes back
     /// with [`App::apply_ship_answer`] and this tag.
     Prepare { tag: String, agent: String },
@@ -293,6 +305,15 @@ const GATE_ANSWERS: [GateAnswers; 5] = [
         no: App::give_up_shipping,
     },
 ];
+
+/// A pipeline that was asked for and waits for the plans' folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Starting {
+    tag: String,
+    /// The stage it starts at.
+    first: usize,
+    input: String,
+}
 
 /// One line of the activity log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -411,6 +432,10 @@ pub struct App {
     project_dir: PathBuf,
     /// `[worktrees]`: `per_ticket` tickets get worktrees of their own.
     worktrees: Option<WorktreesConfig>,
+    /// `[studio] plans_dir`, when tickets are local.
+    plans: Option<PathBuf>,
+    /// The pipeline that starts once the plans' folder is ready.
+    starting: Option<Starting>,
     auto_spawn_agents: bool,
     /// `None` when `idle_lounge_secs = 0`.
     idle_timeout: Option<Duration>,
@@ -625,6 +650,8 @@ impl App {
             diff_requests: Vec::new(),
             project_dir: PathBuf::from("."),
             worktrees: cfg.worktrees.clone(),
+            plans: cfg.local_plans().map(Path::to_path_buf),
+            starting: None,
             auto_spawn_agents: cfg.auto_spawn_agents,
             idle_timeout: (cfg.idle_lounge_secs > 0)
                 .then(|| Duration::from_secs(cfg.idle_lounge_secs)),
@@ -2207,16 +2234,64 @@ impl App {
     /// Starts a chain at stage `first`. The stages before it don't run, so they needn't be
     /// able to.
     fn start_pipeline_at(&mut self, first: usize, input: &str) {
+        if let Err(why) = self.can_start(first) {
+            return self.pipeline_log(None, why);
+        }
+        match self.plans_dir() {
+            Some(dir) => self.start_after_plans(dir, first, input),
+            None => self.launch_pipeline(first, input),
+        }
+    }
+
+    /// Whether a chain can start at stage `first` now, or why not.
+    fn can_start(&self, first: usize) -> Result<(), String> {
         if let Some(chain) = &self.chain {
-            let name = self.stages[chain.stage].name.clone();
-            return self.pipeline_log(
-                None,
-                format!("already running ({name}); /pipeline stop first"),
-            );
+            let name = &self.stages[chain.stage].name;
+            return Err(format!("already running ({name}); /pipeline stop first"));
         }
-        if let Err(why) = self.check_stages(first) {
-            return self.pipeline_log(None, format!("can't start: {why}"));
+        if self.starting.is_some() {
+            return Err("already starting; /pipeline stop first".into());
         }
+        self.check_stages(first)
+            .map_err(|why| format!("can't start: {why}"))
+    }
+
+    /// The folder of local tickets as a full path, when tickets are local.
+    fn plans_dir(&self) -> Option<PathBuf> {
+        let dir = self.plans.as_ref()?;
+        Some(self.project_dir.join(dir))
+    }
+
+    /// Asks for the plans' folder first: no agent may work, and no folder be got ready for one,
+    /// while git could still take the plans along.
+    fn start_after_plans(&mut self, dir: PathBuf, first: usize, input: &str) {
+        let tag = format!("plans:{}", self.new_pipeline_id());
+        self.starting = Some(Starting {
+            tag: tag.clone(),
+            first,
+            input: input.to_string(),
+        });
+        let project = self.project_dir.clone();
+        self.run_actions
+            .push(RunAction::Ticket(TicketAction::ReadyPlans {
+                tag,
+                project,
+                dir,
+            }));
+    }
+
+    /// The plans' folder is ready, so the pipeline starts; or it can't be, so none does.
+    pub fn apply_plans_ready(&mut self, tag: &str, answer: Result<(), String>) {
+        let Some(starting) = self.starting.take_if(|s| s.tag == tag) else {
+            return; // stopped meanwhile
+        };
+        match answer {
+            Ok(()) => self.launch_pipeline(starting.first, &starting.input),
+            Err(why) => self.pipeline_log(None, format!("can't start: {why}")),
+        }
+    }
+
+    fn launch_pipeline(&mut self, first: usize, input: &str) {
         for i in 0..self.stages.len() {
             self.set_stage_status(i, StageStatus::Pending);
         }
@@ -2428,16 +2503,26 @@ impl App {
         let Some(chain) = &mut self.chain else { return };
         let tag = chain.next_tag();
         chain.listing = Some(tag.clone());
-        let named = crate::issues::named_issues(&chain.input);
+        let input = chain.input.clone();
+        let local = self.plans_dir().map(|dir| crate::plans::Query {
+            project: self.project_dir.clone(),
+            dir,
+            input: input.clone(),
+        });
+        // `#67` is an issue, which names nothing among local tickets.
+        let named = match local {
+            Some(_) => BTreeSet::new(),
+            None => crate::issues::named_issues(&input),
+        };
         self.run_actions
-            .push(RunAction::Ticket(TicketAction::List { tag, named }));
+            .push(RunAction::Ticket(TicketAction::List { tag, named, local }));
         let label = crate::tickets::READY_LABEL;
         self.pipeline_log(Some(idx), format!("{stage}: listing {label} tickets"));
     }
 
     fn run_stage(&mut self, idx: usize, stage: &str) {
         let Some(chain) = &self.chain else { return };
-        let prompt = self.stage_prompt_for(idx, &chain.input);
+        let prompt = self.stage_prompt_for(idx, &chain.input) + &self.plans_note(None);
         // After a parallel stage, in the worktree where its tickets were merged together.
         let (folder, env) = self.integration_place().unzip();
         if let Some(path) = &folder {
@@ -2449,6 +2534,19 @@ impl App {
         }
         let env = env.unwrap_or_default();
         self.dispatch_stage_run(idx, prompt, RunKind::Work, None, folder, env);
+    }
+
+    /// The current stage's prompt for agent `idx`, on `ticket`.
+    fn ticket_prompt_for(&self, idx: usize, ticket: &Ticket) -> String {
+        let prompt = self.stage_prompt_for(idx, &ticket.heading());
+        prompt + &self.plans_note(Some(ticket.number))
+    }
+
+    /// What a prompt about a piece of the stage's work says about local tickets; nothing when
+    /// there are none.
+    fn plans_note(&self, ticket: Option<u64>) -> String {
+        let ticket = ticket.and_then(|n| self.ticket(n)).map(|t| &t.ticket);
+        crate::plans::prompt_note(self.plans_dir().as_deref(), ticket)
     }
 
     /// The current stage's prompt for agent `idx`, on `input`.
@@ -2477,10 +2575,17 @@ impl App {
         self.chain_changed = true;
         match list {
             Ok(tickets) => self.work_listed(tickets),
-            Err(e) => {
-                self.ask_about_list(format!("couldn't list tickets: {}", first_line(&e)));
-            }
+            Err(e) => self.not_listed(&e),
         }
+    }
+
+    fn not_listed(&mut self, error: &str) {
+        // Which file is wrong, and how, doesn't fit in what `first_line` keeps.
+        let why = match self.plans {
+            Some(_) => on_one_line(error),
+            None => first_line(error).to_string(),
+        };
+        self.ask_about_list(format!("couldn't list tickets: {why}"));
     }
 
     fn work_listed(&mut self, list: TicketList) {
@@ -2560,15 +2665,23 @@ impl App {
             Ok(idx) => idx,
             Err(why) => return self.fail_stage(why),
         };
-        let input = self.chain.as_ref().map_or("", |c| c.input.as_str());
-        let named: Vec<u64> = crate::issues::named_issues(input).into_iter().collect();
-        let whose = format!(" for {}", crate::pipeline::ticket_list(&named));
+        let whose = format!(" for {}", self.named_for(&tickets));
         let decided = crate::guards::startable(tickets, self.tickets_stack());
         if decided.tickets.is_empty() {
             return self.fail_stage(reasons(&decided.skips));
         }
         self.warn_of(&decided.skips);
         self.work_tickets(idx, decided.tickets, &whose);
+    }
+
+    /// What the chosen `tickets` are for: their feature, or the issues the input names.
+    fn named_for(&self, tickets: &[Ticket]) -> String {
+        if let Some(feature) = feature_of(tickets) {
+            return feature.to_string();
+        }
+        let input = self.chain.as_ref().map_or("", |c| c.input.as_str());
+        let named: Vec<u64> = crate::issues::named_issues(input).into_iter().collect();
+        crate::pipeline::ticket_list(&named)
     }
 
     /// Works the tickets the chain is about: those of the issues its input names, or all of
@@ -2579,6 +2692,10 @@ impl App {
     /// worked (see [`crate::guards::startable`]).
     fn take_tickets(&mut self, list: TicketList) -> Result<(), String> {
         let idx = self.worker(None)?;
+        if self.plans.is_some() {
+            self.take_local_tickets(idx, list);
+            return Ok(());
+        }
         let input = self.chain.as_ref().map_or("", |c| c.input.as_str());
         let named = crate::issues::named_issues(input);
         let mut tickets = crate::pipeline::choose_tickets(list.tickets, &named);
@@ -2593,9 +2710,23 @@ impl App {
             let uncovered = list.skips.into_iter().filter(|s| !covered(s));
             decided.skips.extend(uncovered);
             decided.skips.sort_by_key(|s| s.number);
-            self.work_named(idx, decided.tickets, &named, decided.skips);
+            let named: Vec<u64> = named.into_iter().collect();
+            self.work_named(idx, decided, &crate::pipeline::ticket_list(&named));
         }
         Ok(())
+    }
+
+    /// Works the local tickets [`crate::plans`] chose, in the order it gave them: blockers
+    /// first. As with issues, it asks you when the input named a feature or tickets and none
+    /// can be worked, and before it works one that isn't marked ready.
+    fn take_local_tickets(&mut self, idx: usize, list: TicketList) {
+        let mut decided = crate::guards::startable(list.tickets, self.tickets_stack());
+        decided.skips.extend(list.skips);
+        decided.skips.sort_by_key(|s| s.number);
+        match list.about {
+            Some(about) => self.work_named(idx, decided, &about),
+            None => self.work_backlog(idx, decided),
+        }
     }
 
     /// Whether each of the stage's tickets starts from the work of those before it: in its
@@ -2609,7 +2740,8 @@ impl App {
     fn work_backlog(&mut self, idx: usize, decided: Decision) {
         if !decided.tickets.is_empty() {
             self.warn_of(&decided.skips);
-            return self.work_tickets(idx, decided.tickets, "");
+            let whose = feature_of(&decided.tickets).map_or(String::new(), |f| format!(" for {f}"));
+            return self.work_tickets(idx, decided.tickets, &whose);
         }
         let label = crate::tickets::READY_LABEL;
         let none = match decided.skips.as_slice() {
@@ -2628,19 +2760,15 @@ impl App {
         }
     }
 
-    /// Goes on with the `tickets` chosen for the `named` issues: it warns of each of the
-    /// `skips`, then works them, or first asks you when some of them aren't labelled.
-    fn work_named(
-        &mut self,
-        idx: usize,
-        tickets: Vec<Ticket>,
-        named: &BTreeSet<u64>,
-        skips: Vec<Skip>,
-    ) {
-        let all: Vec<u64> = named.iter().copied().collect();
-        let all = crate::pipeline::ticket_list(&all);
+    /// Goes on with the tickets `decided` for `all` that the input named: it warns of each one
+    /// skipped, then works them, or first asks you when some of them aren't labelled.
+    fn work_named(&mut self, idx: usize, decided: Decision, all: &str) {
+        let Decision { tickets, skips } = decided;
         if tickets.is_empty() {
-            let reasons = reasons(&skips);
+            let reasons = match skips.as_slice() {
+                [] => format!("no {} tickets", crate::tickets::READY_LABEL),
+                skips => reasons(skips),
+            };
             return self.ask_about_list(format!("found nothing to work for {all}: {reasons}"));
         }
         self.warn_of(&skips);
@@ -2705,7 +2833,7 @@ impl App {
             Some(Flow::InTurn) => self.start_shipping(idx),
             None => {
                 for ticket in &tickets {
-                    let prompt = self.stage_prompt_for(idx, &ticket.heading());
+                    let prompt = self.ticket_prompt_for(idx, ticket);
                     self.start_ticket(idx, ticket, prompt);
                 }
             }
@@ -2868,6 +2996,8 @@ impl App {
             return self.finish_stage();
         }
         let path = self.project_dir.join(&wt.dir).join("integration");
+        let numbers: Vec<u64> = tickets.iter().map(|(n, _)| *n).collect();
+        let (list, feature) = (chain.labels_of(&numbers), chain.feature().map(String::from));
         let held: Vec<u32> = chain
             .tickets
             .iter()
@@ -2900,6 +3030,7 @@ impl App {
             worktree: crate::worktrees::WorktreeRequest {
                 project: self.project_dir.clone(),
                 ticket: 0,
+                feature,
                 path: path.clone(),
                 base: crate::worktrees::Base::Default { or_head: true },
                 copy: wt.copy,
@@ -2921,11 +3052,6 @@ impl App {
                 tag,
                 request,
             }));
-        let list = tickets
-            .iter()
-            .map(|(n, _)| format!("#{n}"))
-            .collect::<Vec<_>>()
-            .join(", ");
         self.pipeline_log(
             None,
             format!(
@@ -3217,7 +3343,7 @@ impl App {
             t.agent = Some(id);
         }
         self.chain_changed = true;
-        let prompt = self.stage_prompt_for(idx, &ticket.heading());
+        let prompt = self.ticket_prompt_for(idx, ticket);
         self.start_ticket_work(idx, prompt, ticket.number);
     }
 
@@ -3297,7 +3423,10 @@ impl App {
         let Some(slot) = self.chain.as_ref().and_then(|c| c.slot_for(n)) else {
             return;
         };
-        let path = self.project_dir.join(&wt.dir).join(format!("issue-{n}"));
+        let Some(unit) = self.ticket(n).map(|t| t.ticket.name().unit()) else {
+            return;
+        };
+        let path = self.project_dir.join(&wt.dir).join(unit);
         match self.worktree_env(&wt, n, slot, &path) {
             Some(env) => self.request_worktree(wt, n, slot, path, env),
             None => self.no_ports(n, slot),
@@ -3317,7 +3446,7 @@ impl App {
         if t.setup_completed && !t.env.is_empty() {
             return Some(t.env.clone().into_iter().collect());
         }
-        crate::worktrees::ticket_env(wt, &self.project_dir, n, slot, path)
+        crate::worktrees::ticket_env(wt, &self.project_dir, t.ticket.name(), slot, path)
     }
 
     fn no_ports(&mut self, n: u64, slot: u32) {
@@ -3372,6 +3501,7 @@ impl App {
         let request = crate::worktrees::WorktreeRequest {
             project: self.project_dir.clone(),
             ticket: n,
+            feature: t.ticket.name().feature.map(String::from),
             path: path.clone(),
             base,
             copy: wt.copy,
@@ -3761,7 +3891,7 @@ impl App {
         let nits = crate::pipeline::NitRound::of(&stage, review);
         let note = base.map_or(String::new(), |b| {
             format!("\n\n{}", crate::pipeline::ship_review_note(&b))
-        });
+        }) + &self.plans_note(ticket);
         let prompt =
             crate::pipeline::review_prompt(&stage.name, &what, &result, rounds, nits) + &note;
         let mut reviewers = stage.reviewers.iter();
@@ -3849,7 +3979,8 @@ impl App {
             Some(idx),
             format!("{label}: blocked by {by}; back to {name} (fix round {round}/{max})"),
         );
-        let prompt = crate::pipeline::fix_prompt(&stage, &what, blocking, round, max);
+        let prompt = crate::pipeline::fix_prompt(&stage, &what, blocking, round, max)
+            + &self.plans_note(ticket);
         let (folder, env) = (self.work_folder(ticket), self.ticket_env(ticket));
         self.dispatch_stage_run(idx, prompt, RunKind::Fix, ticket, folder, env);
     }
@@ -3873,7 +4004,7 @@ impl App {
         }
         let name = &self.agents[idx].name;
         self.pipeline_log(Some(idx), format!("{label}: nits → {name}"));
-        let prompt = crate::pipeline::nit_prompt(&stage, &what, nits);
+        let prompt = crate::pipeline::nit_prompt(&stage, &what, nits) + &self.plans_note(ticket);
         let (folder, env) = (self.work_folder(ticket), self.ticket_env(ticket));
         self.dispatch_stage_run(idx, prompt, RunKind::Nits, ticket, folder, env);
     }
@@ -3994,7 +4125,7 @@ impl App {
             };
         }
         if current.result.is_none() && current.tag.is_none() {
-            let prompt = self.stage_prompt_for(idx, &current.ticket.heading());
+            let prompt = self.ticket_prompt_for(idx, &current.ticket);
             let prompt = format!("{prompt}\n\n{}", crate::pipeline::SHIP_NOTE);
             self.start_ticket(idx, &current.ticket, prompt);
         }
@@ -4214,19 +4345,35 @@ impl App {
                 ig.test.as_deref().unwrap_or("failed")
             ));
         };
+        let chain = self.chain.as_ref()?;
+        Some(self.conflict_question(chain, c, &ig.merged))
+    }
+
+    /// Asks whether to go on without the ticket whose merge conflicted with those `merged`.
+    fn conflict_question(
+        &self,
+        chain: &PipelineState,
+        c: &crate::pipeline::Conflict,
+        merged: &[u64],
+    ) -> String {
+        let stage = self.unit_label(None);
+        let label = chain.label_of(c.ticket);
         let heading = self.ticket_heading(Some(c.ticket));
-        let before = if ig.merged.is_empty() {
+        let kept = match chain.feature() {
+            Some(_) => "Its file stays as it is",
+            None => "Its issue stays open",
+        };
+        let before = if merged.is_empty() {
             "the default branch".to_string()
         } else {
-            crate::pipeline::ticket_list(&ig.merged)
+            chain.labels_of(merged)
         };
-        Some(format!(
+        format!(
             "Pipeline: {stage} needs you. {} conflicts with {before} in {}. \
-             Go on without #{}? Its issue stays open and its worktree and branch stay.",
-            heading.unwrap_or_else(|| format!("#{}", c.ticket)),
+             Go on without {label}? {kept} and its worktree and branch stay.",
+            heading.unwrap_or_else(|| label.clone()),
             c.paths.join(", "),
-            c.ticket
-        ))
+        )
     }
 
     /// Logs what each held piece of work waits for, and asks about all of them.
@@ -4372,8 +4519,9 @@ impl App {
         if let Some(c) = ig.conflict.take() {
             ig.skipped.push(c.ticket);
             self.chain_changed = true;
-            let n = c.ticket;
-            self.pipeline_log(None, format!("{name}: integrating again without #{n}"));
+            let label = self.chain.as_ref().map(|chain| chain.label_of(c.ticket));
+            let label = label.unwrap_or_default();
+            self.pipeline_log(None, format!("{name}: integrating again without {label}"));
             self.start_integration();
         } else {
             self.pipeline_log(
@@ -4437,6 +4585,9 @@ impl App {
     }
 
     pub fn stop_pipeline(&mut self) {
+        if self.starting.take().is_some() {
+            return self.pipeline_log(None, "stopped before it started".into());
+        }
         let Some(chain) = &self.chain else {
             return self.pipeline_log(None, "nothing to stop".into());
         };
@@ -5050,6 +5201,11 @@ fn is_heading(line: &str) -> bool {
 }
 
 /// Why each of `skips` isn't worked, in one line.
+/// The feature `tickets` belong to, when they are local: a stage works one feature's.
+fn feature_of(tickets: &[Ticket]) -> Option<&str> {
+    tickets.first()?.name().feature
+}
+
 fn reasons(skips: &[Skip]) -> String {
     let reasons: Vec<&str> = skips.iter().map(|s| s.reason.as_str()).collect();
     reasons.join("; ")
@@ -5217,6 +5373,7 @@ mod tests {
                 parents: vec![],
                 unlabelled: false,
                 open_blockers: Some(Default::default()),
+                local: None,
             };
             app.apply_ticket_list(&listing, Ok(vec![ticket].into()));
             assert!(
@@ -5864,6 +6021,7 @@ role = "Ren"
                 RunAction::Agent(AgentAction::Cancel { .. })
                 | RunAction::Agent(AgentAction::CancelRun { .. })
                 | RunAction::Ticket(TicketAction::List { .. })
+                | RunAction::Ticket(TicketAction::ReadyPlans { .. })
                 | RunAction::Ticket(TicketAction::Prepare { .. })
                 | RunAction::Ticket(TicketAction::Ship { .. })
                 | RunAction::Worktree(WorktreeAction::Prepare { .. })
@@ -7082,6 +7240,7 @@ role = "qa"
             parents: Vec::new(),
             unlabelled: false,
             open_blockers: Some(Default::default()),
+            local: None,
         }
     }
 
@@ -8677,6 +8836,7 @@ role = "rev"
         TicketList {
             tickets,
             skips: skips.iter().map(skip).collect(),
+            about: None,
         }
     }
 

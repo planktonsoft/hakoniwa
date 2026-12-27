@@ -19,6 +19,7 @@ mod metrics;
 mod micro_studio;
 mod notify;
 mod pipeline;
+mod plans;
 mod policy;
 mod prompt;
 mod sanitize;

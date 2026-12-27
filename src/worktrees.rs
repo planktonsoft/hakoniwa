@@ -1,5 +1,6 @@
 //! Ticket worktrees: with `[worktrees]`, each `per_ticket` ticket is worked in a git
-//! worktree of its own, `<dir>/issue-<n>` on branch `hakoniwa/issue-<n>`.
+//! worktree of its own, `<dir>/issue-<n>` on branch `hakoniwa/issue-<n>`. A local ticket's are
+//! `<dir>/plan-<feature>-<n>` and `hakoniwa/plan-<feature>-<n>`, as every feature has a ticket 1.
 //!
 //! The app core never touches git. It asks with
 //! [`crate::app::WorktreeAction::Prepare`] and [`crate::app::WorktreeAction::Remove`];
@@ -25,8 +26,9 @@ use std::process::Command;
 use std::sync::mpsc;
 
 use crate::config::WorktreesConfig;
-use crate::pipeline::Conflict;
-use crate::ship::{Tools, branch_name, run};
+use crate::pipeline::{Conflict, TicketRef};
+use crate::plans::Feature;
+use crate::ship::{Tools, run};
 
 /// Lines of a failed setup's output kept for the log.
 const SETUP_TAIL: usize = 5;
@@ -47,6 +49,9 @@ pub struct WorktreeRequest {
     /// The main checkout, where `git worktree` runs and `copy` files come from.
     pub project: PathBuf,
     pub ticket: u64,
+    /// The feature the ticket (or, for an integration, each of its tickets) belongs to, when
+    /// it is local.
+    pub feature: Option<String>,
     pub path: PathBuf,
     pub base: Base,
     /// Files copied from the project into a new worktree, relative to both.
@@ -62,8 +67,22 @@ pub struct WorktreeRequest {
     pub env: Vec<(String, String)>,
     /// A new slot's ports, `(first, count)`, to check nobody else listens on them.
     pub probe: Option<(u16, u16)>,
-    /// The branch, when not the ticket's own `hakoniwa/issue-<n>`: the integration's.
+    /// The branch, when not the ticket's own ([`TicketRef::branch`]): the integration's.
     pub branch: Option<String>,
+}
+
+impl WorktreeRequest {
+    /// Ticket `number`, of the feature this is for.
+    fn ticket_named(&self, number: u64) -> TicketRef<'_> {
+        TicketRef {
+            feature: self.feature.as_deref(),
+            number,
+        }
+    }
+
+    fn name(&self) -> TicketRef<'_> {
+        self.ticket_named(self.ticket)
+    }
 }
 
 /// The branch the integration worktree merges the tickets on.
@@ -99,16 +118,16 @@ fn sanitize(name: &str, keep: &[char], sep: char) -> String {
 /// The env every run for ticket `ticket` gets, in slot `slot`: Hakoniwa's own variables,
 /// then `[worktrees.env]` with its placeholders filled in (it may override them). `None`
 /// when the slot's ports would go past 65535.
-pub fn ticket_env(
+pub fn ticket_env<'a>(
     cfg: &WorktreesConfig,
     project: &Path,
-    ticket: u64,
+    ticket: impl Into<TicketRef<'a>>,
     slot: u32,
     path: &Path,
 ) -> Option<Vec<(String, String)>> {
-    let id = ticket.to_string();
-    let unit = format!("issue-{ticket}");
-    unit_env(cfg, project, (&id, &unit, &branch_name(ticket)), slot, path)
+    let ticket = ticket.into();
+    let (id, unit) = (ticket.number.to_string(), ticket.unit());
+    unit_env(cfg, project, (&id, &unit, &ticket.branch()), slot, path)
 }
 
 /// The env of the integration worktree: as a ticket's, with `HAKONIWA_TICKET=integration`
@@ -301,10 +320,7 @@ fn ensure_gated(tools: &Tools, req: &WorktreeRequest, gate: &Gate) -> Result<Rea
         req,
         gate,
         path: req.path.to_string_lossy().into_owned(),
-        branch: req
-            .branch
-            .clone()
-            .unwrap_or_else(|| branch_name(req.ticket)),
+        branch: req.branch.clone().unwrap_or_else(|| req.name().branch()),
         notes: Vec::new(),
     };
     let default_branch = making.prepare()?;
@@ -425,7 +441,7 @@ impl Making<'_> {
         if !self.may_hold_work()? {
             return Ok("its setup hadn't finished, so it was made again".to_string());
         }
-        keep_work(self.tools, &self.req.path, self.req.ticket)?;
+        keep_work(self.tools, &self.req.path, self.req.name())?;
         Ok(format!(
             "left by an earlier run, so it was made again; its work is on {}",
             self.branch
@@ -485,7 +501,7 @@ impl Making<'_> {
         let who = self.req.branch.clone();
         let reason = format!(
             "hakoniwa {}",
-            who.unwrap_or_else(|| format!("#{}", self.req.ticket))
+            who.unwrap_or_else(|| self.req.name().label())
         );
         let add = ["worktree", "add", "--quiet", "--lock", "--reason", &reason];
         let local = format!("refs/heads/{branch}");
@@ -616,19 +632,19 @@ fn unfinished(tools: &Tools, path: &Path) -> Result<Option<&'static str>, String
     .map(|(_, what)| what))
 }
 
-/// Puts what a worktree about to be made again holds on ticket `n`'s branch. An error means
+/// Puts what a worktree about to be made again holds on `ticket`'s branch. An error means
 /// it couldn't without losing or garbling something: the worktree must then stay.
-fn keep_work(tools: &Tools, path: &Path, n: u64) -> Result<(), String> {
+fn keep_work(tools: &Tools, path: &Path, ticket: TicketRef) -> Result<(), String> {
     check_nothing_unfinished(tools, path)?;
     // Moving the branch to where the worktree is must not drop commits the branch has.
     let git = |args: &[&str]| run(&tools.git, path, args);
-    let local = format!("refs/heads/{}", branch_name(n));
+    let local = format!("refs/heads/{}", ticket.branch());
     if git(&["rev-parse", "--verify", "--quiet", &local]).is_ok()
         && git(&["merge-base", "--is-ancestor", &local, "HEAD"]).is_err()
     {
         return Err(unsaved_work("off its branch"));
     }
-    commit_leftovers(tools, path, n)
+    commit_leftovers(tools, path, ticket)
         .map(|_| ())
         .map_err(|e| format!("{}\n{e}", unsaved_work("git couldn't commit")))
 }
@@ -741,7 +757,7 @@ pub struct Cleaned {
     pub warnings: Vec<String>,
 }
 
-/// Removes every Hakoniwa worktree (`issue-<n>`, `integration`) under the request's `dir`,
+/// Removes every Hakoniwa worktree (`issue-<n>`, `plan-<feature>-<n>`, `integration`) under the request's `dir`,
 /// each after its teardown, which gets the worktree's own env from its `ticket.env`. One
 /// with changes, or whose teardown failed, is kept unless `force`. Branches stay.
 #[cfg(test)]
@@ -772,10 +788,17 @@ fn clean(tools: &Tools, req: &CleanRequest, gate: &Gate) -> Result<Cleaned, Stri
 /// The folder name of the worktree at `path`, if it is one Hakoniwa makes in `dir`.
 fn our_worktree<'a>(path: &'a Path, dir: &Path) -> Option<&'a str> {
     let name = path.file_name()?.to_str()?;
-    let is_ticket = name
-        .strip_prefix("issue-")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    (path.parent() == Some(dir) && (is_ticket || name == "integration")).then_some(name)
+    (path.parent() == Some(dir) && is_our_name(name)).then_some(name)
+}
+
+/// `integration`, or a ticket's [`TicketRef::unit`].
+fn is_our_name(name: &str) -> bool {
+    let is_number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let is_issue = name.strip_prefix("issue-").is_some_and(is_number);
+    let plan = name.strip_prefix("plan-").and_then(|p| p.rsplit_once('-'));
+    let is_feature = |name: &str| Feature::parse(name).is_some();
+    let is_local = plan.is_some_and(|(feature, n)| is_feature(feature) && is_number(n));
+    is_issue || is_local || name == "integration"
 }
 
 /// Removes the worktree at `path`, and notes in `out` how that went.
@@ -844,32 +867,32 @@ fn identity(tools: &Tools, dir: &Path) -> Vec<&'static str> {
     ]
 }
 
-/// Commits what ticket `n` left uncommitted in its worktree, on its branch. `true` when
+/// Commits what `ticket` left uncommitted in its worktree, on its branch. `true` when
 /// there was some. If its agent left the worktree on another branch or a detached HEAD,
 /// the ticket's branch is moved there first, as shipping does: that is where its work is.
-fn commit_leftovers(tools: &Tools, dir: &Path, n: u64) -> Result<bool, String> {
+fn commit_leftovers(tools: &Tools, dir: &Path, ticket: TicketRef) -> Result<bool, String> {
     if !dir.join(".git").exists() {
         return Ok(false); // its folder is gone; its branch has what was committed
     }
     let git = |args: &[&str]| run(&tools.git, dir, args);
-    let branch = branch_name(n);
+    let branch = ticket.branch();
     let current = git(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
     if current.as_ref() != Ok(&branch) {
         git(&["switch", "--quiet", "-C", &branch])?;
     }
-    commit_everything(tools, dir, n)
+    commit_everything(tools, dir, ticket)
 }
 
-/// Commits everything uncommitted in ticket `n`'s worktree where it is. `false` when there
+/// Commits everything uncommitted in `ticket`'s worktree where it is. `false` when there
 /// was nothing.
-fn commit_everything(tools: &Tools, dir: &Path, n: u64) -> Result<bool, String> {
+fn commit_everything(tools: &Tools, dir: &Path, ticket: TicketRef) -> Result<bool, String> {
     let git = |args: &[&str]| run(&tools.git, dir, args);
     git(&["add", "--all"])?;
     if git(&["diff", "--cached", "--quiet"]).is_ok() {
         return Ok(false);
     }
-    let refs = format!("Refs #{n}");
-    let msg = format!("Work on #{n} left uncommitted");
+    let refs = ticket.trailer();
+    let msg = format!("Work on {} left uncommitted", ticket.label());
     let args = [
         &identity(tools, dir)[..],
         &["commit", "--quiet", "-m", &msg, "-m", &refs],
@@ -895,7 +918,7 @@ fn integrate_gated(
     gate: &Gate,
 ) -> Result<Integrated, Failure> {
     let mut ready = start_integration(tools, req, gate)?;
-    let (merged, conflict) = merge_tickets(tools, &ready.path, &req.tickets)?;
+    let (merged, conflict) = merge_tickets(tools, &ready.path, req)?;
     let test = test_merged(req, conflict.as_ref(), gate, &mut ready.notes)?;
     let sha = run(&tools.git, &ready.path, &["rev-parse", "HEAD"])?;
     Ok(Integrated {
@@ -910,7 +933,7 @@ fn integrate_gated(
 /// Commits what each ticket left uncommitted, and gets the integration worktree ready on
 /// its base.
 fn start_integration(tools: &Tools, req: &IntegrateRequest, gate: &Gate) -> Result<Ready, Failure> {
-    let mut notes = commit_tickets(tools, &req.tickets)?;
+    let mut notes = commit_tickets(tools, req)?;
     // Setup runs once the tickets are merged, so it sees what they changed (dependencies,
     // migrations) and `git clean` doesn't undo it.
     let made = WorktreeRequest {
@@ -925,11 +948,15 @@ fn start_integration(tools: &Tools, req: &IntegrateRequest, gate: &Gate) -> Resu
 }
 
 /// Commits what each ticket left uncommitted, and says for which there was some.
-fn commit_tickets(tools: &Tools, tickets: &[(u64, PathBuf)]) -> Result<Vec<String>, String> {
+fn commit_tickets(tools: &Tools, req: &IntegrateRequest) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
-    for (n, dir) in tickets {
-        if commit_leftovers(tools, dir, *n)? {
-            notes.push(format!("committed what #{n} left uncommitted"));
+    for (n, dir) in &req.tickets {
+        let ticket = req.worktree.ticket_named(*n);
+        if commit_leftovers(tools, dir, ticket)? {
+            notes.push(format!(
+                "committed what {} left uncommitted",
+                ticket.label()
+            ));
         }
     }
     Ok(notes)
@@ -955,12 +982,12 @@ fn reset_to_base(
 fn merge_tickets(
     tools: &Tools,
     dir: &Path,
-    tickets: &[(u64, PathBuf)],
+    req: &IntegrateRequest,
 ) -> Result<(Vec<u64>, Option<Conflict>), String> {
     let id = identity(tools, dir);
     let mut merged = Vec::new();
-    for (n, _) in tickets {
-        let conflict = merge_ticket(tools, dir, &id, *n)?;
+    for (n, _) in &req.tickets {
+        let conflict = merge_ticket(tools, dir, &id, req.worktree.ticket_named(*n))?;
         if conflict.is_some() {
             return Ok((merged, conflict));
         }
@@ -969,15 +996,15 @@ fn merge_tickets(
     Ok((merged, None))
 }
 
-/// Merges ticket `n`'s branch. A merge that conflicts is aborted.
+/// Merges `ticket`'s branch. A merge that conflicts is aborted.
 fn merge_ticket(
     tools: &Tools,
     dir: &Path,
     id: &[&str],
-    n: u64,
+    ticket: TicketRef,
 ) -> Result<Option<Conflict>, String> {
-    let branch = branch_name(n);
-    let msg = format!("Merge #{n} ({branch})");
+    let (label, branch) = (ticket.label(), ticket.branch());
+    let msg = format!("Merge {label} ({branch})");
     let merge = [
         "merge",
         "--quiet",
@@ -997,9 +1024,12 @@ fn merge_ticket(
         .collect();
     let _ = run(&tools.git, dir, &["merge", "--abort"]);
     if paths.is_empty() {
-        return Err(format!("couldn't merge #{n}: {e}"));
+        return Err(format!("couldn't merge {label}: {e}"));
     }
-    Ok(Some(Conflict { ticket: n, paths }))
+    Ok(Some(Conflict {
+        ticket: ticket.number,
+        paths,
+    }))
 }
 
 /// Sets the integration worktree up, then runs the suite, if there is one. Does nothing
@@ -1202,6 +1232,7 @@ mod tests {
         WorktreeRequest {
             project: project.to_path_buf(),
             ticket,
+            feature: None,
             path: project.join(format!(".worktrees/issue-{ticket}")),
             base: Base::Default { or_head: false },
             copy: Vec::new(),
@@ -1515,6 +1546,26 @@ mod tests {
         assert_eq!(slot_ports(&high, 52), Some(65_520), "ports 65520-65529");
         assert_eq!(slot_ports(&high, 53), None, "would need 65530-65539");
         assert!(ticket_env(&high, Path::new("/p"), 1, 53, path).is_none());
+    }
+
+    #[test]
+    fn a_cleanup_takes_only_the_worktrees_hakoniwa_names() {
+        let ours =
+            |name: &str| our_worktree(&Path::new("/w").join(name), Path::new("/w")).is_some();
+        for name in ["issue-12", "plan-auth-2", "plan-add-2fa-1", "integration"] {
+            assert!(ours(name), "{name}");
+        }
+        for name in [
+            "team",
+            "issue-",
+            "issue-x",
+            "plan-2",
+            "plan-auth",
+            "plan-Auth-2",
+            "plan--2",
+        ] {
+            assert!(!ours(name), "{name}");
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fmt, fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use ratatui::style::Color;
@@ -528,6 +528,13 @@ impl AgentConfig {
     }
 }
 
+impl StudioConfig {
+    /// The folder with local tickets, as configured; `None` when tickets are GitHub issues.
+    pub fn local_plans(&self) -> Option<&Path> {
+        (self.tickets == TicketSource::Local).then_some(self.plans_dir.as_path())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StudioConfig {
     pub title: String,
@@ -554,12 +561,71 @@ pub struct StudioConfig {
     pub permission_mode: PermissionMode,
     pub agents: Vec<AgentConfig>,
     pub pipeline: Vec<PipelineStageConfig>,
+    /// `[studio] tickets`: where a `per_ticket` stage's tickets come from.
+    pub tickets: TicketSource,
+    /// `[studio] plans_dir`: with local tickets, the folder the features are in, relative to
+    /// the project unless it is a full path.
+    pub plans_dir: PathBuf,
     /// `[worktrees]`: when set, a `per_ticket` stage works each ticket in a git worktree of
     /// its own instead of the agent's folder.
     pub worktrees: Option<WorktreesConfig>,
     pub permissions: PermissionsConfig,
     /// `[pricing]`: your own prices per model. Empty without one.
     pub pricing: PriceTable,
+}
+
+/// `tickets`: where a `per_ticket` stage's tickets come from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TicketSource {
+    /// The repository's GitHub issues.
+    #[default]
+    Github,
+    /// The ticket files under `plans_dir`.
+    Local,
+}
+
+impl TicketSource {
+    fn parse(raw: &str) -> Result<Self, ConfigError> {
+        match raw {
+            "github" => Ok(Self::Github),
+            "local" => Ok(Self::Local),
+            _ => Err(ConfigError::new(format!(
+                "invalid studio.tickets '{raw}' (expected \"github\" or \"local\")"
+            ))),
+        }
+    }
+}
+
+/// `plans_dir`. Git is told to leave this folder alone, so it can't be the project itself, and
+/// a `..` would hide where it really is.
+fn parse_plans_dir(tbl: &Table) -> Result<Option<PathBuf>, ConfigError> {
+    let raw = not_blank(opt_str(tbl, "plans_dir")?, || {
+        "studio.plans_dir cannot be empty; give a folder or leave it out for .scratch".into()
+    })?;
+    let Some(dir) = raw.map(|d| PathBuf::from(d.trim())) else {
+        return Ok(None);
+    };
+    let named = |c: Component| matches!(c, Component::Normal(_));
+    if !dir.components().any(named) || dir.components().any(|c| c == Component::ParentDir) {
+        return Err(ConfigError::new(format!(
+            "studio.plans_dir '{}' must be a folder of its own, without '..' (a full path may \
+             point outside the project)",
+            dir.display()
+        )));
+    }
+    Ok(Some(dir))
+}
+
+/// Local tickets can be worked, but not shipped yet (#202).
+fn check_local_tickets(cfg: &mut StudioConfig, _: &Table, _: &str) -> Result<(), ConfigError> {
+    let ships = cfg.pipeline.iter().position(|s| s.ship);
+    match ships.filter(|_| cfg.tickets == TicketSource::Local) {
+        Some(i) => Err(ConfigError::new(format!(
+            "pipeline[{i}].ship isn't supported yet with studio.tickets = \"local\"; leave ship \
+             out, or use tickets = \"github\""
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// `permission_mode`: what the runs Hakoniwa starts may do without asking.
@@ -703,7 +769,8 @@ impl UsdPerMillion {
 /// `[worktrees]`: where ticket worktrees go and how a new one is got ready.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreesConfig {
-    /// Ticket worktrees go to `<dir>/issue-<n>`, relative to the project.
+    /// Ticket worktrees go to `<dir>/issue-<n>` (a local ticket's to
+    /// `<dir>/plan-<feature>-<n>`), relative to the project.
     pub dir: PathBuf,
     /// Files copied from the project into a new worktree before setup (gitignored ones,
     /// like `.env`), relative to the project.
@@ -762,6 +829,8 @@ impl Default for StudioConfig {
             budget_usd: None,
             max_parallel_runs: None,
             permission_mode: PermissionMode::Default,
+            tickets: TicketSource::Github,
+            plans_dir: PathBuf::from(".scratch"),
             notify: true,
             agents: vec![
                 AgentConfig {
@@ -937,6 +1006,7 @@ const SECTIONS: &[Key<StudioConfig>] = &[
         Ok(())
     },
     check_parallel_stages,
+    check_local_tickets,
     |cfg, doc, _| {
         cfg.permission_mode = studio_permission_mode(doc, &cfg.agents)?;
         Ok(())
@@ -992,6 +1062,14 @@ const STUDIO_KEYS: &[Key<StudioConfig>] = &[
     |o, t, _| {
         let expected = "expected 'max_parallel_runs' to be a number of runs at once (1 or more)";
         o.max_parallel_runs = opt(t, "max_parallel_runs", |i| int(i, 1..), || expected.into())?;
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.tickets, opt_with(t, "tickets", TicketSource::parse)?);
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.plans_dir, parse_plans_dir(t)?);
         Ok(())
     },
     |o, t, _| {
@@ -1848,6 +1926,50 @@ mod tests {
         modes(
             "[studio]\npermission_mode = \"default\"\n[[agents]]\nid = \"a\"\nharness = \"codex\"\n",
         );
+    }
+
+    #[test]
+    fn local_tickets_are_a_setting_that_leaves_github_the_default() {
+        let read = |studio: &str| StudioConfig::parse_toml(&format!("[studio]\n{studio}\n"));
+        let plans = |studio: &str| read(studio).unwrap().local_plans().map(Path::to_path_buf);
+        assert_eq!(plans(""), None);
+        assert_eq!(plans("tickets = \"github\"\nplans_dir = \"plans\""), None);
+        assert_eq!(plans("tickets = \"local\""), Some(".scratch".into()));
+        assert_eq!(
+            plans("tickets = \"local\"\nplans_dir = \" docs/plans \""),
+            Some("docs/plans".into())
+        );
+        for (studio, why) in [
+            ("tickets = \"gitlab\"", "invalid studio.tickets 'gitlab'"),
+            ("tickets = \"Local\"", "invalid studio.tickets 'Local'"),
+            ("plans_dir = \"\"", "studio.plans_dir cannot be empty"),
+            ("plans_dir = \"  \"", "studio.plans_dir cannot be empty"),
+            (
+                "plans_dir = \".\"",
+                "studio.plans_dir '.' must be a folder of its own",
+            ),
+            (
+                "plans_dir = \"/\"",
+                "studio.plans_dir '/' must be a folder of its own",
+            ),
+            ("plans_dir = \"a/..\"", "without '..'"),
+        ] {
+            let e = read(studio).unwrap_err().to_string();
+            assert!(e.contains(why), "{studio}: {e}");
+        }
+    }
+
+    #[test]
+    fn shipping_local_tickets_is_refused_until_it_is_supported() {
+        let read = |tickets: &str| {
+            StudioConfig::parse_toml(&format!(
+                "[studio]\ntickets = \"{tickets}\"\n\
+                 [[pipeline]]\nname = \"tdd\"\nper_ticket = true\nship = true\n"
+            ))
+        };
+        assert!(read("github").is_ok());
+        let e = read("local").unwrap_err().to_string();
+        assert!(e.contains("pipeline[0].ship isn't supported yet"), "{e}");
     }
 
     #[test]
