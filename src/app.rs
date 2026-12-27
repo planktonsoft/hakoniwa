@@ -24,7 +24,7 @@ use crate::{
     skills::{Skill, SkillIndex},
     studio_renderer::{IsometricAgent, WALK_SPEED},
     tickets::TicketList,
-    usage::{Cost, Tokens, UsageDelta, UsageTotal},
+    usage::{BudgetState, Cost, Tokens, UsageDelta, UsageTotal},
     worktrees::{Base, Cleaned, Failure, Integrated, Ready, WorktreeAnswer},
 };
 
@@ -2017,10 +2017,15 @@ impl App {
             .is_some_and(|c| self.stages[c.stage].parallel())
     }
 
-    /// Whether `[studio] budget_usd` is spent: no new ticket or fix round starts.
+    /// Where the total the header shows stands against `[studio] budget_usd`. Once that is
+    /// spent, no new ticket or fix round starts.
+    fn budget_state(&self) -> BudgetState {
+        self.total_usage().against(self.budget_usd)
+    }
+
+    /// Whether the budget is spent, whatever it leaves out.
     fn budget_spent(&self) -> bool {
-        self.budget_usd
-            .is_some_and(|b| self.total_usage().priced_usd() >= b)
+        self.budget_state() != BudgetState::NotSpent
     }
 
     /// Checks every stage has an agent that can run it, and every reviewer exists.
@@ -3669,10 +3674,10 @@ impl App {
             return;
         };
         let max = stage.max_fix_rounds;
-        let budget_spent = self.budget_spent();
+        let budget = self.budget_state();
         let unit = self.chain.as_mut().and_then(|c| c.unit_mut(ticket));
         let Some((_, review)) = unit else { return };
-        let note = match review.next_step(&stage, budget_spent) {
+        let note = match review.next_step(&stage, budget) {
             NextStep::Nits(nits) => return self.send_for_nits(ticket, &nits),
             NextStep::Pass => {
                 review.passed = true;
@@ -3778,19 +3783,31 @@ impl App {
         main && in_flight(stage, tickets) == 0 && (!to_start || self.budget_spent())
     }
 
-    /// Takes the tickets the budget left no room for out of the stage.
+    /// Takes the tickets the budget left no room for out of the stage, saying which harnesses'
+    /// usage the budget leaves out.
     fn leave_unstarted(&mut self) {
+        let (Some(budget), BudgetState::Spent(unpriced)) = (self.budget_usd, self.budget_state())
+        else {
+            return;
+        };
         let reviewed = self.reviewed();
-        let budget = self.budget_usd.unwrap_or_default();
+        let note = format!(
+            "not started: the budget (${budget:.2}{}) is spent",
+            unpriced.excluded(", ", "")
+        );
         let mut left = 0;
         let tickets = self.chain.iter_mut().flat_map(|c| &mut c.tickets).flatten();
         for t in tickets.filter(|t| t.unstarted(reviewed)) {
-            t.failed = Some(format!("not started: the budget (${budget:.2}) is spent"));
+            t.failed = Some(note.clone());
             left += 1;
         }
         if left > 0 {
             let s = plural(left);
-            self.pipeline_log(None, format!("budget spent: {left} ticket{s} not started"));
+            let excl = unpriced.excluded(" (", ")");
+            self.pipeline_log(
+                None,
+                format!("budget spent{excl}: {left} ticket{s} not started"),
+            );
         }
     }
 
@@ -7830,13 +7847,51 @@ role = "rev"
     fn once_the_budget_is_spent_a_pool_starts_no_new_ticket_or_fix_round() {
         let usd = crate::usage::Usd::parse(1.5).unwrap();
         for cost in [Cost::Reported(usd), Cost::Estimated(usd)] {
-            a_pool_stops_once_it_spent(cost);
+            a_pool_stops_once_it_spent(
+                pool_app("budget_usd = 1.0"),
+                cost,
+                "blocked by Ren; no fix round, the budget is spent",
+                "budget spent: 1 ticket not started",
+                "not started: the budget ($1.00) is spent",
+            );
         }
     }
 
-    /// A pool with a budget of $1 whose first run says it used `cost`, which is more.
-    fn a_pool_stops_once_it_spent(cost: Cost) {
-        let mut app = pool_app("budget_usd = 1.0");
+    #[test]
+    fn a_pool_stopped_by_the_budget_says_which_harnesses_that_leaves_out() {
+        let mut app = budget_app_with_codex();
+        codex_works_unpriced(&mut app);
+        a_pool_stops_once_it_spent(
+            app,
+            Cost::reported(Some(1.5)),
+            "blocked by Ren; no fix round, the budget (excl. Codex) is spent",
+            "budget spent (excl. Codex): 1 ticket not started",
+            "not started: the budget ($1.00, excl. Codex) is spent",
+        );
+    }
+
+    /// A pool with a budget of $1, and a Codex agent outside the pipeline.
+    fn budget_app_with_codex() -> App {
+        pool_app(
+            "budget_usd = 1.0\n\n[[agents]]\nid = \"cody\"\nname = \"Cody\"\nharness = \"codex\"",
+        )
+    }
+
+    /// Codex says it used a lot, without a cost.
+    fn codex_works_unpriced(app: &mut App) {
+        app.apply_run_update(&crate::dispatch::RunUpdate::Usage {
+            agent: "cody".into(),
+            usage: UsageDelta {
+                tokens: Tokens::new(900_000_000, 0, 90_000_000),
+                cost: Cost::Unpriced,
+            },
+        });
+    }
+
+    /// Runs `app`, a pool with a budget of $1, whose first run says it used `cost`, which is
+    /// more. Expects these messages: why a blocked review is `held`, the `log` line about the
+    /// tickets not started, and the `note` on each of them.
+    fn a_pool_stops_once_it_spent(mut app: App, cost: Cost, held: &str, log: &str, note: &str) {
         let list = up_to_tickets(&mut app);
         app.apply_ticket_list(
             &list,
@@ -7861,25 +7916,16 @@ role = "rev"
         assert!(runs_with_folders(&mut app).is_empty(), "no fix round");
         assert!(has_log(
             &app,
-            "[Pipeline] #2 B: blocked by Ren; no fix round, the budget is spent; you decide"
+            &format!("[Pipeline] #2 B: {held}; you decide")
         ));
         // What was out finishes; then you decide, told what didn't start.
         finish(&mut app, "dev", &one, true, "Did A.");
         let (r1, _) = run_of(&runs_with_folders(&mut app), "rev");
         finish(&mut app, "rev", &r1, true, "Fine.\nVerdict: pass");
-        assert!(has_log(
-            &app,
-            "[Pipeline] budget spent: 1 ticket not started"
-        ));
+        assert!(has_log(&app, &format!("[Pipeline] {log}")));
         let gate = app.current_approval().unwrap().summary.clone();
-        assert!(
-            gate.contains("#3 C: not started: the budget ($1.00) is spent"),
-            "{gate}"
-        );
-        assert!(
-            gate.contains("#2 B: blocked by Ren; no fix round"),
-            "{gate}"
-        );
+        assert!(gate.contains(&format!("#3 C: {note}")), "{gate}");
+        assert!(gate.contains(&format!("#2 B: {held}")), "{gate}");
         app.approve(false);
         assert!(app.chain.is_none());
     }
@@ -7972,6 +8018,40 @@ role = "rev"
             gate.contains("#1 A: not started: the budget ($1.00) is spent"),
             "{gate}"
         );
+    }
+
+    #[test]
+    fn a_pool_stage_reached_with_the_budget_spent_says_what_that_leaves_out() {
+        let mut app = budget_app_with_codex();
+        let list = up_to_tickets(&mut app);
+        codex_works_unpriced(&mut app);
+        app.apply_run_update(&crate::dispatch::RunUpdate::Usage {
+            agent: "dev".into(),
+            usage: UsageDelta {
+                cost: Cost::reported(Some(1.5)),
+                ..Default::default()
+            },
+        });
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")].into()));
+        assert!(worktrees_asked(&mut app).is_empty());
+        assert!(has_log(
+            &app,
+            "[Pipeline] budget spent (excl. Codex): 2 tickets not started"
+        ));
+        let gate = app.current_approval().unwrap().summary.clone();
+        assert!(
+            gate.contains("#1 A: not started: the budget ($1.00, excl. Codex) is spent"),
+            "{gate}"
+        );
+    }
+
+    #[test]
+    fn unpriced_usage_alone_never_spends_the_budget() {
+        let mut app = budget_app_with_codex();
+        let list = up_to_tickets(&mut app);
+        codex_works_unpriced(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")].into()));
+        assert_eq!(worktrees_asked(&mut app).len(), 2, "both tickets start");
     }
 
     #[test]

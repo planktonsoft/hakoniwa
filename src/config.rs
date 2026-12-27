@@ -542,7 +542,8 @@ pub struct StudioConfig {
     /// Activity log entries kept for scrolling back (at least 1).
     pub log_history: usize,
     /// Optional USD spend limit for the studio session: the header warns as it is approached,
-    /// and once it is spent a pipeline starts no new ticket or fix round.
+    /// and once it is spent a pipeline starts no new ticket or fix round. Reported and estimated
+    /// cost count; unpriced usage doesn't.
     pub budget_usd: Option<f64>,
     /// `[studio] max_parallel_runs`: the most agent runs, setups and teardowns at once.
     /// `None` means [`default_run_cap`].

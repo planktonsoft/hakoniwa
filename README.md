@@ -85,7 +85,7 @@ auto_spawn_agents = true     # an unknown agent id in an event gets its own char
 idle_lounge_secs = 120       # quiet this long -> walk to the Lounge (0 = never)
 log_history = 200            # activity log entries kept for scrolling back
 notify = true                # desktop notification and bell on approvals and pipeline stops
-budget_usd = 20.0            # optional: the header warns near it; once spent, no new ticket or fix round
+budget_usd = 20.0            # optional: the header warns near it; once spent, no new ticket or fix round (unpriced usage isn't counted)
 max_parallel_runs = 4        # most agent runs, setups and teardowns at once (default: half the cores)
 permission_mode = "default"  # what runs may do without asking: default | accept-edits | auto
 
@@ -612,7 +612,7 @@ reviewers = ["ren"]
 Two limits apply across everything Hakoniwa runs:
 
 - **`[studio] max_parallel_runs`** caps the agent runs (pipeline and `/run`), `setup` and `teardown` commands, and the integration's suite, going at once. It defaults to half the machine's cores (at least one), since each ticket usually starts builds and tests of its own. Runs over it wait in order, and the log says `waiting: 4 runs already going (max_parallel_runs)`. Hakoniwa can't see free memory, so set it lower for memory-hungry projects.
-- **`[studio] budget_usd`**: once the runs' cost, reported or [estimated](#prices-pricing), reaches it, no new ticket and no new fix round starts. What is out finishes. A review that would send work back is held instead, and a parallel stage then asks you, listing the tickets it didn't start (`budget spent: 2 tickets not started`). Unpriced usage doesn't count.
+- **`[studio] budget_usd`**: once the runs' cost, reported or [estimated](#prices-pricing), reaches it, no new ticket and no new fix round starts. What is out finishes. A review that would send work back is held instead, and a parallel stage then asks you, listing the tickets it didn't start (`budget spent: 2 tickets not started`). The header's warning and this stop both count reported and estimated cost. Unpriced usage isn't counted; the header and the stop messages name its harnesses instead (`$0.40 excl. Codex`, `budget spent (excl. Codex): 2 tickets not started`). A team with only unpriced usage never reaches its budget.
 
 Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending or skipped, `▶` active, `✓` done or `✗` failed, and who is on it: the agents at work on it now, else the one whose event reported it, else those it is assigned to. A failed run fails its stage and stops the chain (except a pool's, see above). `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs (only the chain's: an agent's own `/run` prompts are left alone). The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
 
