@@ -379,7 +379,7 @@ Before each run starts, the agent's `skills` are put where its harness reads ski
 
 - **Approvals:** the run gets Hakoniwa's hooks, permission requests included, so you answer every tool permission with `Y`/`N` in the approval bar. A request nobody answers in 120 seconds is denied, and Claude carries on without that tool. You don't need `hakoniwa connect` for this. If the project is connected too, its hooks stand down inside a run, so nothing shows up twice.
 - **One run per agent:** a prompt for a busy agent waits in its queue and starts when the current run ends.
-- **Sessions:** each run is recorded in `.hakoniwa/runs.jsonl` with its session id, result, exit code and cost, reported or estimated (and for Codex, what its session has used, so a resumed run counts only its own tokens). `/resume` picks up the agent's last session, even after Hakoniwa restarts.
+- **Sessions:** each run is recorded in `.hakoniwa/runs.jsonl` with its session id, result, exit code and cost, reported or estimated (and for Codex, what its session has used, so a resumed run counts only its own tokens). `started_at_ms` is when its process started (Unix time in milliseconds), `duration_ms` how long it took, and `queued_ms` how long it waited before that, behind the agent's current run or `max_parallel_runs`; the wait isn't part of `duration_ms`. Runs recorded by an older version don't have these three. `/resume` picks up the agent's last session, even after Hakoniwa restarts.
 - **Stopping:** `/cancel` stops the run and everything it started. Quitting Hakoniwa stops every run.
 
 The same from a terminal or script. It waits for the run and prints the result; the exit code is 0 when it succeeded:

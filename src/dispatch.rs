@@ -24,7 +24,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -940,6 +940,15 @@ pub struct RunRecord {
     /// that: a later run of the session counts from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_tokens: Option<Tokens>,
+    /// When the run's process started, in Unix time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    /// How long the run took, from its process's start to its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// How long the run waited before that, from when it was handed over. Not in `duration_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_ms: Option<u64>,
     /// Why a failed run failed: the end of its stderr.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -1230,10 +1239,46 @@ enum Msg {
     Eof(u64),
 }
 
+/// A run handed over to the dispatcher.
+struct Submitted {
+    spec: RunSpec,
+    at: Instant,
+}
+
+impl Submitted {
+    fn now(spec: RunSpec) -> Self {
+        let at = Instant::now();
+        Self { spec, at }
+    }
+}
+
+/// The start of a run's process.
+struct Start {
+    /// The time of day, to tell when it was. The system clock can change during a run, so how
+    /// long things took comes from the `Instant`s.
+    wall: SystemTime,
+    at: Instant,
+    /// From when the run was handed over: behind its agent's run, the cap, or both in turn.
+    queued: Duration,
+}
+
+impl Start {
+    /// The start, just now, of a run handed over at `submitted`.
+    fn now(submitted: Instant) -> Self {
+        let at = Instant::now();
+        Self {
+            wall: SystemTime::now(),
+            at,
+            queued: at.duration_since(submitted),
+        }
+    }
+}
+
 struct Active {
     serial: u64,
     run_id: String,
     spec: RunSpec,
+    start: Start,
     child: Child,
     session_id: Option<String>,
     result: Option<RunResult>,
@@ -1391,10 +1436,10 @@ pub struct Dispatcher {
     /// The CLI keeps runs in its own group instead, so Ctrl-C reaches them.
     own_group: bool,
     active: HashMap<String, Active>,
-    queues: HashMap<String, VecDeque<RunSpec>>,
+    queues: HashMap<String, VecDeque<Submitted>>,
     /// With a cap: runs whose agent was free, waiting for a place, first come first served.
     cap: Option<Arc<RunCap>>,
-    capped: VecDeque<RunSpec>,
+    capped: VecDeque<Submitted>,
     last_session: HashMap<String, String>,
     /// What each session used so far, by session id: see [`Active::newly_used`].
     session_tokens: HashMap<String, Tokens>,
@@ -1435,44 +1480,45 @@ impl Dispatcher {
 
     /// Whether the agent has a run going, or one waiting for a place under the cap.
     fn busy(&self, agent: &str) -> bool {
-        self.active.contains_key(agent) || self.capped.iter().any(|s| s.agent_id == agent)
+        self.active.contains_key(agent) || self.capped.iter().any(|r| r.spec.agent_id == agent)
     }
 
     /// Starts `spec`, or queues it behind the agent's current run.
     pub fn submit(&mut self, spec: RunSpec) {
         let agent = spec.agent_id.clone();
+        let run = Submitted::now(spec);
         if self.busy(&agent) {
             let queue = self.queues.entry(agent.clone()).or_default();
-            queue.push_back(spec);
+            queue.push_back(run);
             let waiting = queue.len();
             self.updates.push(RunUpdate::Queued { agent, waiting });
         } else {
-            self.admit(spec);
+            self.admit(run);
         }
     }
 
-    /// Starts `spec` if the cap has a place for it; else it waits for one.
-    fn admit(&mut self, spec: RunSpec) {
+    /// Starts `run` if the cap has a place for it; else it waits for one.
+    fn admit(&mut self, run: Submitted) {
         let Some(cap) = &self.cap else {
-            return self.start(spec);
+            return self.start(run);
         };
         if self.capped.is_empty() && cap.try_take() {
-            return self.start(spec);
+            return self.start(run);
         }
         let (ahead, limit) = (self.capped.len(), cap.limit());
         self.updates.push(RunUpdate::Capped {
-            agent: spec.agent_id.clone(),
+            agent: run.spec.agent_id.clone(),
             ahead,
             limit,
         });
-        self.capped.push_back(spec);
+        self.capped.push_back(run);
     }
 
     /// Starts the runs waiting for the cap, oldest first, while it has places.
     fn start_capped(&mut self) {
         while !self.capped.is_empty() && self.cap.as_ref().is_some_and(|c| c.try_take()) {
-            if let Some(spec) = self.capped.pop_front() {
-                self.start(spec);
+            if let Some(run) = self.capped.pop_front() {
+                self.start(run);
             }
         }
     }
@@ -1480,7 +1526,7 @@ impl Dispatcher {
     /// Stops the agent's run and drops its queue. Returns whether there was anything to stop.
     pub fn cancel(&mut self, agent: &str) -> bool {
         let before = self.capped.len();
-        self.capped.retain(|s| s.agent_id != agent);
+        self.capped.retain(|r| r.spec.agent_id != agent);
         let dropped = self.queues.remove(agent).map_or(0, |q| q.len()) + before - self.capped.len();
         match self.active.get_mut(agent) {
             Some(a) => {
@@ -1509,9 +1555,9 @@ impl Dispatcher {
 
     /// Drops the runs tagged `tag` that wait for the cap, and returns their agents.
     fn drop_capped(&mut self, tag: &str) -> Vec<String> {
-        let tagged = self.capped.iter().filter(|s| s.is_tagged(tag));
-        let agents = tagged.map(|s| s.agent_id.clone()).collect();
-        self.capped.retain(|s| !s.is_tagged(tag));
+        let tagged = self.capped.iter().filter(|r| r.spec.is_tagged(tag));
+        let agents = tagged.map(|r| r.spec.agent_id.clone()).collect();
+        self.capped.retain(|r| !r.spec.is_tagged(tag));
         agents
     }
 
@@ -1520,7 +1566,7 @@ impl Dispatcher {
         let mut found = false;
         for queue in self.queues.values_mut() {
             let before = queue.len();
-            queue.retain(|s| !s.is_tagged(tag));
+            queue.retain(|r| !r.spec.is_tagged(tag));
             found |= queue.len() < before;
         }
         self.queues.retain(|_, q| !q.is_empty());
@@ -1539,7 +1585,8 @@ impl Dispatcher {
 
     /// Whether the agent is running, and how many prompts wait behind it.
     pub fn status(&self, agent: &str) -> (bool, usize) {
-        let capped = self.capped.iter().filter(|s| s.agent_id == agent).count();
+        let capped = self.capped.iter();
+        let capped = capped.filter(|r| r.spec.agent_id == agent).count();
         (
             self.active.contains_key(agent),
             self.queues.get(agent).map_or(0, VecDeque::len) + capped,
@@ -1623,8 +1670,10 @@ impl Dispatcher {
         }
     }
 
-    fn start(&mut self, spec: RunSpec) {
-        match self.spawn(&spec) {
+    fn start(&mut self, run: Submitted) {
+        let started = self.spawn(&run);
+        let spec = run.spec;
+        match started {
             Ok((active, notes)) => {
                 self.updates.push(RunUpdate::Started {
                     agent: spec.agent_id.clone(),
@@ -1655,13 +1704,14 @@ impl Dispatcher {
         if self.queues.get(agent).is_some_and(VecDeque::is_empty) {
             self.queues.remove(agent);
         }
-        if let Some(spec) = next {
-            self.admit(spec);
+        if let Some(run) = next {
+            self.admit(run);
         }
     }
 
     /// Starts the run, and returns it with what to log about it.
-    fn spawn(&mut self, spec: &RunSpec) -> Result<(Active, Vec<String>), String> {
+    fn spawn(&mut self, run: &Submitted) -> Result<(Active, Vec<String>), String> {
+        let spec = &run.spec;
         let harness = spec.harness.ok_or_else(|| {
             format!(
                 "{} has no harness; set harness = \"claude\", \"gemini\", \"antigravity\", \
@@ -1672,7 +1722,7 @@ impl Dispatcher {
         let session = self.session_for(spec)?;
         let cwd = self.run_folder(spec)?;
         let notes = self.install_skills(spec, harness, &cwd)?;
-        let active = self.launch(spec, harness, session, &cwd);
+        let active = self.launch(run, harness, session, &cwd);
         active.map(|active| (active, notes))
     }
 
@@ -1714,11 +1764,12 @@ impl Dispatcher {
     /// Starts the harness's program in `cwd`, and the threads that read what it prints.
     fn launch(
         &mut self,
-        spec: &RunSpec,
+        run: &Submitted,
         harness: Harness,
         session: Option<String>,
         cwd: &Path,
     ) -> Result<Active, String> {
+        let spec = &run.spec;
         let profile = Profile::of(harness);
         self.serial += 1;
         let serial = self.serial;
@@ -1739,6 +1790,7 @@ impl Dispatcher {
             cmd.process_group(0);
         }
         let mut child = cmd.spawn().map_err(|e| profile.start_error(bin, &e))?;
+        let start = Start::now(run.at);
 
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
@@ -1747,6 +1799,7 @@ impl Dispatcher {
             serial,
             run_id,
             spec: spec.clone(),
+            start,
             child,
             session_id: session,
             result: None,
@@ -1850,8 +1903,15 @@ fn skill_notes(done: &RunSkills) -> Vec<String> {
         .collect()
 }
 
+/// Whole milliseconds, unless there are too many to count.
+fn millis(d: Duration) -> Option<u64> {
+    u64::try_from(d.as_millis()).ok()
+}
+
 /// The record of a run that ended with `status`.
 fn record(mut a: Active, status: Option<ExitStatus>) -> RunRecord {
+    // First: reading why a run failed can wait for its stderr.
+    let took = a.start.at.elapsed();
     let exit_code = status.and_then(|s| s.code());
     let cancelled = a.cancelled_at.is_some();
     let answer = a.answer();
@@ -1873,6 +1933,15 @@ fn record(mut a: Active, status: Option<ExitStatus>) -> RunRecord {
         cost_usd: result.cost_usd.or(cost),
         cost_estimated: result.cost_usd.is_none() && a.usage.estimated,
         session_tokens: a.session_tokens,
+        // A system clock set before 1970 gives no start.
+        started_at_ms: a
+            .start
+            .wall
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(millis),
+        duration_ms: millis(took),
+        queued_ms: millis(a.start.queued),
         error,
         tag: a.spec.tag,
     }
@@ -3845,6 +3914,120 @@ prompt = "Run the tests."
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The times of each run in `runs.jsonl`, in the order they ended.
+    fn run_times(dir: &Path) -> Vec<RunTimes> {
+        let log = fs::read_to_string(dir.join(".hakoniwa/runs.jsonl")).unwrap();
+        let times = |line: &str| {
+            let rec: Value = serde_json::from_str(line).unwrap();
+            let field = |name: &str| {
+                let ms = rec[name].as_u64();
+                ms.unwrap_or_else(|| panic!("no {name}: {line}"))
+            };
+            RunTimes {
+                started_at: field("started_at_ms"),
+                took: field("duration_ms"),
+                queued: field("queued_ms"),
+            }
+        };
+        log.lines().map(times).collect()
+    }
+
+    /// The times of one line in `runs.jsonl`, in milliseconds.
+    struct RunTimes {
+        started_at: u64,
+        took: u64,
+        queued: u64,
+    }
+
+    fn millis_since(t: Instant) -> u64 {
+        t.elapsed().as_millis().try_into().unwrap()
+    }
+
+    #[test]
+    fn a_finished_run_is_recorded_with_its_times() {
+        let dir = temp_dir("times");
+        let mut d = Dispatcher::new(paths(&dir), true);
+        let (before, clock) = (crate::gate::unix_secs() * 1000, Instant::now());
+        d.submit(spec("mina", "brief one"));
+        settle(&mut d, 1);
+        let total = millis_since(clock);
+        let run = &run_times(&dir)[0];
+        // `before` is cut to the second.
+        assert!((before..=before + 1000 + total).contains(&run.started_at));
+        assert!(run.took >= 300, "it sleeps 0.3 s: {}", run.took);
+        assert!(run.queued < 1000, "it started at once: {}", run.queued);
+        assert!(run.queued + run.took <= total, "neither covers the other");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_run_is_recorded_with_its_times() {
+        let dir = temp_dir("times-failed");
+        let mut d = Dispatcher::new(paths(&dir), true);
+        d.submit(spec("mina", "brief fail"));
+        let updates = settle(&mut d, 1);
+        assert!(!finished(&updates)[0].ok);
+        assert!(run_times(&dir)[0].took >= 300);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_recorded_before_runs_had_times_still_resumes() {
+        let dir = temp_dir("times-older");
+        let older = r#"{"v":1,"agent":"mina","prompt":"p","ok":true,"session_id":"sess-old"}"#;
+        fs::create_dir_all(dir.join(".hakoniwa")).unwrap();
+        fs::write(dir.join(".hakoniwa/runs.jsonl"), format!("{older}\n")).unwrap();
+        let rec: RunRecord = serde_json::from_str(older).unwrap();
+        assert_eq!(serde_json::to_string(&rec).unwrap(), older, "no nulls");
+
+        let mut d = Dispatcher::new(paths(&dir), true);
+        let mut again = spec("mina", "go on");
+        again.resume = Resume::Last;
+        d.submit(again);
+        let updates = settle(&mut d, 1);
+        assert!(
+            matches!(&updates[0], RunUpdate::Started { resumed: Some(s), .. } if s == "sess-old"),
+            "{updates:?}"
+        );
+        assert_eq!(finished(&updates)[0].v, 1, "still the same version");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_behind_its_agents_run_queues_until_that_ends() {
+        let dir = temp_dir("times-queue");
+        let mut d = Dispatcher::new(paths(&dir), true);
+        let clock = Instant::now();
+        d.submit(spec("mina", "brief first"));
+        d.submit(spec("mina", "second"));
+        settle(&mut d, 2);
+        let total = millis_since(clock);
+        let second = &run_times(&dir)[1];
+        assert!(second.queued >= 250, "{}", second.queued);
+        assert!(second.queued + second.took <= total, "queued isn't in took");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_behind_the_cap_queues_for_that_too() {
+        let dir = temp_dir("times-cap");
+        let mut d = Dispatcher::new(paths(&dir), true).with_cap(RunCap::new(1));
+        let clock = Instant::now();
+        d.submit(spec("mina", "brief first"));
+        d.submit(spec("ren", "brief second"));
+        // Waits for Mina's first run, then for Ren's to give back the one place.
+        d.submit(spec("mina", "third"));
+        settle(&mut d, 3);
+        let total = millis_since(clock);
+        let runs = run_times(&dir);
+        assert!(runs[1].queued >= 250, "{}", runs[1].queued);
+        assert!(runs[2].queued >= 550, "both waits: {}", runs[2].queued);
+        for run in &runs {
+            assert!(run.queued + run.took <= total, "queued isn't in took");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_cap_holds_runs_past_it_in_order_and_counts_what_else_holds_it() {
         let dir = temp_dir("cap");
@@ -4008,6 +4191,7 @@ prompt = "Run the tests."
         assert_eq!(d.status("mina"), (false, 0));
         assert!(!d.cancel("mina"), "nothing left to cancel");
         assert_eq!(calls(&dir).len(), 1, "the queued prompt was dropped");
+        assert!(run_times(&dir)[0].took >= 300, "it went for that long");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4023,6 +4207,7 @@ prompt = "Run the tests."
         let log = fs::read_to_string(dir.join(".hakoniwa/runs.jsonl")).unwrap();
         let rec: RunRecord = serde_json::from_str(log.lines().next().unwrap()).unwrap();
         assert!(rec.cancelled);
+        assert!(run_times(&dir)[0].took >= 300, "it went for that long");
         let _ = fs::remove_dir_all(&dir);
     }
 
