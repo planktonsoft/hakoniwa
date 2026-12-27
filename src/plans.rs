@@ -233,12 +233,17 @@ fn numbered(text: &str) -> Option<(u64, &str)> {
     let end = text.find(|c: char| !c.is_ascii_digit())?;
     let number = number(&text[..end])?;
     let rest = text[end..].trim_start();
-    rest.starts_with(AFTER_NUMBER).then(|| {
-        (
-            number,
-            rest.trim_matches(|c| c == ' ' || AFTER_NUMBER.contains(&c)),
-        )
-    })
+    rest.starts_with(AFTER_NUMBER)
+        .then(|| (number, after_separator(rest)))
+}
+
+/// What the separator at the start of `rest` sets apart. Only brackets around all of it go: any
+/// others are the title's own, as in `Add retry (with backoff)`.
+fn after_separator(rest: &str) -> &str {
+    let bracketed = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')'));
+    let title = bracketed
+        .unwrap_or_else(|| rest.trim_start_matches(|c| c != '(' && AFTER_NUMBER.contains(&c)));
+    title.trim()
 }
 
 /// `text` without the word `ticket` in front.
@@ -319,15 +324,31 @@ fn blocked_by(line: &str) -> Option<String> {
     is_key.then(|| rest.trim_start().trim_start_matches(':').trim().to_string())
 }
 
+/// Fields that may follow a `Blocked by` section. Only these end it, as any other `words: text`
+/// could be the title of a blocker.
+const FIELDS_AFTER: [&str; 3] = ["type", "pr", "branch"];
+
 /// Whether a line is still in the `Blocked by` section above it.
 fn in_section(line: &str) -> bool {
-    heading(line).is_none() && field(line, "status").is_none()
+    let is_field = |key: &&str| field(line, key).is_some();
+    let ends = heading(line).is_some()
+        || is_rule(line)
+        || is_field(&"status")
+        || (!is_bullet(line) && FIELDS_AFTER.iter().any(is_field));
+    !ends
+}
+
+/// A line across the page: three or more of `-`, `*` or `_`, such as `---` or `* * *`.
+fn is_rule(line: &str) -> bool {
+    let marks: String = line.split_whitespace().collect();
+    let all = |mark: char| marks.chars().all(|c| c == mark);
+    marks.len() >= 3 && ['-', '*', '_'].into_iter().any(all)
 }
 
 fn is_bullet(line: &str) -> bool {
     let markers = ["- ", "* ", "+ "];
     let line = line.trim_start();
-    markers.iter().any(|m| line.starts_with(m)) && !is_checkbox(line)
+    markers.iter().any(|m| line.starts_with(m)) && !is_checkbox(line) && !is_rule(line)
 }
 
 /// `- [ ] An acceptance criterion`.
@@ -338,12 +359,15 @@ fn is_checkbox(line: &str) -> bool {
 }
 
 /// Whether a line goes on with the `Blocked by:` paragraph above it: it isn't blank, a heading,
-/// a criterion or another field, such as `Type: task`.
+/// a rule, a criterion or another field, such as `Type: task`.
 fn goes_on(line: &str) -> bool {
     let word = |k: &str| !k.is_empty() && k.chars().all(|c| c.is_alphabetic() || c == ' ');
     let is_field = || plain(line).split_once(':').is_some_and(|(k, _)| word(k));
-    let ends = line.trim().is_empty() || heading(line).is_some() || is_checkbox(line);
-    !ends && (is_bullet(line) || !is_field())
+    !ends_paragraph(line) && (is_bullet(line) || !is_field())
+}
+
+fn ends_paragraph(line: &str) -> bool {
+    line.trim().is_empty() || heading(line).is_some() || is_rule(line) || is_checkbox(line)
 }
 
 /// The separate texts in `first` and the `lines` after it: each bullet, and each paragraph
@@ -538,8 +562,10 @@ fn at_path(path: &Path, query: &Query, features: &BTreeSet<Feature>) -> Result<P
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     let (name, rest) = parts.split_first().unwrap_or((&"", &[]));
     let feature = Feature::parse(name).filter(|f| features.contains(f));
-    let feature =
-        feature.ok_or_else(|| format!("no feature '{name}' in {}", query.dir.display()))?;
+    let feature = feature.ok_or_else(|| match Feature::parse(name) {
+        Some(_) => format!("no feature '{name}' in {}", query.dir.display()),
+        None => bad_name(name),
+    })?;
     let file = match rest {
         ["issues", file] => Some(file.to_string()),
         _ => None,
@@ -676,7 +702,7 @@ impl Plan {
         Ok(TicketList {
             tickets: blockers_first(chosen),
             skips,
-            about: None,
+            ..TicketList::default()
         })
     }
 
@@ -771,18 +797,22 @@ fn blockers_first(mut tickets: Vec<Ticket>) -> Vec<Ticket> {
 /// Lists the tickets of the feature the query is about, from their files.
 ///
 /// Without a feature named, it is the only one with `ready-for-agent` tickets. With several,
-/// that is an error that names them, as only you know which is meant.
+/// that is an error that names them, as only you know which is meant. A feature that can't be
+/// read is an error when it is named, and otherwise passed over, with the reason in `unread`:
+/// `plans_dir` may hold other files than tickets, and they must not stop another feature's.
 pub fn list(query: &Query) -> Result<TicketList, String> {
-    match find_named(query)? {
-        Named::Nothing => sole(&query.dir),
+    let (about, features, misnamed) = find_named(query)?;
+    match about {
+        Named::Nothing => sole(&query.dir, features, misnamed),
         Named::Feature(feature) => list_feature(&query.dir, feature, None),
         Named::Tickets(feature, files) => list_feature(&query.dir, feature, Some(&files)),
     }
 }
 
-/// What the input names among the features that are there.
-fn find_named(query: &Query) -> Result<Named, String> {
-    named(query, &features(&query.dir)?)
+/// What the input names among the features that are there, with what [`features`] found.
+fn find_named(query: &Query) -> Result<(Named, BTreeSet<Feature>, Vec<String>), String> {
+    let (features, misnamed) = features(&query.dir)?;
+    Ok((named(query, &features)?, features, misnamed))
 }
 
 /// The tickets of the `feature` the input named, or of `only` these files of it.
@@ -807,10 +837,16 @@ pub fn list_kept(query: &Query) -> Result<TicketList, String> {
     list(query)
 }
 
-/// The ready tickets of the only feature that has any.
-fn sole(dir: &Path) -> Result<TicketList, String> {
-    let ready = ready_plans(dir)?;
-    match ready.as_slice() {
+/// The ready tickets of the only one of the `features` that has any. `unread` holds why other
+/// folders were passed over; the reasons for these `features` are added to it.
+fn sole(
+    dir: &Path,
+    features: BTreeSet<Feature>,
+    mut unread: Vec<String>,
+) -> Result<TicketList, String> {
+    let (ready, failed) = ready_plans(dir, features);
+    unread.extend(failed);
+    let list = match ready.as_slice() {
         [] => Ok(TicketList::default()),
         [plan] => plan.choose(None),
         several => {
@@ -821,15 +857,28 @@ fn sole(dir: &Path) -> Result<TicketList, String> {
                 names.join(", ")
             ))
         }
-    }
+    }?;
+    Ok(TicketList { unread, ..list })
 }
 
-/// The features with `ready-for-agent` tickets.
-fn ready_plans(dir: &Path) -> Result<Vec<Plan>, String> {
-    let read = features(dir)?.into_iter().map(|f| read_plan(dir, f));
-    let mut plans = read.collect::<Result<Vec<Plan>, String>>()?;
+/// Those of the `features` with `ready-for-agent` tickets, and why others can't be read.
+fn ready_plans(dir: &Path, features: BTreeSet<Feature>) -> (Vec<Plan>, Vec<String>) {
+    let read = features.into_iter().map(|f| read_plan(dir, f));
+    let (mut plans, unread) = apart(read);
     plans.retain(Plan::has_ready);
-    Ok(plans)
+    (plans, unread)
+}
+
+/// The values and the errors among `results`.
+fn apart<T>(results: impl Iterator<Item = Result<T, String>>) -> (Vec<T>, Vec<String>) {
+    let (mut values, mut errors) = (Vec::new(), Vec::new());
+    for result in results {
+        match result {
+            Ok(value) => values.push(value),
+            Err(error) => errors.push(error),
+        }
+    }
+    (values, errors)
 }
 
 fn unreadable(path: &Path) -> impl Fn(std::io::Error) -> String {
@@ -852,11 +901,16 @@ fn entries_of(path: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     .collect()
 }
 
-/// The features in `dir`: its folders.
-fn features(dir: &Path) -> Result<BTreeSet<Feature>, String> {
+/// The features in `dir`, which are its folders, and why others with tickets can't be one.
+fn features(dir: &Path) -> Result<(BTreeSet<Feature>, Vec<String>), String> {
     let entries = entries_of(dir)?.into_iter();
-    let found = entries.map(|(name, path)| feature_at(&name, &path));
-    found.filter_map(Result::transpose).collect()
+    let found = entries.filter_map(|(name, path)| feature_at(&name, &path).transpose());
+    let (features, misnamed) = apart(found);
+    Ok((features.into_iter().collect(), misnamed))
+}
+
+fn bad_name(name: &str) -> String {
+    format!("'{name}' can't be a feature's name; use a-z, 0-9 and '-', up to {MAX_FEATURE}")
 }
 
 /// The feature in the folder at `path`. A folder that holds tickets under a name that can't be
@@ -864,9 +918,7 @@ fn features(dir: &Path) -> Result<BTreeSet<Feature>, String> {
 fn feature_at(name: &str, path: &Path) -> Result<Option<Feature>, String> {
     let feature = Feature::parse(name);
     if feature.is_none() && !name.starts_with('.') && path.join("issues").is_dir() {
-        return Err(format!(
-            "'{name}' can't be a feature's name; use a-z, 0-9 and '-', up to {MAX_FEATURE}"
-        ));
+        return Err(bad_name(name));
     }
     Ok(feature.filter(|_| path.is_dir()))
 }
@@ -924,7 +976,8 @@ pub fn get_ready(project: &Path, dir: &Path) -> Result<(), String> {
 /// Has the repository `project` is in ignore `dir`, so no commit or stash takes the plans
 /// along. Git goes on with files it already tracks, so any in there are an error.
 fn keep_out_of_git(project: &Path, dir: &Path) -> Result<(), String> {
-    let failed = |e| format!("couldn't keep the plans out of git: {e}");
+    let shown = dir.display();
+    let failed = |e| format!("couldn't keep {shown} out of git: {e}");
     let top = crate::dispatch::git(project, &["rev-parse", "--show-toplevel"]).map_err(failed)?;
     // Git gives resolved paths, and the project may have been opened through a symlink.
     let real = |path: &Path| path.canonicalize().map_err(unreadable(path));
@@ -1170,6 +1223,49 @@ mod tests {
             "Blocked by:\n- 1\n- [02](02-add-retry.md)",
         ] {
             assert_eq!(blockers(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_rule_or_another_field_ends_what_blocks_a_ticket() {
+        for after in [
+            "---\n_Generated by Claude Code_",
+            "***\nFooter",
+            "- - -\nFooter",
+            "PR: https://example.com/pull/7\nBranch: hakoniwa/plan-auth-9",
+            "**Type:** task",
+        ] {
+            for (said, expected) in [("None", vec![]), ("- 1\n- 2", vec![1, 2])] {
+                let text = format!("## Blocked by\n\n{said}\n\n{after}");
+                assert_eq!(blockers(&text), Some(expected), "{text}");
+            }
+            let text = format!("Blocked by: 1\n{after}");
+            assert_eq!(blockers(&text), Some(vec![1]), "{text}");
+            // Nothing before it isn't "None".
+            let text = format!("## Blocked by\n\n{after}");
+            assert_eq!(blockers(&text), None, "{text}");
+        }
+        // A list entry is a blocker whatever it starts with, and so is any other text.
+        for entry in ["- PR: the parser", "Parser: the first part"] {
+            let text = format!("## Blocked by\n\n- 1\n\n{entry}");
+            assert_eq!(blockers(&text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_title_loses_its_number_and_nothing_else() {
+        for (heading, title) in [
+            ("01: Add retry (with backoff)", "Add retry (with backoff)"),
+            ("01: Support foo()", "Support foo()"),
+            ("01 - Say why.", "Say why."),
+            ("01: (Optional) Cap tries", "(Optional) Cap tries"),
+            ("01: .env support", ".env support"),
+            ("1) Add a parser", "Add a parser"),
+            ("ticket 1 (Add a parser)", "Add a parser"),
+            ("ticket 1 (Support foo())", "Support foo()"),
+        ] {
+            let read = read_file("01-x.md", format!("# {heading}")).unwrap();
+            assert_eq!(read.unwrap().title, title, "{heading}");
         }
     }
 
@@ -1981,22 +2077,69 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// `plans_dir` holds other things too, such as `/wayfinder`'s maps with statuses of their
+    /// own: they must not stop a feature that can be read.
     #[test]
-    fn a_folder_with_tickets_that_cant_be_a_feature_is_an_error() {
-        let dir = project("misnamed");
-        put(
-            &dir,
-            "My_Auth",
-            vec![template(1, "A", "None", "ready-for-agent")],
-        );
+    fn what_cant_be_read_is_passed_over_with_a_warning_unless_it_is_named() {
+        let dir = project("unread");
+        let ready = |title| template(1, title, "None", "ready-for-agent");
+        put(&dir, "auth", vec![ready("A")]);
+        put(&dir, "map", vec![template(1, "M", "None", "resolved")]);
+        put(&dir, "old", vec![ready("X"), ready("Y")]);
+        put(&dir, "My_Notes", vec![ready("N")]);
         fs::create_dir_all(dir.join(".scratch/Notes")).unwrap();
-        let query = Query {
-            project: dir.clone(),
-            dir: dir.join(".scratch"),
-            input: "go".into(),
-        };
-        let e = list(&query).unwrap_err();
-        assert!(e.starts_with("'My_Auth' can't be a feature's name"), "{e}");
+        let warnings = [
+            "[warn] tdd: passed over: map/issues/01-m.md:7: unknown status 'resolved'",
+            "[warn] tdd: passed over: old has two tickets 1: 01-x.md and 01-y.md",
+            "[warn] tdd: passed over: 'My_Notes' can't be a feature's name",
+        ];
+        for (input, warned) in [("go", true), ("auth", false), (".scratch/auth", false)] {
+            let mut app = app(&dir, STAGE);
+            command(&mut app, &format!("/pipeline {input}"));
+            assert_eq!(
+                worked(&go_on(&mut app)),
+                ["/tdd auth ticket 1: A"],
+                "{input}"
+            );
+            for warning in warnings {
+                assert_eq!(logged(&app, warning), warned, "{input}: {warning}");
+            }
+            assert!(!logged(&app, "'Notes'"), "it holds no tickets");
+        }
+        for (input, why) in [
+            ("map", "unknown status 'resolved'"),
+            ("old", "old has two tickets 1"),
+            (".scratch/My_Notes", "'My_Notes' can't be a feature's name"),
+        ] {
+            let mut app = app(&dir, STAGE);
+            command(&mut app, &format!("/pipeline {input}"));
+            assert!(go_on(&mut app).is_empty(), "{input}");
+            let asked = &app.current_approval().unwrap().summary;
+            assert!(asked.contains(why), "{input}: {asked}");
+        }
+        // With nothing else to work, the log still says what was passed over.
+        fs::remove_dir_all(dir.join(".scratch/auth")).unwrap();
+        let mut app = app(&dir, STAGE);
+        command(&mut app, "/pipeline go");
+        assert!(go_on(&mut app).is_empty());
+        for warning in warnings {
+            assert!(logged(&app, warning), "{warning}");
+        }
+        assert!(logged(&app, "tdd: no ready-for-agent tickets"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_git_failure_names_the_plans_folder() {
+        let dir = project("broken-git");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        let plans = dir.join(".scratch");
+        let e = get_ready(&dir, &plans).unwrap_err();
+        let start = format!(
+            "couldn't keep {} out of git: git rev-parse",
+            plans.display()
+        );
+        assert!(e.starts_with(&start), "{e}");
         let _ = fs::remove_dir_all(dir);
     }
 }
