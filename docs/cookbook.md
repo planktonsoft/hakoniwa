@@ -223,7 +223,7 @@ To see where a pipeline's time went, run this in the project folder, also while 
 hakoniwa metrics
 ```
 
-It shows how long the last pipeline took, how long its agents spent on work, reviews, fixes and nit rounds, how long runs queued, how long it waited for your `Y` or `N`, and how many reviews blocked. That helps you choose `max_fix_rounds`, `nit_round` and `max_parallel_runs`. For an earlier pipeline, add its id, the `pipeline` number in `.hakoniwa/metrics.jsonl`: `hakoniwa metrics 1798270200000`. The README explains [each figure](../README.md#where-a-pipelines-time-went-hakoniwa-metrics).
+It shows how long the last pipeline took, how long its agents spent on work, reviews, fixes and nit rounds, how long runs queued, how long it waited for your `Y` or `N`, and how many reviews blocked. That helps you choose `max_fix_rounds`, `nit_round` and `max_parallel_runs`. For an earlier pipeline, find its id with `hakoniwa metrics --list`, which shows every pipeline, newest first, and add it: `hakoniwa metrics 1798270200000`. To plot the figures or compare pipelines in a script, add `--json`, also with `--list`: `hakoniwa metrics --list --json | jq '.[] | [.input, .took_ms]'`. The README explains [each figure](../README.md#where-a-pipelines-time-went-hakoniwa-metrics).
 
 Until you add stages, there is no PIPELINE panel, and `/pipeline` tells you to add some.
 

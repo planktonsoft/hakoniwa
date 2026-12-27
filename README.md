@@ -735,6 +735,45 @@ Reviews: 4, of which 2 blocked · fix rounds: 2 · nit rounds: 0
 
 It shows the last pipeline. `hakoniwa metrics <id>` shows an earlier one, by its `pipeline` in `metrics.jsonl`. It reads `metrics.jsonl` and `runs.jsonl` next to the `events_file` of `./hakoniwa.toml`, or of the file given with `--config`.
 
+`--list` shows every recorded pipeline, newest first: its id, when it started, its outcome, how long it took (blank while it is `not ended`) and its input. It takes no id.
+
+```text
+$ hakoniwa metrics --list
+1798281000000  2026-12-26 17:30  not ended          #51
+1798270200000  2026-12-26 14:30  completed  1h 12m  #42 and #45
+```
+
+`--json` prints the same figures for a script, with every time in milliseconds. With `--list` it prints an array of such objects, newest first, each with all the figures of its pipeline:
+
+```json
+{
+  "v": 1,
+  "pipeline": 1798270200000,
+  "input": "#42 and #45",
+  "started_at_ms": 1798270200000,
+  "outcome": "completed",
+  "took_ms": 4320000,
+  "pull_requests": 2,
+  "agent": {
+    "total": { "runs": 9, "not_timed": 0, "ms": 3480000 },
+    "work": { "runs": 3, "not_timed": 0, "ms": 1860000 },
+    "review": { "runs": 4, "not_timed": 0, "ms": 900000 },
+    "fix": { "runs": 2, "not_timed": 0, "ms": 720000 },
+    "nits": { "runs": 0, "not_timed": 0, "ms": 0 }
+  },
+  "queued_ms": 120000,
+  "waited": { "questions": 2, "open": 0, "ms": 840000, "longest_ms": 660000 },
+  "reviews": 4,
+  "blocked": 2,
+  "fix_rounds": 2,
+  "nit_rounds": 0
+}
+```
+
+It is printed on one line. `outcome` is `completed`, `failed` or `stopped`; it and `took_ms` are `null` for a pipeline that hasn't ended. `open` counts the questions you haven't answered yet. As in the text, escape sequences are left out of `input`, and hidden characters are made visible.
+
+What the figures mean:
+
 - **Started** is in local time, and **took** is the clock time from start to end, including time Hakoniwa was closed. A pipeline that hasn't ended says `not ended` instead, with its figures so far.
 - **Agent time** adds up how long its runs took. Runs side by side in a pool each count in full, so it can be more than *took*. Waiting for a permission answer during a run counts as agent time, not as waiting for you. A run whose time isn't recorded, such as one still going or one stopped while it queued, is counted as `not timed`.
 - **Queued** adds up how long runs waited to start, behind their agent's current run or `max_parallel_runs`. It isn't part of agent time.

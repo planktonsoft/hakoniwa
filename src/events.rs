@@ -391,16 +391,26 @@ pub enum CliCommand {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ShowCommand {
     Help,
-    /// `hakoniwa metrics`: the figures of one pipeline.
+    /// `hakoniwa metrics`: the figures of one pipeline, or a list of them all.
     Metrics(MetricsOptions),
 }
 
 /// What `hakoniwa metrics` shows.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct MetricsOptions {
-    /// The pipeline to show. Without one, the last.
-    pub id: Option<u64>,
+    pub which: Which,
+    /// Print JSON for a script instead of text.
+    pub json: bool,
     pub config_path: Option<PathBuf>,
+}
+
+/// The pipelines `hakoniwa metrics` shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    /// The one with this id. Without an id, the last.
+    One(Option<u64>),
+    /// `--list`: every one that was recorded.
+    All,
 }
 
 /// Commands that change what is installed for the agents.
@@ -442,7 +452,7 @@ USAGE:
   hakoniwa connect <claude|gemini|antigravity|codex|opencode|all> [OPTIONS]
   hakoniwa disconnect <claude|gemini|antigravity|codex|opencode|all> [OPTIONS]
   hakoniwa skills add <git-url|path> | list | remove <name> [OPTIONS]
-  hakoniwa metrics [<id>] [--config <path>]
+  hakoniwa metrics [<id>] [--list] [--json] [--config <path>]
 
 TUI OPTIONS:
   --config <path>       Path to TOML config (defaults to ./hakoniwa.toml if present)
@@ -500,6 +510,10 @@ SKILLS OPTIONS (one copy in .agents/skills/ for Gemini/Codex/OpenCode, linked in
 
 METRICS OPTIONS (how long a pipeline took: agent time, queueing, waiting for you, review rounds):
   <id>                  The pipeline to show, by its id in metrics.jsonl (default: the last one)
+  --list                Show every pipeline instead, newest first: its id, start, outcome, how
+                        long it took and its input
+  --json                Print the figures as JSON, with times in milliseconds; with --list, an
+                        array with the figures of every pipeline
   --config <path>       Read events_file path from specified hakoniwa.toml; metrics.jsonl and
                         runs.jsonl are next to that file
 "
@@ -720,16 +734,28 @@ fn parse_hook_args(args: &[String]) -> CliCommand {
     CliCommand::Agent(AgentCommand::Hook(opts))
 }
 
-const METRICS_FLAGS: Table<MetricsOptions> = Table {
+#[derive(Default)]
+struct MetricsArgs {
+    id: Option<u64>,
+    list: bool,
+    json: bool,
+    config_path: Option<PathBuf>,
+}
+
+const METRICS_FLAGS: Table<MetricsArgs> = Table {
     kind: "metrics flag",
     word: Some(set_pipeline_id),
-    flags: &[Flag::value(&["--config", "-c"], |o, v| {
-        o.config_path = Some(v.into());
-        Ok(())
-    })],
+    flags: &[
+        Flag::on(&["--list"], |o| o.list = true),
+        Flag::on(&["--json"], |o| o.json = true),
+        Flag::value(&["--config", "-c"], |o, v| {
+            o.config_path = Some(v.into());
+            Ok(())
+        }),
+    ],
 };
 
-fn set_pipeline_id(opts: &mut MetricsOptions, raw: String) -> Result<(), ConfigError> {
+fn set_pipeline_id(opts: &mut MetricsArgs, raw: String) -> Result<(), ConfigError> {
     if opts.id.is_some() {
         return Err(ConfigError::new(format!(
             "hakoniwa metrics shows one pipeline at a time: '{raw}' is a second id"
@@ -746,9 +772,22 @@ fn set_pipeline_id(opts: &mut MetricsOptions, raw: String) -> Result<(), ConfigE
 }
 
 fn parse_metrics_args(args: &[String]) -> Result<CliCommand, ConfigError> {
-    let mut opts = MetricsOptions::default();
+    let mut opts = MetricsArgs::default();
     METRICS_FLAGS.parse(args, &mut opts)?;
-    Ok(CliCommand::Show(ShowCommand::Metrics(opts)))
+    let which = match (opts.list, opts.id) {
+        (false, id) => Which::One(id),
+        (true, None) => Which::All,
+        (true, Some(id)) => {
+            return Err(ConfigError::new(format!(
+                "--list shows every pipeline, so it can't go with the id '{id}'"
+            )));
+        }
+    };
+    Ok(CliCommand::Show(ShowCommand::Metrics(MetricsOptions {
+        which,
+        json: opts.json,
+        config_path: opts.config_path,
+    })))
 }
 
 /// The first value whose words hold `raw`, whatever its case.
@@ -1184,20 +1223,38 @@ mod tests {
     }
 
     #[test]
-    fn cli_metrics_takes_an_id_and_a_config() {
+    fn cli_metrics_takes_an_id_or_list_and_a_config() {
         let parse = |line: &str| {
             let args = ["hakoniwa", "metrics"].into_iter();
             parse_cli_args(args.chain(line.split_whitespace()).map(String::from))
         };
-        let metrics = |id, config_path: Option<&str>| {
+        let metrics = |which, config_path: Option<&str>| {
             let config_path = config_path.map(PathBuf::from);
-            CliCommand::Show(ShowCommand::Metrics(MetricsOptions { id, config_path }))
+            CliCommand::Show(ShowCommand::Metrics(MetricsOptions {
+                which,
+                json: false,
+                config_path,
+            }))
         };
-        assert_eq!(parse("").unwrap(), metrics(None, None));
-        assert_eq!(parse("42").unwrap(), metrics(Some(42), None));
-        let both = metrics(Some(42), Some("a.toml"));
+        assert_eq!(parse("").unwrap(), metrics(Which::One(None), None));
+        assert_eq!(parse("42").unwrap(), metrics(Which::One(Some(42)), None));
+        assert_eq!(parse("--list").unwrap(), metrics(Which::All, None));
+        let both = metrics(Which::One(Some(42)), Some("a.toml"));
         assert_eq!(parse("--config a.toml 42").unwrap(), both);
         assert_eq!(parse("42 -c a.toml").unwrap(), both);
+        for (line, which) in [
+            ("--json", Which::One(None)),
+            ("42 --json", Which::One(Some(42))),
+            ("--json --list", Which::All),
+        ] {
+            let opts = MetricsOptions {
+                which,
+                json: true,
+                config_path: None,
+            };
+            let expected = CliCommand::Show(ShowCommand::Metrics(opts));
+            assert_eq!(parse(line).unwrap(), expected, "{line}");
+        }
         assert_eq!(
             parse("--help").unwrap(),
             CliCommand::Show(ShowCommand::Help)
@@ -1205,6 +1262,8 @@ mod tests {
         for (line, problem) in [
             ("#42", "invalid pipeline id '#42'"),
             ("1 2", "one pipeline at a time: '2' is a second id"),
+            ("42 --list", "it can't go with the id '42'"),
+            ("--list 42", "it can't go with the id '42'"),
             ("--nope", "unknown metrics flag '--nope'"),
         ] {
             let error = parse(line).unwrap_err().to_string();

@@ -5,7 +5,7 @@
 //! in `runs.jsonl` says that, under the same tag.
 //!
 //! `hakoniwa metrics` reads both files back ([`Recorded`]), adds up one pipeline ([`figures`])
-//! and shows it ([`report`]).
+//! and shows it ([`report`]), or lists them all ([`list`]). [`json()`] is for scripts.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::app::plural;
 use crate::config::ConfigError;
@@ -26,6 +27,9 @@ use crate::worktrees::Integrated;
 
 /// The version of a line in `metrics.jsonl`.
 const METRICS_VERSION: u32 = 1;
+
+/// The version of what `hakoniwa metrics --json` prints for a pipeline.
+const JSON_VERSION: u32 = 1;
 
 /// Something that happened in a pipeline.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +245,8 @@ impl MetricsLog {
 /// The figures of one pipeline: what was measured, with no conclusions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Figures {
+    /// The pipeline's id.
+    pub id: u64,
     /// What `/pipeline` was asked to do, or the pipeline's id where that line was lost.
     pub input: String,
     /// In Unix time.
@@ -265,6 +271,10 @@ impl Figures {
         let parts = self.agent.iter().map(|(_, time)| *time);
         parts.fold(RunTime::default(), RunTime::plus)
     }
+
+    fn outcome(&self) -> &'static str {
+        self.end.map_or("not ended", |end| end.outcome.word())
+    }
 }
 
 /// How a pipeline ended, and the clock time from its start until then.
@@ -275,7 +285,9 @@ pub struct End {
 }
 
 /// How long some runs took, added up. Runs that overlap each count in full.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// Its fields are printed by [`json()`], so renaming one breaks scripts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct RunTime {
     pub runs: usize,
     /// How many of `runs` have no known time.
@@ -312,7 +324,9 @@ impl RunTime {
 }
 
 /// The time a pipeline's questions waited for you.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Its fields are printed by [`json()`], so renaming one breaks scripts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Waited {
     pub questions: usize,
     /// How many of `questions` still wait. Their time isn't known yet, so it isn't in `ms`.
@@ -374,6 +388,7 @@ pub fn figures(id: u64, log: &[Line], records: &[RunRecord]) -> Option<Figures> 
     };
     let given: Vec<Given> = own.iter().filter_map(|l| l.verdict()).collect();
     Some(Figures {
+        id,
         input,
         started_at_ms: start,
         end,
@@ -469,11 +484,11 @@ fn waited(lines: &[&Line], span: Option<(u64, u64)>) -> Waited {
     }
 }
 
-/// `figures` as text to read in a terminal. `started` is when the pipeline started, as local
-/// date and time. A part of agent time that had no runs is left out.
-pub fn report(figures: &Figures, started: &str) -> String {
-    let outcome = figures.end.map_or("not ended", |end| end.outcome.word());
-    let mut title = format!("{} · {outcome}", display(&figures.input));
+/// `figures` as text to read in a terminal. `local_time` gives a Unix time in milliseconds as
+/// local date and time. A part of agent time that had no runs is left out.
+pub fn report(figures: &Figures, local_time: impl Fn(u64) -> String) -> String {
+    let started = local_time(figures.started_at_ms);
+    let mut title = format!("{} · {}", display(&figures.input), figures.outcome());
     if figures.pull_requests > 0 {
         title.push_str(&format!(
             " · {}",
@@ -493,6 +508,67 @@ pub fn report(figures: &Figures, started: &str) -> String {
         figures.fix_rounds,
         figures.nit_rounds,
     )
+}
+
+/// `pipelines` as text to read in a terminal, a line each: the id, when it started (as
+/// `local_time` gives it), the outcome, how long it took, and the input. One that hasn't ended
+/// has a blank for how long it took. The input is last, because it can be of any length.
+pub fn list(pipelines: &[Figures], local_time: impl Fn(u64) -> String) -> String {
+    let took = |f: &Figures| f.end.map_or(String::new(), |end| length(end.took_ms));
+    let id_width = widest(pipelines.iter().map(|f| f.id.to_string()));
+    let took_width = widest(pipelines.iter().map(took));
+    let line = |f: &Figures| {
+        format!(
+            "{:>id_width$}  {}  {:<9}  {:>took_width$}  {}\n",
+            f.id,
+            local_time(f.started_at_ms),
+            f.outcome(),
+            took(f),
+            display(&f.input),
+        )
+    };
+    pipelines.iter().map(line).collect()
+}
+
+/// `figures` as JSON for a script, with every time in milliseconds. A pipeline that hasn't ended
+/// has `null` for its outcome and for how long it took.
+///
+/// The input is cleaned as in the text: JSON escapes control characters, but not bidi overrides,
+/// and what a script prints ends up in a terminal too.
+pub fn json(figures: &Figures) -> Value {
+    let part = |kind| {
+        let of_kind = figures.agent.iter().filter(|(k, _)| *k == kind);
+        of_kind
+            .map(|(_, time)| *time)
+            .fold(RunTime::default(), RunTime::plus)
+    };
+    json!({
+        "v": JSON_VERSION,
+        "pipeline": figures.id,
+        "input": display(&figures.input),
+        "started_at_ms": figures.started_at_ms,
+        "outcome": figures.end.map(|end| end.outcome),
+        "took_ms": figures.end.map(|end| end.took_ms),
+        "pull_requests": figures.pull_requests,
+        "agent": {
+            "total": figures.agent_time(),
+            "work": part(RunKind::Work),
+            "review": part(RunKind::Review),
+            "fix": part(RunKind::Fix),
+            "nits": part(RunKind::Nits),
+        },
+        "queued_ms": figures.queued_ms,
+        "waited": figures.waited,
+        "reviews": figures.reviews,
+        "blocked": figures.blocked,
+        "fix_rounds": figures.fix_rounds,
+        "nit_rounds": figures.nit_rounds,
+    })
+}
+
+/// How wide a column of `cells` is.
+fn widest(cells: impl Iterator<Item = String>) -> usize {
+    cells.map(|cell| cell.len()).max().unwrap_or(0)
 }
 
 /// A time in the report: its name, how long it is, and what it is made of.
@@ -547,6 +623,16 @@ fn length(ms: u64) -> String {
     }
 }
 
+/// The ids of the pipelines in `log`, newest first: the one whose first line was written last.
+/// The order of the lines says so, because the clock can be set back between two pipelines.
+fn newest_first(log: &[Line]) -> Vec<u64> {
+    let mut seen = HashSet::new();
+    let ids = log.iter().map(|l| l.entry.pipeline);
+    let mut ids: Vec<u64> = ids.filter(|id| seen.insert(*id)).collect();
+    ids.reverse();
+    ids
+}
+
 /// The lines of the JSONL file at `path` that are a `T`, and how many aren't: cut off by a
 /// crash, say, or written by a later version. There are none before the file exists.
 fn read_lines<T: DeserializeOwned>(path: &Path) -> Result<(Vec<T>, usize), ConfigError> {
@@ -598,12 +684,28 @@ impl Recorded {
 
     /// The figures of pipeline `id`, or without one, of the pipeline that was recorded last.
     pub fn figures(&self, id: Option<u64>) -> Result<Figures, ConfigError> {
-        let file = self.log_file.display();
         let id = id
             .or(self.log.last().map(|l| l.entry.pipeline))
-            .ok_or_else(|| ConfigError::new(format!("no pipeline is recorded in '{file}'")))?;
-        figures(id, &self.log, &self.runs)
-            .ok_or_else(|| ConfigError::new(format!("no pipeline {id} in '{file}'")))
+            .ok_or_else(|| self.nothing_recorded())?;
+        figures(id, &self.log, &self.runs).ok_or_else(|| {
+            let file = self.log_file.display();
+            ConfigError::new(format!("no pipeline {id} in '{file}'"))
+        })
+    }
+
+    /// The figures of every pipeline, newest first. It is an error when there are none.
+    pub fn all(&self) -> Result<Vec<Figures>, ConfigError> {
+        let ids = newest_first(&self.log);
+        if ids.is_empty() {
+            return Err(self.nothing_recorded());
+        }
+        let of = |id| figures(id, &self.log, &self.runs);
+        Ok(ids.into_iter().filter_map(of).collect())
+    }
+
+    fn nothing_recorded(&self) -> ConfigError {
+        let file = self.log_file.display();
+        ConfigError::new(format!("no pipeline is recorded in '{file}'"))
     }
 }
 
@@ -843,6 +945,7 @@ mod tests {
         ];
         let found = figures_of(&log, &runs);
         let expected = Figures {
+            id: 7,
             input: "fix login".into(),
             started_at_ms: 1_000,
             end: Some(End {
@@ -1111,6 +1214,7 @@ mod tests {
     fn example() -> Figures {
         const MINUTE: u64 = 60_000;
         Figures {
+            id: 1_798_270_200_000,
             input: "#42 and #45".into(),
             started_at_ms: 0,
             end: Some(End {
@@ -1138,6 +1242,11 @@ mod tests {
         }
     }
 
+    /// Stands in for the local time zone, which differs between machines.
+    fn half_past_two(_unix_ms: u64) -> String {
+        "2026-12-26 14:30".into()
+    }
+
     #[test]
     fn the_report_reads_as_in_the_spec() {
         let expected = "\
@@ -1153,7 +1262,7 @@ Waited for you  14m   (2 questions, longest 11m)
 
 Reviews: 4, of which 2 blocked · fix rounds: 2 · nit rounds: 0
 ";
-        assert_eq!(report(&example(), "2026-12-26 14:30"), expected);
+        assert_eq!(report(&example(), half_past_two), expected);
     }
 
     #[test]
@@ -1186,11 +1295,11 @@ Waited for you        0s   (1 question, 1 not answered yet)
 
 Reviews: 4, of which 2 blocked · fix rounds: 2 · nit rounds: 0
 ";
-        assert_eq!(report(&figures, "2026-12-26 14:30"), expected);
+        assert_eq!(report(&figures, half_past_two), expected);
         for (outcome, word) in [(Outcome::Failed, "failed"), (Outcome::Stopped, "stopped")] {
             let took_ms = 0;
             figures.end = Some(End { outcome, took_ms });
-            let text = report(&figures, "now");
+            let text = report(&figures, half_past_two);
             assert!(text.starts_with(&format!("#42 and #45 · {word} · ")));
         }
     }
@@ -1199,10 +1308,94 @@ Reviews: 4, of which 2 blocked · fix rounds: 2 · nit rounds: 0
     fn a_pipelines_input_reaches_the_terminal_without_escapes_or_bidi_overrides() {
         let mut figures = example();
         figures.input = "fix\u{1b}]52;c;aGk=\u{7} \u{1b}[31mthis\u{202e}\nnow".into();
-        let text = report(&figures, "now");
+        let text = report(&figures, half_past_two);
         let first = text.lines().next().unwrap();
         let shown = "fix this⟨U+202E⟩ now · completed · 2 pull requests";
         assert_eq!(first, shown);
+    }
+
+    // The list.
+
+    #[test]
+    fn the_list_has_a_line_for_each_pipeline_in_columns() {
+        let mut going = example();
+        (going.id, going.end) = (7, None);
+        going.started_at_ms = 60_000;
+        going.input = "fix\u{1b}[31m\nthe\u{202e} login".into();
+        let mut stopped = example();
+        (stopped.input, stopped.started_at_ms) = ("#7".into(), 120_000);
+        stopped.end = Some(End {
+            outcome: Outcome::Stopped,
+            took_ms: 5_000,
+        });
+        let minute = |unix_ms: u64| format!("14:3{}", unix_ms / 60_000);
+        let expected = "            7  14:31  not ended          fix the⟨U+202E⟩ login
+1798270200000  14:30  completed  1h 12m  #42 and #45
+1798270200000  14:32  stopped        5s  #7
+";
+        assert_eq!(list(&[going, example(), stopped], minute), expected);
+    }
+
+    #[test]
+    fn the_newest_pipeline_is_the_one_recorded_last_whatever_the_clock_said() {
+        let of = |pipeline, at_ms, event| {
+            let mut line = at(at_ms, event);
+            line.entry.pipeline = pipeline;
+            line
+        };
+        let log = [
+            of(900, 900, started()),
+            of(950, 950, started()),
+            // The clock was set back.
+            of(100, 100, started()),
+            of(900, 990, ended(Outcome::Completed)),
+        ];
+        assert_eq!(newest_first(&log), [100, 950, 900]);
+        assert_eq!(newest_first(&[]), [0; 0]);
+    }
+
+    // The figures as JSON.
+
+    /// Written out in full, because scripts rely on every name in it.
+    #[test]
+    fn the_json_has_every_figure_with_times_in_milliseconds() {
+        let mut figures = example();
+        figures.agent[2].1.not_timed = 1;
+        let expected = json!({
+            "v": 1,
+            "pipeline": 1_798_270_200_000_u64,
+            "input": "#42 and #45",
+            "started_at_ms": 0,
+            "outcome": "completed",
+            "took_ms": 4_320_000,
+            "pull_requests": 2,
+            "agent": {
+                "total": {"runs": 9, "not_timed": 1, "ms": 3_480_000},
+                "work": {"runs": 3, "not_timed": 0, "ms": 1_860_000},
+                "review": {"runs": 4, "not_timed": 0, "ms": 900_000},
+                "fix": {"runs": 2, "not_timed": 1, "ms": 720_000},
+                "nits": {"runs": 0, "not_timed": 0, "ms": 0},
+            },
+            "queued_ms": 120_000,
+            "waited": {"questions": 2, "open": 0, "ms": 840_000, "longest_ms": 660_000},
+            "reviews": 4,
+            "blocked": 2,
+            "fix_rounds": 2,
+            "nit_rounds": 0,
+        });
+        assert_eq!(json(&figures), expected);
+    }
+
+    #[test]
+    fn the_json_of_a_pipeline_that_hasnt_ended_has_no_outcome_and_a_clean_input() {
+        let mut figures = example();
+        figures.end = None;
+        figures.input = "fix\u{1b}[31m\nthe\u{202e} login".into();
+        let found = json(&figures);
+        assert_eq!(found["input"], "fix the⟨U+202E⟩ login");
+        for name in ["outcome", "took_ms"] {
+            assert_eq!(found.get(name), Some(&Value::Null), "{name}");
+        }
     }
 
     #[test]
