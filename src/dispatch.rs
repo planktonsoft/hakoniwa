@@ -2610,7 +2610,10 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
             for update in d.poll() {
                 app.apply_run_update(&update);
             }
-            if app.current_approval().is_some_and(|r| r.pipeline) {
+            if app
+                .current_approval()
+                .is_some_and(|r| r.kind == crate::app::RequestKind::Pipeline)
+            {
                 app.approve(answer);
             }
             // Like the app's loop, which goes on after the chain: the last git work runs too.

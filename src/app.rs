@@ -43,6 +43,17 @@ pub struct PipelineStage {
     pub by: Option<usize>,
 }
 
+/// Who asks a request, which decides what your answer does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestKind {
+    /// Something outside Hakoniwa. It gets your answer through the decisions file.
+    Outside,
+    /// The `/pipeline` chain, at a gate or about held work. Answered inside Hakoniwa.
+    Pipeline,
+    /// A plain phrase that stops or deletes something: `Y` runs this command.
+    Phrase(String),
+}
+
 pub struct ApprovalRequest {
     pub summary: String,
     pub branch: String,
@@ -59,8 +70,7 @@ pub struct ApprovalRequest {
     pub protected_or_outside: bool,
     /// When the asker stops waiting, if it said so.
     pub expires: Option<Instant>,
-    /// A `/pipeline` gate: answered inside Hakoniwa, not written to the decisions file.
-    pub pipeline: bool,
+    pub kind: RequestKind,
     /// Which of the rules it can make `[A]` makes, as chosen with `[S]`.
     pub scope: usize,
 }
@@ -1148,7 +1158,15 @@ impl App {
         if allowed.is_some() {
             return allowed;
         }
-        self.approve(ev.resolve?)
+        self.resolve(ev.resolve?)
+    }
+
+    /// Answers the oldest request for an event. A phrase's question is passed over: only you
+    /// answer it.
+    fn resolve(&mut self, accepted: bool) -> Option<WireDecision> {
+        let others = |r: &ApprovalRequest| !matches!(r.kind, RequestKind::Phrase(_));
+        let pos = self.approvals.iter().position(others)?;
+        self.answer_at(pos, accepted)
     }
 
     /// The agent an event is about. An id not in the roster joins the office, when it may.
@@ -1228,7 +1246,7 @@ impl App {
             command: ev.command.clone(),
             protected_or_outside: ev.protected_or_outside,
             expires: ev.expires,
-            pipeline: false,
+            kind: RequestKind::Outside,
             scope: 0,
         };
         self.allow_or_queue(req, ev.station.is_none())
@@ -1389,15 +1407,64 @@ impl App {
     }
 
     /// A plain phrase (`show mina's diff`) runs the command it stands for, as Hakoniwa's own:
-    /// a skill of the same name doesn't get it. The log teaches the command.
+    /// a skill of the same name doesn't get it. One that stops or deletes something asks you
+    /// first. The log teaches the command.
     fn phrase_command(&mut self, parts: &[&str]) -> bool {
         let line = parts.join(" ");
-        let Some(command) = crate::phrases::command_for(&line) else {
+        let command = crate::phrases::command_for(&line, |name| self.is_agent(name));
+        let Some(command) = command else {
             return false;
         };
-        self.push_log(format!("> {line} → {command}"));
-        let words: Vec<&str> = command.split_whitespace().collect();
+        self.push_log(format!("> {line} → {}", command.line));
+        if command.asks {
+            self.ask_to_run(command.line);
+            return true;
+        }
+        self.run_line(&command.line)
+    }
+
+    /// Runs a line that is one of Hakoniwa's own commands; `false` if it isn't one.
+    fn run_line(&mut self, line: &str) -> bool {
+        let words: Vec<&str> = line.split_whitespace().collect();
         self.run_builtin(&words)
+    }
+
+    /// Asks in the approval bar whether to run `command`, behind the requests that wait
+    /// already. There is one such question at a time: a new one replaces the old. A command
+    /// about an agent there isn't only gets its warning.
+    fn ask_to_run(&mut self, command: String) {
+        let mention = command.split(' ').find(|word| word.starts_with('@'));
+        if let Some(Err(why)) = mention.map(|name| self.resolve_agent(name)) {
+            return self.push_log(why);
+        }
+        self.withdraw_first(|r| matches!(r.kind, RequestKind::Phrase(_)));
+        let summary = format!("Run {command}?");
+        let before = match self.approvals.len() {
+            0 => String::new(),
+            1 => " (1 request comes before it)".into(),
+            n => format!(" ({n} requests come before it)"),
+        };
+        self.push_log_for(None, format!("[GATE] {summary}{before}"));
+        self.approvals.push_back(ApprovalRequest {
+            summary,
+            branch: "-".into(),
+            agent_idx: None,
+            request_id: None,
+            run_id: None,
+            tool: None,
+            command: None,
+            protected_or_outside: false,
+            expires: None,
+            kind: RequestKind::Phrase(command),
+            scope: 0,
+        });
+    }
+
+    /// Takes back a phrase's question about stopping the pipeline, as that pipeline ended: a
+    /// late `Y` must not stop the next one.
+    fn withdraw_stop_question(&mut self) {
+        let stop = RequestKind::Phrase("/pipeline stop".into());
+        self.withdraw_first(|r| r.kind == stop);
     }
 
     /// The value, or logs why there is none.
@@ -1947,17 +2014,26 @@ impl App {
     /// Drops a request whose requester stopped waiting (it timed out, or the agent asked
     /// in its own terminal instead).
     fn withdraw_approval(&mut self, request_id: &str) {
-        let Some(pos) = self
-            .approvals
-            .iter()
-            .position(|r| r.request_id.as_deref() == Some(request_id))
-        else {
-            return;
-        };
-        let req = self.approvals.remove(pos).expect("position is in range");
+        self.withdraw_first(|r| r.request_id.as_deref() == Some(request_id));
+    }
+
+    /// Takes the request at `pos` out of the queue. The open list of requests scrolls only
+    /// when the first one goes: otherwise Y and N still answer the same one, and you may be
+    /// reading further down.
+    fn remove_request(&mut self, pos: usize) -> Option<ApprovalRequest> {
+        let req = self.approvals.remove(pos)?;
         if pos == 0 {
             self.show_first_request();
         }
+        Some(req)
+    }
+
+    /// Drops the first request that `is_it`, if one waits.
+    fn withdraw_first(&mut self, is_it: impl Fn(&ApprovalRequest) -> bool) {
+        let Some(pos) = self.approvals.iter().position(is_it) else {
+            return;
+        };
+        let req = self.remove_request(pos).expect("position is in range");
         self.push_log_for(req.agent_idx, format!("[GATE] withdrawn: {}", req.summary));
         if let Some(idx) = req.agent_idx.filter(|&i| !self.waiting_at_gate(i))
             && idx < self.agents.len()
@@ -2206,7 +2282,11 @@ impl App {
     /// the stage's at its gate, the held ones where the reviews didn't settle. Any other
     /// request isn't about reviews.
     pub fn reviews_to_decide(&self, req: &ApprovalRequest) -> Vec<ReviewThread> {
-        let Some(chain) = self.chain.as_ref().filter(|_| req.pipeline) else {
+        let Some(chain) = self
+            .chain
+            .as_ref()
+            .filter(|_| req.kind == RequestKind::Pipeline)
+        else {
             return Vec::new();
         };
         let asked_about: fn(&Thread) -> bool = match chain.phase {
@@ -2340,7 +2420,10 @@ impl App {
         };
         match answer {
             Ok(()) => self.launch_pipeline(starting.first, &starting.input),
-            Err(why) => self.pipeline_log(None, format!("can't start: {why}")),
+            Err(why) => {
+                self.pipeline_log(None, format!("can't start: {why}"));
+                self.withdraw_stop_question();
+            }
         }
     }
 
@@ -4492,7 +4575,7 @@ impl App {
             command: None,
             protected_or_outside: false,
             expires: None,
-            pipeline: true,
+            kind: RequestKind::Pipeline,
             scope: 0,
         });
     }
@@ -4635,7 +4718,8 @@ impl App {
 
     pub fn stop_pipeline(&mut self) {
         if self.starting.take().is_some() {
-            return self.pipeline_log(None, "stopped before it started".into());
+            self.pipeline_log(None, "stopped before it started".into());
+            return self.withdraw_stop_question();
         }
         let Some(chain) = &self.chain else {
             return self.pipeline_log(None, "nothing to stop".into());
@@ -4743,6 +4827,7 @@ impl App {
         self.ended_threads = self.review_threads();
         self.chain = None;
         self.chain_changed = true;
+        self.withdraw_stop_question();
     }
 
     /// Answers a request that an Always Allow rule covers. Any other waits for you, its agent
@@ -4788,10 +4873,13 @@ impl App {
 
     /// The rule that already allows this request.
     fn covering_rule(&self, req: &ApprovalRequest) -> Option<AllowPattern> {
+        if req.kind != RequestKind::Outside {
+            return None;
+        }
         let agent = self.rule_agent(req);
         self.allow_rules
             .iter()
-            .find(|r| !req.pipeline && r.agent == agent && r.pattern.covers(&req.gated_tool()))
+            .find(|r| r.agent == agent && r.pattern.covers(&req.gated_tool()))
             .map(|r| r.pattern.clone())
     }
 
@@ -4804,10 +4892,11 @@ impl App {
 
     /// The rules `[A]` can make from this request; none if it can only approve it once.
     fn rule_choices(req: &ApprovalRequest) -> Result<Vec<AllowPattern>, &'static str> {
-        if req.pipeline {
-            return Err("it is a pipeline gate");
+        match req.kind {
+            RequestKind::Outside => crate::allow::choices(&req.gated_tool()),
+            RequestKind::Pipeline => Err("it is a pipeline gate"),
+            RequestKind::Phrase(_) => Err("it is a plain phrase's question"),
         }
-        crate::allow::choices(&req.gated_tool())
     }
 
     /// Whether `[A]` on this request would make a rule, rather than approve it once.
@@ -4854,18 +4943,35 @@ impl App {
         }
     }
 
+    /// Answers the request in the approval bar.
     pub fn approve(&mut self, accepted: bool) -> Option<WireDecision> {
-        let req = self.approvals.pop_front()?;
-        self.show_first_request();
+        self.answer_at(0, accepted)
+    }
+
+    /// Answers the waiting request at `pos`, if there is one.
+    fn answer_at(&mut self, pos: usize, accepted: bool) -> Option<WireDecision> {
+        let req = self.remove_request(pos)?;
         let verb = if accepted { "APPROVED" } else { "REJECTED" };
         self.push_log_for(req.agent_idx, format!("[{verb}] {}", req.summary));
-        if req.pipeline {
-            self.answer_pipeline(&req, accepted);
-            return None;
+        self.carry_out(req, accepted)
+    }
+
+    /// Does what your answer to `req` means. Returns the decision when the asker waits for it
+    /// outside Hakoniwa.
+    fn carry_out(&mut self, req: ApprovalRequest, accepted: bool) -> Option<WireDecision> {
+        match &req.kind {
+            RequestKind::Outside => {
+                let idx = req.agent_idx.unwrap_or(self.default_gate_agent());
+                self.leave_gate(idx, accepted);
+                return Some(req.decision(accepted, None));
+            }
+            RequestKind::Pipeline => self.answer_pipeline(&req, accepted),
+            RequestKind::Phrase(command) if accepted => {
+                self.run_line(command);
+            }
+            RequestKind::Phrase(_) => {}
         }
-        let idx = req.agent_idx.unwrap_or(self.default_gate_agent());
-        self.leave_gate(idx, accepted);
-        Some(req.decision(accepted, None))
+        None
     }
 
     fn answer_pipeline(&mut self, req: &ApprovalRequest, accepted: bool) {
@@ -4881,7 +4987,7 @@ impl App {
         let Some(front) = self.approvals.front() else {
             return Vec::new();
         };
-        let (agent, pipeline) = (front.agent_idx, front.pipeline);
+        let (agent, outside) = (front.agent_idx, front.kind == RequestKind::Outside);
         match self.chosen_rule(front) {
             Ok(pattern) => {
                 let rule = AllowRule {
@@ -4893,7 +4999,7 @@ impl App {
                 self.approve_covered()
             }
             Err(why) => {
-                if !pipeline {
+                if outside {
                     self.push_log_for(agent, format!("[A] approves this request only: {why}"));
                 }
                 self.approve(true).into_iter().collect()
@@ -5950,6 +6056,11 @@ role = "reviewer"
         for (line, warning) in [
             ("@nobody fix it", "[warn] Unknown agent '@nobody'"),
             ("show nobody's diff", "[warn] Unknown agent '@nobody'"),
+            ("stop nobody", "[warn] Unknown agent '@nobody'"),
+            (
+                "@reviewer stop",
+                "[warn] '@reviewer' matches Kai, Aki; name one of them",
+            ),
             (
                 "@reviewer fix it",
                 "[warn] '@reviewer' matches Kai, Aki; name one of them",
@@ -5962,7 +6073,7 @@ role = "reviewer"
             let mut app = team();
             command(&mut app, line);
             assert_eq!(app.last_log(), warning, "{line}");
-            assert!(app.take_run_actions().is_empty() && !app.has_overlay());
+            assert!(did_nothing(&mut app), "{line}");
         }
         // Kai has no harness. What starts the runs says so, for the same run asked for.
         for (line, short) in [
@@ -5996,8 +6107,10 @@ role = "reviewer"
             ("@dev!", "What should Mina do? Add it after @dev"),
             ("resume @mina", "What should Mina do? Add it after @mina"),
             ("@nobody", "[warn] Unknown agent '@nobody'"),
-            ("@mina stop", "Did you mean /cancel @mina?"),
-            ("@mina cancel", "Did you mean /cancel @mina?"),
+            ("ask @mina to stop", "Did you mean /cancel @mina?"),
+            ("stop pipelin", "Did you mean /pipeline stop?"),
+            ("don't stop mina", NOT_UNDERSTOOD),
+            ("stop", NOT_UNDERSTOOD),
             ("shwo nobody's diff", NOT_UNDERSTOOD),
             ("why did @ren block this?", NOT_UNDERSTOOD),
             ("mina fix the test", NOT_UNDERSTOOD),
@@ -6018,14 +6131,14 @@ role = "reviewer"
 
     #[test]
     fn law_a_line_that_is_no_phrase_runs_and_asks_nothing() {
-        let lines = crate::phrases::tests::random_lines(5_000);
+        let lines = crate::phrases::tests::random_lines(10_000);
         let mut hinted = 0;
         for line in lines {
-            let slash = line.starts_with('/');
-            if slash || line.is_empty() || crate::phrases::command_for(&line).is_some() {
+            let mut app = team();
+            let stands_for = crate::phrases::command_for(&line, |name| app.is_agent(name));
+            if line.starts_with('/') || line.is_empty() || stands_for.is_some() {
                 continue;
             }
-            let mut app = team();
             command(&mut app, &line);
             assert_eq!(logged(&app)[0], format!("> {line}"));
             assert_eq!(logged(&app).len(), 2, "one hint: {line}");
@@ -6051,11 +6164,248 @@ role = "reviewer"
         );
     }
 
+    /// The requests in the approval bar, the one that `Y` answers first.
+    fn questions(app: &App) -> Vec<&str> {
+        app.waiting_requests().map(|r| &r.summary[..]).collect()
+    }
+
+    fn cancel_mina() -> RunAction {
+        RunAction::Agent(AgentAction::Cancel {
+            agent: "dev-claude".into(),
+        })
+    }
+
+    #[test]
+    fn a_phrase_that_stops_or_cleans_asks_and_only_y_runs_its_command() {
+        for (line, short) in [
+            ("stop mina", "/cancel @mina"),
+            ("Cancel @mina!", "/cancel @mina"),
+            ("@mina stop", "/cancel @mina"),
+            ("@mina stop, please", "/cancel @mina"),
+            ("@mina cancel", "/cancel @mina"),
+            ("stop the pipeline", "/pipeline stop"),
+            ("cancel pipeline", "/pipeline stop"),
+            ("clean worktrees", "/pipeline clean"),
+            ("please clean up the worktrees", "/pipeline clean"),
+        ] {
+            let ask = |answer: bool| {
+                let mut app = pool_app("");
+                app.agents[0].name = "Mina".into();
+                command(&mut app, line);
+                assert_eq!(questions(&app), [format!("Run {short}?")], "{line}");
+                let said = [
+                    format!("> {line} → {short}"),
+                    format!("[GATE] Run {short}?"),
+                ];
+                assert!(logged(&app).ends_with(&[&said[0], &said[1]]), "{line}");
+                assert!(app.take_run_actions().is_empty(), "{line}");
+                assert!(app.approve(answer).is_none(), "nothing to record");
+                assert_eq!(app.approval_count(), 0);
+                app
+            };
+            let mut no = ask(false);
+            assert_eq!(no.last_log(), format!("[REJECTED] Run {short}?"));
+            assert!(did_nothing(&mut no), "{line}");
+
+            let mut typed = pool_app("");
+            typed.agents[0].name = "Mina".into();
+            let before = typed.logs.len();
+            command(&mut typed, short);
+            let mut yes = ask(true);
+            assert_eq!(yes.take_run_actions(), typed.take_run_actions(), "{line}");
+            let approved = format!("[APPROVED] Run {short}?");
+            let mut expected = vec![&approved[..]];
+            expected.extend(typed.logs.iter().skip(before).map(|l| &l.text[..]));
+            assert!(logged(&yes).ends_with(&expected), "{:?}", logged(&yes));
+        }
+    }
+
+    #[test]
+    fn a_phrases_question_gets_no_always_allow_rule() {
+        let mut app = team();
+        for agent in ["*", "dev-claude"] {
+            app.allow_rules.push(AllowRule {
+                agent: agent.into(),
+                pattern: AllowPattern::WorkspaceEdits,
+            });
+        }
+        command(&mut app, "stop mina");
+        assert_eq!(questions(&app), ["Run /cancel @mina?"], "no rule answers");
+        let req = app.current_approval().unwrap();
+        assert!(!app.can_always_allow(req) && !app.can_change_scope(req));
+        app.answer_key('s');
+        assert_eq!(app.answer_key('a'), [], "nothing to record");
+        assert_eq!(app.take_run_actions(), [cancel_mina()], "it runs once");
+        assert_eq!(app.allow_rules.len(), 2, "no rule saved");
+        command(&mut app, "stop mina");
+        assert_eq!(app.approval_count(), 1, "asked again");
+    }
+
+    #[test]
+    fn a_phrases_question_waits_behind_older_requests_and_a_new_one_replaces_it() {
+        let mut app = team();
+        for (id, before) in [
+            ("r1", "(1 request comes before it)"),
+            ("r2", "(2 requests come before it)"),
+        ] {
+            let line = format!(r#"{{"request_id":"{id}","agent":"qa-gemini","approval":"{id}"}}"#);
+            app.apply_event(parse_jsonl_line(&line).unwrap().unwrap());
+            command(&mut app, "stop mina");
+            let asked = format!("[GATE] Run /cancel @mina? {before}");
+            assert_eq!(app.last_log(), asked);
+        }
+        assert_eq!(questions(&app), ["r1", "r2", "Run /cancel @mina?"]);
+        command(&mut app, "stop ren");
+        assert_eq!(questions(&app), ["r1", "r2", "Run /cancel @ren?"]);
+        let withdrawn = "[GATE] withdrawn: Run /cancel @mina?";
+        assert!(logged(&app).contains(&withdrawn));
+        // A name that is wrong asks nothing, so it replaces nothing.
+        command(&mut app, "stop nobody");
+        assert_eq!(app.approval_count(), 3);
+
+        for id in ["r1", "r2"] {
+            let decision = app.approve(true).unwrap();
+            assert_eq!(decision.request_id.as_deref(), Some(id));
+            assert!(app.take_run_actions().is_empty());
+        }
+        assert!(app.approve(true).is_none());
+        let cancel = AgentAction::Cancel {
+            agent: "qa-gemini".into(),
+        };
+        assert_eq!(app.take_run_actions(), [RunAction::Agent(cancel)]);
+    }
+
+    #[test]
+    fn an_event_never_answers_a_phrases_question() {
+        let mut app = team();
+        let event =
+            |app: &mut App, line: &str| app.apply_event(parse_jsonl_line(line).unwrap().unwrap());
+        command(&mut app, "stop mina");
+        assert!(event(&mut app, r#"{"resolve":true}"#).is_none());
+        assert_eq!(questions(&app), ["Run /cancel @mina?"]);
+        assert!(app.take_run_actions().is_empty());
+
+        // It still answers the oldest of the others.
+        event(&mut app, r#"{"request_id":"r1","approval":"Deploy"}"#);
+        let decision = event(&mut app, r#"{"resolve":true}"#).unwrap();
+        assert_eq!(decision.request_id.as_deref(), Some("r1"));
+        assert_eq!(questions(&app), ["Run /cancel @mina?"]);
+    }
+
+    #[test]
+    fn the_open_requests_scroll_to_the_top_only_when_the_first_one_is_answered() {
+        let mut app = team();
+        let event =
+            |app: &mut App, line: &str| app.apply_event(parse_jsonl_line(line).unwrap().unwrap());
+        let scroll = |app: &App| match app.overlay {
+            Overlay::List { scroll, .. } => scroll,
+            _ => None,
+        };
+        command(&mut app, "stop mina");
+        for id in ["r1", "r2"] {
+            let line = format!(r#"{{"request_id":"{id}","approval":"Deploy"}}"#);
+            event(&mut app, &line);
+        }
+        app.open_requests();
+        app.scroll_overlay(-3);
+        event(&mut app, r#"{"resolve":true}"#).unwrap();
+        assert_eq!(questions(&app), ["Run /cancel @mina?", "Deploy"]);
+        assert_eq!(scroll(&app), Some(3), "r1 waited behind the question");
+        app.approve(false);
+        assert_eq!(scroll(&app), Some(0), "the question was the first");
+    }
+
+    #[test]
+    fn y_on_a_phrases_question_meets_the_refusals_of_that_moment() {
+        let mut app = pool_app("");
+        command(&mut app, "clean worktrees");
+        command(&mut app, "/pipeline build the parser");
+        app.take_run_actions();
+        app.approve(true);
+        assert!(app.last_log().contains("can't clean while the chain runs"));
+        assert!(app.take_run_actions().is_empty());
+    }
+
+    #[test]
+    fn a_question_about_stopping_a_pipeline_goes_when_that_pipeline_ends() {
+        // It is stopped, or its run fails.
+        for ends in [
+            (|app, _| command(app, "/pipeline stop")) as fn(&mut App, &str),
+            |app, tag| finish(app, "dev", tag, false, "no"),
+        ] {
+            let mut app = chain_app();
+            command(&mut app, "/pipeline fix login");
+            let tag = runs_asked(&mut app)[0].2.clone();
+            command(&mut app, "stop pipeline");
+            assert_eq!(questions(&app), ["Run /pipeline stop?"]);
+            ends(&mut app, &tag);
+            assert!(app.chain.is_none());
+            assert_eq!(app.approval_count(), 0);
+            assert_eq!(app.last_log(), "[GATE] withdrawn: Run /pipeline stop?");
+        }
+
+        // Another question of a phrase stays.
+        let mut app = chain_app();
+        command(&mut app, "/pipeline fix login");
+        command(&mut app, "clean worktrees");
+        command(&mut app, "/pipeline stop");
+        assert_eq!(questions(&app), ["Run /pipeline clean?"]);
+    }
+
+    #[test]
+    fn a_question_about_stopping_goes_with_a_pipeline_that_never_started() {
+        for ends in [
+            (|app, _| command(app, "/pipeline stop")) as fn(&mut App, &str),
+            |app, tag| app.apply_plans_ready(tag, Err("no git".into())),
+        ] {
+            let mut app = chain_app();
+            app.start_after_plans("plans".into(), 0, "fix login");
+            let tag = app.starting.as_ref().unwrap().tag.clone();
+            command(&mut app, "stop pipeline");
+            assert_eq!(app.approval_count(), 1);
+            ends(&mut app, &tag);
+            assert!(app.starting.is_none());
+            assert_eq!(app.approval_count(), 0);
+        }
+    }
+
+    #[test]
+    fn a_phrases_question_and_the_pipelines_own_are_answered_apart() {
+        const GATE: &str = "Pipeline: spec is done. Go on to tdd?";
+        let at_gate = |app: &mut App| {
+            let (agent, _, tag) = runs_asked(app)[0].clone();
+            finish(app, &agent, &tag, true, PASS);
+        };
+        // The pipeline asked first.
+        let mut app = replied("spec", "Spec.");
+        at_gate(&mut app);
+        command(&mut app, "stop pipeline");
+        assert_eq!(questions(&app), [GATE, "Run /pipeline stop?"]);
+        app.approve(true);
+        assert_eq!(questions(&app), ["Run /pipeline stop?"]);
+        assert_eq!(runs_asked(&mut app)[0].0, "dev", "on to tdd");
+        app.approve(true);
+        assert!(app.chain.is_none(), "stopped");
+
+        // The phrase did.
+        for (answer, left) in [(false, &[GATE][..]), (true, &[])] {
+            let mut app = replied("spec", "Spec.");
+            command(&mut app, "stop pipeline");
+            at_gate(&mut app);
+            assert_eq!(questions(&app), ["Run /pipeline stop?", GATE]);
+            app.approve(answer);
+            assert_eq!(questions(&app), left);
+            assert!(runs_asked(&mut app).is_empty(), "the gate wasn't answered");
+        }
+    }
+
     #[test]
     fn law_every_command_a_phrase_stands_for_is_one_hakoniwa_takes() {
         let lines = crate::phrases::tests::random_lines(20_000);
-        let commands = lines.iter().filter_map(|l| crate::phrases::command_for(l));
-        let commands: HashSet<String> = commands.collect();
+        let commands = lines
+            .iter()
+            .filter_map(|l| crate::phrases::command_for(l, |_| true));
+        let commands: HashSet<String> = commands.map(|c| c.line).collect();
         assert!(commands.len() > 50, "{commands:?}");
         for command in commands {
             let mut app = team();

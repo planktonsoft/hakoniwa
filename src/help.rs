@@ -97,18 +97,34 @@ pub const PHRASES: Section = (
     ],
 );
 
+/// Like [`PHRASES`], for the ones whose command runs only after your `Y`.
+pub const ASKING: Section = (
+    "In plain words, asking you first",
+    &[
+        (
+            "/cancel",
+            "stop mina · cancel mina · @mina stop · @mina cancel",
+        ),
+        ("/pipeline stop", "stop pipeline · cancel pipeline"),
+        ("/pipeline clean", "clean worktrees · clean up worktrees"),
+    ],
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn each_phrase_in_the_help_stands_for_the_command_beside_it() {
-        assert!(!PHRASES.1.is_empty());
-        for (command, phrases) in PHRASES.1 {
-            for phrase in phrases.split(" · ") {
-                let stands_for = crate::phrases::command_for(phrase);
-                let verb = stands_for.as_deref().and_then(|c| c.split(' ').next());
-                assert_eq!(verb, Some(*command), "{phrase}");
+        for (section, asks) in [(PHRASES, false), (ASKING, true)] {
+            assert!(!section.1.is_empty());
+            for (command, phrases) in section.1 {
+                for phrase in phrases.split(" · ") {
+                    let stands_for = crate::phrases::command_for(phrase, |_| true).unwrap();
+                    let without_agent = stands_for.line.split(" @").next();
+                    assert_eq!(without_agent, Some(*command), "{phrase}");
+                    assert_eq!(stands_for.asks, asks, "{phrase}");
+                }
             }
         }
     }
