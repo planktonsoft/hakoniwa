@@ -1883,6 +1883,35 @@ mod tests {
     }
 
     #[test]
+    fn what_was_committed_is_logged_once_when_the_integration_moves_to_the_next_slot() {
+        let dir = repository("busy-slot");
+        let ready = |n| template(n, "A", "None", "ready-for-agent");
+        put(&dir, "auth", vec![ready(1), ready(2)]);
+        // The tickets take slots 0 and 1, so the integration's is slot 2. Below the ports the
+        // system hands out, and each run of this test holds a slot 2 of its own.
+        let (base, _held) = (21_000..30_000)
+            .step_by(10)
+            .find_map(|base| {
+                let slot_2 = std::net::TcpListener::bind(("127.0.0.1", base + 2)).ok()?;
+                let free = crate::worktrees::busy_port(base, 2).is_none();
+                free.then_some((base, slot_2))
+            })
+            .unwrap();
+        let ports = format!("[worktrees]\nport_base = {base}\nport_block = 1\n");
+        let mut app = app(&dir, &POOL.replacen("[worktrees]\n", &ports, 1));
+        command(&mut app, "/pipeline auth");
+        go_on(&mut app);
+        let times = |text: &str| app.logs.iter().filter(|l| l.text.contains(text)).count();
+        assert_eq!(times("in use by another program; integrating on the"), 1);
+        for n in [1, 2] {
+            let note = format!("committed what ticket {n} left uncommitted");
+            assert_eq!(times(&note), 1, "{note}");
+        }
+        assert_eq!(app.pipeline[0].status, crate::config::StageStatus::Done);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_conflict_between_local_tickets_names_them_as_tickets() {
         let dir = repository("clash");
         let clash = |n| template(n, "Clash", "None", "ready-for-agent");

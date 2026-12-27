@@ -831,7 +831,7 @@ fn clean_one(tools: &Tools, req: &CleanRequest, gate: &Gate, path: PathBuf, out:
 pub struct IntegrateRequest {
     /// The integration worktree, on [`INTEGRATION_BRANCH`].
     pub worktree: WorktreeRequest,
-    /// Each ticket's number and worktree: what it left uncommitted is committed first.
+    /// Each ticket's number and worktree: what it left uncommitted is committed before the merge.
     pub tickets: Vec<(u64, PathBuf)>,
     /// `[worktrees] test`: the full suite, run once every ticket merged.
     pub test: Option<String>,
@@ -902,10 +902,10 @@ fn commit_everything(tools: &Tools, dir: &Path, ticket: TicketRef) -> Result<boo
     Ok(true)
 }
 
-/// Integrates a stage's tickets: commits what each left uncommitted, gets the integration
-/// worktree ready and resets it to its base, merges the ticket branches in order (stopping
-/// at the first conflict, which is aborted), then runs the suite. Safe to repeat: each time
-/// starts again from the base.
+/// Integrates a stage's tickets: gets the integration worktree ready and resets it to its
+/// base, commits what each ticket left uncommitted, merges the ticket branches in order
+/// (stopping at the first conflict, which is aborted), then runs the suite. Safe to repeat:
+/// each time starts again from the base.
 #[cfg(test)]
 pub fn integrate(tools: &Tools, req: &IntegrateRequest) -> Result<Integrated, Failure> {
     integrate_gated(tools, req, &Gate::default())
@@ -930,10 +930,9 @@ fn integrate_gated(
     })
 }
 
-/// Commits what each ticket left uncommitted, and gets the integration worktree ready on
-/// its base.
+/// Gets the integration worktree ready on its base, and commits what each ticket left
+/// uncommitted.
 fn start_integration(tools: &Tools, req: &IntegrateRequest, gate: &Gate) -> Result<Ready, Failure> {
-    let mut notes = commit_tickets(tools, req)?;
     // Setup runs once the tickets are merged, so it sees what they changed (dependencies,
     // migrations) and `git clean` doesn't undo it.
     let made = WorktreeRequest {
@@ -941,9 +940,10 @@ fn start_integration(tools: &Tools, req: &IntegrateRequest, gate: &Gate) -> Resu
         ..req.worktree.clone()
     };
     let mut ready = ensure_gated(tools, &made, gate)?;
-    notes.append(&mut ready.notes);
-    ready.notes = notes;
     reset_to_base(tools, &req.worktree, ready.default_branch.as_deref())?;
+    // Not before the worktree is ready: when its slot's port is busy, all this is done again
+    // on the next slot, and a commit made the first time would never be logged.
+    ready.notes.extend(commit_tickets(tools, req)?);
     Ok(ready)
 }
 
