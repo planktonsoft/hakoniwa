@@ -1664,9 +1664,16 @@ mod tests {
         app.submit_command();
     }
 
-    /// Does what the app asks until it asks nothing: each run answers "Done." or, for a
-    /// review, passes. Returns the runs' prompts. An action `gh` would be needed for fails.
+    /// [`go_on_reviewed`], with every review passing.
     fn go_on(app: &mut App) -> Vec<String> {
+        go_on_reviewed(app, &[])
+    }
+
+    /// Does what the app asks until it asks nothing: each run answers "Done." or, for a
+    /// review, the next of `reviews`, and passes after the last. Returns the runs' prompts.
+    /// An action `gh` would be needed for fails.
+    fn go_on_reviewed(app: &mut App, reviews: &[&'static str]) -> Vec<String> {
+        let mut reviews = reviews.iter().copied();
         let tools = crate::ship::Tools {
             git: "git".into(),
             gh: "/no/gh".into(),
@@ -1712,7 +1719,7 @@ mod tests {
                             fs::write(folder.join(name), &prompt).unwrap();
                         }
                         let text = if agent == "sec" {
-                            "Verdict: pass"
+                            reviews.next().unwrap_or("Verdict: pass")
                         } else {
                             "Done."
                         };
@@ -1946,6 +1953,74 @@ mod tests {
         let told = |p: &&String| p.matches("The ticket is ").count() == 1;
         assert_eq!(prompts.iter().filter(told).count(), 4, "{prompts:?}");
         assert_no_issue_named(&again, &prompts);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Works a ticket whose first review is `review`. The one prompt that sends it back,
+    /// which holds the review's `point`, must give the paths of the ticket and its spec.
+    fn assert_sent_back_with_its_files(name: &str, stage: &str, review: &'static str, point: &str) {
+        let dir = project(name);
+        let files = vec![template(1, "A", "None", "ready-for-agent")];
+        put(&dir, "auth", files);
+        let mut app = app(&dir, stage);
+        command(&mut app, "/pipeline auth");
+        let prompts = go_on_reviewed(&mut app, &[review]);
+        let sent_back: Vec<&String> = prompts
+            .iter()
+            .filter(|p| p.contains(point) && !p.starts_with("Review"))
+            .collect();
+        let [prompt] = sent_back[..] else {
+            panic!("not sent back once: {prompts:?}");
+        };
+        let feature = dir.join(".scratch/auth");
+        for path in [
+            format!("The ticket is {}", feature.join("issues/01-a.md").display()),
+            format!("its spec is {}", feature.join("spec.md").display()),
+        ] {
+            assert!(prompt.contains(&path), "{path}: {prompt}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_fix_prompt_gives_the_paths_of_the_ticket_and_its_spec() {
+        let review = "No rate limit.\nVerdict: block";
+        assert_sent_back_with_its_files("fix-prompt", STAGE, review, "No rate limit.");
+    }
+
+    #[test]
+    fn a_nit_prompt_gives_the_paths_of_the_ticket_and_its_spec() {
+        let stage = format!("{STAGE}nit_round = true\n");
+        let review = "Nit: a vague name.\nVerdict: pass with nits";
+        assert_sent_back_with_its_files("nit-prompt", &stage, review, "Nit: a vague name.");
+    }
+
+    /// A pipeline that was saved while its tickets were being listed asks for the list again,
+    /// but not for the plans' folder: listing is then all that can keep the plans out of git.
+    #[test]
+    fn a_restart_keeps_the_plans_out_of_git_before_it_lists_the_tickets() {
+        let dir = repository("restart-exclude");
+        let files = vec![template(1, "A", "None", "ready-for-agent")];
+        put(&dir, "auth", files);
+        let mut stopped = app(&dir, STAGE);
+        command(&mut stopped, "/pipeline auth");
+        match stopped.take_run_actions().remove(0) {
+            RunAction::Ticket(TicketAction::ReadyPlans { tag, .. }) => {
+                stopped.apply_plans_ready(&tag, Ok(()))
+            }
+            other => panic!("{other:?}"),
+        }
+        let saved = stopped.take_chain_change().unwrap().unwrap();
+        let saved = serde_json::to_string(&saved).unwrap();
+        assert_ne!(
+            git(&dir, &["status", "--porcelain"]),
+            "",
+            "not kept out yet"
+        );
+        let mut again = app(&dir, STAGE);
+        again.resume_pipeline(serde_json::from_str(&saved).unwrap());
+        assert_eq!(worked(&go_on(&mut again)), ["/tdd auth ticket 1: A"]);
+        assert_eq!(git(&dir, &["status", "--porcelain"]), "");
         let _ = fs::remove_dir_all(dir);
     }
 
