@@ -87,6 +87,8 @@ log_history = 200            # activity log entries kept for scrolling back
 notify = true                # desktop notification and bell on approvals and pipeline stops
 budget_usd = 20.0            # optional: the header warns near it; once spent, no new ticket or fix round (unpriced usage isn't counted)
 max_parallel_runs = 4        # most agent runs, setups and teardowns at once (default: half the cores)
+# tickets = "local"          # work ticket files in plans_dir instead of GitHub issues (see Local tickets)
+# plans_dir = ".scratch"     # the folder with local specs and tickets (the default)
 permission_mode = "default"  # what runs may do without asking: default | accept-edits | auto
 
 [[agents]]
@@ -515,6 +517,74 @@ A `ready-for-agent` ticket that an open issue blocks isn't started either, wheth
 An input that names no issue works the whole backlog, and makes no extra `gh` calls. One limit: a closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having no sub-issues.
 
 The next three sections cover `ship`, `[worktrees]` and pools. Without `ship`, Hakoniwa opens no pull requests and leaves the issues open and labelled, so the next `/pipeline` would work them again: merge the work and close them, or take the label off, first.
+
+### Local tickets (`tickets = "local"`)
+
+With `tickets = "local"`, a `per_ticket` stage works ticket files in your project instead of GitHub issues, and never runs `gh` to list them:
+
+```toml
+[studio]
+tickets = "local"        # or "github" (the default)
+plans_dir = ".scratch"   # where specs and tickets are (the default); a full path may be outside the project
+```
+
+It reads the files the `to-spec` and `to-tickets` skills write when they are set to a local tracker. Run `/setup-matt-pocock-skills` once, pick local Markdown files as the issue tracker, and commit the `docs/agents/` files it writes, so agents in worktrees have them too.
+
+```text
+.scratch/<feature>/spec.md
+.scratch/<feature>/issues/01-parse-timeout.md
+```
+
+```markdown
+# 02: Add retry
+
+**Blocked by:** 01: Parse timeout
+
+**Status:** ready-for-agent
+```
+
+A feature's name has only `a-z`, `0-9` and `-`. A ticket's file starts with its number, which no other ticket of the feature may have. `Blocked by:` can be a line or a `## Blocked by` section, and names tickets by number, title or file, or says `None`.
+
+| `Status:` | What it means for the stage |
+| --- | --- |
+| `ready-for-agent` | worked |
+| `needs-triage`, or no `Status:` line | worked only when you name the ticket, after asking you |
+| `needs-info`, `ready-for-human`, `wontfix` | not worked; if you name it, the reason is given |
+| `shipped` | its pull request is open but not merged: not worked, and still blocks other tickets |
+| `done`, `closed` | finished: not worked, and blocks nothing |
+
+**Which feature is worked:**
+
+- The one you name: `/pipeline auth`, `/pipeline --from tdd auth`, or a path to it or to anything in it (`.scratch/auth/spec.md`). A path to a ticket (`.scratch/auth/issues/02-add-retry.md`) works only that ticket.
+- Only a whole input counts as a name: `/pipeline fix the login` doesn't pick a feature called `login`. `#67` names nothing here.
+- When you name none, it is the only feature with `ready-for-agent` tickets. With several, the approval bar asks and lists them. Press `N` and name one.
+
+**Which tickets are worked, and when:**
+
+- Blockers come first, then lower numbers.
+- A blocker counts as finished once it is `done` or `closed`. One that the same stage works first counts too, where tickets build on each other (`per_ticket` without `[worktrees]`). With a pool, or with `[worktrees]`, it doesn't.
+- A ticket that can't start is skipped, and the log says why: `ticket 2 is blocked by ticket 1 (shipped, so mark it done once it is merged)`. So is one whose `Blocked by:` can't be read, and one in a cycle.
+- A status nobody knows, or two tickets with one number, stops the list. The approval bar names the file: fix it, then `Y` lists again.
+
+**After the work:** set each merged ticket to `Status: done` yourself. Hakoniwa doesn't change ticket files, so a ticket left `ready-for-agent` is worked again by the next `/pipeline`.
+
+**The files stay out of git.** Before a pipeline starts, Hakoniwa makes `plans_dir` and adds it to `.git/info/exclude`, so agents' commits don't take the plans along. If git already tracks files in it, the pipeline doesn't start, and the log says how to untrack them. It also means these files have **no history, no backup and no sharing**: a deleted ticket is gone, and nobody else sees it. Keep a copy elsewhere if that matters.
+
+With `[worktrees]`, a local ticket's worktree is `plan-<feature>-<n>` on branch `hakoniwa/plan-<feature>-<n>`, and `HAKONIWA_TICKET` is its number. `ship = true` isn't supported with local tickets yet: it is refused at startup.
+
+**Agents that work in a `worktree`** write specs and tickets outside their own folder. Prompts give the full path, and Hakoniwa passes each harness its flag for one more folder:
+
+| Harness | Flag | Tried from a worktree |
+| --- | --- | --- |
+| Claude Code | `--add-dir` | `accept-edits` works, and is refused without the flag. `auto` works. `default` asks at the gate for every edit, as in the worktree itself. |
+| Antigravity | `--add-dir` | `accept-edits` works, and is refused without the flag. `auto` works. `default` follows Antigravity's own permission settings. |
+| Gemini CLI | `--include-directories` | Not tried. |
+| Codex | `--add-dir` | Not tried. It only helps where Codex's own sandbox setting is `workspace-write`; in `read-only`, Codex can't write anywhere. |
+| OpenCode | none | Not tried. By its documentation it may write outside its folder unless you set an `external_directory` rule. |
+
+For a harness that wasn't tried, run its `spec` stage once and check that the file arrives in `plans_dir`. If it doesn't, leave `worktree` out for the agents of the `spec` and `tickets` stages, so that they run in the main folder.
+
+To work without tickets at all, start from the configurations in [`examples/`](examples/README.md).
 
 ### Shipping tickets (`ship = true`)
 

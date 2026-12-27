@@ -34,6 +34,7 @@ use crate::{
     keys::{self, Effect},
     metrics::{self, MetricsLog},
     notify, pipeline,
+    plans::{self, Keeper},
     ship::{Shipper, Tools},
     skills::SkillIndex,
     studio_renderer::{self, IsometricStudioRenderer},
@@ -338,6 +339,7 @@ struct Workers {
     project: PathBuf,
     dispatcher: Dispatcher,
     lister: Lister,
+    plans: Keeper,
     shipper: Shipper,
     worktrees: Worktrees,
     diffs: DiffWorker,
@@ -354,6 +356,7 @@ impl Workers {
         Self {
             dispatcher: Dispatcher::new(paths, true).with_cap(cap.clone()),
             lister: Lister::new(tickets::gh_bin(), project.clone()),
+            plans: Keeper::new(),
             shipper: Shipper::new(Tools::from_env()),
             worktrees: Worktrees::with_cap(Tools::from_env(), Some(cap)),
             diffs: DiffWorker::new(),
@@ -402,10 +405,24 @@ impl Workers {
         }
     }
 
+    /// Lists ticket files when there is a `local` query, or else issues.
+    fn list_tickets(
+        &self,
+        tag: String,
+        named: std::collections::BTreeSet<u64>,
+        local: Option<plans::Query>,
+    ) {
+        match local {
+            Some(query) => self.lister.request_local(tag, query),
+            None => self.lister.request(tag, named),
+        }
+    }
+
     fn work_on_ticket(&self, action: TicketAction) {
         let folder_of = |agent: &str| dispatch::agent_folder(&self.cfg, &self.project, agent);
         match action {
-            TicketAction::List { tag, named } => self.lister.request(tag, named),
+            TicketAction::List { tag, named, local } => self.list_tickets(tag, named, local),
+            TicketAction::ReadyPlans { tag, project, dir } => self.plans.request(tag, project, dir),
             TicketAction::Prepare { tag, agent } => self.shipper.prepare(tag, folder_of(&agent)),
             TicketAction::Ship {
                 tag,
@@ -433,9 +450,7 @@ impl Workers {
         for update in self.dispatcher.poll() {
             app.apply_run_update(&update);
         }
-        for (tag, list) in self.lister.poll() {
-            app.apply_ticket_list(&tag, list);
-        }
+        self.report_tickets(app);
         for (tag, answer) in self.shipper.poll() {
             app.apply_ship_answer(&tag, answer);
         }
@@ -444,6 +459,16 @@ impl Workers {
         }
         let status = app.agents.iter().map(|a| self.dispatcher.status(&a.id));
         app.run_status = status.collect();
+    }
+
+    /// Gives the app the ticket lists and plans' folders that are ready.
+    fn report_tickets(&self, app: &mut App) {
+        for (tag, list) in self.lister.poll() {
+            app.apply_ticket_list(&tag, list);
+        }
+        for (tag, answer) in self.plans.poll() {
+            app.apply_plans_ready(&tag, answer);
+        }
     }
 
     fn exchange_diffs(&self, app: &mut App) {
@@ -873,6 +898,7 @@ role = "dev"
         let request = WorktreeRequest {
             project: dir.clone(),
             ticket: 1,
+            feature: None,
             path: dir.join(".worktrees/issue-1"),
             base: Base::Default { or_head: false },
             copy: Vec::new(),
@@ -901,6 +927,21 @@ role = "dev"
             RunAction::Ticket(TicketAction::List {
                 tag: "list".into(),
                 named: Default::default(),
+                local: None,
+            }),
+            RunAction::Ticket(TicketAction::List {
+                tag: "local list".into(),
+                named: Default::default(),
+                local: Some(crate::plans::Query {
+                    project: dir.clone(),
+                    dir: dir.join(".scratch"),
+                    input: String::new(),
+                }),
+            }),
+            RunAction::Ticket(TicketAction::ReadyPlans {
+                tag: "plans".into(),
+                project: dir.clone(),
+                dir: dir.join(".scratch"),
             }),
             RunAction::Ticket(TicketAction::Prepare {
                 tag: "ready".into(),
@@ -953,16 +994,19 @@ role = "dev"
         }
         let mut answered = BTreeSet::new();
         let start = Instant::now();
-        while answered.len() < 8 {
+        while answered.len() < 10 {
             assert!(start.elapsed() < Duration::from_secs(20), "{answered:?}");
             let w = &office.workers;
             answered.extend(w.lister.poll().into_iter().map(|(tag, _)| tag));
+            answered.extend(w.plans.poll().into_iter().map(|(tag, _)| tag));
             answered.extend(w.shipper.poll().into_iter().map(|(tag, _)| tag));
             answered.extend(w.worktrees.poll().into_iter().map(|(tag, _)| tag));
             std::thread::sleep(Duration::from_millis(5));
         }
         let expected = [
             "list",
+            "local list",
+            "plans",
             "ready",
             "ship",
             "ship in folder",

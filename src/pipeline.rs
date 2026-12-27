@@ -603,8 +603,9 @@ pub struct StageThreads {
     pub threads: Vec<Thread>,
 }
 
-/// An open issue for a `per_ticket` stage: one labelled `ready-for-agent`, or one its input
-/// named that passed the guards in [`crate::guards`].
+/// A ticket for a `per_ticket` stage: an open issue or, with `tickets = "local"`, a ticket
+/// file. It is ready for an agent, or its input named it and it passed the guards in
+/// [`crate::guards`] or [`crate::plans`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ticket {
     pub number: u64,
@@ -620,9 +621,82 @@ pub struct Ticket {
     /// ticket saved before this was kept).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_blockers: Option<OpenBlockers>,
+    /// What only a ticket read from a file has. `None` for a GitHub issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalTicket>,
 }
 
-/// The open issues that block a ticket.
+/// Where a local ticket comes from, and what its file says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalTicket {
+    /// The name of the feature's folder. Ticket numbers are only unique within a feature.
+    pub feature: String,
+    /// The ticket's file, as a full path: agents work in other folders.
+    pub file: PathBuf,
+    pub text: String,
+    /// Its unfinished blockers with their statuses, as a reason names them.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub waits_for: String,
+}
+
+impl LocalTicket {
+    /// The feature's spec, next to the folder its tickets are in.
+    pub fn spec(&self) -> PathBuf {
+        let feature = self.file.parent().and_then(Path::parent);
+        feature.unwrap_or(Path::new("")).join("spec.md")
+    }
+}
+
+/// Which ticket: an issue by its number, or a local ticket by its feature and number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TicketRef<'a> {
+    pub feature: Option<&'a str>,
+    pub number: u64,
+}
+
+impl TicketRef<'_> {
+    /// `#12` for an issue, `ticket 2` for a local ticket: GitHub would link a `#2` to an issue
+    /// that has nothing to do with it.
+    pub fn label(&self) -> String {
+        match self.feature {
+            Some(_) => format!("ticket {}", self.number),
+            None => format!("#{}", self.number),
+        }
+    }
+
+    /// `issue-12` or `plan-auth-2`: the name of its worktree's folder.
+    pub fn unit(&self) -> String {
+        match self.feature {
+            Some(feature) => format!("plan-{feature}-{}", self.number),
+            None => format!("issue-{}", self.number),
+        }
+    }
+
+    /// The branch its work is on.
+    pub fn branch(&self) -> String {
+        format!("hakoniwa/{}", self.unit())
+    }
+
+    /// The last line of a commit of its work.
+    pub fn trailer(&self) -> String {
+        match self.feature {
+            Some(feature) => format!("Plan: {feature} {}", self.label()),
+            None => format!("Refs {}", self.label()),
+        }
+    }
+}
+
+/// The issue with this number.
+impl From<u64> for TicketRef<'_> {
+    fn from(number: u64) -> Self {
+        Self {
+            feature: None,
+            number,
+        }
+    }
+}
+
+/// The open tickets that block a ticket.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenBlockers {
     /// Those in the ticket's own repository.
@@ -640,9 +714,26 @@ impl OpenBlockers {
 }
 
 impl Ticket {
-    /// `#12 Add a parser`: the ticket in prompts, logs and the stage's hand-on.
+    pub fn name(&self) -> TicketRef<'_> {
+        TicketRef {
+            feature: self.local.as_ref().map(|l| l.feature.as_str()),
+            number: self.number,
+        }
+    }
+
+    /// `#12` or `ticket 2`.
+    pub fn label(&self) -> String {
+        self.name().label()
+    }
+
+    /// `#12 Add a parser` or `auth ticket 2: Add retry`: the ticket in prompts, logs and the
+    /// stage's hand-on.
     pub fn heading(&self) -> String {
-        format!("#{} {}", self.number, self.title.trim())
+        let (label, title) = (self.label(), self.title.trim());
+        match &self.local {
+            Some(local) => format!("{} {label}: {title}", local.feature),
+            None => format!("{label} {title}"),
+        }
     }
 
     /// Whether it is issue `n`, or was filed under it.
@@ -674,10 +765,15 @@ pub fn unlabelled_question(unlabelled: &[Ticket], left: &[Ticket]) -> String {
         headings.join(", ")
     );
     if !left.is_empty() {
-        let numbers: Vec<u64> = left.iter().map(|t| t.number).collect();
-        question.push_str(&format!(" N works only {}.", ticket_list(&numbers)));
+        question.push_str(&format!(" N works only {}.", labels(left)));
     }
     question
+}
+
+/// `#1, #2`, or `ticket 1, ticket 2`.
+pub fn labels(tickets: &[Ticket]) -> String {
+    let labels: Vec<String> = tickets.iter().map(Ticket::label).collect();
+    labels.join(", ")
 }
 
 /// The `named` issues that none of the `chosen` tickets belongs to.
@@ -809,7 +905,7 @@ pub struct PipelineState {
     /// Slots found with a port something outside Hakoniwa listens on: not handed out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub busy_slots: Vec<u32>,
-    /// A `per_ticket` stage's tickets, once listed (oldest first).
+    /// A `per_ticket` stage's tickets, once listed, in the order they are worked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tickets: Option<Vec<TicketRun>>,
     /// The tag of the ticket list a `per_ticket` stage is waiting for.
@@ -964,6 +1060,24 @@ impl PipelineState {
         self.tickets.iter().flatten().find(|t| t.ticket.number == n)
     }
 
+    /// Ticket `n` of the current stage: `#12`, or `ticket 2` when it is a local one.
+    pub fn label_of(&self, n: u64) -> String {
+        self.ticket(n)
+            .map_or_else(|| TicketRef::from(n).label(), |t| t.ticket.label())
+    }
+
+    /// [`PipelineState::label_of`] each of `numbers`, in order.
+    pub fn labels_of(&self, numbers: &[u64]) -> String {
+        let labels: Vec<String> = numbers.iter().map(|n| self.label_of(*n)).collect();
+        labels.join(", ")
+    }
+
+    /// The feature the stage's tickets belong to, when they are local: a stage works one.
+    pub fn feature(&self) -> Option<&str> {
+        let ticket = &self.tickets.iter().flatten().next()?.ticket;
+        ticket.name().feature
+    }
+
     pub fn ticket_mut(&mut self, n: u64) -> Option<&mut TicketRun> {
         let mut tickets = self.tickets.iter_mut().flatten();
         tickets.find(|t| t.ticket.number == n)
@@ -1052,8 +1166,9 @@ impl PipelineState {
             None if !ig.skipped.is_empty() => "## Integration\n".to_string(),
             None => return None,
         };
-        out.push_str(&merged_note(&ig.merged));
-        out.push_str(&skipped_note(&ig.skipped));
+        out.push_str(&merged_note(&self.labels_of(&ig.merged)));
+        let skipped = self.labels_of(&ig.skipped);
+        out.push_str(&skipped_note(&skipped, self.feature().is_some()));
         out.push_str(&suite_note(ig.test.as_deref()));
         Some(out)
     }
@@ -1311,21 +1426,27 @@ pub fn ticket_list(tickets: &[u64]) -> String {
     numbers.join(", ")
 }
 
-fn merged_note(merged: &[u64]) -> String {
+/// What was merged; `merged` lists the tickets.
+fn merged_note(merged: &str) -> String {
     if merged.is_empty() {
         return "nothing merged.".to_string();
     }
-    format!("merged {} in that order.", ticket_list(merged))
+    format!("merged {merged} in that order.")
 }
 
-fn skipped_note(skipped: &[u64]) -> String {
+/// What was left out; `skipped` lists the tickets, which are `local` or issues.
+fn skipped_note(skipped: &str, local: bool) -> String {
     if skipped.is_empty() {
         return String::new();
     }
+    let kept = if local {
+        "Their files stay as they are"
+    } else {
+        "Their issues stay open"
+    };
     format!(
-        "\nLeft out, as they conflicted: {}. Their issues stay open; each branch starts from \
-         the old default branch, so bring it up to date before working on it again.",
-        ticket_list(skipped)
+        "\nLeft out, as they conflicted: {skipped}. {kept}; each branch starts from \
+         the old default branch, so bring it up to date before working on it again."
     )
 }
 
@@ -1686,6 +1807,7 @@ mod tests {
                 parents: vec![number / 2],
                 unlabelled: false,
                 open_blockers: None,
+                local: None,
             })
             .collect();
         for bits in 0..32u64 {
@@ -2001,6 +2123,7 @@ mod tests {
                     parents: vec![],
                     unlabelled: false,
                     open_blockers: None,
+                    local: None,
                 },
                 tag: None,
                 result: Some("Done.".into()),
@@ -2029,6 +2152,7 @@ mod tests {
                     parents: vec![],
                     unlabelled: false,
                     open_blockers: None,
+                    local: None,
                 })
             },
             TicketRun {
@@ -2039,6 +2163,7 @@ mod tests {
                     parents: vec![],
                     unlabelled: false,
                     open_blockers: None,
+                    local: None,
                 })
             },
         ]);
@@ -2272,6 +2397,7 @@ mod tests {
                 parents: vec![],
                 unlabelled: true,
                 open_blockers: None,
+                local: None,
             }],
             ..old
         };
@@ -2364,6 +2490,7 @@ mod tests {
                 parents: vec![number / 2],
                 unlabelled: false,
                 open_blockers: None,
+                local: None,
             })
             .collect();
         // Named issues include 6, which is neither a ticket nor a parent of any ready ticket.
@@ -2636,6 +2763,7 @@ mod tests {
             parents: vec![],
             unlabelled: false,
             open_blockers: None,
+            local: None,
         });
         t1.slot = Some(0);
         let t2 = TicketRun::new(Ticket {
@@ -2644,6 +2772,7 @@ mod tests {
             parents: vec![],
             unlabelled: false,
             open_blockers: None,
+            local: None,
         });
         s.tickets = Some(vec![t1, t2]);
         s.busy_slots = vec![1];
@@ -2666,6 +2795,7 @@ mod tests {
             parents: vec![],
             unlabelled: false,
             open_blockers: None,
+            local: None,
         });
         t1.preparing = Some("prep-1".into());
         s.tickets = Some(vec![t1]);
@@ -2714,6 +2844,7 @@ mod tests {
             parents: vec![],
             unlabelled: false,
             open_blockers: None,
+            local: None,
         });
         assigned.agent = Some("mina".into());
         let mut finished = TicketRun::new(Ticket {
@@ -2722,6 +2853,7 @@ mod tests {
             parents: vec![],
             unlabelled: false,
             open_blockers: None,
+            local: None,
         });
         finished.agent = Some("kai".into());
         finished.result = Some("done".into());
@@ -2759,6 +2891,7 @@ mod tests {
             parents: vec![],
             unlabelled: false,
             open_blockers: None,
+            local: None,
         });
         shipped.branch = Some("hakoniwa/issue-1".into());
         shipped.pr = Some("https://github.com/o/r/pull/1".into());
@@ -2768,6 +2901,7 @@ mod tests {
             parents: vec![],
             unlabelled: false,
             open_blockers: None,
+            local: None,
         });
         next.review.held = Some("blocked by Ren".into());
         s.tickets = Some(vec![shipped, next]);
@@ -2811,6 +2945,7 @@ mod tests {
             parents: vec![],
             unlabelled: false,
             open_blockers: None,
+            local: None,
         });
         t1.branch = Some("hakoniwa/issue-1".into());
         t1.pr = Some("https://github.com/o/r/pull/1".into());
@@ -2822,6 +2957,7 @@ mod tests {
             parents: vec![],
             unlabelled: false,
             open_blockers: None,
+            local: None,
         });
         // Without a nit round, no part of the body is about one.
         t1.review.findings = vec![("Ren".into(), "Nit: rename x.\nVerdict: pass".into())];
@@ -2889,6 +3025,7 @@ mod tests {
                         parents: Vec::new(),
                         unlabelled: false,
                         open_blockers: None,
+                        local: None,
                     };
                     TicketRun {
                         result: case.0.map(str::to_string),

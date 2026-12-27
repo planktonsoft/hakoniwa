@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::pipeline::{OpenBlockers, Ticket, ticket_list};
+use crate::pipeline::{OpenBlockers, Ticket, labels};
 
 /// An open issue, as `gh issue list` describes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -98,7 +98,8 @@ pub fn candidates(missing: &[u64], open: &[OpenIssue], cut_short: bool) -> Vec<u
 /// A ticket is started only when nothing open blocks it, except tickets this stage starts
 /// before it and whose work it builds on. Readings chosen:
 /// - "blocks" means GitHub's native issue dependencies. A `Blocked by #n` in the text doesn't
-///   count.
+///   count. For a local ticket it means what its file's `Blocked by:` names (see
+///   [`crate::plans`]).
 /// - `stacks` says whether each ticket starts from the work of those before it. Where they
 ///   don't (a pool, or a worktree each without `ship`), a blocker started by the same stage
 ///   still blocks: its work isn't there to build on.
@@ -127,19 +128,22 @@ fn still_blocked(ticket: &Ticket, stacks: bool, before: &[Ticket]) -> Option<Str
     let blockers = ticket.open_blockers.as_ref()?;
     let done = |n: &u64| stacks && before.iter().any(|t| t.number == *n);
     let clear = blockers.elsewhere == 0 && blockers.here.iter().all(done);
-    (!clear).then(|| blocked_by(ticket.number, blockers.count()))
+    (!clear).then(|| match &ticket.local {
+        Some(local) => format!("{} is blocked by {}", ticket.label(), local.waits_for),
+        None => blocked_by(ticket.number, blockers.count()),
+    })
 }
 
 /// The warning about the `tickets` whose blockers GitHub didn't say, when there are any.
 pub fn unknown_blockers(tickets: &[Ticket]) -> Option<String> {
     let unknown = tickets.iter().filter(|t| t.open_blockers.is_none());
-    let numbers: Vec<u64> = unknown.map(|t| t.number).collect();
-    let (is, it) = match numbers.len() {
+    let unknown: Vec<Ticket> = unknown.cloned().collect();
+    let (is, it) = match unknown.len() {
         0 => return None,
         1 => ("is", "it"),
         _ => ("are", "them"),
     };
-    let named = ticket_list(&numbers);
+    let named = labels(&unknown);
     Some(format!(
         "couldn't tell whether {named} {is} blocked; working {it} anyway"
     ))
@@ -163,6 +167,7 @@ fn ticket(issue: &OpenIssue) -> Ticket {
         unlabelled: true,
         // `isnt_blocked` passed it.
         open_blockers: Some(OpenBlockers::default()),
+        local: None,
     }
 }
 
@@ -580,6 +585,7 @@ mod tests {
                 parents: vec![1, 2],
                 unlabelled: true,
                 open_blockers: Some(Default::default()),
+                local: None,
             }]
         );
     }
@@ -592,6 +598,7 @@ mod tests {
             parents: vec![],
             unlabelled: false,
             open_blockers,
+            local: None,
         }
     }
 
