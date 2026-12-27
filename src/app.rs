@@ -5216,12 +5216,12 @@ fn is_heading(line: &str) -> bool {
     rest.len() < line.len() && (rest.is_empty() || rest.starts_with(' '))
 }
 
-/// Why each of `skips` isn't worked, in one line.
 /// The feature `tickets` belong to, when they are local: a stage works one feature's.
 fn feature_of(tickets: &[Ticket]) -> Option<&str> {
     tickets.first()?.name().feature
 }
 
+/// Why each of `skips` isn't worked, in one line.
 fn reasons(skips: &[Skip]) -> String {
     let reasons: Vec<&str> = skips.iter().map(|s| s.reason.as_str()).collect();
     reasons.join("; ")
