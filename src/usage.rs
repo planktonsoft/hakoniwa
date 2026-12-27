@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::Harness;
+use crate::config::{Harness, ModelPrice};
 
 /// An amount in US dollars: finite and never negative, since only [`Usd::parse`] builds one.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,7 +29,6 @@ pub enum Cost {
     /// The harness put it in its stream. It may be $0.
     Reported(Usd),
     /// Hakoniwa worked it out from the `[pricing]` table.
-    #[cfg_attr(not(test), expect(dead_code, reason = "nothing prices runs yet (#67)"))]
     Estimated(Usd),
     /// Neither: how much it cost isn't known.
     #[default]
@@ -42,6 +41,16 @@ impl Cost {
         raw.and_then(Usd::parse)
             .map_or(Self::Unpriced, Self::Reported)
     }
+}
+
+/// The estimated cost of `tokens` in USD: each kind of token times its price per million. It isn't
+/// rounded, so pricing a run's turns one by one adds up to pricing them together.
+pub fn estimate(tokens: Tokens, price: ModelPrice) -> Usd {
+    let usd = tokens.uncached_input as f64 * price.input.amount()
+        + tokens.cached_input as f64 * price.cached_input.amount()
+        + tokens.output as f64 * price.output.amount();
+    // Like a sum of amounts, it stops at the largest there is.
+    Usd((usd / 1_000_000.0).min(f64::MAX))
 }
 
 /// Token counts that mean the same whatever harness ran: each token is in exactly one of them.
@@ -116,6 +125,19 @@ impl UsageDelta {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// The usage of a run of `harness`, with an estimated cost when that harness reports none
+    /// and its model has a `price`. A reported cost stays as it is, even $0. So does a missing
+    /// one from a harness that does report cost: an estimate could count what it reports later.
+    pub fn priced(self, harness: Harness, price: Option<ModelPrice>) -> Self {
+        match (self.cost, price) {
+            (Cost::Unpriced, Some(price)) if !reports_cost(harness) => Self {
+                cost: Cost::Estimated(estimate(self.tokens, price)),
+                ..self
+            },
+            _ => self,
+        }
+    }
 }
 
 /// Whether a harness's stream reports cost.
@@ -143,6 +165,12 @@ const COST_REPORTS: [CostReport; 5] = [
     // It reports no tokens either.
     cost_report(Harness::Antigravity, "Antigravity", false),
 ];
+
+fn reports_cost(harness: Harness) -> bool {
+    COST_REPORTS
+        .iter()
+        .any(|r| r.harness == harness && r.reports_cost)
+}
 
 /// The harnesses with unpriced usage. Only one that reports no cost can be in it: a Claude run
 /// cancelled before it gave its cost doesn't make Claude a harness the total leaves out.
@@ -220,6 +248,7 @@ impl UsageTotal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::StudioConfig;
 
     const HARNESSES: [Harness; 5] = [
         Harness::Claude,
@@ -326,5 +355,78 @@ mod tests {
             assert_eq!(Cost::reported(raw), Cost::Unpriced, "{raw:?}");
         }
         assert_eq!(usd(f64::MAX).plus(usd(f64::MAX)), usd(f64::MAX));
+    }
+
+    /// The price `[pricing]` gives a model with these `keys`.
+    fn price(keys: &str) -> ModelPrice {
+        let cfg = StudioConfig::parse_toml(&format!("[pricing.m]\n{keys}\n")).unwrap();
+        cfg.pricing["m"]
+    }
+
+    #[test]
+    fn an_estimate_charges_each_kind_of_token_its_own_price() {
+        let tokens = Tokens::new(800_000, 400_000, 200_000);
+        // $1 of uncached input, $0.05 of cached input and $2 of output.
+        let all = price("input = 1.25\ncached_input = 0.125\noutput = 10");
+        assert!((estimate(tokens, all).amount() - 3.05).abs() < 1e-9);
+        // Without `cached_input`, the cached input is $0.50.
+        let no_cached = price("input = 1.25\noutput = 10");
+        assert!((estimate(tokens, no_cached).amount() - 3.5).abs() < 1e-9);
+        let free = price("input = 0\noutput = 0");
+        assert_eq!(estimate(tokens, free), usd(0.0));
+        // More than there is an amount for is still an amount.
+        let huge = price("input = 1e308\noutput = 1e308");
+        let most = Tokens::new(u64::MAX, u64::MAX, u64::MAX);
+        assert_eq!(
+            Usd::parse(estimate(most, huge).amount()),
+            Some(usd(f64::MAX))
+        );
+    }
+
+    #[test]
+    fn an_estimate_is_additive_and_never_falls_as_a_count_grows() {
+        let prices = [
+            price("input = 1.25\ncached_input = 0.125\noutput = 10"),
+            price("input = 0.3\noutput = 2.5"),
+            price("input = 0\ncached_input = 0.07\noutput = 0"),
+        ];
+        for seed in 0..500 {
+            let price = prices[seed as usize % prices.len()];
+            let deltas = random_usage(seed, 6).into_iter().map(|(d, _)| d.tokens);
+            let (mut all, mut apart) = (Tokens::default(), 0.0);
+            for t in deltas {
+                let more = [
+                    Tokens::new(t.uncached_input, 0, 0),
+                    Tokens::new(0, t.cached_input, 0),
+                    Tokens::new(0, 0, t.output),
+                ];
+                for one in more {
+                    let grown = estimate(all.plus(one), price).amount();
+                    assert!(grown >= estimate(all, price).amount(), "{all:?} + {one:?}");
+                }
+                all = all.plus(t);
+                apart += estimate(t, price).amount();
+            }
+            let together = estimate(all, price).amount();
+            assert!((together - apart).abs() < 1e-9, "{together} != {apart}");
+        }
+    }
+
+    #[test]
+    fn a_price_only_gives_a_cost_to_a_harness_that_reports_none() {
+        let price = price("input = 1\noutput = 1");
+        for seed in 0..500 {
+            for (delta, harness) in random_usage(seed, 4) {
+                let silent = !matches!(harness, Harness::Claude | Harness::OpenCode);
+                let priced = delta.priced(harness, Some(price));
+                assert_eq!(priced.tokens, delta.tokens);
+                if delta.cost == Cost::Unpriced && silent {
+                    assert!(matches!(priced.cost, Cost::Estimated(_)), "{harness:?}");
+                } else {
+                    assert_eq!(priced, delta, "{harness:?}");
+                }
+                assert_eq!(delta.priced(harness, None), delta);
+            }
+        }
     }
 }

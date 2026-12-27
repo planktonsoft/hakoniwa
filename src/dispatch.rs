@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{ConfigError, Harness, PermissionMode, Station, StudioConfig};
+use crate::config::{ConfigError, Harness, ModelPrice, PermissionMode, Station, StudioConfig};
 use crate::events::WireEvent;
 use crate::flags::{Flag, Table};
 use crate::hook;
@@ -70,11 +70,13 @@ pub enum Resume {
 }
 
 /// One prompt for one agent.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RunSpec {
     pub agent_id: String,
     pub harness: Option<Harness>,
     pub model: Option<String>,
+    /// What `[pricing]` says `model` costs, if anything.
+    pub price: Option<ModelPrice>,
     /// Claude Code's `--effort`, or Codex's `model_reasoning_effort`.
     pub effort: Option<String>,
     /// What the run may do without asking; for Claude, Gemini and Antigravity.
@@ -110,6 +112,10 @@ pub fn spec_for(cfg: &StudioConfig, agent_id: &str, prompt: String, resume: Resu
         agent_id: agent_id.to_string(),
         harness: agent.and_then(|a| a.harness),
         model: agent.and_then(|a| a.model.clone()),
+        price: agent
+            .and_then(|a| a.model.as_ref())
+            .and_then(|model| cfg.pricing.get(model))
+            .copied(),
         effort: agent.and_then(|a| a.effort.clone()),
         permission_mode: agent
             .and_then(|a| a.permission_mode)
@@ -927,6 +933,9 @@ pub struct RunRecord {
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// `cost_usd` is an estimate from `[pricing]`, not what the harness reported.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     /// What the whole session had used by the end of this run, for a harness that reports
     /// that: a later run of the session counts from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -937,6 +946,16 @@ pub struct RunRecord {
     /// The tag the run was started with (a pipeline stage, say).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+}
+
+impl RunRecord {
+    /// The cost of the run, by where the amount came from.
+    pub fn cost(&self) -> Cost {
+        match Cost::reported(self.cost_usd) {
+            Cost::Reported(usd) if self.cost_estimated => Cost::Estimated(usd),
+            cost => cost,
+        }
+    }
 }
 
 /// The runs kept in `runs.jsonl`, oldest first. There are none before the first run, and a line
@@ -1558,7 +1577,8 @@ impl Dispatcher {
             let _ = crate::events::append_wire_event(&self.paths.events, &event);
         }
         let usage = usage_of(harness, &item, line)
-            .map(|usage| a.newly_used(usage, &mut self.session_tokens));
+            .map(|usage| a.newly_used(usage, &mut self.session_tokens))
+            .map(|usage| usage.priced(harness, a.spec.price));
         if let Some(usage) = usage {
             a.usage.add(UsageTotal::of(usage, Some(harness)));
         }
@@ -1851,6 +1871,7 @@ fn record(mut a: Active, status: Option<ExitStatus>) -> RunRecord {
         exit_code,
         result: result.text.or(answer),
         cost_usd: result.cost_usd.or(cost),
+        cost_estimated: result.cost_usd.is_none() && a.usage.estimated,
         session_tokens: a.session_tokens,
         error,
         tag: a.spec.tag,
@@ -2290,6 +2311,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
             agent_id: agent.to_string(),
             harness: Some(Harness::Claude),
             model: None,
+            price: None,
             effort: None,
             permission_mode: PermissionMode::Default,
             worktree: None,
@@ -4493,6 +4515,109 @@ esac
         let mut d = Dispatcher::new(paths, true);
         let third = run(&mut d, "third", Resume::Last);
         assert_eq!(third, [Tokens::new(40, 60, 10)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Runs `prompt` with an agent of `harness`, whose `model` line is as given, in a studio
+    /// that has a price for `m`. Returns the cost of each usage it emits, and its line in
+    /// `runs.jsonl`.
+    fn priced_run(
+        d: &mut Dispatcher,
+        harness: &str,
+        model: &str,
+        prompt: &str,
+    ) -> (Vec<Cost>, Value) {
+        let cfg = StudioConfig::parse_toml(&format!(
+            "[[agents]]\nid = \"dev\"\nharness = \"{harness}\"\n{model}\n\
+             [pricing.m]\ninput = 1.25\ncached_input = 0.125\noutput = 10\n"
+        ))
+        .unwrap();
+        d.submit(spec_for(&cfg, "dev", prompt.into(), Resume::New));
+        let updates = settle(d, 1).into_iter();
+        let costs = updates.filter_map(|u| match u {
+            RunUpdate::Usage { usage, .. } => Some(usage.cost),
+            _ => None,
+        });
+        let costs = costs.collect();
+        let log = fs::read_to_string(&d.paths.runs_log).unwrap();
+        (
+            costs,
+            serde_json::from_str(log.lines().last().unwrap()).unwrap(),
+        )
+    }
+
+    fn estimated(usd: f64) -> Cost {
+        Cost::Estimated(Usd::parse(usd).unwrap())
+    }
+
+    #[test]
+    fn a_run_whose_harness_reports_no_cost_is_priced_by_its_model() {
+        let dir = temp_dir("priced");
+        let mut d = Dispatcher::new(paths(&dir), true);
+        for (harness, usd) in [("codex", 0.00285), ("gemini", 0.0000125)] {
+            let (costs, rec) = priced_run(&mut d, harness, "model = \"m\"", "go");
+            assert_eq!(costs, [estimated(usd)], "{harness}");
+            assert_eq!(rec["cost_usd"], json!(usd), "{harness}");
+            assert_eq!(rec["cost_estimated"], json!(true), "{harness}");
+            assert_eq!(rec["v"], json!(1));
+        }
+        // No price for the model (names match exactly), or no model to look up.
+        for model in ["model = \"openai/m\"", "model = \"M\"", ""] {
+            let (costs, rec) = priced_run(&mut d, "codex", model, "go");
+            assert_eq!(costs, [Cost::Unpriced], "{model}");
+            assert_eq!(rec.get("cost_usd"), None, "{model}");
+            assert_eq!(rec.get("cost_estimated"), None, "{model}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reported_cost_is_kept_even_when_the_model_has_a_price() {
+        let dir = temp_dir("reported");
+        let mut d = Dispatcher::new(paths(&dir), true);
+        for (harness, usd) in [("opencode", 0.04), ("claude", 0.25)] {
+            let (costs, rec) = priced_run(&mut d, harness, "model = \"m\"", "go");
+            assert_eq!(costs, [Cost::reported(Some(usd))], "{harness}");
+            assert_eq!(rec["cost_usd"], json!(usd), "{harness}");
+            assert_eq!(rec.get("cost_estimated"), None, "{harness}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_records_cost_says_whether_it_is_an_estimate() {
+        let cost = |fields: &str| {
+            let line = format!(r#"{{"v":1,"agent":"a","prompt":"p","ok":true{fields}}}"#);
+            let rec: RunRecord = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                serde_json::to_string(&rec).unwrap(),
+                line,
+                "written as read"
+            );
+            rec.cost()
+        };
+        // Lines from before `cost_estimated`, then one with it.
+        assert_eq!(cost(""), Cost::Unpriced);
+        assert_eq!(cost(r#","cost_usd":0.25"#), Cost::reported(Some(0.25)));
+        assert_eq!(
+            cost(r#","cost_usd":0.25,"cost_estimated":true"#),
+            estimated(0.25)
+        );
+    }
+
+    #[test]
+    fn a_resumed_codex_run_is_charged_only_for_its_own_tokens() {
+        let dir = temp_dir("priced-session");
+        let mut paths = paths(&dir);
+        paths.codex_bin = fake_codex_session(&dir);
+        let mut d = Dispatcher::new(paths, true);
+        let mut run = |prompt| priced_run(&mut d, "codex", "model = \"m\"", prompt);
+        assert_eq!(run("first").0, [estimated(0.00085)]);
+        // Each turn is priced as it completes: 200 + 300 cached + 30 out, then 60 + 40 + 5.
+        let (costs, rec) = run("second");
+        assert_eq!(costs, [estimated(0.0005875), estimated(0.00013)]);
+        let recorded = rec["cost_usd"].as_f64().unwrap();
+        assert!((recorded - 0.0007175).abs() < 1e-12, "{recorded}");
         let _ = fs::remove_dir_all(&dir);
     }
 
