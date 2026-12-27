@@ -1887,14 +1887,14 @@ mod tests {
         let dir = repository("busy-slot");
         let ready = |n| template(n, "A", "None", "ready-for-agent");
         put(&dir, "auth", vec![ready(1), ready(2)]);
-        // The tickets take slots 0 and 1, so the integration's is slot 2. Below the ports the
-        // system hands out, and each run of this test holds a slot 2 of its own.
+        // The tickets take slots 0 and 1, so the integration's is slot 2, then 3. Below the
+        // ports the system hands out, and each run of this test holds a slot 2 of its own.
         let (base, _held) = (21_000..30_000)
             .step_by(10)
             .find_map(|base| {
                 let slot_2 = std::net::TcpListener::bind(("127.0.0.1", base + 2)).ok()?;
-                let free = crate::worktrees::busy_port(base, 2).is_none();
-                free.then_some((base, slot_2))
+                let free = |first, count| crate::worktrees::busy_port(first, count).is_none();
+                (free(base, 2) && free(base + 3, 1)).then_some((base, slot_2))
             })
             .unwrap();
         let ports = format!("[worktrees]\nport_base = {base}\nport_block = 1\n");
