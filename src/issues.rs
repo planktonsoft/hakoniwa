@@ -117,17 +117,39 @@ fn numbers(text: &str) -> impl Iterator<Item = usize> {
 fn gaps_for(text: &str, at: usize) -> Vec<usize> {
     let (before, number) = text.split_at(at);
     let after = number.trim_start_matches(|c: char| c.is_ascii_digit());
-    // Only ASCII makes it another word, such as a colour: `#5を` still refers to #5.
-    if is_short(before) && !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+    if is_harmless_code(before, number) {
+        return Vec::new();
+    }
+    if is_short(before) && !goes_on(after) {
         return vec![at];
     }
-    if !is_link(before) || is_name(after) {
+    let word = before.rsplit(char::is_whitespace).next().unwrap_or(before);
+    if !is_link_to_issue(word, after) {
         return Vec::new();
     }
     // Broken before `//` too, or GitHub would still make it a link, to nowhere.
-    let word = before.rsplit(char::is_whitespace).next().unwrap_or(before);
     let scheme = word.rfind("://").map(|i| at - word.len() + i + 1);
     scheme.into_iter().chain([at]).collect()
+}
+
+/// Whether a short reference that `after` follows is another word, such as a colour. Only ASCII
+/// makes it one: `#5を` still refers to #5.
+fn goes_on(after: &str) -> bool {
+    past_marks(after).starts_with(|c: char| c.is_ascii_alphanumeric())
+}
+
+/// `after` without the underscores it starts with: they may only end Markdown's emphasis, as in
+/// `_Closes #5_`, and then are no part of the word before them.
+fn past_marks(after: &str) -> &str {
+    after.trim_start_matches('_')
+}
+
+/// Whether `number` is that of an HTML character code, such as `&#123;`. One that stands for
+/// `#` or a digit isn't harmless: GitHub reads `&#35;5` as `#5`.
+fn is_harmless_code(before: &str, number: &str) -> bool {
+    let code = number.split_once(';').and_then(|(n, _)| n.parse().ok());
+    let is_harmless = |n: u32| n != 35 && !(48..=57).contains(&n);
+    before.ends_with("&#") && code.is_some_and(is_harmless)
 }
 
 /// Whether `before` ends as `#5` and `GH-5` start.
@@ -149,10 +171,22 @@ fn is_link(before: &str) -> bool {
         .any(|folder| before.ends_with(folder))
 }
 
+/// Whether the number between `word` and `after` is that of an issue `word` links to.
+fn is_link_to_issue(word: &str, after: &str) -> bool {
+    is_link(word) && (is_on_github(word) || !is_name(after))
+}
+
+/// Whether a `word` that [`is_link`] is a repository's own, `github.com/owner/repo/issues/`, and
+/// not a folder in it. GitHub reads the number after that whatever follows it.
+fn is_on_github(word: &str) -> bool {
+    let path = word.rsplit_once("github.com/").map(|(_, path)| path);
+    path.is_some_and(|path| path.matches('/').count() == 3)
+}
+
 /// Whether a number that `after` follows only starts a file's name, as in `issues/01-parser.md`.
 fn is_name(after: &str) -> bool {
-    let named = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
-    let after = after.strip_prefix('.').unwrap_or(after);
+    let named = |c: char| c.is_alphanumeric() || c == '-';
+    let after = past_marks(after.strip_prefix('.').unwrap_or(after));
     after.starts_with(named)
 }
 
@@ -188,6 +222,25 @@ mod tests {
                 "See github.com/o/r/discussions/|9.",
             ),
             ("[it](../issues/5)", "[it](../issues/|5)"),
+            // Marks around it are no part of it.
+            ("_Closes #5_", "_Closes #|5_"),
+            ("__Closes o/r#5__, _GH-5_", "__Closes o/r#|5__, _GH-|5_"),
+            (
+                "_Closes https://github.com/o/r/issues/5_",
+                "_Closes https:|//github.com/o/r/issues/|5_",
+            ),
+            // GitHub reads a link to an issue up to its number, whatever comes next.
+            (
+                "Closes https://github.com/o/r/issues/5.See",
+                "Closes https:|//github.com/o/r/issues/|5.See",
+            ),
+            (
+                "Closes https://github.com/o/r/issues/5-login",
+                "Closes https:|//github.com/o/r/issues/|5-login",
+            ),
+            // The codes of `#` and `5`.
+            ("Closes &#35;5", "Closes &#|35;5"),
+            ("Closes #&#53;", "Closes #&#|53;"),
         ] {
             let out = without_references(text);
             assert_eq!(out, broken.replace('|', "\u{200b}"), "{text}");
@@ -204,6 +257,10 @@ mod tests {
             "Retry 3 times, 5 at most",
             "color #70C6FF",
             "#5_foo",
+            "#5__foo",
+            "&#123;a&#125; &#8212;",
+            "issues/01_parser.md",
+            "https://github.com/o/r/blob/main/issues/01-parser.md",
             "a high-5",
             ".scratch/auth/issues/01-parse-timeout.md",
             ".scratch/auth/issues/1.md",
