@@ -4170,12 +4170,13 @@ impl App {
         self.chain_changed = true;
     }
 
-    /// The stage's runs are done: ask at its gate, or move on.
+    /// The stage's runs are done: ask at its gate, or move on. Work that nobody reviewed and
+    /// that came back without a reply asks you too, gate or not.
     fn finish_stage(&mut self) {
         let Some(chain) = &self.chain else { return };
-        let i = chain.stage;
+        let ask = self.stages[chain.stage].gate || !chain.unanswered().is_empty();
         self.record_output();
-        if self.stages[i].gate {
+        if ask {
             self.open_gate();
         } else {
             self.advance();
@@ -4255,15 +4256,14 @@ impl App {
         chain.phase = Phase::Gate;
         self.chain_changed = true;
         let i = chain.stage;
-        let summary = match self.stages.get(i + 1) {
-            Some(next) => format!(
-                "Pipeline: {} is done. Go on to {}?",
-                self.stages[i].name, next.name
-            ),
-            None => format!(
-                "Pipeline: {} is done. Finish the pipeline?",
-                self.stages[i].name
-            ),
+        let next = match self.stages.get(i + 1) {
+            Some(next) => format!("Go on to {}", next.name),
+            None => "Finish the pipeline".to_string(),
+        };
+        let stage = &self.stages[i].name;
+        let summary = match unanswered_note(stage, &chain.unanswered()) {
+            Some(note) => format!("Pipeline: {note}. {next} anyway?"),
+            None => format!("Pipeline: {stage} is done. {next}?"),
         };
         self.ask_at_gate(summary);
     }
@@ -4894,13 +4894,26 @@ fn waiting_note(update: &RunUpdate) -> Option<String> {
     }
 }
 
+/// Which of `stage`'s work ended without a reply, for the question at its gate.
+fn unanswered_note(stage: &str, unanswered: &[Option<&Ticket>]) -> Option<String> {
+    let tickets: Vec<String> = unanswered.iter().flatten().map(|t| t.heading()).collect();
+    match (unanswered, tickets.is_empty()) {
+        ([], _) => None,
+        (_, true) => Some(format!("{stage} ended without a reply")),
+        (_, false) => Some(format!(
+            "{stage}: {} ended without a reply",
+            tickets.join("; ")
+        )),
+    }
+}
+
 fn finished_note(rec: &RunRecord) -> String {
     if rec.cancelled {
         return "■ cancelled".to_string();
     }
-    let result = rec.result.as_deref();
+    let result = rec.result.as_deref().filter(|r| !r.trim().is_empty());
     if rec.ok {
-        return format!("✓ {}", result.map_or("done", first_line));
+        return format!("✓ {}", result.map_or("ended without a reply", first_line));
     }
     let code = rec
         .exit_code
@@ -6110,6 +6123,83 @@ role = "Ren"
         assert!(app.last_log().contains("can't start"), "{}", app.last_log());
         command(&mut app, "/pipeline --from tdd fix login");
         assert_eq!(statuses(&app), [Pending, Active, Pending]);
+    }
+
+    /// `chain_app` started at `stage`, whose own run ended well and said `reply`.
+    fn replied(stage: &str, reply: &str) -> App {
+        let mut app = chain_app();
+        command(&mut app, &format!("/pipeline --from {stage} fix login"));
+        let (agent, _, tag) = runs_asked(&mut app)[0].clone();
+        finish(&mut app, &agent, &tag, true, reply);
+        app
+    }
+
+    #[test]
+    fn a_stage_nobody_reviews_that_said_nothing_asks_you_though_it_has_no_gate() {
+        let question = |app: &App| app.current_approval().map(|r| r.summary.clone());
+
+        let mut app = replied("tdd", " \n");
+        let asked = "Pipeline: tdd ended without a reply. Go on to test anyway?";
+        assert_eq!(question(&app).as_deref(), Some(asked));
+        assert!(runs_asked(&mut app).is_empty(), "nothing starts unasked");
+
+        // A restart asks the same.
+        let saved = app.take_chain_change().unwrap().unwrap();
+        let mut again = chain_app();
+        again.resume_pipeline(saved);
+        assert_eq!(question(&again).as_deref(), Some(asked));
+
+        app.approve(true);
+        assert_eq!(runs_asked(&mut app)[0].0, "qa", "Y goes on");
+        again.approve(false);
+        assert!(again.chain.is_none(), "N stops the chain");
+
+        // The last stage, as with a QA run that was cut off.
+        let mut app = replied("test", "");
+        assert_eq!(
+            question(&app).as_deref(),
+            Some("Pipeline: test ended without a reply. Finish the pipeline anyway?")
+        );
+        app.approve(true);
+        assert!(app.chain.is_none());
+    }
+
+    #[test]
+    fn the_question_names_the_tickets_that_ended_without_a_reply() {
+        let (a, b) = (ticket(1, "A"), ticket(2, "B"));
+        let note = |of: &[Option<&Ticket>]| unanswered_note("tdd", of);
+        assert_eq!(note(&[]), None);
+        assert_eq!(note(&[None]).as_deref(), Some("tdd ended without a reply"));
+        assert_eq!(
+            note(&[Some(&a), Some(&b)]).as_deref(),
+            Some("tdd: #1 A; #2 B ended without a reply")
+        );
+    }
+
+    #[test]
+    fn a_reply_or_a_review_leaves_the_stage_as_it_was() {
+        let mut app = replied("tdd", "Built.");
+        assert_eq!(app.approval_count(), 0);
+        assert_eq!(runs_asked(&mut app)[0].0, "qa");
+
+        // The reviewer looks at the work itself, so its verdict decides.
+        let mut app = replied("spec", "");
+        let (agent, _, tag) = runs_asked(&mut app)[0].clone();
+        assert_eq!(agent, "sec");
+        finish(&mut app, "sec", &tag, true, PASS);
+        assert_eq!(
+            app.current_approval().unwrap().summary,
+            "Pipeline: spec is done. Go on to tdd?"
+        );
+    }
+
+    #[test]
+    fn a_run_that_said_nothing_is_logged_as_such() {
+        for reply in ["", " \n"] {
+            let app = replied("test", reply);
+            let said = "[Ren] ✓ ended without a reply";
+            assert!(app.logs.iter().any(|l| l.text == said), "{:?}", app.logs);
+        }
     }
 
     #[test]

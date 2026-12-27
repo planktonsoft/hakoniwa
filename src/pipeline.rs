@@ -1148,6 +1148,29 @@ impl PipelineState {
         }
     }
 
+    /// The current stage's work that came back with no reply and that no reviewer looked at:
+    /// the whole stage's (`None`), or tickets.
+    ///
+    /// Nobody can say what became of it: a harness can cut a run off and still exit with 0, as
+    /// `agy` does when a headless run needs a permission. Reviewed work doesn't count, as its
+    /// verdict comes from the work itself; nor does a ticket that failed, or a stage that had
+    /// no tickets to work.
+    pub fn unanswered(&self) -> Vec<Option<&Ticket>> {
+        let silent = |result: &Option<String>, review: &Review| {
+            let blank = result.as_deref().is_some_and(|r| r.trim().is_empty());
+            blank && review.exchanges.is_empty()
+        };
+        match &self.tickets {
+            None if silent(&self.result, &self.review) => vec![None],
+            None => Vec::new(),
+            Some(tickets) => tickets
+                .iter()
+                .filter(|t| t.failed.is_none() && silent(&t.result, &t.review))
+                .map(|t| Some(&t.ticket))
+                .collect(),
+        }
+    }
+
     /// Why each held piece of the current stage's work waits for you: `(what, why)`.
     pub fn held(&self) -> Vec<(Option<&Ticket>, &str)> {
         let mut out: Vec<_> = self
@@ -2822,5 +2845,63 @@ mod tests {
         ig.test = Some("passed".into());
         assert!(!ig.test_failed());
         assert!(!ig.needs_you());
+    }
+
+    /// Which work counts as unanswered, over every pair of tickets: exactly those with a
+    /// blank result that no reviewer saw and that didn't fail.
+    #[test]
+    fn unanswered_work_is_blank_unreviewed_and_not_failed() {
+        let results = [None, Some(""), Some(" \n"), Some("Built.")];
+        let cases: Vec<(Option<&str>, bool, bool)> = results
+            .into_iter()
+            .flat_map(|r| [(r, false, false), (r, true, false), (r, false, true)])
+            .collect();
+        let reviewed = |yes: bool| Review {
+            exchanges: Vec::from_iter(yes.then(|| Exchange::Work {
+                by: None,
+                text: String::new(),
+            })),
+            ..Review::default()
+        };
+        let expected = |&(result, seen, failed): &(Option<&str>, bool, bool)| {
+            matches!(result, Some("" | " \n")) && !seen && !failed
+        };
+
+        // The whole stage's own work.
+        for case in cases.iter().filter(|c| !c.2) {
+            let mut s = PipelineState::new("build it");
+            s.result = case.0.map(str::to_string);
+            s.review = reviewed(case.1);
+            assert_eq!(s.unanswered() == [None], expected(case), "{case:?}");
+        }
+
+        for (i, a) in cases.iter().enumerate() {
+            for b in &cases[i..] {
+                let mut s = PipelineState::new("build it");
+                // What a ticket stage's own result says never counts, even with no tickets.
+                s.result = Some(String::new());
+                s.tickets = Some(Vec::new());
+                assert_eq!(s.unanswered(), []);
+                let run = |n: u64, case: &(Option<&str>, bool, bool)| {
+                    let ticket = Ticket {
+                        number: n,
+                        title: String::new(),
+                        parents: Vec::new(),
+                        unlabelled: false,
+                        open_blockers: None,
+                    };
+                    TicketRun {
+                        result: case.0.map(str::to_string),
+                        review: reviewed(case.1),
+                        failed: case.2.then(|| "why".to_string()),
+                        ..TicketRun::new(ticket)
+                    }
+                };
+                s.tickets = Some(vec![run(1, a), run(2, b)]);
+                let found = s.unanswered().into_iter().flatten().map(|t| t.number);
+                let want = [(1, a), (2, b)].into_iter().filter(|(_, c)| expected(c));
+                assert!(found.eq(want.map(|(n, _)| n)), "{a:?} {b:?}");
+            }
+        }
     }
 }

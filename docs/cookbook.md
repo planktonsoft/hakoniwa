@@ -277,6 +277,7 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | A Gemini run says the folder isn't trusted | Open `gemini` in that folder once and trust it, or set `GEMINI_CLI_TRUST_WORKSPACE=true`. |
 | A Gemini run couldn't write or run a command | Headless Gemini denies tools that need approval. Allow them in Gemini's settings or policies. |
 | Antigravity's agent never moves | Trust the folder in Antigravity, then start a new session. (Runs Hakoniwa starts move without this.) |
+| `✓ ended without a reply` in the log, from an Antigravity agent | A tool needed a permission agy can't ask for headless, so agy ended the run. Its newest log in `~/.gemini/antigravity-cli/log/` names the tool (`soft-denying tool confirmation`). Allow it in agy's permission settings, then run the agent again. |
 | An Antigravity run fails with `invalid model selection` | Set `model` to a name from `agy models`, or leave it out. |
 | Config error: `effort is only for harness = "claude" or "codex"` | Only Claude Code and Codex take `effort`. Take it out of a Gemini, Antigravity or OpenCode agent; for Antigravity pick a model from `agy models` that carries the level you want. |
 | Config error: `effort '…' isn't a codex level` | Use one of the levels the error lists. Codex passes the level to the model, so a level the model doesn't support can still fail once the run starts. |
