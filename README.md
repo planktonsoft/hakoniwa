@@ -370,6 +370,8 @@ Hakoniwa can also give agents work. Type a prompt for an agent in the prompt bar
 /tdd #2 @dev                                  # an agent's own `command`, sent as a prompt
 ```
 
+The same works [in plain words](#plain-phrases), such as `@dev fix the failing test`.
+
 Hakoniwa starts the agent's harness headless (`claude -p … --output-format stream-json`) in its `worktree`, or in the project folder when it has none. A missing worktree is created with `git worktree add` on a branch `hakoniwa/<id>` from the current branch. The agent's `model` is passed on, and so is `effort`: `--effort` for a Claude agent, `-c model_reasoning_effort=<level>` for a Codex agent (new and resumed runs). Which Codex levels work depends on the model. Gemini CLI sets its thinking in its own settings, an Antigravity model name already carries the level (pick one from `agy models`), and Hakoniwa has no way to pass one to OpenCode, so it refuses `effort` for those harnesses when it loads the config.
 
 Before each run starts, the agent's `skills` are put where its harness reads skills in the run's folder: `.claude/skills/` for Claude, `.agents/skills/` for Gemini and Antigravity. A name is looked up as in the prompt bar: the project's and your own skill folders, and Claude plugins (`pocock:grill`, or `grill` if only one plugin has it). So a worktree agent gets the project's skills, and an Antigravity agent can use a skill that only a Claude plugin has.
@@ -842,7 +844,7 @@ A skill is copied into `.agents/skills/<name>/` (which Gemini reads) and linked 
 
 Keys are shortcuts until you open the prompt bar. While it is open, they type.
 
-- `?`: Help: every key and command
+- `?`: Help: every key, command and plain phrase
 - `/`, `i`, `:` or `Enter`: Open the prompt bar, `/` with the list of commands. If a line was left there, you go on with it
 - While typing: `Enter` sends the line · `Esc` goes back to the shortcuts and keeps the line, for example to answer a request with `Y`. `Esc` again clears it
 - `1` / `2` / `3` (or custom `hotkey`, shown in the agent's colour in TEAM): Toggle each agent between `station` and `hotkey_station`
@@ -852,7 +854,8 @@ Keys are shortcuts until you open the prompt bar. While it is open, they type.
 - `Tab` / `Shift+Tab`: Inspect the next or previous agent · `Esc`: back to everyone (see below)
 - Mouse: Click an agent's TEAM row to inspect it, and the row again, the office or empty space in TEAM to stop · click a key in the approval bar, such as `[Y]` or `[N]`, to press it · the wheel scrolls the activity log, or the open window
 - `PgUp` / `PgDn` (or `[` / `]`): Scroll the activity log · `End`: back to the newest line
-- `/run @agent <prompt>`, `/resume @agent <prompt>`, `/cancel @agent`: start, continue or stop an agent's work (see below)
+- `/run @agent <prompt>`, `/resume @agent <prompt>`, `/cancel @agent`: start, continue or stop an agent's work (see above)
+- `@agent <prompt>`, `show diff`, `pipeline status`: some commands in [plain words](#plain-phrases)
 - `/move <agent> <station>`, `/gate [agent]`, `/coffee`, `/quit` (plus custom agent `command`s); each also as `/hk:name`
 - `/pipeline <what to do>`, `/pipeline stop`: run the pipeline's stages in turn (see above)
 - `/pipeline --from <stage> <what to do>`: start at that stage and skip the ones before it
@@ -864,6 +867,25 @@ Keys are shortcuts until you open the prompt bar. While it is open, they type.
 - `l`: Let the activity log fill the window, to read long logs on a small screen
 - `p`: Cycle render mode (`Diorama` → `Native Pixel` → `HD Halfblocks` → `HD Kitty` → `HD Sixel` → `HD iTerm2`)
 - `t`: Toggle midnight theme · `q`: Quit. While agents or a pipeline are at work, it asks for a second `q`
+
+### Plain phrases
+
+Some commands can also be typed in plain words. No LLM reads them: each phrase below stands for one command, and the log says which (`> show mina's diff → /diff @mina`).
+
+| Phrase | Command |
+| --- | --- |
+| `@mina <text>`, `ask @mina to <text>` | `/run @mina <text>` |
+| `resume @mina <text>`, `continue @mina <text>` | `/resume @mina <text>` |
+| `show diff`, `show mina's diff`, `show @mina diff`, `diff of mina` | `/diff [@mina]` |
+| the same with `output` or `logs` | `/output [@mina]` |
+| the same with `reviews` | `/reviews [@mina]` |
+| `pipeline status`, `show pipeline` | `/pipeline` |
+
+- The whole line must match: `show diff of the parser` runs nothing. Any line that isn't a phrase is only logged.
+- Case, spaces, `the`, `please`, and a full stop or `!` at the end make no difference. What an agent is asked to do is passed on as you typed it.
+- Agents are named as in commands: by id, name or role. Only an `@` at the start, or right after `ask`, `resume` or `continue`, starts work, so `why did @ren block this?` and `mina fix the test` start nothing.
+- `@mina stop` and `@mina cancel` run nothing: use `/cancel @mina`. With more words, as in `@mina stop logging tokens`, it is a prompt.
+- An agent's own `command` and lines that start with `/` come first. A phrase always runs Hakoniwa's own command, even when a skill has the same name.
 
 ## Activity Log & Agent Inspector
 

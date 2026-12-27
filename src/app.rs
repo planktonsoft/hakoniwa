@@ -471,12 +471,13 @@ pub struct App {
 type Command = fn(&mut App, &[&str]) -> bool;
 
 /// What a typed line can be, the first that knows it.
-const COMMANDS: [Command; 5] = [
+const COMMANDS: [Command; 6] = [
     App::agent_command,
     App::hk_command,
     App::skill_command,
     App::run_builtin,
     App::harness_command,
+    App::phrase_command,
 ];
 
 /// One of Hakoniwa's own commands. Each also works as `/hk:name`, which is the only way to
@@ -1351,6 +1352,18 @@ impl App {
             ));
         }
         true
+    }
+
+    /// A plain phrase (`show mina's diff`) runs the command it stands for, as Hakoniwa's own:
+    /// a skill of the same name doesn't get it. The log teaches the command.
+    fn phrase_command(&mut self, parts: &[&str]) -> bool {
+        let line = parts.join(" ");
+        let Some(command) = crate::phrases::command_for(&line) else {
+            return false;
+        };
+        self.push_log(format!("> {line} → {command}"));
+        let words: Vec<&str> = command.split_whitespace().collect();
+        self.run_builtin(&words)
     }
 
     /// The value, or logs why there is none.
@@ -5842,6 +5855,142 @@ role = "reviewer"
         assert!(app.agents[1].is_alert);
         command(&mut app, "/hk:nope");
         assert!(app.last_log().contains("/hk:nope isn't a Hakoniwa command"));
+    }
+
+    /// Every log line since the app was made, without what it says at the start.
+    fn logged(app: &App) -> Vec<&str> {
+        let texts = app.logs.iter().map(|l| l.text.as_str());
+        texts.filter(|t| !t.contains("] Ready at ")).collect()
+    }
+
+    #[test]
+    fn a_phrase_gives_work_and_says_which_command_it_was() {
+        let mut app = team();
+        for (line, short, action) in [
+            (
+                "@mina fix the flaky test.",
+                "/run @mina fix the flaky test.",
+                run("dev-claude", "fix the flaky test.", false),
+            ),
+            (
+                "Ask @qa to stop logging tokens",
+                "/run @qa stop logging tokens",
+                run("qa-gemini", "stop logging tokens", false),
+            ),
+            (
+                "continue @dev-claude add a test",
+                "/resume @dev-claude add a test",
+                run("dev-claude", "add a test", true),
+            ),
+        ] {
+            command(&mut app, line);
+            assert_eq!(app.take_run_actions(), [action], "{line}");
+            let said = format!("> {line} → {short}");
+            assert!(logged(&app).contains(&&said[..]), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_phrase_shows_what_its_command_shows() {
+        for (line, short) in [
+            ("show diff", "/diff"),
+            ("show mina's diff", "/diff @mina"),
+            ("show logs", "/output"),
+            ("output of mina", "/output @mina"),
+            ("show reviews", "/reviews"),
+            ("show @mina reviews", "/reviews @mina"),
+            ("pipeline status", "/pipeline"),
+        ] {
+            let (said, typed) = (after(&[line]), after(&[short]));
+            let shown = |app: &App| format!("{:?} {:?}", app.overlay, app.focus);
+            assert_eq!(shown(&said), shown(&typed), "{line}");
+            let mut expected = logged(&typed);
+            let first = format!("> {line} → {short}");
+            expected.insert(0, &first);
+            assert_eq!(logged(&said), expected);
+        }
+    }
+
+    #[test]
+    fn a_phrase_warns_about_its_agent_as_its_command_does() {
+        for (line, warning) in [
+            ("@nobody fix it", "[warn] Unknown agent '@nobody'"),
+            ("show nobody's diff", "[warn] Unknown agent '@nobody'"),
+            (
+                "@reviewer fix it",
+                "[warn] '@reviewer' matches Kai, Aki; name one of them",
+            ),
+            (
+                "logs of reviewer",
+                "[warn] '@reviewer' matches Kai, Aki; name one of them",
+            ),
+        ] {
+            let mut app = team();
+            command(&mut app, line);
+            assert_eq!(app.last_log(), warning, "{line}");
+            assert!(app.take_run_actions().is_empty() && !app.has_overlay());
+        }
+        // Kai has no harness. What starts the runs says so, for the same run asked for.
+        for (line, short) in [
+            ("@kai fix it", "/run @kai fix it"),
+            ("resume @kai fix it", "/resume @kai fix it"),
+        ] {
+            let (mut said, mut typed) = (team(), team());
+            command(&mut said, line);
+            command(&mut typed, short);
+            assert_eq!(said.take_run_actions(), typed.take_run_actions(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_no_phrase_is_only_logged() {
+        let mut app = team();
+        for line in [
+            "@mina",
+            "@mina stop",
+            "@mina cancel",
+            "why did @ren block this?",
+            "mina fix the test",
+            "resume @mina",
+            "resume mina",
+            // An agent has this role.
+            "continue the reviewer",
+            "show diff of the parser",
+        ] {
+            command(&mut app, line);
+            assert_eq!(app.last_log(), format!("> {line}"));
+            assert!(app.take_run_actions().is_empty() && !app.has_overlay());
+        }
+    }
+
+    #[test]
+    fn skills_and_agent_commands_come_before_phrases_but_never_get_one() {
+        let mut app = with_skills(vec![skill("diff", true, true)]);
+        app.set_focus(Some(0));
+        command(&mut app, "show diff");
+        assert!(matches!(&app.overlay, Overlay::Diff { title, .. } if title == "DIFF · Mina"));
+        assert!(app.take_run_actions().is_empty());
+
+        app.agents[0].command = Some("show".into());
+        command(&mut app, "show diff");
+        assert_eq!(
+            app.take_run_actions(),
+            [run("dev-claude", "show diff", false)]
+        );
+    }
+
+    #[test]
+    fn law_every_command_a_phrase_stands_for_is_one_hakoniwa_takes() {
+        let lines = crate::phrases::tests::random_lines(20_000);
+        let commands = lines.iter().filter_map(|l| crate::phrases::command_for(l));
+        let commands: HashSet<String> = commands.collect();
+        assert!(commands.len() > 50, "{commands:?}");
+        for command in commands {
+            let mut app = team();
+            let words: Vec<&str> = command.split_whitespace().collect();
+            assert!(app.run_builtin(&words), "{command}");
+            assert!(!app.last_log().starts_with("[warn] usage:"), "{command}");
+        }
     }
 
     #[test]
