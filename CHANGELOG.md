@@ -50,6 +50,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 ### Fixed
 
+- The output window shows an agent's reply in its own lines, wrapped to the window. A reply that Gemini or Antigravity sends in pieces used to get a line for each piece, with words cut in two, and a long line was cut off at the window's edge.
+
 - An agent whose run is still going stays at its station however long it is quiet. A command that said nothing for `idle_lounge_secs` used to send it to the Lounge, and the log said `Idle, resting in the Lounge` while it was still working.
 
 - On Node 22, the OpenCode plugin no longer keeps OpenCode's process open for up to 3 minutes when `hakoniwa` isn't on `PATH`. Run `hakoniwa connect opencode` again to update the plugin.
