@@ -379,6 +379,8 @@ struct Profile {
     stream: Format,
     /// What its `result` line says was used, where it says so.
     result_usage: fn(&Value) -> UsageDelta,
+    /// The first turn of a run reports what its whole session used, earlier runs included.
+    first_turn_covers_session: bool,
     /// Shows an item of its stream in the office, as its hooks would.
     wire_event: fn(&str, &StreamItem) -> Option<WireEvent>,
     /// It sends whole messages, not pieces of one, and may end without saying so.
@@ -400,6 +402,7 @@ const PROFILES: [Profile; 5] = [
         },
         stream: CLAUDE_STREAM,
         result_usage: claude_usage,
+        first_turn_covers_session: false,
         // Its runs have real hooks.
         wire_event: |_, _| None,
         whole_messages: false,
@@ -413,6 +416,7 @@ const PROFILES: [Profile; 5] = [
         args: |spec, session, _| gemini_args(spec, session),
         stream: GEMINI_STREAM,
         result_usage: gemini_usage,
+        first_turn_covers_session: false,
         wire_event: |agent, item| GEMINI_HOOKS.wire_event(agent, item),
         whole_messages: false,
         headless: Some("Gemini CLI runs headless, so it denies any tool call that needs approval"),
@@ -425,6 +429,7 @@ const PROFILES: [Profile; 5] = [
         args: |spec, session, _| agy_args(spec, session),
         stream: AGY_STREAM,
         result_usage: |_| UsageDelta::default(),
+        first_turn_covers_session: false,
         wire_event: agy_wire_event,
         whole_messages: false,
         headless: Some(
@@ -440,6 +445,7 @@ const PROFILES: [Profile; 5] = [
         args: |spec, session, _| codex_args(spec, session),
         stream: CODEX_STREAM,
         result_usage: |_| UsageDelta::default(),
+        first_turn_covers_session: true,
         wire_event: |agent, item| CODEX_HOOKS.wire_event(agent, item),
         whole_messages: true,
         headless: Some(
@@ -454,6 +460,7 @@ const PROFILES: [Profile; 5] = [
         args: |spec, session, _| opencode_args(spec, session),
         stream: OPENCODE_STREAM,
         result_usage: |_| UsageDelta::default(),
+        first_turn_covers_session: false,
         wire_event: |agent, item| OPENCODE_HOOKS.wire_event(agent, item),
         whole_messages: true,
         headless: Some("OpenCode runs headless via `opencode run --format json`"),
@@ -562,26 +569,27 @@ fn parse_result_usage(harness: Harness, line: &str) -> Option<UsageDelta> {
 
 fn claude_usage(result: &Value) -> UsageDelta {
     UsageDelta {
-        tokens: Tokens {
-            input: count(result, &["/usage/input_tokens"]),
-            output: count(result, &["/usage/output_tokens"]),
-            cached: count(result, &["/usage/cache_read_input_tokens"]),
-        },
+        tokens: Tokens::new(
+            count(result, &["/usage/input_tokens"]),
+            count(result, &["/usage/cache_read_input_tokens"]),
+            count(result, &["/usage/output_tokens"]),
+        ),
         cost: cost(result, "/total_cost_usd"),
     }
 }
 
+/// Gemini's `input_tokens` is the whole prompt, `cached` included, and its `input` is the part
+/// that wasn't cached. The stats cover only this run, resumed or not. No recorded stream was at
+/// hand, so this is from Gemini CLI 0.74's source (`convertToStreamStats`, `uiTelemetry.ts`).
 fn gemini_usage(result: &Value) -> UsageDelta {
-    let mut tokens = Tokens {
-        input: count(result, &["/stats/input_tokens", "/stats/input"]),
-        output: count(result, &["/stats/output_tokens", "/stats/output"]),
-        cached: count(result, &["/stats/cached", "/stats/cached_tokens"]),
-    };
-    if tokens.input == 0 && tokens.output == 0 {
-        tokens.input = count(result, &["/stats/total_tokens"]);
+    let mut input = count(result, &["/stats/input_tokens"]);
+    let output = count(result, &["/stats/output_tokens", "/stats/output"]);
+    let cached = count(result, &["/stats/cached", "/stats/cached_tokens"]);
+    if input == 0 && output == 0 {
+        input = count(result, &["/stats/total_tokens"]);
     }
     UsageDelta {
-        tokens,
+        tokens: Tokens::with_cache_in_input(input, cached, output),
         cost: Cost::Unpriced,
     }
 }
@@ -693,6 +701,18 @@ fn agy_result(result: &Value) -> RunResult {
 }
 
 /// Codex CLI's JSONL (`codex exec --json`).
+///
+/// `turn.completed` follows the OpenAI convention: `input_tokens` includes
+/// `cached_input_tokens`. Which turns it covers depends on the version. No recorded stream was
+/// at hand, so this is from Codex's source and openai/codex#49574, where resuming a thread of
+/// 11 input tokens for a turn of 17 reported 28:
+/// - Up to 0.177 it is the total of the whole thread, and a run ends after its first turn.
+/// - From 0.178 a run can have more turns, and each reports what the thread's total grew by.
+///   But a run starts counting from zero, not from the total it restores, so the first turn of
+///   a resumed run still reports the whole thread.
+///
+/// So in every version a run's first turn covers the thread so far, and later ones only
+/// themselves: see [`Active::newly_used`].
 const CODEX_STREAM: Format = Format {
     kind: "/type",
     kinds: &[
@@ -703,11 +723,11 @@ const CODEX_STREAM: Format = Format {
         ("item.completed", |v| CODEX_COMPLETED.read(v)),
         ("turn.completed", |v| {
             used(UsageDelta {
-                tokens: Tokens {
-                    input: count(v, &["/usage/input_tokens"]),
-                    output: count(v, &["/usage/output_tokens"]),
-                    cached: count(v, &["/usage/cached_input_tokens"]),
-                },
+                tokens: Tokens::with_cache_in_input(
+                    count(v, &["/usage/input_tokens"]),
+                    count(v, &["/usage/cached_input_tokens"]),
+                    count(v, &["/usage/output_tokens"]),
+                ),
                 cost: Cost::Unpriced,
             })
         }),
@@ -766,11 +786,11 @@ const OPENCODE_STREAM: Format = Format {
         }),
         ("step_finish", |v| {
             used(UsageDelta {
-                tokens: Tokens {
-                    input: count(v, &["/part/tokens/input"]),
-                    output: count(v, &["/part/tokens/output"]),
-                    cached: count(v, &["/part/tokens/cache/read"]),
-                },
+                tokens: Tokens::new(
+                    count(v, &["/part/tokens/input"]),
+                    count(v, &["/part/tokens/cache/read"]),
+                    count(v, &["/part/tokens/output"]),
+                ),
                 cost: cost(v, "/part/cost"),
             })
         }),
@@ -907,6 +927,10 @@ pub struct RunRecord {
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// What the whole session had used by the end of this run, for a harness that reports
+    /// that: a later run of the session counts from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_tokens: Option<Tokens>,
     /// Why a failed run failed: the end of its stderr.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -915,20 +939,24 @@ pub struct RunRecord {
     pub tag: Option<String>,
 }
 
-/// Each agent's most recent session id in `runs.jsonl`.
-fn load_last_sessions(runs_log: &Path) -> HashMap<String, String> {
-    let mut last = HashMap::new();
-    if let Ok(text) = fs::read_to_string(runs_log) {
-        for rec in text
-            .lines()
-            .filter_map(|l| serde_json::from_str::<RunRecord>(l).ok())
-        {
-            if let Some(s) = rec.session_id {
-                last.insert(rec.agent, s);
-            }
-        }
-    }
-    last
+/// The runs kept in `runs.jsonl`, oldest first. There are none before the first run, and a line
+/// that is no record is skipped.
+fn load_records(runs_log: &Path) -> Vec<RunRecord> {
+    let text = fs::read_to_string(runs_log).unwrap_or_default();
+    let records = text.lines().map(serde_json::from_str);
+    records.filter_map(Result::ok).collect()
+}
+
+/// Each agent's most recent session id.
+fn last_sessions(records: &[RunRecord]) -> HashMap<String, String> {
+    let session = |r: &RunRecord| Some((r.agent.clone(), r.session_id.clone()?));
+    records.iter().filter_map(session).collect()
+}
+
+/// What each session had used by the end of its most recent run that says so.
+fn session_tokens(records: &[RunRecord]) -> HashMap<String, Tokens> {
+    let used = |r: &RunRecord| Some((r.session_id.clone()?, r.session_tokens?));
+    records.iter().filter_map(used).collect()
 }
 
 fn append_record(runs_log: &Path, rec: &RunRecord) -> std::io::Result<()> {
@@ -1194,6 +1222,8 @@ struct Active {
     answer: String,
     /// Accumulated token/cost usage for this run.
     usage: UsageTotal,
+    /// What its whole session has used so far, once a turn has said so.
+    session_tokens: Option<Tokens>,
     /// Whether any live assistant text line was already emitted to the output stream.
     emitted_text: bool,
     /// Whether a terminal Stop/Turn wire event was already written for stream-driven harnesses.
@@ -1206,6 +1236,29 @@ struct Active {
 impl Active {
     fn harness(&self) -> Harness {
         self.spec.harness.unwrap_or(Harness::Claude)
+    }
+
+    /// The part of a turn's `usage` that wasn't counted before, so that each token of a session
+    /// is counted once however many runs resume it. `counted` holds what each session used so
+    /// far. Tokens nobody counted, such as those of a run cancelled before it reported any or of
+    /// a session started outside Hakoniwa, count for the run that first reports them.
+    fn newly_used(
+        &mut self,
+        usage: UsageDelta,
+        counted: &mut HashMap<String, Tokens>,
+    ) -> UsageDelta {
+        let covers_session = Profile::of(self.harness()).first_turn_covers_session;
+        let Some(session) = self.session_id.clone().filter(|_| covers_session) else {
+            return usage;
+        };
+        let before = counted.get(&session).copied().unwrap_or_default();
+        let (tokens, total) = match self.session_tokens {
+            None => (usage.tokens.since(before), usage.tokens),
+            Some(so_far) => (usage.tokens, so_far.plus(usage.tokens)),
+        };
+        self.session_tokens = Some(total);
+        counted.insert(session, total);
+        UsageDelta { tokens, ..usage }
     }
 
     /// Takes in an item of the run's stream, and returns the lines to show for it.
@@ -1324,6 +1377,8 @@ pub struct Dispatcher {
     cap: Option<Arc<RunCap>>,
     capped: VecDeque<RunSpec>,
     last_session: HashMap<String, String>,
+    /// What each session used so far, by session id: see [`Active::newly_used`].
+    session_tokens: HashMap<String, Tokens>,
     serial: u64,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
@@ -1335,8 +1390,10 @@ pub struct Dispatcher {
 impl Dispatcher {
     pub fn new(paths: RunPaths, own_group: bool) -> Self {
         let (tx, rx) = mpsc::channel();
+        let records = load_records(&paths.runs_log);
         Self {
-            last_session: load_last_sessions(&paths.runs_log),
+            last_session: last_sessions(&records),
+            session_tokens: session_tokens(&records),
             paths,
             own_group,
             active: HashMap::new(),
@@ -1500,7 +1557,8 @@ impl Dispatcher {
             // Like a hook, a run never stalls because the office can't hear it.
             let _ = crate::events::append_wire_event(&self.paths.events, &event);
         }
-        let usage = usage_of(harness, &item, line);
+        let usage = usage_of(harness, &item, line)
+            .map(|usage| a.newly_used(usage, &mut self.session_tokens));
         if let Some(usage) = usage {
             a.usage.add(UsageTotal::of(usage, Some(harness)));
         }
@@ -1674,6 +1732,7 @@ impl Dispatcher {
             result: None,
             answer: String::new(),
             usage: UsageTotal::default(),
+            session_tokens: None,
             emitted_text: false,
             emitted_stop: false,
             stderr: ErrorTail::of(stderr),
@@ -1792,6 +1851,7 @@ fn record(mut a: Active, status: Option<ExitStatus>) -> RunRecord {
         exit_code,
         result: result.text.or(answer),
         cost_usd: result.cost_usd.or(cost),
+        session_tokens: a.session_tokens,
         error,
         tag: a.spec.tag,
     }
@@ -4333,23 +4393,44 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
             "usage": { "input_tokens": 3, "output_tokens": 2, "cache_read_input_tokens": 1 } });
         let gemini = json!({ "type": "result", "stats": { "total_tokens": 9, "cached": 4 } });
         let used = |harness, line: &Value| parse_result_usage(harness, &line.to_string());
-        let stats = |input, output, cached, cost| {
-            Some(UsageDelta {
-                tokens: Tokens {
-                    input,
-                    output,
-                    cached,
-                },
-                cost: Cost::reported(cost),
-            })
+        let stats = |tokens, cost| {
+            let cost = Cost::reported(cost);
+            Some(UsageDelta { tokens, cost })
         };
-        assert_eq!(used(Harness::Claude, &claude), stats(3, 2, 1, Some(0.5)));
-        // Without a split, all of it counts as input.
-        assert_eq!(used(Harness::Gemini, &gemini), stats(9, 0, 4, None));
+        assert_eq!(
+            used(Harness::Claude, &claude),
+            stats(Tokens::new(3, 1, 2), Some(0.5))
+        );
+        // Without a split, all of it but the cached part counts as uncached input.
+        assert_eq!(
+            used(Harness::Gemini, &gemini),
+            stats(Tokens::new(5, 4, 0), None)
+        );
         for harness in [Harness::Claude, Harness::Gemini, Harness::Codex] {
             assert_eq!(used(harness, &json!({ "type": "result" })), None);
             assert_eq!(used(harness, &json!({ "type": "init", "usage": 1 })), None);
         }
+    }
+
+    #[test]
+    fn every_harness_counts_a_cached_token_once() {
+        let codex = json!({ "type": "turn.completed", "usage": {
+            "input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 50 } });
+        let opencode = json!({ "type": "step_finish", "part": { "tokens": {
+            "input": 200, "output": 50, "cache": { "read": 800 } } } });
+        for (harness, line) in [(Harness::Codex, codex), (Harness::OpenCode, opencode)] {
+            let usage = UsageDelta {
+                tokens: Tokens::new(200, 800, 50),
+                cost: Cost::Unpriced,
+            };
+            let item = parse_stream_line(harness, &line.to_string());
+            assert_eq!(item, Some(StreamItem::Usage(usage)), "{harness:?}");
+        }
+
+        let gemini = json!({ "type": "result", "stats": { "total_tokens": 1050,
+            "input_tokens": 1000, "cached": 800, "input": 200, "output_tokens": 50 } });
+        let usage = parse_result_usage(Harness::Gemini, &gemini.to_string()).unwrap();
+        assert_eq!(usage.tokens, Tokens::new(200, 800, 50));
     }
 
     #[test]
@@ -4365,6 +4446,54 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
         assert_eq!(cost(Harness::OpenCode, silent), Cost::Unpriced);
         let turn = json!({ "type": "turn.completed", "usage": { "input_tokens": 5 } });
         assert_eq!(cost(Harness::Codex, turn), Cost::Unpriced);
+    }
+
+    /// A stand-in for a `codex` whose session goes on: the first turn of a run reports the
+    /// whole session so far, and a second turn only itself.
+    fn fake_codex_session(dir: &Path) -> PathBuf {
+        let script = r#"#!/bin/sh
+[ "$1" = "--probe" ] && exit 0
+turn() { echo '{"type":"turn.completed","usage":{"input_tokens":'"$1"',"cached_input_tokens":'"$2"',"output_tokens":'"$3"'}}'; }
+echo '{"type":"thread.started","thread_id":"th-1"}'
+case "$*" in
+  *first*) turn 1000 800 50 ;;
+  *second*) turn 1500 1100 80; turn 100 40 5 ;;
+  *third*) turn 1700 1200 95 ;;
+esac
+"#;
+        fake_bin(dir, "fake-codex-session", script)
+    }
+
+    #[test]
+    fn a_resumed_codex_run_counts_each_token_once() {
+        let dir = temp_dir("codex-session");
+        let mut paths = paths(&dir);
+        paths.codex_bin = fake_codex_session(&dir);
+        let run = |d: &mut Dispatcher, prompt: &str, resume: Resume| -> Vec<Tokens> {
+            let mut s = spec("dev", prompt);
+            s.harness = Some(Harness::Codex);
+            s.resume = resume;
+            d.submit(s);
+            let updates = settle(d, 1).into_iter();
+            let used = updates.filter_map(|u| match u {
+                RunUpdate::Usage { usage, .. } => Some(usage.tokens),
+                _ => None,
+            });
+            used.collect()
+        };
+
+        let mut d = Dispatcher::new(paths.clone(), true);
+        let first = run(&mut d, "first", Resume::New);
+        assert_eq!(first, [Tokens::new(200, 800, 50)]);
+        let second = run(&mut d, "second", Resume::Last);
+        assert_eq!(second, [Tokens::new(200, 300, 30), Tokens::new(60, 40, 5)]);
+
+        // Hakoniwa restarts, and still knows what it counted.
+        drop(d);
+        let mut d = Dispatcher::new(paths, true);
+        let third = run(&mut d, "third", Resume::Last);
+        assert_eq!(third, [Tokens::new(40, 60, 10)]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4481,7 +4610,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
         assert!(updates.iter().any(|u| matches!(
             u,
             RunUpdate::Usage { usage, .. }
-                if usage.tokens.input == 1200 && usage.tokens.output == 180 && usage.tokens.cached == 400
+                if usage.tokens == Tokens::new(800, 400, 180)
         )));
         assert!(updates.iter().any(|u| matches!(
             u,
@@ -4531,7 +4660,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
         assert!(updates.iter().any(|u| matches!(
             u,
             RunUpdate::Usage { usage, .. }
-                if usage.tokens.input == 800 && usage.tokens.output == 200 && usage.tokens.cached == 100
+                if usage.tokens == Tokens::new(800, 100, 200)
         )));
         let _ = fs::remove_dir_all(&dir);
     }

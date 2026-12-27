@@ -1060,11 +1060,11 @@ fn card_checkout(info: &AgentInfo) -> Option<String> {
 /// The tokens and the cost, or which of them the agent's runs didn't report.
 fn card_usage(info: &AgentInfo) -> Option<String> {
     let u = &info.usage;
-    let tokens = (u.tokens.input > 0 || u.tokens.output > 0).then(|| {
+    let tokens = (u.tokens.uncached_input() > 0 || u.tokens.output() > 0).then(|| {
         format!(
             "{} in · {} out",
-            format_tokens(u.tokens.input),
-            format_tokens(u.tokens.output)
+            format_tokens(u.tokens.uncached_input()),
+            format_tokens(u.tokens.output())
         )
     });
     let unpriced = || (u.tokens.total() > 0).then(|| "unpriced".to_string());
@@ -2136,6 +2136,7 @@ mod tests {
                 exit_code: Some(0),
                 result: Some("\nParser shipped".into()),
                 cost_usd: None,
+                session_tokens: None,
                 error: None,
                 tag: None,
             },
@@ -2900,11 +2901,7 @@ mod tests {
         RunUpdate::Usage {
             agent: agent.into(),
             usage: UsageDelta {
-                tokens: Tokens {
-                    input,
-                    output,
-                    cached: 0,
-                },
+                tokens: Tokens::new(input, 0, output),
                 cost: Cost::reported(cost),
             },
         }
@@ -2923,6 +2920,7 @@ mod tests {
             exit_code: Some(0),
             result: None,
             cost_usd,
+            session_tokens: None,
             error: None,
             tag: None,
         })
@@ -3161,6 +3159,22 @@ mod tests {
                 app.on_tick();
             }
         }
+    }
+
+    #[test]
+    fn the_header_counts_a_codex_turns_cached_tokens_once() {
+        use crate::config::Harness;
+        use crate::dispatch::{StreamItem, parse_stream_line};
+
+        let line = r#"{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50}}"#;
+        let Some(StreamItem::Usage(usage)) = parse_stream_line(Harness::Codex, line) else {
+            panic!("the turn says what it used");
+        };
+        let mut app = App::from_config(&StudioConfig::default());
+        let agent = "mina".into();
+        app.apply_run_update(&RunUpdate::Usage { agent, usage });
+        let shown = screen(&app, &mut renderer(), 160, 48);
+        assert!(shown.contains("1.1k tok"), "{shown}");
     }
 
     #[test]
