@@ -41,6 +41,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 - An agent whose run is still going stays at its station however long it is quiet. A command that said nothing for `idle_lounge_secs` used to send it to the Lounge, and the log said `Idle, resting in the Lounge` while it was still working.
 
+- On Node 22, the OpenCode plugin no longer keeps OpenCode's process open for up to 3 minutes when `hakoniwa` isn't on `PATH`. Run `hakoniwa connect opencode` again to update the plugin.
+
 ## [0.10.0] - 2026-12-24
 
 ### Added

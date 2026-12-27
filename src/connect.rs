@@ -1741,9 +1741,13 @@ exit "$FAKE_EXIT"
         for (how, fake) in broken {
             for gate in [false, true] {
                 let steps = json!([{"tool": "edit"}, {"idle": true}, {"tool": "bash"}]);
+                let start = std::time::Instant::now();
                 let Some(run) = run_plugin("opencode_fail_open", gate, fake, steps) else {
                     return;
                 };
+                // The plugin's shortest timeout is 10 s, so a timer left running shows here.
+                let took = start.elapsed();
+                assert!(took.as_secs() < 10, "{how}, gate {gate}: took {took:?}");
                 assert_eq!(
                     run.report["init"]["error"],
                     Value::Null,

@@ -1,12 +1,20 @@
-# Checks every pull request and every push to main. The release workflow also calls
-# this file (dist `plan-jobs`), so a release can't be built from code that fails here.
+# Checks every pull request and every push to main. The release workflow calls this file
+# (dist `plan-jobs`), so a release can't be built from code that fails here.
 name: CI
 
+# No `pull_request` here: release.yml runs on every pull request and calls this file, so
+# listing it would run every job twice. If dist's `pr-run-mode` is ever set to "skip",
+# release.yml stops doing that, and `pull_request` has to come back.
 on:
-  pull_request:
   push:
     branches: [main]
   workflow_call:
+
+# A new push to a pull request cancels the run it replaces, which frees the few macOS
+# runners. Every other run (main, a release) gets its own group, so it always finishes.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 # Nothing by default; each job asks for what it needs.
 permissions: {}
@@ -24,15 +32,22 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      # The compiler version is in the cache key: a cache built by another version is useless,
+      # and a key that still matches is never saved again.
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: lint-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: lint-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: lint-${{ runner.os }}-${{ steps.rust.outputs.version }}-
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Clippy
@@ -98,12 +113,13 @@ jobs:
             ~/crap-tools
             target
           key: crap-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ env.LLVM_COV_VERSION }}-${{ env.CRAP_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: crap-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ env.LLVM_COV_VERSION }}-${{ env.CRAP_VERSION }}-
       - name: Install cargo-llvm-cov and cargo-crap
         run: |
           cargo install --locked --root ~/crap-tools "cargo-llvm-cov@$LLVM_COV_VERSION" "cargo-crap@$CRAP_VERSION"
           echo "$HOME/crap-tools/bin" >> "$GITHUB_PATH"
       - name: Measure coverage
-        # The skipped test takes 3 minutes and covers the JavaScript plugin; the test job runs it.
+        # The skipped test covers the JavaScript plugin; the test job runs it.
         run: cargo llvm-cov --locked --lcov --output-path target/lcov.info -- --skip opencode_plugin_fails_open
       - name: Check the scores
         run: |
@@ -123,15 +139,22 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      # The compiler version is in the cache key: a cache built by another version is useless,
+      # and a key that still matches is never saved again.
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: test-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: test-${{ runner.os }}-${{ steps.rust.outputs.version }}-
       - name: Test
         run: cargo test --locked
       - name: Smoke test the binary

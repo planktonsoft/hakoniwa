@@ -22,13 +22,19 @@ function runHook(event, payload, gated) {
     try {
       const child = spawn("hakoniwa", args, {
         stdio: ["pipe", gated ? "pipe" : "ignore", "ignore"],
-        timeout: gated ? ASK_TIMEOUT : NOTIFY_TIMEOUT,
       });
+      // Not spawn's own `timeout`: Node 22 leaves that timer running when `hakoniwa` can't
+      // be started, which holds the process open until it fires.
+      const timer = setTimeout(() => child.kill(), gated ? ASK_TIMEOUT : NOTIFY_TIMEOUT);
+      const settle = (reply) => {
+        clearTimeout(timer);
+        resolve(reply);
+      };
       let stdout = "";
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk) => (stdout += chunk));
-      child.on("error", () => resolve({}));
-      child.on("close", (code) => resolve(code === 0 ? parseReply(stdout) : {}));
+      child.on("error", () => settle({}));
+      child.on("close", (code) => settle(code === 0 ? parseReply(stdout) : {}));
       child.stdin.on("error", () => {});
       child.stdin.end(JSON.stringify(payload));
     } catch {
