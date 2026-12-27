@@ -2727,6 +2727,10 @@ impl App {
     /// first. As with issues, it asks you when the input named a feature or tickets and none
     /// can be worked, and before it works one that isn't marked ready.
     fn take_local_tickets(&mut self, idx: usize, list: TicketList) {
+        let stage = self.unit_label(None);
+        for why in &list.unread {
+            self.pipeline_log(None, format!("[warn] {stage}: passed over: {why}"));
+        }
         let mut decided = crate::guards::startable(list.tickets, self.tickets_stack());
         decided.skips.extend(list.skips);
         decided.skips.sort_by_key(|s| s.number);
@@ -8848,7 +8852,7 @@ role = "rev"
         TicketList {
             tickets,
             skips: skips.iter().map(skip).collect(),
-            about: None,
+            ..TicketList::default()
         }
     }
 

@@ -564,7 +564,7 @@ A feature's name has only `a-z`, `0-9` and `-`. A ticket's file starts with its 
 - Blockers come first, then lower numbers.
 - A blocker counts as finished once it is `done` or `closed`. One that the same stage works first counts too, where tickets build on each other (`per_ticket` without `[worktrees]`). With a pool, or with `[worktrees]`, it doesn't.
 - A ticket that can't start is skipped, and the log says why: `ticket 2 is blocked by ticket 1 (shipped, so mark it done once it is merged)`. So is one whose `Blocked by:` can't be read, and one in a cycle.
-- A status nobody knows, or two tickets with one number, stops the list. The approval bar names the file: fix it, then `Y` lists again.
+- A status nobody knows, or two tickets with one number, stops the list when you named that feature. The approval bar names the file: fix it, then `Y` lists again. When you named none, that feature is passed over, and the log says why. So is a folder whose name can't be a feature's.
 
 **After the work:** set each merged ticket to `Status: done` yourself. Hakoniwa doesn't change ticket files, so a ticket left `ready-for-agent` is worked again by the next `/pipeline`.
 
