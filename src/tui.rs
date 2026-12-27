@@ -32,6 +32,7 @@ use crate::{
     events::{EventTailer, StudioEvent, WireDecision, append_decision},
     gate,
     keys::{self, Effect},
+    metrics::{self, MetricsLog},
     notify, pipeline,
     ship::{Shipper, Tools},
     skills::SkillIndex,
@@ -56,7 +57,7 @@ pub struct Options {
     pub rules: Option<AllowFile>,
     pub replay: bool,
     /// Its story stands in for the events file, and nothing is written: no decisions, no
-    /// heartbeat, no pipeline state, and no agent runs.
+    /// heartbeat, no pipeline state or log, and no agent runs.
     pub demo: Option<Demo>,
 }
 
@@ -105,6 +106,8 @@ struct Live {
     alive_file: PathBuf,
     beat: Every,
     chain_file: PathBuf,
+    /// `None` for a replay, which records no pipeline.
+    metrics: Option<MetricsLog>,
 }
 
 impl Live {
@@ -118,6 +121,7 @@ impl Live {
                 last: None,
             },
             chain_file: pipeline::state_file(&cfg.events_file),
+            metrics: (!replay).then(|| MetricsLog::new(&cfg.events_file)),
         }
     }
 
@@ -141,6 +145,13 @@ impl Source {
     fn live(&self) -> Option<&Live> {
         match self {
             Self::Live(live) => Some(live),
+            Self::Demo(_) => None,
+        }
+    }
+
+    fn metrics(&mut self) -> Option<&mut MetricsLog> {
+        match self {
+            Self::Live(live) => live.metrics.as_mut(),
             Self::Demo(_) => None,
         }
     }
@@ -242,6 +253,7 @@ impl Office {
         self.start_work();
         self.workers.report_to(&mut self.app);
         self.workers.exchange_diffs(&mut self.app);
+        self.log_pipeline_events();
         self.save_chain();
     }
 
@@ -278,6 +290,15 @@ impl Office {
         }
     }
 
+    /// Writes what happened in pipelines to `metrics.jsonl`.
+    fn log_pipeline_events(&mut self) {
+        let entries = self.app.take_pipeline_events();
+        let log = self.source.metrics();
+        if let Some(e) = log.and_then(|log| log.append(entries, metrics::unix_ms())) {
+            self.app.push_log(format!("[warn] {e}"));
+        }
+    }
+
     fn save_chain(&mut self) {
         if let (Some(state), Some(live)) = (self.app.take_chain_change(), self.source.live())
             && let Err(e) = pipeline::save(&live.chain_file, state.as_ref())
@@ -293,6 +314,8 @@ impl Office {
     }
 
     fn handle(&mut self, event: &Event, hits: &UiHitTargets, mut next_protocol: impl FnMut()) {
+        // Before the key: it may start a pipeline, whose id is the time.
+        self.app.set_unix_time(metrics::unix_ms());
         for effect in keys::handle(&mut self.app, event, hits) {
             match effect {
                 Effect::Record(decision) => self.record(Some(decision)),
@@ -645,6 +668,12 @@ mod tests {
         let agent = office.app.agents[0].id.clone();
         submit(&mut office, &format!("/run @{agent} hello"));
         office.catch_up(start);
+        for agent in &mut office.app.agents {
+            agent.harness = Some(crate::config::Harness::Claude);
+        }
+        submit(&mut office, "/pipeline Build it");
+        assert!(office.app.chain.is_some());
+        office.catch_up(start);
         assert!(logged(&office, "[demo] Agents don't run in the demo"));
         office.close();
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
@@ -668,6 +697,130 @@ mod tests {
 
         fs::write(&file, "{").unwrap();
         assert!(logged(&open(&dir, None), "[warn]"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An office whose pipeline runs on the fake harness: a reviewed stage with a gate, then
+    /// a plain one.
+    fn open_with_fake_harness(dir: &Path, replay: bool) -> Office {
+        let toml = r#"
+[[agents]]
+id = "dev"
+harness = "claude"
+
+[[agents]]
+id = "sec"
+harness = "claude"
+
+[[pipeline]]
+name = "spec"
+role = "dev"
+reviewers = ["sec"]
+gate = true
+
+[[pipeline]]
+name = "build"
+role = "dev"
+"#;
+        let paths = dispatch::tests::paths(dir);
+        let mut cfg = StudioConfig::parse_toml(toml).unwrap();
+        cfg.events_file = paths.events.clone();
+        cfg.decisions_file = paths.decisions.clone();
+        let opts = Options {
+            cfg,
+            rules: None,
+            replay,
+            demo: None,
+        };
+        Office::open(opts, paths)
+    }
+
+    /// Answers `Y` to everything until the pipeline ends.
+    fn go_through(office: &mut Office) {
+        while office.app.chain.is_some() {
+            wait_until(office, |o| {
+                o.app.chain.is_none() || o.app.current_approval().is_some()
+            });
+            office.app.approve(true);
+        }
+        office.catch_up(Instant::now());
+    }
+
+    fn json_lines(path: &Path) -> Vec<serde_json::Value> {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        let lines = text.lines().map(serde_json::from_str);
+        lines.collect::<Result<_, _>>().unwrap()
+    }
+
+    #[test]
+    fn every_run_of_a_pipeline_is_in_its_log_under_the_tag_it_has_in_the_runs_log() {
+        let dir = temp_dir("metrics");
+        let runs_log = dir.join(".hakoniwa/runs.jsonl");
+        let before = metrics::unix_ms();
+        let mut office = open_with_fake_harness(&dir, false);
+        submit(&mut office, "/pipeline fix login");
+        go_through(&mut office);
+        // Stopped with a run out, which reports back after its pipeline is gone.
+        submit(&mut office, "/pipeline slow work");
+        wait_until(&mut office, |o| o.app.run_status.contains(&(true, 0)));
+        submit(&mut office, "/pipeline stop");
+        wait_until(&mut office, |_| json_lines(&runs_log).len() == 4);
+        office.close();
+        let after = metrics::unix_ms();
+
+        let events = json_lines(&dir.join(".hakoniwa/metrics.jsonl"));
+        let of_kind = |kind: &'static str| events.iter().filter(move |e| e["kind"] == kind);
+        let recorded: BTreeSet<String> = of_kind("run").map(|e| e["tag"].to_string()).collect();
+        let runs = json_lines(&runs_log);
+        let ran: Vec<String> = runs.iter().map(|r| r["tag"].to_string()).collect();
+        assert_eq!(ran.len(), 4, "{ran:?}");
+        assert!(ran.iter().all(|tag| recorded.contains(tag)), "{ran:?}");
+        let outcomes: Vec<_> = of_kind("ended").map(|e| &e["outcome"]).collect();
+        assert_eq!(outcomes, ["completed", "stopped"]);
+        let ids: Vec<u64> = of_kind("started")
+            .map(|e| e["pipeline"].as_u64().unwrap())
+            .collect();
+        assert!(before <= ids[0] && ids[0] < ids[1] && ids[1] <= after);
+        for e in &events {
+            let at = e["at_ms"].as_u64().unwrap();
+            assert!((before..=after).contains(&at), "{e}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pipeline_whose_log_cant_be_written_ends_as_ever_and_you_are_told_once() {
+        let dir = temp_dir("no-metrics");
+        // A folder where the file should be.
+        fs::create_dir_all(dir.join(".hakoniwa/metrics.jsonl")).unwrap();
+        let mut office = open_with_fake_harness(&dir, false);
+        for _ in 0..2 {
+            submit(&mut office, "/pipeline fix login");
+            go_through(&mut office);
+            assert!(office.app.last_log().contains("done: all 2 stages"));
+        }
+        let warnings: Vec<_> = office
+            .app
+            .logs
+            .iter()
+            .filter(|l| l.text.contains("metrics.jsonl"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].text.starts_with("[warn] "));
+        let cause = fs::write(dir.join(".hakoniwa/metrics.jsonl"), "").unwrap_err();
+        assert!(warnings[0].text.contains(&cause.to_string()));
+        office.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_replay_records_no_pipeline() {
+        let dir = temp_dir("replay-metrics");
+        let mut office = open_with_fake_harness(&dir, true);
+        submit(&mut office, "/pipeline fix login");
+        go_through(&mut office);
+        office.close();
+        assert!(!dir.join(".hakoniwa/metrics.jsonl").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -14,6 +14,7 @@ mod help;
 mod hook;
 mod issues;
 mod keys;
+mod metrics;
 mod micro_studio;
 mod notify;
 mod pipeline;
