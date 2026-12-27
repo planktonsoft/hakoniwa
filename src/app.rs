@@ -716,7 +716,8 @@ impl App {
     }
 
     /// Whether the agent has been quiet for `timeout`, and has nothing to wait for where it is.
-    /// A running agent never is: a long command can say nothing for minutes.
+    /// A running agent never is: a long command can say nothing for minutes. One whose prompts
+    /// only wait for their turn isn't running.
     fn is_idle(&self, idx: usize, timeout: Duration) -> bool {
         let agent = &self.agents[idx];
         let quiet = self.clock.saturating_duration_since(self.last_active[idx]) >= timeout;
