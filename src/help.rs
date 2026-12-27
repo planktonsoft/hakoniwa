@@ -106,6 +106,10 @@ pub const ASKING: Section = (
             "stop mina · cancel mina · @mina stop · @mina cancel",
         ),
         ("/pipeline stop", "stop pipeline · cancel pipeline"),
+        (
+            "/pipeline #67",
+            "work on #67 · implement #67 and #68 · build issue 67",
+        ),
         ("/pipeline clean", "clean worktrees · clean up worktrees"),
     ],
 );
@@ -120,9 +124,11 @@ mod tests {
             assert!(!section.1.is_empty());
             for (command, phrases) in section.1 {
                 for phrase in phrases.split(" · ") {
-                    let stands_for = crate::phrases::command_for(phrase, |_| true).unwrap();
-                    let without_agent = stands_for.line.split(" @").next();
-                    assert_eq!(without_agent, Some(*command), "{phrase}");
+                    let stands_for = crate::phrases::command_for(phrase, None, |_| true).unwrap();
+                    // An agent, a prompt or more issues may follow it.
+                    let more = stands_for.line.strip_prefix(command);
+                    let fits = |m: &str| m.is_empty() || m.starts_with(' ');
+                    assert!(more.is_some_and(fits), "{phrase}: {stands_for:?}");
                     assert_eq!(stands_for.asks, asks, "{phrase}");
                 }
             }

@@ -883,18 +883,20 @@ Some commands can also be typed in plain words. No LLM reads them: each phrase b
 | `stop mina`, `cancel @mina`, `@mina stop`, `@mina cancel` | `/cancel @mina` ([asks first](#phrases-that-ask-first)) |
 | `stop pipeline`, `cancel pipeline` | `/pipeline stop` ([asks first](#phrases-that-ask-first)) |
 | `clean worktrees`, `clean up worktrees` | `/pipeline clean` ([asks first](#phrases-that-ask-first)) |
+| `work on #67`, `implement #67 and #68`, `build issue 67` | `/pipeline [--from <stage>] #67` ([asks first](#phrases-that-ask-first)) |
 
 - The whole line must match: `show diff of the parser` runs nothing. A line that isn't a phrase runs nothing, and gets [a hint](#hints).
 - Case, spaces, `the`, `please`, and a comma, full stop or `!` after a word make no difference. What an agent is asked to do is passed on as you typed it.
 - Agents are named as in commands: by id, name or role. Only an `@` at the start, or right after `ask`, `resume` or `continue`, starts work, so `why did @ren block this?` and `mina fix the test` start nothing.
 - `@mina stop` and `@mina stop, please` ask whether to cancel Mina's run. With more words, as in `@mina stop logging tokens`, it is a prompt. `ask @mina to stop` runs nothing: the hint names `/cancel @mina`.
+- `work on`, `implement` and `build` take only issues: `#67`, `issue 67`, `ticket #67`, `#67, #68 and #69`, `#67 & #68`, or a link to one. `work on the parser` and `work on #67 but skip the tests` run nothing. The pipeline starts at the first `per_ticket` stage, so a ticket that is already written doesn't pay for the stages before it. Without such a stage, it starts at the first one. [Which issues can be worked](#pipeline-pipeline) is the same as for `/pipeline #67`.
 - An agent's own `command` and lines that start with `/` come first. A phrase always runs Hakoniwa's own command, even when a skill has the same name.
 
 #### Phrases that ask first
 
-A phrase that stops or deletes something only asks, in the approval bar, and shows the exact command: `Run /cancel @mina?`
+A phrase that stops or deletes something, or starts a pipeline, only asks, in the approval bar, and shows the exact command: `Run /cancel @mina?` or `Run /pipeline --from tdd #67?`
 
-- `Y` runs the command as if you typed it then, so what changed while it waited counts. `N` runs nothing.
+- `Y` runs the command as if you typed it then, so what changed while it waited counts: a pipeline that started meanwhile keeps `/pipeline` from starting another. `N` runs nothing.
 - Only you answer it: no Always Allow rule or event does. `[A]` isn't offered: pressing it runs the command once and saves no rule. Your answer isn't written to the decisions file.
 - It waits behind the requests that were there before it. `Y` answers those first, and the log says how many there are.
 - There is one such question at a time: a new one replaces the old. `Run /pipeline stop?` is withdrawn when the pipeline ends, so a late `Y` can't stop the next one.
