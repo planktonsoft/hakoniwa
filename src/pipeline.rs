@@ -616,6 +616,27 @@ pub struct Ticket {
     /// named it. Left out when false, so files saved by 0.10.0 load unchanged.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unlabelled: bool,
+    /// The open issues GitHub says block it; `None` when it didn't say (an older `gh`, or a
+    /// ticket saved before this was kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_blockers: Option<OpenBlockers>,
+}
+
+/// The open issues that block a ticket.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenBlockers {
+    /// Those in the ticket's own repository.
+    pub here: Vec<u64>,
+    /// How many are in other repositories. Their numbers aren't kept, as `#5` there is not
+    /// `#5` here.
+    #[serde(default)]
+    pub elsewhere: usize,
+}
+
+impl OpenBlockers {
+    pub fn count(&self) -> usize {
+        self.here.len() + self.elsewhere
+    }
 }
 
 impl Ticket {
@@ -638,12 +659,10 @@ pub fn choose_tickets(ready: Vec<Ticket>, named: &BTreeSet<u64>) -> Vec<Ticket> 
     ready.into_iter().filter(chosen).collect()
 }
 
-/// The question about the `waiting` tickets that aren't labelled `ready-for-agent`: it
-/// names only those, and says what `N` still works when some waiting ticket is labelled.
-pub fn unlabelled_question(waiting: &[Ticket]) -> String {
-    let (unlabelled, ready): (Vec<&Ticket>, Vec<&Ticket>) =
-        waiting.iter().partition(|t| t.unlabelled);
-    let headings: Vec<String> = unlabelled.iter().map(|t| t.heading()).collect();
+/// The question about the `unlabelled` tickets: it names each, and says what `N` still works
+/// when there are tickets `left` without them.
+pub fn unlabelled_question(unlabelled: &[Ticket], left: &[Ticket]) -> String {
+    let headings: Vec<String> = unlabelled.iter().map(Ticket::heading).collect();
     let (is, it) = if unlabelled.len() == 1 {
         ("isn't", "it")
     } else {
@@ -654,8 +673,8 @@ pub fn unlabelled_question(waiting: &[Ticket]) -> String {
         "{} {is} labelled {label}. Work {it} anyway?",
         headings.join(", ")
     );
-    if !ready.is_empty() {
-        let numbers: Vec<u64> = ready.iter().map(|t| t.number).collect();
+    if !left.is_empty() {
+        let numbers: Vec<u64> = left.iter().map(|t| t.number).collect();
         question.push_str(&format!(" N works only {}.", ticket_list(&numbers)));
     }
     question
@@ -1643,6 +1662,7 @@ mod tests {
                 title: String::new(),
                 parents: vec![number / 2],
                 unlabelled: false,
+                open_blockers: None,
             })
             .collect();
         for bits in 0..32u64 {
@@ -1957,6 +1977,7 @@ mod tests {
                     title: "Fix login".into(),
                     parents: vec![],
                     unlabelled: false,
+                    open_blockers: None,
                 },
                 tag: None,
                 result: Some("Done.".into()),
@@ -1984,6 +2005,7 @@ mod tests {
                     title: "Fix logout".into(),
                     parents: vec![],
                     unlabelled: false,
+                    open_blockers: None,
                 })
             },
             TicketRun {
@@ -1993,6 +2015,7 @@ mod tests {
                     title: "Add a parser".into(),
                     parents: vec![],
                     unlabelled: false,
+                    open_blockers: None,
                 })
             },
         ]);
@@ -2061,6 +2084,16 @@ mod tests {
         assert!(json.contains(r#""unlabelled":true"#), "{json}");
         let back: TicketRun = serde_json::from_str(&json).unwrap();
         assert!(back.ticket.unlabelled);
+        // What blocks a ticket is kept, as a restart decides again once you answer.
+        let blocked = TicketRun::new(Ticket {
+            open_blockers: Some(OpenBlockers {
+                here: vec![3],
+                elsewhere: 1,
+            }),
+            ..ticket.ticket.clone()
+        });
+        let json = serde_json::to_string(&blocked).unwrap();
+        assert_eq!(serde_json::from_str::<TicketRun>(&json).unwrap(), blocked);
     }
 
     #[test]
@@ -2215,6 +2248,7 @@ mod tests {
                 title: "Fix the login".into(),
                 parents: vec![],
                 unlabelled: true,
+                open_blockers: None,
             }],
             ..old
         };
@@ -2306,6 +2340,7 @@ mod tests {
                 title: String::new(),
                 parents: vec![number / 2],
                 unlabelled: false,
+                open_blockers: None,
             })
             .collect();
         // Named issues include 6, which is neither a ticket nor a parent of any ready ticket.
@@ -2577,6 +2612,7 @@ mod tests {
             title: "One".into(),
             parents: vec![],
             unlabelled: false,
+            open_blockers: None,
         });
         t1.slot = Some(0);
         let t2 = TicketRun::new(Ticket {
@@ -2584,6 +2620,7 @@ mod tests {
             title: "Two".into(),
             parents: vec![],
             unlabelled: false,
+            open_blockers: None,
         });
         s.tickets = Some(vec![t1, t2]);
         s.busy_slots = vec![1];
@@ -2605,6 +2642,7 @@ mod tests {
             title: "One".into(),
             parents: vec![],
             unlabelled: false,
+            open_blockers: None,
         });
         t1.preparing = Some("prep-1".into());
         s.tickets = Some(vec![t1]);
@@ -2652,6 +2690,7 @@ mod tests {
             title: "One".into(),
             parents: vec![],
             unlabelled: false,
+            open_blockers: None,
         });
         assigned.agent = Some("mina".into());
         let mut finished = TicketRun::new(Ticket {
@@ -2659,6 +2698,7 @@ mod tests {
             title: "Two".into(),
             parents: vec![],
             unlabelled: false,
+            open_blockers: None,
         });
         finished.agent = Some("kai".into());
         finished.result = Some("done".into());
@@ -2695,6 +2735,7 @@ mod tests {
             title: "First".into(),
             parents: vec![],
             unlabelled: false,
+            open_blockers: None,
         });
         shipped.branch = Some("hakoniwa/issue-1".into());
         shipped.pr = Some("https://github.com/o/r/pull/1".into());
@@ -2703,6 +2744,7 @@ mod tests {
             title: "Second".into(),
             parents: vec![],
             unlabelled: false,
+            open_blockers: None,
         });
         next.review.held = Some("blocked by Ren".into());
         s.tickets = Some(vec![shipped, next]);
@@ -2745,6 +2787,7 @@ mod tests {
             title: "First".into(),
             parents: vec![],
             unlabelled: false,
+            open_blockers: None,
         });
         t1.branch = Some("hakoniwa/issue-1".into());
         t1.pr = Some("https://github.com/o/r/pull/1".into());
@@ -2755,6 +2798,7 @@ mod tests {
             title: "Second".into(),
             parents: vec![],
             unlabelled: false,
+            open_blockers: None,
         });
         // Without a nit round, no part of the body is about one.
         t1.review.findings = vec![("Ren".into(), "Nit: rename x.\nVerdict: pass".into())];

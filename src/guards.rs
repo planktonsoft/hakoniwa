@@ -1,9 +1,10 @@
-//! Decides whether each named issue without a `ready-for-agent` ticket could be worked
-//! anyway, or why not (#165).
+//! Decides which issues a `per_ticket` stage may work, or why not: whether each named issue
+//! without a `ready-for-agent` ticket could be worked anyway (#165, [`decide`]), and which of
+//! the tickets chosen for the stage an open blocker keeps from starting ([`startable`]).
 
 use std::collections::BTreeMap;
 
-use crate::pipeline::Ticket;
+use crate::pipeline::{OpenBlockers, Ticket, ticket_list};
 
 /// An open issue, as `gh issue list` describes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -26,14 +27,14 @@ pub struct Record {
     pub blocked_by: Option<u64>,
 }
 
-/// A named issue that won't be worked, and why.
+/// An issue that won't be worked, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skip {
     pub number: u64,
     pub reason: String,
 }
 
-/// What became of the missing named issues.
+/// What became of the issues asked about: those to work, and those not to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decision {
     pub tickets: Vec<Ticket>,
@@ -91,6 +92,64 @@ pub fn candidates(missing: &[u64], open: &[OpenIssue], cut_short: bool) -> Vec<u
     missing.iter().copied().filter(passes).collect()
 }
 
+/// Splits the tickets `chosen` for a stage, in the order they will run, into those it starts
+/// and those an open blocker keeps from starting.
+///
+/// A ticket is started only when nothing open blocks it, except tickets this stage starts
+/// before it and whose work it builds on. Readings chosen:
+/// - "blocks" means GitHub's native issue dependencies. A `Blocked by #n` in the text doesn't
+///   count.
+/// - `stacks` says whether each ticket starts from the work of those before it. Where they
+///   don't (a pool, or a worktree each without `ship`), a blocker started by the same stage
+///   still blocks: its work isn't there to build on.
+/// - "before" is the order of `chosen`. A blocker that runs later, or that is itself kept
+///   from starting, still blocks. Tickets aren't put in another order to suit their blockers.
+/// - when GitHub didn't say what blocks a ticket, it is started: its label is a person's word
+///   that it is ready. [`unknown_blockers`] warns of it. (A named issue without the label is
+///   refused then, by [`decide`].)
+/// - the reason counts every open blocker, as GitHub does, also those that would be done.
+pub fn startable(chosen: Vec<Ticket>, stacks: bool) -> Decision {
+    let mut decision = Decision::default();
+    for ticket in chosen {
+        match still_blocked(&ticket, stacks, &decision.tickets) {
+            Some(reason) => decision.skips.push(Skip {
+                number: ticket.number,
+                reason,
+            }),
+            None => decision.tickets.push(ticket),
+        }
+    }
+    decision
+}
+
+/// Why `ticket` can't start after the tickets started `before` it, or `None` when it can.
+fn still_blocked(ticket: &Ticket, stacks: bool, before: &[Ticket]) -> Option<String> {
+    let blockers = ticket.open_blockers.as_ref()?;
+    let done = |n: &u64| stacks && before.iter().any(|t| t.number == *n);
+    let clear = blockers.elsewhere == 0 && blockers.here.iter().all(done);
+    (!clear).then(|| blocked_by(ticket.number, blockers.count()))
+}
+
+/// The warning about the `tickets` whose blockers GitHub didn't say, when there are any.
+pub fn unknown_blockers(tickets: &[Ticket]) -> Option<String> {
+    let unknown = tickets.iter().filter(|t| t.open_blockers.is_none());
+    let numbers: Vec<u64> = unknown.map(|t| t.number).collect();
+    let (is, it) = match numbers.len() {
+        0 => return None,
+        1 => ("is", "it"),
+        _ => ("are", "them"),
+    };
+    let named = ticket_list(&numbers);
+    Some(format!(
+        "couldn't tell whether {named} {is} blocked; working {it} anyway"
+    ))
+}
+
+fn blocked_by(n: u64, open: usize) -> String {
+    let s = crate::app::plural(open);
+    format!("#{n} is blocked by {open} open issue{s}")
+}
+
 /// An issue that passed every guard, as a ticket picked up without the label.
 fn ticket(issue: &OpenIssue) -> Ticket {
     Ticket {
@@ -102,6 +161,8 @@ fn ticket(issue: &OpenIssue) -> Ticket {
             .filter(|&p| p != issue.number)
             .collect(),
         unlabelled: true,
+        // `isnt_blocked` passed it.
+        open_blockers: Some(OpenBlockers::default()),
     }
 }
 
@@ -267,10 +328,7 @@ fn isnt_blocked(f: &Facts) -> Option<String> {
     match f.found()?.blocked_by {
         None => Some(format!("couldn't tell whether #{n} is blocked")),
         Some(0) => None,
-        Some(k) => {
-            let s = crate::app::plural(k as usize);
-            Some(format!("#{n} is blocked by {k} open issue{s}"))
-        }
+        Some(k) => Some(blocked_by(n, k as usize)),
     }
 }
 
@@ -521,7 +579,144 @@ mod tests {
                 title: "Fix login".into(),
                 parents: vec![1, 2],
                 unlabelled: true,
+                open_blockers: Some(Default::default()),
             }]
+        );
+    }
+
+    /// Ticket `number`, with these open blockers.
+    fn labelled(number: u64, open_blockers: Option<OpenBlockers>) -> Ticket {
+        Ticket {
+            number,
+            title: "T".into(),
+            parents: vec![],
+            unlabelled: false,
+            open_blockers,
+        }
+    }
+
+    fn by(here: &[u64], elsewhere: usize) -> Option<OpenBlockers> {
+        Some(OpenBlockers {
+            here: here.to_vec(),
+            elsewhere,
+        })
+    }
+
+    #[test]
+    fn what_keeps_a_ticket_from_starting() {
+        // #12's blockers, chosen with #9 before it and #15 after it: why it isn't started
+        // where tickets stack, and where they don't.
+        let one = Some("#12 is blocked by 1 open issue");
+        let two = Some("#12 is blocked by 2 open issues");
+        let cases = [
+            (by(&[], 0), None, None),
+            (None, None, None),
+            (by(&[9], 0), None, one),
+            (by(&[15], 0), one, one),
+            (by(&[99], 0), one, one),
+            (by(&[9, 99], 0), two, two),
+            (by(&[], 1), one, one),
+            (by(&[9], 1), two, two),
+        ];
+        for (blockers, stacked, apart) in cases {
+            for (stacks, why) in [(true, stacked), (false, apart)] {
+                let chosen = vec![
+                    labelled(9, by(&[], 0)),
+                    labelled(12, blockers.clone()),
+                    labelled(15, by(&[], 0)),
+                ];
+                let d = startable(chosen, stacks);
+                let want: Vec<&str> = why.into_iter().collect();
+                assert_eq!(reasons(&d), want, "{blockers:?}, stacks {stacks}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_ticket_behind_a_blocked_one_is_blocked_too() {
+        let chosen = vec![labelled(1, by(&[99], 0)), labelled(2, by(&[1], 0))];
+        let d = startable(chosen, true);
+        assert!(d.tickets.is_empty());
+        assert_eq!(
+            reasons(&d),
+            [
+                "#1 is blocked by 1 open issue",
+                "#2 is blocked by 1 open issue"
+            ]
+        );
+    }
+
+    /// Every way #1, #2 and #3 can be blocked by each other, by #9 (never chosen) and by an
+    /// issue in another repository, or not be known to be.
+    fn every_backlog() -> impl Iterator<Item = Vec<Ticket>> {
+        let blockers = |bits: usize| {
+            let here = [1, 2, 3, 9].into_iter().enumerate();
+            let here = here.filter(|(i, _)| bits >> i & 1 == 1).map(|(_, n)| n);
+            (bits < 32).then(|| OpenBlockers {
+                here: here.collect(),
+                elsewhere: bits >> 4,
+            })
+        };
+        (0..33usize.pow(3)).map(move |i| {
+            let bits = [i % 33, i / 33 % 33, i / 33 / 33];
+            (1..)
+                .zip(bits)
+                .map(|(n, b)| labelled(n, blockers(b)))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn starting_tickets_obeys_its_laws_over_every_small_backlog() {
+        let numbers = |ts: &[Ticket]| ts.iter().map(|t| t.number).collect::<Vec<_>>();
+        for chosen in every_backlog() {
+            let stacked = startable(chosen.clone(), true);
+            let apart = startable(chosen.clone(), false);
+            for d in [&stacked, &apart] {
+                // Each ticket is started or skipped, never both or neither, in order.
+                let skipped = |t: &&Ticket| d.skips.iter().any(|s| s.number == t.number);
+                let (out, kept): (Vec<&Ticket>, Vec<&Ticket>) = chosen.iter().partition(skipped);
+                assert_eq!(out.len(), d.skips.len(), "{chosen:?}");
+                assert_eq!(kept, d.tickets.iter().collect::<Vec<_>>(), "{chosen:?}");
+            }
+            // Every known blocker of a started ticket was started before it.
+            for (i, t) in stacked.tickets.iter().enumerate() {
+                let b = t.open_blockers.clone().unwrap_or_default();
+                let before = numbers(&stacked.tickets[..i]);
+                assert!(
+                    b.elsewhere == 0 && b.here.iter().all(|n| before.contains(n)),
+                    "{chosen:?}"
+                );
+            }
+            // Without stacking, exactly those with no known blocker start; stacking only adds.
+            let free = |t: &&Ticket| t.open_blockers.as_ref().is_none_or(|b| b.count() == 0);
+            let free: Vec<u64> = chosen.iter().filter(free).map(|t| t.number).collect();
+            assert_eq!(numbers(&apart.tickets), free, "{chosen:?}");
+            assert!(
+                free.iter().all(|n| numbers(&stacked.tickets).contains(n)),
+                "{chosen:?}"
+            );
+            // Deciding again about those started changes nothing, as after your Y.
+            let again = startable(stacked.tickets.clone(), true);
+            assert_eq!(
+                (again.tickets, again.skips),
+                (stacked.tickets, vec![]),
+                "{chosen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_blockers_name_only_the_tickets_not_known() {
+        let (known, a, b) = (
+            labelled(1, by(&[], 0)),
+            labelled(2, None),
+            labelled(3, None),
+        );
+        assert_eq!(unknown_blockers(std::slice::from_ref(&known)), None);
+        assert_eq!(
+            unknown_blockers(&[known, a, b]).unwrap(),
+            "couldn't tell whether #2, #3 are blocked; working them anyway"
         );
     }
 }

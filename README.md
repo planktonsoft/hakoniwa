@@ -486,6 +486,7 @@ To work one issue rather than the whole backlog, name it: `/pipeline #67`, `/pip
 - `#n is a pull request`
 - `#n has or had sub-issues (k total)`, or `couldn't tell whether #n has sub-issues`
 - `#n is blocked by k open issues`, or `couldn't tell whether #n is blocked`
+
 The ready tickets of the other named issues are still worked. If none is left, the approval bar asks, giving those reasons: fix the cause, then `Y` lists again, or `N` fails the stage.
 
 A named issue that none of these stops, and that only lacks the `ready-for-agent` label, is never started without asking. The approval bar names each such issue and says what `N` still works:
@@ -500,6 +501,15 @@ Pipeline: tdd: #42 Fix the login isn't labelled ready-for-agent. Work it anyway?
 - While it waits, `/pipeline` says `asking about unlabelled tickets`, and `/pipeline stop` withdraws it. After a restart, the same question is asked again and nothing starts. A chain saved while it waits can't be read by an older Hakoniwa.
 - The start line says which tickets lack the label: `tdd: 2 tickets for #42, #67 (1 not labelled ready-for-agent)`.
 - A ticket worked without the label keeps the labels it has once shipped: Hakoniwa takes `ready-for-agent` off only the issues that had it.
+
+A `ready-for-agent` ticket that an open issue blocks isn't started either, whether you named it or not, and the log warns with the same words: `#n is blocked by k open issues`. The blockers are GitHub's own issue dependencies (*Blocked by* on the issue), not a `Blocked by #n` in its text, and they come with the ticket list, so this makes no extra `gh` calls.
+
+- A blocker that the same stage works first doesn't count where each ticket builds on the ones before it: `per_ticket` alone, or `ship` without a pool. So `/pipeline #12 #15` works #15 after the #12 that blocks it.
+- With a pool or `max_parallel`, or with `[worktrees]` but no `ship`, tickets don't see each other's work, so the blocker still counts. Merge it and close its issue, then run `/pipeline` again.
+- Tickets still run oldest first. A ticket whose blocker has a higher number, or is itself blocked, isn't started.
+- If you named issues and none can start, the approval bar asks as above. With no issue named, the stage is done and says why (`no ready-for-agent tickets to start: #12 is blocked by 1 open issue`).
+- When `N` leaves out an unlabelled issue, the tickets it blocks are left out too.
+- When GitHub doesn't say what blocks a ticket (`gh` is older than 2.94, say), the labelled ticket is worked, and the log warns `couldn't tell whether #n is blocked; working it anyway`. A named issue without the label is refused then.
 
 An input that names no issue works the whole backlog, and makes no extra `gh` calls. One limit: a closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having no sub-issues.
 
