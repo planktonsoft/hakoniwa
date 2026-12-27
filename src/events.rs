@@ -384,7 +384,23 @@ pub enum CliCommand {
     },
     Setup(SetupCommand),
     Agent(AgentCommand),
+    Show(ShowCommand),
+}
+
+/// Commands that only print something for you to read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ShowCommand {
     Help,
+    /// `hakoniwa metrics`: the figures of one pipeline.
+    Metrics(MetricsOptions),
+}
+
+/// What `hakoniwa metrics` shows.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MetricsOptions {
+    /// The pipeline to show. Without one, the last.
+    pub id: Option<u64>,
+    pub config_path: Option<PathBuf>,
 }
 
 /// Commands that change what is installed for the agents.
@@ -426,6 +442,7 @@ USAGE:
   hakoniwa connect <claude|gemini|antigravity|codex|opencode|all> [OPTIONS]
   hakoniwa disconnect <claude|gemini|antigravity|codex|opencode|all> [OPTIONS]
   hakoniwa skills add <git-url|path> | list | remove <name> [OPTIONS]
+  hakoniwa metrics [<id>] [--config <path>]
 
 TUI OPTIONS:
   --config <path>       Path to TOML config (defaults to ./hakoniwa.toml if present)
@@ -480,15 +497,20 @@ SKILLS OPTIONS (one copy in .agents/skills/ for Gemini/Codex/OpenCode, linked in
   --skill <name>        add: install only this skill from the source (repeatable)
   --global              Use ~/.agents and ~/.claude instead of the project's
   --force               Replace or remove a skill Hakoniwa didn't install
+
+METRICS OPTIONS (how long a pipeline took: agent time, queueing, waiting for you, review rounds):
+  <id>                  The pipeline to show, by its id in metrics.jsonl (default: the last one)
+  --config <path>       Read events_file path from specified hakoniwa.toml; metrics.jsonl and
+                        runs.jsonl are next to that file
 "
 }
 
 type Subcommand = fn(&[String]) -> Result<CliCommand, ConfigError>;
 
 const SUBCOMMANDS: &[(&str, Subcommand)] = &[
-    ("-h", |_| Ok(CliCommand::Help)),
-    ("--help", |_| Ok(CliCommand::Help)),
-    ("help", |_| Ok(CliCommand::Help)),
+    ("-h", |_| Ok(CliCommand::Show(ShowCommand::Help))),
+    ("--help", |_| Ok(CliCommand::Show(ShowCommand::Help))),
+    ("help", |_| Ok(CliCommand::Show(ShowCommand::Help))),
     ("emit", parse_emit_args),
     ("connect", |args| {
         crate::connect::parse_args(false, args).map(|o| CliCommand::Setup(SetupCommand::Connect(o)))
@@ -506,6 +528,7 @@ const SUBCOMMANDS: &[(&str, Subcommand)] = &[
         crate::gate::parse_args(args).map(|o| CliCommand::Agent(AgentCommand::Gate(o)))
     }),
     ("hook", |args| Ok(parse_hook_args(args))),
+    ("metrics", parse_metrics_args),
 ];
 
 pub fn parse_cli_args<I>(args: I) -> Result<CliCommand, ConfigError>
@@ -520,7 +543,7 @@ where
     };
     let args = &args[1..];
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        return Ok(CliCommand::Help);
+        return Ok(CliCommand::Show(ShowCommand::Help));
     }
     parse(args)
 }
@@ -695,6 +718,37 @@ fn parse_hook_args(args: &[String]) -> CliCommand {
     let problems = HOOK_FLAGS.parse_all(args, &mut opts);
     opts.problems = problems.iter().map(ConfigError::to_string).collect();
     CliCommand::Agent(AgentCommand::Hook(opts))
+}
+
+const METRICS_FLAGS: Table<MetricsOptions> = Table {
+    kind: "metrics flag",
+    word: Some(set_pipeline_id),
+    flags: &[Flag::value(&["--config", "-c"], |o, v| {
+        o.config_path = Some(v.into());
+        Ok(())
+    })],
+};
+
+fn set_pipeline_id(opts: &mut MetricsOptions, raw: String) -> Result<(), ConfigError> {
+    if opts.id.is_some() {
+        return Err(ConfigError::new(format!(
+            "hakoniwa metrics shows one pipeline at a time: '{raw}' is a second id"
+        )));
+    }
+    let id = raw.parse().map_err(|e| {
+        ConfigError::with_cause(
+            format!("invalid pipeline id '{raw}' (expected a number, as in metrics.jsonl)"),
+            e,
+        )
+    })?;
+    opts.id = Some(id);
+    Ok(())
+}
+
+fn parse_metrics_args(args: &[String]) -> Result<CliCommand, ConfigError> {
+    let mut opts = MetricsOptions::default();
+    METRICS_FLAGS.parse(args, &mut opts)?;
+    Ok(CliCommand::Show(ShowCommand::Metrics(opts)))
 }
 
 /// The first value whose words hold `raw`, whatever its case.
@@ -1012,7 +1066,7 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["hakoniwa", "skills", "--help"]).unwrap(),
-            CliCommand::Help
+            CliCommand::Show(ShowCommand::Help)
         ));
         assert!(err(&["hakoniwa", "skills"]).contains("usage: hakoniwa skills"));
         assert!(err(&["hakoniwa", "connect", "all", "--agent", "x"]).contains("one target"));
@@ -1127,6 +1181,35 @@ mod tests {
         let o = hook(&["hakoniwa", "hook", "--harness", "unknown-cli", "--agent"]);
         assert_eq!(o.harness, Harness::Auto);
         assert_eq!(o.problems.len(), 2, "{:?}", o.problems);
+    }
+
+    #[test]
+    fn cli_metrics_takes_an_id_and_a_config() {
+        let parse = |line: &str| {
+            let args = ["hakoniwa", "metrics"].into_iter();
+            parse_cli_args(args.chain(line.split_whitespace()).map(String::from))
+        };
+        let metrics = |id, config_path: Option<&str>| {
+            let config_path = config_path.map(PathBuf::from);
+            CliCommand::Show(ShowCommand::Metrics(MetricsOptions { id, config_path }))
+        };
+        assert_eq!(parse("").unwrap(), metrics(None, None));
+        assert_eq!(parse("42").unwrap(), metrics(Some(42), None));
+        let both = metrics(Some(42), Some("a.toml"));
+        assert_eq!(parse("--config a.toml 42").unwrap(), both);
+        assert_eq!(parse("42 -c a.toml").unwrap(), both);
+        assert_eq!(
+            parse("--help").unwrap(),
+            CliCommand::Show(ShowCommand::Help)
+        );
+        for (line, problem) in [
+            ("#42", "invalid pipeline id '#42'"),
+            ("1 2", "one pipeline at a time: '2' is a second id"),
+            ("--nope", "unknown metrics flag '--nope'"),
+        ] {
+            let error = parse(line).unwrap_err().to_string();
+            assert!(error.contains(problem), "{error}");
+        }
     }
 
     #[test]

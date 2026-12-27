@@ -145,6 +145,54 @@ fn agents_commands_answer_and_exit_as_promised() {
 }
 
 #[test]
+fn metrics_shows_the_last_pipeline_or_the_one_you_name() {
+    let project = Project::new("metrics");
+    let fails = |args: &[&str], problem: &str| {
+        let out = project.run(args, "");
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(stdout(&out), "", "{args:?}");
+        assert!(stderr(&out).contains(problem), "{}", stderr(&out));
+    };
+    fails(&["metrics"], "no pipeline is recorded in");
+
+    // Not in the default folder: the files are next to the configured events file.
+    let state = project.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let config = "[studio]\nevents_file = \"state/events.jsonl\"\n";
+    fs::write(project.0.join("office.toml"), config).unwrap();
+    let log = r##"{"v":1,"at_ms":1000,"pipeline":1000,"kind":"started","input":"#42","from":"tdd","stages":[]}
+{"v":1,"at_ms":1000,"pipeline":1000,"kind":"run","tag":"pipeline:1000:0:1","stage":"tdd","agent":"dev","run_kind":"work","round":1}
+{"v":1,"at_ms":121000,"pipeline":1000,"kind":"ended","outcome":"completed"}
+{"v":1,"at_ms":200000,"pipeline":200000,"kind":"started","input":"evil \u001b[31m\u202einput","from":"tdd","stages":[]}
+{"v":1,"at_ms":200000,"pipeline":200000,"kind":"napped"}
+{"v":1,"at_ms":2000"##;
+    fs::write(state.join("metrics.jsonl"), log).unwrap();
+    let runs = r#"{"v":1,"agent":"dev","prompt":"p","ok":true,"duration_ms":60000,"queued_ms":3000,"tag":"pipeline:1000:0:1"}
+cut off
+"#;
+    fs::write(state.join("runs.jsonl"), runs).unwrap();
+
+    let last = project.run(&["metrics", "--config", "office.toml"], "");
+    assert!(last.status.success(), "{}", stderr(&last));
+    let shown = stdout(&last);
+    assert!(
+        shown.starts_with("evil ⟨U+202E⟩input · not ended\n"),
+        "{shown}"
+    );
+    let skipped = stderr(&last);
+    assert!(skipped.contains("skipped 2 lines"), "{skipped}");
+    assert!(skipped.contains("skipped 1 line "), "{skipped}");
+
+    let first = project.run(&["metrics", "1000", "-c", "office.toml"], "");
+    let shown = stdout(&first);
+    assert!(shown.starts_with("#42 · completed\nStarted 19"), "{shown}");
+    assert!(shown.contains(", took 2m\n"), "{shown}");
+    assert!(shown.contains("Agent time      1m   (1 run)\n"), "{shown}");
+    assert!(shown.contains("Queued          3s\n"), "{shown}");
+    fails(&["metrics", "7", "-c", "office.toml"], "no pipeline 7 in");
+}
+
+#[test]
 fn run_waits_for_the_agent_and_exits_as_its_run_did() {
     let project = Project::new("run");
     let config = "[[agents]]\nid = \"dev\"\nharness = \"claude\"\n\n\

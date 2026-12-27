@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
     allow::{AllowFile, AllowPattern, AllowRule},
+    clock::DateTime,
     config::{
         AgentConfig, Harness, PipelineStageConfig, StageStatus, Station, StudioConfig,
         WorktreesConfig,
@@ -4954,17 +4955,8 @@ fn wall_clock() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    #[cfg(unix)]
-    {
-        let t = secs as libc::time_t;
-        // SAFETY: `localtime_r` only writes into the `tm` we pass; a zeroed `tm` is valid.
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
-            return format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
-        }
-    }
-    let s = secs % 86_400;
-    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    let now = DateTime::local(secs);
+    format!("{:02}:{:02}:{:02}", now.hour, now.minute, now.second)
 }
 
 /// What a review, fix or nit reply on `stage` comes to, its outcome first so a bubble shows

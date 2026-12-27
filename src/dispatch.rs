@@ -161,7 +161,7 @@ impl RunPaths {
         };
         let events = abs(&cfg.events_file);
         Ok(Self {
-            runs_log: events.with_file_name("runs.jsonl"),
+            runs_log: runs_log(&events),
             decisions: abs(&cfg.decisions_file),
             hakoniwa_bin: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hakoniwa")),
             claude_bin: bin_from_env(CLAUDE_BIN_ENV, "claude"),
@@ -965,6 +965,11 @@ impl RunRecord {
             cost => cost,
         }
     }
+}
+
+/// `runs.jsonl`, next to the events file.
+pub fn runs_log(events_file: &Path) -> PathBuf {
+    events_file.with_file_name("runs.jsonl")
 }
 
 /// The runs kept in `runs.jsonl`, oldest first. There are none before the first run, and a line
