@@ -351,6 +351,9 @@ mod tests {
             cost_usd: None,
             cost_estimated: false,
             session_tokens: None,
+            started_at_ms: None,
+            duration_ms: None,
+            queued_ms: None,
             error: None,
             tag,
         }));

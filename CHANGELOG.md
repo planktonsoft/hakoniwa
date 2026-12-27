@@ -18,6 +18,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 - `/pipeline --from <stage> <what to do>` starts at the stage with that name and skips the ones before it, so a ticket that is already written needn't pay for the spec and tickets stages. Skipped stages don't run, get no review and don't ask at their gate, and PIPELINE doesn't show them as done.
 
+- Each run in `.hakoniwa/runs.jsonl` says when it started (`started_at_ms`), how long it took (`duration_ms`) and how long it queued before that, behind its agent's current run or `max_parallel_runs` (`queued_ms`). Files from an older version still load (#191).
+
 ### Changed
 
 - When a git or `gh` step fails while a `ship` stage ships a finished ticket (GitHub's rate limit, no network, a rejected push), the approval bar gives the reason and asks whether to try again. `Y` repeats only the ship step, with no agent run and no review, and `N` fails the stage. It used to fail the stage at once, and running the pipeline again paid for the whole ticket twice. This covers tickets shipped one at a time and the pull requests opened after a parallel stage's integration. Neither `permission_mode = "auto"` nor an Always Allow rule answers it, and a restart asks it again. A ticket that left no changes still fails the stage. A chain saved while it waits can't be read by an older Hakoniwa; chains saved by an older one still load.
