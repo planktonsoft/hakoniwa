@@ -1,5 +1,8 @@
-//! Who a stage's pool is made of, and which of them takes the next ticket. It takes values
-//! and returns values: `App` looks up the agents and what they are doing.
+//! Who does what on a stage: its pool, who takes the next ticket, and who fills its review
+//! slots. It takes values and returns values: `App` looks up the agents and what they are
+//! doing.
+
+use std::collections::{HashMap, HashSet};
 
 /// An agent as `hakoniwa.toml` describes it.
 pub struct Member<'a> {
@@ -85,6 +88,70 @@ fn able(entry: &str, team: &[Member]) -> Result<Vec<usize>, String> {
 pub fn next_worker(pool: &[Worker]) -> Option<usize> {
     let free = pool.iter().filter(|w| !w.on_ticket);
     free.min_by_key(|w| w.load).map(|w| w.agent)
+}
+
+/// Who fills a stage's review slots for one piece of work: for each role in `slots`, a place
+/// in `team`. An agent may fill a slot when the slot leads to them (an id, name or role, as in
+/// a pool: see [`led_to`]), they have a harness, and they aren't `taken`: the work's author or
+/// a fixed reviewer. Nobody fills two slots. The slots are filled in order. Each goes to the
+/// agent with the least `load`, the first in the team on a tie, of those who leave enough
+/// agents to fill every slot after it. `Err` is the role of the first slot that can't be
+/// filled together with those before it, which `load` never changes.
+pub fn fill_slots<'a>(
+    slots: &'a [String],
+    team: &[Member],
+    taken: &[usize],
+    load: impl Fn(usize) -> usize,
+) -> Result<Vec<usize>, &'a str> {
+    let may_fill = |role: &String| {
+        let mut agents = led_to(role, team);
+        agents.retain(|i| team[*i].has_harness && !taken.contains(i));
+        agents.sort_by_key(|&i| load(i));
+        agents
+    };
+    let able: Vec<Vec<usize>> = slots.iter().map(may_fill).collect();
+    if let Some(empty) = first_unfilled(&able, &[]) {
+        return Err(&slots[empty]);
+    }
+    let mut filled = Vec::new();
+    for (i, agents) in able.iter().enumerate() {
+        let leaves_the_rest = |agent: &&usize| {
+            let used = [&filled[..], &[**agent]].concat();
+            !filled.contains(*agent) && first_unfilled(&able[i + 1..], &used).is_none()
+        };
+        let agent = agents.iter().find(leaves_the_rest);
+        filled.push(*agent.ok_or(slots[i].as_str())?);
+    }
+    Ok(filled)
+}
+
+/// The first slot that can't have an agent of its own together with those before it, when
+/// the agents in `used` are out. `able` has the agents who may fill each slot. It is bipartite
+/// matching by augmenting paths, as trying every combination can take factorial time.
+fn first_unfilled(able: &[Vec<usize>], used: &[usize]) -> Option<usize> {
+    let mut holds = HashMap::new();
+    (0..able.len()).find(|&slot| {
+        let mut asked = used.iter().copied().collect();
+        !seat(slot, able, &mut asked, &mut holds)
+    })
+}
+
+/// Gives `slot` an agent not `asked` yet, moving whoever `holds` another slot out of it when
+/// that slot can get someone else. Says whether it could.
+fn seat(
+    slot: usize,
+    able: &[Vec<usize>],
+    asked: &mut HashSet<usize>,
+    holds: &mut HashMap<usize, usize>,
+) -> bool {
+    able[slot].iter().any(|&agent| {
+        let free = asked.insert(agent)
+            && (holds.get(&agent).copied()).is_none_or(|other| seat(other, able, asked, holds));
+        if free {
+            holds.insert(agent, slot);
+        }
+        free
+    })
 }
 
 #[cfg(test)]
@@ -253,5 +320,101 @@ mod tests {
             }
         }
         assert!(picked > 1000);
+    }
+
+    /// The rule for review slots, word for word: go through them in order; for each, try the
+    /// agents who may fill it, least load first, then in the team's order; when a later slot
+    /// can't be filled, go back and try the next agent. Slow, and the oracle for the law, so
+    /// it must not call the code under test.
+    fn fill_by_trying_all(
+        slots: &[String],
+        team: &[Member],
+        taken: &[usize],
+        load: &[usize],
+    ) -> Option<Vec<usize>> {
+        let Some((slot, later)) = slots.split_first() else {
+            return Some(Vec::new());
+        };
+        let mut agents = should_lead_to(slot, team);
+        agents.retain(|i| team[*i].has_harness && !taken.contains(i));
+        agents.sort_by_key(|&i| (load[i], i));
+        agents.into_iter().find_map(|agent| {
+            let taken = [taken, &[agent]].concat();
+            let rest = fill_by_trying_all(later, team, &taken, load)?;
+            Some([vec![agent], rest].concat())
+        })
+    }
+
+    #[test]
+    fn a_slot_goes_to_someone_busier_when_a_later_one_needs_the_idle_agent() {
+        let team = [dev("tara", &["qa", "security"]), dev("sam", &["qa"])];
+        let slots = entries(&["qa", "security"]);
+        let tara_has_less_to_do = |i: usize| i;
+        assert_eq!(
+            fill_slots(&slots, &team, &[], tara_has_less_to_do),
+            Ok(vec![1, 0])
+        );
+    }
+
+    #[test]
+    fn a_slot_finds_a_role_with_or_without_its_slash() {
+        let team = [dev("mina", &["dev"]), dev("kai", &["/dev"])];
+        // Two slots alike need both agents, so each spelling has to find the other one too.
+        for slot in ["dev", "/Dev"] {
+            let slots = entries(&[slot, slot]);
+            let filled = fill_slots(&slots, &team, &[], |_| 0);
+            assert_eq!(filled, Ok(vec![0, 1]), "{slot}");
+        }
+    }
+
+    #[test]
+    fn many_slots_with_too_few_agents_are_refused_at_once() {
+        let mut team: Vec<Member> = (0..9).map(|_| dev("tester", &["qa"])).collect();
+        team.extend((0..5).map(|_| dev("guard", &["security"])));
+        let mut slots = vec!["qa".to_string(); 10];
+        slots.push("security".into());
+        // Trying every combination would take minutes, wherever the other role's slot is.
+        let start = std::time::Instant::now();
+        assert_eq!(fill_slots(&slots, &team, &[], |_| 0), Err("qa"));
+        slots.rotate_right(1);
+        assert_eq!(fill_slots(&slots, &team, &[], |_| 0), Err("qa"));
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn law_slots_get_the_agents_that_trying_every_combination_finds() {
+        let mut random = Random(0xd1b5_4a32_d192_ed03);
+        let (mut filled, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            let team = random_team(&mut random);
+            let words = [&NAMES[..], &ROLES[..], &ROLES[..]].concat();
+            let slots = entries(&random.some(&words, 4));
+            let taken: Vec<usize> = (0..team.len()).filter(|_| random.below(4) == 0).collect();
+            let load: Vec<usize> = team.iter().map(|_| random.below(3)).collect();
+            let got = fill_slots(&slots, &team, &taken, |i| load[i]);
+            let wanted = fill_by_trying_all(&slots, &team, &taken, &load);
+            assert_eq!(got.clone().ok(), wanted, "{slots:?} {taken:?} {load:?}");
+            let idle = fill_slots(&slots, &team, &taken, |_| 0);
+            assert_eq!(got.is_ok(), idle.is_ok(), "load decides only who");
+            match got {
+                Ok(agents) => {
+                    filled += 1;
+                    assert_eq!(agents.len(), slots.len());
+                    for (i, agent) in agents.iter().enumerate() {
+                        assert!(!taken.contains(agent) && !agents[..i].contains(agent));
+                    }
+                }
+                Err(role) => {
+                    refused += 1;
+                    // The role is that of the first slot that can't join those before it.
+                    let fits = |n: &usize| {
+                        fill_by_trying_all(&slots[..*n], &team, &taken, &load).is_some()
+                    };
+                    let most = (0..slots.len()).rev().find(fits).unwrap();
+                    assert_eq!(role, slots[most], "{slots:?}");
+                }
+            }
+        }
+        assert!(filled > 1000 && refused > 1000, "{filled} {refused}");
     }
 }

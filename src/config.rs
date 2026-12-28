@@ -325,8 +325,12 @@ pub struct PipelineStageConfig {
     /// fixes, then commit, push and open it) before the next starts, each on a branch
     /// stacked on the one before.
     pub ship: bool,
-    /// Agents (ids, names or roles) that review the stage's result before it moves on.
+    /// The fixed reviewers: agents (ids, names or roles) that always review the stage's
+    /// result before it moves on.
     pub reviewers: Vec<String>,
+    /// `reviewers = [{ role = "dev" }]`: the review slots, each the id, name or role of who may
+    /// fill it. Hakoniwa picks the agents (see [`crate::team::fill_slots`]).
+    pub review_slots: Vec<String>,
     /// How often a reviewer's `Verdict: block` sends the work back to the stage's agent
     /// before you decide at a gate.
     pub max_fix_rounds: u32,
@@ -349,7 +353,7 @@ impl PipelineStageConfig {
 
     /// Whether its work goes to reviewers.
     pub fn reviewed(&self) -> bool {
-        !self.reviewers.is_empty()
+        !self.reviewers.is_empty() || !self.review_slots.is_empty()
     }
 
     /// How many tickets may be in flight at once when `workers` agents work them.
@@ -379,6 +383,7 @@ impl PipelineStageConfig {
             per_ticket: false,
             ship: false,
             reviewers: Vec::new(),
+            review_slots: Vec::new(),
             max_fix_rounds: DEFAULT_FIX_ROUNDS,
             nit_round: false,
         }
@@ -1146,17 +1151,7 @@ const STAGE_KEYS: &[Key<PipelineStageConfig>] = &[
         put(&mut o.status, opt_with(t, "status", StageStatus::parse)?);
         Ok(())
     },
-    |o, t, scope| {
-        let agents = opt(t, "reviewers", str_list, || {
-            format!("{scope}.reviewers must be a list of agents or roles, like [\"security\"]")
-        })?;
-        o.reviewers = agents
-            .unwrap_or_default()
-            .iter()
-            .map(|a| a.trim_start_matches('@').to_string())
-            .collect();
-        Ok(())
-    },
+    read_reviewers,
     read_fix_rounds,
     read_nit_round,
     |o, t, _| {
@@ -1197,12 +1192,65 @@ fn bare_name(tbl: &Table, key: &str, scope: &str) -> Result<Option<String>, Conf
     Ok(name.map(|n| n.trim().trim_start_matches(['/', '@']).to_string()))
 }
 
+/// `reviewers`: a list of fixed reviewers (strings) and review slots (tables), in any order.
+fn read_reviewers(
+    stage: &mut PipelineStageConfig,
+    tbl: &Table,
+    scope: &str,
+) -> Result<(), ConfigError> {
+    let entries = opt(
+        tbl,
+        "reviewers",
+        |item| item.as_array().cloned(),
+        || not_reviewers(scope),
+    )?;
+    let mut entries = entries.iter().flatten().enumerate();
+    entries.try_for_each(|(i, entry)| read_reviewer(stage, entry, i, scope))
+}
+
+/// Entry `i` of `reviewers`.
+fn read_reviewer(
+    stage: &mut PipelineStageConfig,
+    entry: &toml_edit::Value,
+    i: usize,
+    scope: &str,
+) -> Result<(), ConfigError> {
+    if let Some(agent) = entry.as_str() {
+        let agent = agent.trim_start_matches('@').to_string();
+        stage.reviewers.push(agent);
+    } else if let Some(slot) = entry.as_inline_table() {
+        let role = slot_role(slot, &format!("{scope}.reviewers[{i}]"))?;
+        stage.review_slots.push(role);
+    } else {
+        return Err(ConfigError::new(not_reviewers(scope)));
+    }
+    Ok(())
+}
+
+fn not_reviewers(scope: &str) -> String {
+    format!(
+        "{scope}.reviewers must be a list of agents, or of roles to pick one by, \
+         like [\"ren\", {{ role = \"security\" }}]"
+    )
+}
+
+/// The role of a review slot, without the `@` or `/` it may be written with.
+fn slot_role(slot: &dyn TableLike, scope: &str) -> Result<String, ConfigError> {
+    only_keys(slot, scope, &["role"])?;
+    let role = req_str(slot, "role", scope)?;
+    let bare = role.trim().trim_start_matches(['/', '@']);
+    if bare.is_empty() {
+        return Err(empty_field(scope, "role"));
+    }
+    Ok(bare.to_string())
+}
+
 fn read_fix_rounds(
     stage: &mut PipelineStageConfig,
     tbl: &Table,
     scope: &str,
 ) -> Result<(), ConfigError> {
-    if tbl.contains_key("max_fix_rounds") && stage.reviewers.is_empty() {
+    if tbl.contains_key("max_fix_rounds") && !stage.reviewed() {
         return Err(ConfigError::new(format!(
             "{scope}.max_fix_rounds is for a stage with reviewers; add reviewers or leave it out"
         )));
@@ -1222,7 +1270,7 @@ fn read_nit_round(
     tbl: &Table,
     scope: &str,
 ) -> Result<(), ConfigError> {
-    if tbl.contains_key("nit_round") && stage.reviewers.is_empty() {
+    if tbl.contains_key("nit_round") && !stage.reviewed() {
         return Err(ConfigError::new(format!(
             "{scope}.nit_round is for a stage with reviewers; add reviewers or leave it out"
         )));
@@ -1755,11 +1803,17 @@ pub fn fill_placeholders(
     Ok(out)
 }
 
-fn req_str(tbl: &Table, key: &str, scope: &str) -> Result<String, ConfigError> {
-    not_blank(opt_str(tbl, key)?, || {
-        format!("field '{scope}.{key}' cannot be empty")
-    })?
-    .ok_or_else(|| ConfigError::new(format!("missing required field '{scope}.{key}'")))
+fn req_str(tbl: &dyn TableLike, key: &str, scope: &str) -> Result<String, ConfigError> {
+    let value = opt_str(tbl, key)?
+        .ok_or_else(|| ConfigError::new(format!("missing required field '{scope}.{key}'")))?;
+    if value.trim().is_empty() {
+        return Err(empty_field(scope, key));
+    }
+    Ok(value)
+}
+
+fn empty_field(scope: &str, key: &str) -> ConfigError {
+    ConfigError::new(format!("field '{scope}.{key}' cannot be empty"))
 }
 
 /// `value`, or the error `problem` when it is there but blank.
@@ -1840,7 +1894,7 @@ fn opt_with<T>(
     opt_str(tbl, key)?.map(|s| parse(&s)).transpose()
 }
 
-fn opt_str(tbl: &Table, key: &str) -> Result<Option<String>, ConfigError> {
+fn opt_str(tbl: &dyn TableLike, key: &str) -> Result<Option<String>, ConfigError> {
     let convert = |item: &Item| item.as_str().map(str::to_string);
     opt(tbl, key, convert, || {
         format!("expected '{key}' to be a string")
@@ -2088,6 +2142,58 @@ status = "failed"
             );
         }
         assert!(err("max_fix_rounds = 1").contains("is for a stage with reviewers"));
+    }
+
+    /// The stage `x` with this `body`, or why it can't be read.
+    fn stage_with(body: &str) -> Result<PipelineStageConfig, String> {
+        StudioConfig::parse_toml(&format!("[[pipeline]]\nname = \"x\"\n{body}\n"))
+            .map(|mut cfg| cfg.pipeline.remove(0))
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_stages_reviewers_can_mix_fixed_ones_and_slots() {
+        let mixed = stage_with(
+            r#"reviewers = ["@ren", { role = "dev" }, "Kai", { role = " @/security " }]"#,
+        )
+        .unwrap();
+        assert_eq!(mixed.reviewers, ["ren", "Kai"]);
+        assert_eq!(mixed.review_slots, ["dev", "security"]);
+
+        // Slots alone make a reviewed stage too.
+        let slots = "reviewers = [{ role = \"qa\" }]\nmax_fix_rounds = 1\nnit_round = true";
+        let slots = stage_with(slots).unwrap();
+        assert!(slots.reviewed() && slots.nit_round);
+        assert_eq!(slots.max_fix_rounds, 1);
+    }
+
+    #[test]
+    fn a_mistake_in_a_review_slot_is_an_error() {
+        let list = "pipeline[0].reviewers must be a list of agents, or of roles";
+        for (reviewers, why) in [
+            (
+                r#"["ren", {}]"#,
+                "missing required field 'pipeline[0].reviewers[1].role'",
+            ),
+            (
+                r#"[{ role = " " }]"#,
+                "'pipeline[0].reviewers[0].role' cannot be empty",
+            ),
+            (
+                r#"[{ role = "/" }]"#,
+                "'pipeline[0].reviewers[0].role' cannot be empty",
+            ),
+            (r#"[{ role = 1 }]"#, "'role' to be a string"),
+            (
+                r#"[{ role = "qa", prompt = "Look hard." }]"#,
+                "unknown key 'pipeline[0].reviewers[0].prompt' (expected role)",
+            ),
+            (r#"["ren", 1]"#, list),
+            (r#"{ role = "qa" }"#, list),
+        ] {
+            let said = stage_with(&format!("reviewers = {reviewers}")).unwrap_err();
+            assert!(said.contains(why), "{reviewers}: {said}");
+        }
     }
 
     #[test]
@@ -2653,7 +2759,8 @@ APP_PORT = "{port_base}"
             path.display(),
             stage.name
         );
-        for target in stage.role.iter().chain(&stage.reviewers) {
+        let who = stage.role.iter().chain(&stage.reviewers);
+        for target in who.chain(&stage.review_slots) {
             assert!(
                 has_runnable_agent(cfg, target),
                 "{}: stage '{}' references '{}' without a matching runnable agent",

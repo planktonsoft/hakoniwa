@@ -456,6 +456,7 @@ Then type `/pipeline fix the login timeout` in the prompt bar. Each stage runs i
    - A `per_ticket` stage first lists the project's open GitHub issues labelled `ready-for-agent` (with `gh`), and runs once per issue, oldest first: `/tdd #12 Add a parser`. The runs go to its agent one at a time, unless the stage has several agents (see *Working the backlog* below). The stage is done when every issue's run has finished, and it hands on each issue's result under a `## #12 Add a parser` heading. With one agent, one failed run fails the stage, naming the issue. With no ready issues, the stage says so and is done. When your input names issues (`/pipeline start issue 67`, `#67`, a link), the stage runs only those and the issues filed under them, not the rest of the backlog; see *Working the backlog*. If the list fails (GitHub's rate limit, no network), the approval bar asks: `Y` lists again, `N` fails the stage. The list is saved with the chain, so a restart reruns only the issues that weren't finished.
    - With `ship = true`, a one-agent `per_ticket` stage takes **each ticket all the way to a pull request before the next starts**. See *Shipping tickets* below.
 2. Its `reviewers` then each review that result; on a `per_ticket` stage, each issue's, as soon as its run ends. Reviews run where the work was done (the stage agent's folder, or the ticket's worktree with `[worktrees]`), even when a reviewer has a `worktree` of its own. A reviewer lists what must be fixed, then any nits, and ends with `Verdict: block` or `Verdict: pass`. As each review ends, the log says under the reviewer's name what it came to and its first finding (`[Ren] #12 Add a parser: blocked · The parser drops the last line.`), and so does the reviewer's speech bubble.
+   - An entry of `reviewers` can also be a **review slot**, `{ role = "security" }`: Hakoniwa picks who fills it, and never picks the author. See *Reviewers picked by role* below.
    - When every reviewer passes it, the work goes on, and the nits are handed on with it.
    - With `nit_round = true`, a reviewer has a third verdict, `Verdict: pass with nits`: nothing must be fixed, but the nits are worth the agent's time. The review prompt says so, and that wrong behaviour is always a block, never a nit. When no reviewer blocks or leaves out a verdict and one passes with nits, the stage's agent (on a pool, whoever did the ticket) gets only those reviews, **once**: for each nit, it fixes it or says why not. The log says `#12 Add a parser: nits → Mina`, and when the run ends, the log and its bubble say `nit round · <first line>`. The reviewers then look again, told the work went back to answer nits, and they see the answers. You read them in the REVIEWS window, under `Nit round`, and on a `ship` stage in the pull request, next to the nits as the reviewers wrote them. That review is a round like any other: a block gets a fix round while any are left, and otherwise asks you. A second `pass with nits` passes. Only those exact words count, with or without one full stop after them: `Verdict: pass with nits.` asks for a nit round too, and `Verdict: pass — nits below` is a plain pass. Each piece of work (a ticket, or a stage without tickets) gets one nit round at most; it uses up no fix round, also with `max_fix_rounds = 0`. It costs up to two more rounds of runs (the nit round and the review after it), so it is off unless you set it, and only a stage with reviewers may set it. Once `budget_usd` is spent, no nit round starts: the work passes with its nits. A restart during the nit round, or the review after it, doesn't start a second one. A pipeline saved during or after a nit round can't be read by an older Hakoniwa.
    - When one blocks it, the stage's agent gets the blocking reviews to fix (only that issue, on a `per_ticket` stage), and then the reviewers look again. The log says `blocked by Ren; back to Mina (fix round 1/2)`. Where a finding doesn't apply, the agent can push back and say why. When its fix run ends, the log and its bubble give the round and the first line of its reply (`[Mina] #12 Add a parser: fix 1/2 · Kept the last line.`).
@@ -463,6 +464,33 @@ Then type `/pipeline fix the login timeout` in the prompt bar. Each stage runs i
    - `r` or `/reviews` opens the REVIEWS window: for each reviewed stage and ticket, the first result, then every review, fix round and nit round in full, each under its own heading, and how it stands (`REVIEWING`, `FIX 1/2`, `ANSWERING NITS`, `HELD`, `PASSED`, `ACCEPTED` when you let held work go on, `FAILED`, or `STOPPED`). It opens at the latest round, and `Y` / `N` answer from there, too. While you inspect an agent it shows only the threads that agent has a part in; `/reviews @agent` inspects one and opens it. The reviews stay until the next pipeline starts or you quit. While a pipeline runs, they are saved with it.
 3. At a `gate` stage, the approval bar asks whether to go on: `Y` starts the next stage, `N` stops the chain. On a stage with reviewers, `v` shows their latest reviews, nits included.
    - When the agent of a stage without reviewers ends its run without a reply, the approval bar asks even if the stage has no gate: `Pipeline: qa ended without a reply. Finish the pipeline anyway?` The run was probably cut off, so its work may not be done. To run the stage again, answer `N` and start at it with `--from`.
+
+### Reviewers picked by role
+
+`reviewers` takes names and review slots in one list:
+
+```toml
+reviewers = [
+  "ren",                    # a fixed reviewer: always Ren
+  { role = "dev" },         # a review slot: a dev other than the author
+  { role = "security" },    # another slot, for someone else again
+]
+```
+
+```text
+#12 review → Ren
+#12 review (dev) → Kai
+#12 review (security) → Tara
+```
+
+- **A fixed reviewer** (a string) is one agent, by id, name or role. They are always asked, even about their own work. A role that two agents share is an error.
+- **A review slot** (a table) is one review by an agent Hakoniwa picks. Its `role` is an id or name, or else a role, which stands for every agent that has it as in a pool: extra roles count, case and a leading `/` make no difference, and the agent needs a harness. A missing or blank `role`, or any other key, is an error at startup.
+- **Who fills a slot** is never the author, a fixed reviewer of the stage, or the agent of another slot. Of those left, it is the one with the fewest of this pipeline's runs under way or waiting, and the first in `[[agents]]` on a tie. Someone busier gets it when a later slot could otherwise not be filled.
+- The slots are filled again at every review, so after a fix round someone else may look.
+- **Before anything runs,** `/pipeline` checks that the slots can be filled whoever does the work. Otherwise it doesn't start: `can't start: stage tdd: when Mina does the work, nobody is left to review it as security`. When you edit the config before a restart and nobody is left for a slot, the work waits for your `Y` / `N` like any review that didn't settle, with `nobody left to review it as security`.
+- `hakoniwa emit --role` doesn't change who works on a stage or reviews it.
+- **A peer's review can wait for their own work.** A run is never interrupted, and a ticket is in flight until its review settles. With two devs who review each other and `max_parallel = 2`, Mina has nothing to do from the end of her ticket until Kai's own ticket is done and Kai has reviewed hers. Set `max_parallel` above the pool's size, such as 3 here, and she starts another ticket meanwhile.
+- **Ask only one reviewer of a ticket to run the test suite.** They all work in the ticket's folder at the same time, so two suites can get in each other's way.
 
 ### Starting at a later stage (`--from`)
 
