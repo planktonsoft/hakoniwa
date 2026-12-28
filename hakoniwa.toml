@@ -31,6 +31,7 @@ permission_mode = "auto"
 id = "sora"
 name = "Sora"
 role = "/to-spec"
+roles = ["dev"]                # an extra role: reads the code in the tdd stage's review
 station = "Whiteboard"
 command = "/to-spec"
 hotkey = "1"
@@ -90,9 +91,9 @@ worktree = ".worktrees/team"   # gate it with `hakoniwa connect antigravity --ga
 #
 # The lifecycle: you triage, Sora writes the spec (Mina and Ren review it, you approve it),
 # Sora splits it into tickets (Mina reviews them), Mina builds each ticket test-first and
-# fixes what Ren's review of it blocks, Ren checks the result (you read the report). Ren
-# runs on another harness, so the review is independent of Mina's. Then you merge once CI
-# is green, and you release.
+# fixes what the reviews of it block (Ren runs the tests, Sora reads the code), Ren checks
+# the result (you read the report). Ren runs on another harness, so that review is
+# independent of Mina's. Then you merge once CI is green, and you release.
 [[pipeline]]
 name = "spec"
 role = "sora"
@@ -117,15 +118,21 @@ name = "tdd"
 role = "mina"
 skill = "tdd"
 # Every turn sends the whole conversation again, so fewer turns and smaller reads cost less.
-# The rules Ren reviews against: a break found here costs no fix round.
+# The rules Ren and Sora review against: a break found here costs no fix round.
 prompt = "Make independent reads and searches in one turn, and read only the parts of large files you need. While working, run only the tests your change affects. Before you finish, read CODING_STANDARDS.md, check every unit you added or touched against it, and fix what breaks a rule. Then run the project's full checks once, and again only if you change something after that."
 per_ticket = true   # once per open issue labelled ready-for-agent
 ship = true         # each ticket to its own pull request before the next starts (a pool: see below)
-reviewers = ["ren"] # each ticket, as Mina finishes it; a block goes back to her
+# Each ticket, as Mina finishes it; a block goes back to her. Both work in the shared folder
+# at the same time, so only Ren builds and runs the tests.
+reviewers = [
+  "ren",
+  { role = "dev", prompt = "Read the change for correctness and clarity, against CODING_STANDARDS.md, and check that it does what the ticket and its spec mean. Read only what you need. Don't change any file, and don't build or run the tests: Ren does that in this folder at the same time." },
+]
 max_fix_rounds = 2
-# When Ren ends with `Verdict: pass with nits`, Mina gets the nits once: she fixes each one or
-# says why not, Ren looks again, and the pull request shows the nits with her answers. It
-# costs up to two more rounds of runs per ticket (the nit round and the review after it).
+# When a review ends with `Verdict: pass with nits`, Mina gets the nits once: she fixes each one
+# or says why not, the reviewers look again, and the pull request shows the nits with her
+# answers. It costs up to two more rounds of runs per ticket (the nit round and the review
+# after it).
 nit_round = true
 
 # To work each ticket in a git worktree of its own (.worktrees/issue-<n>), instead of
