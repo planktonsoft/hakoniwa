@@ -48,6 +48,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 - Plain phrases start a pipeline on the issues they name, and ask first: `work on #67`, `implement #67 and #68` and `build issue 67` ask `Run /pipeline --from tdd #67?`, with the first `per_ticket` stage, or `Run /pipeline #67?` when no stage is `per_ticket`. Only issues may follow, by number or link: `work on the parser` and `work on #67 but skip the tests` run nothing (#233).
 
+- `why = true` on a `ship` stage asks its agent to end each reply with a short `## Why`: the goal, and up to three decisions with what was rejected. The ticket's pull request shows the newest one above "What was done", with issue references, `@` names and trailer lines in it made harmless, and reviewers are told to block one that isn't true. Without one, the ticket ships as before and the log says `#42 Fix the login: no Why given`. It makes replies and review prompts slightly longer, and adds no runs. Off by default, and refused on a stage without `ship = true` (#199).
+
 ### Changed
 
 - In a pool, the next ticket goes to the agent with the fewest of the pipeline's runs under way or waiting, among those not working on a ticket, and to the first in the pool on a tie. It used to go to the first one, even when that agent was busy with a review and another was idle (#237).

@@ -30,6 +30,7 @@ use crate::{
     team::{self, Assigned, Member, ReviewSlot, Worker},
     tickets::TicketList,
     usage::{BudgetState, Cost, Tokens, UsageDelta, UsageTotal},
+    why::Reason,
     worktrees::{Base, Cleaned, Failure, Integrated, Ready, WorktreeAnswer},
 };
 
@@ -3476,7 +3477,8 @@ impl App {
                     .into(),
             );
         };
-        let body = crate::pipeline::integrated_pr_body(&t, &chain.input, &ig);
+        let why = self.reason_of(&t);
+        let body = crate::pipeline::integrated_pr_body(&t, &chain.input, &why, &ig);
         let request = self.ship_request(&t, &body, &base_branch);
         let Some(chain) = &mut self.chain else { return };
         let tag = chain.next_tag();
@@ -3488,6 +3490,7 @@ impl App {
             request,
             folder: t.worktree.clone(),
         }));
+        self.log_missing_why(idx, &t, &why);
         self.pipeline_log(
             idx,
             format!(
@@ -4117,12 +4120,8 @@ impl App {
             text: text.to_string(),
         });
         let done = result.take().unwrap_or_default();
-        *result = Some(format!(
-            "{}\n\nAfter fix round {}:\n{}",
-            done.trim(),
-            review.rounds,
-            text.trim()
-        ));
+        let reply = crate::pipeline::fix_round_result(review.rounds, text);
+        *result = Some(done.trim().to_string() + &reply);
         self.start_review(ticket);
         Some(())
     }
@@ -4271,7 +4270,7 @@ impl App {
         let note = base.map_or(String::new(), |b| {
             format!("\n\n{}", crate::pipeline::ship_review_note(&b))
         }) + &self.plans_note(ticket);
-        let stage = stage.name.clone();
+        let stage = stage.clone();
         Some(move |slot: Option<&ReviewSlot>| {
             crate::pipeline::review_prompt(&stage, &what, &result, rounds, nits, slot) + &note
         })
@@ -4355,7 +4354,9 @@ impl App {
     /// Sends a piece of work back for its next fix round, with what the reviews block.
     fn send_back(&mut self, ticket: Option<u64>, blocking: &[(String, String)], max: u32) {
         let (what, label) = (self.unit_what(ticket), self.unit_label(ticket));
-        let stage = self.unit_label(None);
+        let Some(stage) = self.stage().cloned() else {
+            return;
+        };
         let idx = match self.worker(ticket) {
             Ok(idx) => idx,
             Err(why) => return self.fail_stage(why),
@@ -4379,7 +4380,9 @@ impl App {
     /// passed it with nits.
     fn send_for_nits(&mut self, ticket: Option<u64>, nits: &[(String, String)]) {
         let (what, label) = (self.unit_what(ticket), self.unit_label(ticket));
-        let stage = self.unit_label(None);
+        let Some(stage) = self.stage().cloned() else {
+            return;
+        };
         let idx = match self.worker(ticket) {
             Ok(idx) => idx,
             Err(why) => return self.fail_stage(why),
@@ -4521,6 +4524,23 @@ impl App {
         }
     }
 
+    /// The Why that the pull request of `t` shows, when its stage asks for one.
+    fn reason_of(&self, t: &TicketRun) -> Reason {
+        if !self.stage().is_some_and(|stage| stage.why) {
+            return Reason::NotAsked;
+        }
+        let folders = self.folders_of(t);
+        let result = t.result.as_deref().unwrap_or_default();
+        crate::why::reason(result, |text| folders.shorten(text))
+    }
+
+    /// Says so when `t`, whose work agent `idx` did, ships without the Why it was asked for.
+    fn log_missing_why(&mut self, idx: Option<usize>, t: &TicketRun, why: &Reason) {
+        if *why == Reason::Missing {
+            self.pipeline_log(idx, format!("{}: no Why given", t.ticket.heading()));
+        }
+    }
+
     /// What to ship `t` with. Its description, `body`, shows no folder of this machine.
     fn ship_request(&self, t: &TicketRun, body: &str, base_branch: &str) -> ShipRequest {
         let body = self.folders_of(t).shorten(body);
@@ -4550,7 +4570,8 @@ impl App {
             return self
                 .fail_stage("the default branch isn't known; start the pipeline again".into());
         };
-        let body = crate::pipeline::pr_body(ticket, &chain.input, previous.as_ref());
+        let why = self.reason_of(ticket);
+        let body = crate::pipeline::pr_body(ticket, &chain.input, &why, previous.as_ref());
         let request = self.ship_request(ticket, &body, &base_branch);
         let Some(chain) = &mut self.chain else { return };
         let tag = chain.next_tag();
@@ -4563,6 +4584,7 @@ impl App {
             request,
             folder: ticket.worktree.clone(),
         }));
+        self.log_missing_why(Some(idx), ticket, &why);
         self.pipeline_log(
             Some(idx),
             format!(
@@ -12194,6 +12216,102 @@ reviewers = ["security", "qa"]
                 assert_eq!(req.body.matches("Builds again.").count(), fixes, "{about}");
                 assert!(req.body.contains("Answer by Mina:\nRenamed it."), "{about}");
             }
+        }
+    }
+
+    #[test]
+    fn a_ticket_whose_stage_asks_for_a_why_ships_with_the_newest_or_says_there_is_none() {
+        let mut app = ship_app();
+        app.stages[1].why = true;
+        app.stages[1].nit_round = true;
+        let first = up_to_first_ticket(&mut app);
+        let asked = "End your reply with a section headed `## Why`";
+        assert!(first.1.contains(asked), "{}", first.1);
+        assert!(first.1.ends_with(crate::pipeline::SHIP_NOTE), "{}", first.1);
+        finish(
+            &mut app,
+            "dev",
+            &first.2,
+            true,
+            "Done.\n\n## Why\n\nGoal: old.",
+        );
+
+        let answers = [
+            (
+                "Broken.\nVerdict: block",
+                "Fixed.\n\n## Why\n\nGoal: fixes #5.\n",
+            ),
+            (NITS, "1. Renamed."),
+        ];
+        for (review, answer) in answers {
+            let run = runs_asked(&mut app).remove(0);
+            assert!(
+                run.1
+                    .contains("check that the last one is true of the work"),
+                "{}",
+                run.1
+            );
+            finish(&mut app, "sec", &run.2, true, review);
+            let run = runs_asked(&mut app).remove(0);
+            assert!(run.1.contains(asked), "{}", run.1);
+            finish(&mut app, "dev", &run.2, true, answer);
+        }
+        step(&mut app, "sec", PASS);
+        let (tag, req) = ship_asked(&mut app);
+        let shown = "\n\n## Why\n\nGoal: fixes issue 5.\n\n## What was done\n\nDone.\n\n\
+                     After fix round 1:\nFixed.\n\n## Nits";
+        assert!(req.body.contains(shown), "{}", req.body);
+        assert!(!app.logs.iter().any(|l| l.text.contains("no Why given")));
+
+        app.apply_ship_answer(&tag, shipped(9, 1));
+        step(&mut app, "dev", "Parser added.");
+        step(&mut app, "sec", PASS);
+        let (_, req) = ship_asked(&mut app);
+        assert!(!req.body.contains("## Why"), "{}", req.body);
+        assert!(has_log(&app, "[Pipeline] #12 Add a parser: no Why given"));
+    }
+
+    #[test]
+    fn a_reply_that_holds_a_why_nobody_asked_for_ships_as_it_is() {
+        let mut app = ship_app();
+        let first = up_to_first_ticket(&mut app);
+        assert!(!first.1.contains("## Why"), "{}", first.1);
+        finish(
+            &mut app,
+            "dev",
+            &first.2,
+            true,
+            "Done.\n\n## Why\n\nFixes #5.",
+        );
+        step(&mut app, "sec", PASS);
+        let (_, req) = ship_asked(&mut app);
+        let shown = "## What was done\n\nDone.\n\n## Why\n\nFixes #5.\n\nReview by Kai:";
+        assert!(req.body.contains(shown), "{}", req.body);
+        assert!(!app.logs.iter().any(|l| l.text.contains("no Why given")));
+    }
+
+    #[test]
+    fn an_integrated_ticket_ships_with_its_why_or_says_there_is_none() {
+        for (reply, given) in [
+            ("Did A.\n\n## Why\n\nAs @/elsewhere/a/x says.", true),
+            ("Did A.", false),
+        ] {
+            let mut app = pool_app("");
+            app.stages[1].ship = true;
+            app.stages[1].why = true;
+            let list = up_to_tickets(&mut app);
+            app.apply_ticket_list(&list, Ok(vec![ticket(1, "A")].into()));
+            work_all(&mut app);
+            let asked = integration_asked(&mut app);
+            let run = app.chain.as_mut().unwrap().ticket_mut(1).unwrap();
+            run.worktree = Some("/elsewhere/a".into());
+            run.result = Some(reply.into());
+            app.apply_worktree_answer(&asked[0].0, integrated(&[1], None, Some(Ok(()))));
+            let body = &ships_asked(&mut app)[0].4;
+            // The path was made short before the name it left was set apart from the `@`.
+            let shown = "## Why\n\nAs @ x says.\n\n## What was done\n\nDid A.";
+            assert_eq!(body.contains(shown), given, "{body}");
+            assert_eq!(has_log(&app, "[Pipeline] #1 A: no Why given"), !given);
         }
     }
 

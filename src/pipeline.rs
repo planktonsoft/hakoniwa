@@ -14,6 +14,7 @@ use crate::config::{ConfigError, Harness, PipelineStageConfig};
 use crate::skills::{Skill, SkillIndex, Source};
 use crate::team::{Assigned, ReviewSlot};
 use crate::usage::BudgetState;
+use crate::why::Reason;
 
 /// Version 2 added ticket worktrees, version 3 review threads; a version 1 file still loads.
 pub const STATE_VERSION: u32 = 3;
@@ -1372,8 +1373,8 @@ pub fn ship_review_note(base_branch: &str) -> String {
 
 /// The body of a ticket's pull request: it closes the issue (or holds the text of the local
 /// ticket), says what the work did and what its reviewers said, and, when it is stacked, what
-/// to merge first.
-pub fn pr_body(t: &TicketRun, goal: &str, stacked_on: Option<&TicketRun>) -> String {
+/// to merge first. `why` comes before what the work did.
+pub fn pr_body(t: &TicketRun, goal: &str, why: &Reason, stacked_on: Option<&TicketRun>) -> String {
     let note = stacked_on.map(|prev| {
         format!(
             "Stacked on {}{} (`{}`): merge that first. When its branch is deleted after \
@@ -1387,12 +1388,12 @@ pub fn pr_body(t: &TicketRun, goal: &str, stacked_on: Option<&TicketRun>) -> Str
             prev.branch.as_deref().unwrap_or("?"),
         )
     });
-    body_with(t, goal, note)
+    body_with(t, goal, why, note)
 }
 
 /// The body of a pull request for a ticket worked in parallel: into the default branch, with
 /// the order the integrated tickets merge in and how the suite went on all of them.
-pub fn integrated_pr_body(t: &TicketRun, goal: &str, ig: &Integration) -> String {
+pub fn integrated_pr_body(t: &TicketRun, goal: &str, why: &Reason, ig: &Integration) -> String {
     let feature = t.ticket.name().feature;
     let labels = ig
         .merged
@@ -1427,18 +1428,18 @@ pub fn integrated_pr_body(t: &TicketRun, goal: &str, ig: &Integration) -> String
         )
     };
     // The suite's own words may name issues.
-    body_with(t, goal, Some(t.ticket.on_github(&note)))
+    body_with(t, goal, why, Some(t.ticket.on_github(&note)))
 }
 
 /// A pull request's body: the issue it closes comes first, as a body over GitHub's limit is
 /// cut at its end. For a local ticket, which nobody can see on GitHub, that is what it is and
 /// then its text. `note` is as it goes to GitHub.
-fn body_with(t: &TicketRun, goal: &str, note: Option<String>) -> String {
+fn body_with(t: &TicketRun, goal: &str, why: &Reason, note: Option<String>) -> String {
     let mut out = opening(&t.ticket);
     if let Some(note) = note {
         out.push_str(&format!("\n\n{note}"));
     }
-    out + &t.ticket.on_github(&account(t, goal))
+    out + &t.ticket.on_github(&account(t, goal, why))
 }
 
 /// What a pull request's body opens with.
@@ -1449,26 +1450,38 @@ fn opening(ticket: &Ticket) -> String {
     }
 }
 
-/// The part of a pull request's body that you, the ticket and the agents wrote. After a nit
-/// round it shows the nits and the worker's answer, before the latest reviews, which may no
-/// longer mention them.
-fn account(t: &TicketRun, goal: &str) -> String {
+/// The part of a pull request's body that you, the ticket and the agents wrote. The Why comes
+/// first, and is taken out of the replies where one was asked for. After a nit round it shows
+/// the nits and the worker's answer, before the latest reviews, which may no longer mention them.
+fn account(t: &TicketRun, goal: &str, why: &Reason) -> String {
     let mut out = format!("\n\nPart of: {}", goal.trim());
-    if let Some(local) = &t.ticket.local {
-        out.push_str(&format!("\n\n## Ticket\n\n{}", local.text.trim()));
+    if let Reason::Given(why) = why {
+        push_section(&mut out, "Why", why);
     }
+    if let Some(local) = &t.ticket.local {
+        push_section(&mut out, "Ticket", local.text.trim());
+    }
+    let shown = |reply: &str| match why {
+        Reason::NotAsked => reply.to_string(),
+        Reason::Missing | Reason::Given(_) => crate::why::split(reply).rest,
+    };
     let answered = t.review.nit_answer();
     let done = what_was_done(t.result.as_deref().unwrap_or_default(), answered.as_ref());
-    if !done.is_empty() {
-        out.push_str(&format!("\n\n## What was done\n\n{done}"));
+    let done = shown(&done);
+    if !done.trim().is_empty() {
+        push_section(&mut out, "What was done", done.trim());
     }
     if let Some(answered) = answered {
-        push_nit_answer(&mut out, &answered);
+        push_nit_answer(&mut out, &answered, &shown(answered.text));
         out.push_str("\n\n## Latest reviews");
     }
     push_reviews(&mut out, &t.review.findings);
     out.push_str("\n\n---\n_Opened by a Hakoniwa pipeline._");
     out
+}
+
+fn push_section(out: &mut String, heading: &str, text: &str) {
+    out.push_str(&format!("\n\n## {heading}\n\n{text}"));
 }
 
 /// The `result` of a piece of work, without the answer to its nits: a pull request shows that
@@ -1481,8 +1494,8 @@ fn what_was_done(result: &str, answered: Option<&NitAnswer>) -> String {
     result.replacen(&answer, "", 1).trim().to_string()
 }
 
-/// Appends the nits, as their reviewers wrote them, and what the worker answered.
-fn push_nit_answer(out: &mut String, answered: &NitAnswer) {
+/// Appends the nits, as their reviewers wrote them, and the `answer` the worker gave.
+fn push_nit_answer(out: &mut String, answered: &NitAnswer, answer: &str) {
     out.push_str("\n\n## Nits and the answers to them");
     for nit in answered.nits {
         push_review(out, &nit.by.name, &nit.text);
@@ -1490,12 +1503,29 @@ fn push_nit_answer(out: &mut String, answered: &NitAnswer) {
     let by = answered
         .by
         .map_or(String::new(), |by| format!(" by {}", by.name));
-    out.push_str(&format!("\n\nAnswer{by}:\n{}", answered.text.trim()));
+    out.push_str(&format!("\n\nAnswer{by}:\n{}", answer.trim()));
 }
 
 /// What the worker's answer to its nits adds to the result of its work.
 pub fn nit_round_result(answer: &str) -> String {
-    format!("\n\nAfter the nit round:\n{}", answer.trim())
+    format!("\n\n{NIT_ROUND_MARKER}\n{}", answer.trim())
+}
+
+/// What the worker's reply in fix round `round` adds to the result of its work.
+pub fn fix_round_result(round: u32, reply: &str) -> String {
+    format!("\n\n{FIX_ROUND_MARKER}{round}:\n{}", reply.trim())
+}
+
+const NIT_ROUND_MARKER: &str = "After the nit round:";
+/// The start of the line above a fix round's reply; its number and a colon follow.
+const FIX_ROUND_MARKER: &str = "After fix round ";
+
+/// Whether `line` is the one Hakoniwa puts above the reply of a fix or nit round.
+pub fn is_round_marker(line: &str) -> bool {
+    let round = line
+        .strip_prefix(FIX_ROUND_MARKER)
+        .and_then(|rest| rest.strip_suffix(':'));
+    line == NIT_ROUND_MARKER || round.is_some_and(|n| n.parse::<u32>().is_ok())
 }
 
 /// `#1, #2`.
@@ -1579,6 +1609,16 @@ pub fn first_stage(names: &[&str], words: &[&str]) -> Result<(usize, String), No
     }
 }
 
+/// What the worker of a stage with `why` is told, whenever it is asked for some of the work.
+const WHY_NOTE: &str = "\n\nEnd your reply with a section headed `## Why`, about the work as it is \
+now and not only what you changed last: the goal in one or two sentences, then a list of at most \
+three decisions that weren't obvious, each with what you rejected and why.";
+
+/// `note`, when `stage` asks for a Why.
+fn if_why(stage: &PipelineStageConfig, note: &'static str) -> &'static str {
+    if stage.why { note } else { "" }
+}
+
 /// The prompt for a stage's agent.
 ///
 /// - A `skill` runs on the chain's input (`/tdd <input>`), and the stage's `prompt` follows.
@@ -1587,7 +1627,8 @@ pub fn first_stage(names: &[&str], words: &[&str]) -> Result<(usize, String), No
 ///   stage it does, so it doesn't redo the earlier stages' work (a `qa` stage told only
 ///   "implement issue 33" would write the code).
 ///
-/// What the previous stage handed on comes last. `previous` is `None` only for the first stage.
+/// Then comes what the previous stage handed on, and last, on a stage with `why`, the request
+/// for one. `previous` is `None` only for the first stage.
 pub fn stage_prompt(
     skills: &SkillIndex,
     stage: &PipelineStageConfig,
@@ -1607,7 +1648,7 @@ pub fn stage_prompt(
             output.trim()
         ));
     }
-    prompt
+    prompt + if_why(stage, WHY_NOTE)
 }
 
 /// A skill run on `input`, with the stage's own prompt after it.
@@ -1697,7 +1738,7 @@ impl NitRound {
 /// `rounds` fix rounds and, where its stage has one, as it stands on its nit round. A reviewer
 /// in a `slot` with a prompt is also told that; the verdicts stay the same.
 pub fn review_prompt(
-    stage: &str,
+    stage: &PipelineStageConfig,
     what: &str,
     result: &str,
     rounds: u32,
@@ -1713,16 +1754,22 @@ pub fn review_prompt(
     };
     let focus = slot.map_or(String::new(), focus);
     format!(
-        "Review the result of the {stage} stage, for: {}\n\
-         Look at the work itself (for code, the changes in this folder), not only the summary below.{again}{}{focus}\n\n\
+        "Review the result of the {} stage, for: {}\n\
+         Look at the work itself (for code, the changes in this folder), not only the summary below.{again}{}{}{focus}\n\n\
          List what must be fixed before it goes on first, then any nits. End your reply with one line: {}\n\n\
          Result:\n{}",
+        stage.name,
         what.trim(),
         nits.note(),
+        if_why(stage, WHY_REVIEW_NOTE),
         nits.verdicts(),
         result.trim()
     )
 }
+
+/// What a reviewer on a stage with `why` is told about it.
+const WHY_REVIEW_NOTE: &str = " If the result holds a `## Why`, check that the last one is true of \
+the work as it is now, and block when it isn't.";
 
 /// The paragraph that tells the reviewer in `slot` what to look at; empty when its config
 /// doesn't say.
@@ -1739,9 +1786,14 @@ fn focus(slot: &ReviewSlot) -> String {
 
 /// The prompt that sends `stage`'s work on `what` back to its agent for its one nit round,
 /// with only the reviews that passed it with nits.
-pub fn nit_prompt(stage: &str, what: &str, nit_reviews: &[(String, String)]) -> String {
+pub fn nit_prompt(
+    stage: &PipelineStageConfig,
+    what: &str,
+    nit_reviews: &[(String, String)],
+) -> String {
     let mut prompt = format!(
-        "The review of your {stage} work on {} passed it, with nits. This is its only nit round.",
+        "The review of your {} work on {} passed it, with nits. This is its only nit round.",
+        stage.name,
         what.trim()
     );
     push_reviews(&mut prompt, nit_reviews);
@@ -1750,21 +1802,22 @@ pub fn nit_prompt(stage: &str, what: &str, nit_reviews: &[(String, String)]) -> 
         "\n\nGo through each nit: fix it, or leave the work as it is and say why. Keep the tests \
          passing. Reply with an answer for each nit: fixed (and how), or not fixed and why.",
     );
-    prompt
+    prompt + if_why(stage, WHY_NOTE)
 }
 
 /// The prompt that sends `stage`'s work on `what` back to its agent, with the reviews that
 /// blocked it, for fix round `round` of `max`.
 pub fn fix_prompt(
-    stage: &str,
+    stage: &PipelineStageConfig,
     what: &str,
     blocking: &[(String, String)],
     round: u32,
     max: u32,
 ) -> String {
     let mut prompt = format!(
-        "The review of your {stage} work on {} found problems that must be fixed before it goes on \
+        "The review of your {} work on {} found problems that must be fixed before it goes on \
          (fix round {round} of {max}).",
+        stage.name,
         what.trim()
     );
     push_reviews(&mut prompt, blocking);
@@ -1775,7 +1828,7 @@ pub fn fix_prompt(
          doesn't apply, don't change the work for it: say why instead. Reply with what you \
          changed, and why for each finding you didn't act on.",
     );
-    prompt
+    prompt + if_why(stage, WHY_NOTE)
 }
 
 /// `.hakoniwa/pipeline.json`, next to the events file.
@@ -1855,6 +1908,98 @@ mod tests {
             prompt: prompt.map(String::from),
             ..PipelineStageConfig::named(name, crate::config::StageStatus::Pending)
         }
+    }
+
+    fn tdd() -> PipelineStageConfig {
+        stage("tdd", None, None)
+    }
+
+    /// `tdd`, asking for a Why.
+    fn tdd_with_why() -> PipelineStageConfig {
+        PipelineStageConfig {
+            ship: true,
+            why: true,
+            ..tdd()
+        }
+    }
+
+    #[test]
+    fn a_why_is_asked_for_after_the_rest_of_every_prompt_that_starts_work() {
+        let asked = "\n\nEnd your reply with a section headed `## Why`, about the work as it is \
+             now and not only what you changed last: the goal in one or two sentences, then a \
+             list of at most three decisions that weren't obvious, each with what you rejected \
+             and why.";
+        let reviews = [("Kai".to_string(), "Off by one.".to_string())];
+        let skills = SkillIndex::default();
+        let previous = Some(("spec", "Spec written."));
+        let prompts = |s: &PipelineStageConfig| {
+            [
+                stage_prompt(&skills, s, Harness::Claude, "#9 Fix login", previous),
+                fix_prompt(s, "#9 Fix login", &reviews, 1, 2),
+                nit_prompt(s, "#9 Fix login", &reviews),
+            ]
+        };
+        for (with, without) in prompts(&tdd_with_why()).iter().zip(prompts(&tdd())) {
+            assert_eq!(*with, without + asked);
+        }
+    }
+
+    #[test]
+    fn a_reviewer_checks_the_why_where_one_is_asked_for() {
+        let added = " If the result holds a `## Why`, check that the last one is true of the work \
+                     as it is now, and block when it isn't.";
+        for_each_review(|what, result, rounds, nits| {
+            let before = review_prompt(&tdd(), what, result, rounds, nits, None);
+            let now = review_prompt(&tdd_with_why(), what, result, rounds, nits, None);
+            let list = "\n\nList what must be fixed";
+            assert_eq!(now, before.replacen(list, &format!("{added}{list}"), 1));
+        });
+    }
+
+    #[test]
+    fn a_pull_request_shows_the_why_first_and_only_when_it_was_asked_for() {
+        let nits = "1. Renamed.\n\n## Why\n\nGoal: old.";
+        let mut t = TicketRun::new(local_run(2, "Add retry", "Retry it.").ticket);
+        t.result = Some(format!(
+            "Done.\n\n## Why\n\nGoal: older.{}",
+            nit_round_result(nits)
+        ));
+        let mina = Speaker {
+            id: None,
+            name: "Mina".into(),
+        };
+        t.review.nits_in(mina, nits.into());
+        t.review.nit_round = true;
+        let ig = Integration::default();
+        let bodies = |t: &TicketRun, why: &Reason| {
+            [
+                pr_body(t, "goal", why, None),
+                pr_body(t, "goal", why, Some(t)),
+                integrated_pr_body(t, "goal", why, &ig),
+            ]
+        };
+
+        let given = Reason::Given("Goal: new.".into());
+        for body in bodies(&t, &given) {
+            let shown = "\n\nPart of: goal\n\n## Why\n\nGoal: new.\n\n## Ticket\n\nRetry it.\n\n\
+                         ## What was done\n\nDone.";
+            assert!(body.contains(shown), "{body}");
+            assert!(body.contains("1. Renamed.\n\n"), "{body}");
+            assert!(!body.contains("Goal: old"), "{body}");
+            assert_eq!(body.matches("## Why").count(), 1, "{body}");
+        }
+        for body in bodies(&t, &Reason::NotAsked) {
+            assert!(body.contains("Done.\n\n## Why\n\nGoal: older."), "{body}");
+            assert!(
+                body.contains("1. Renamed.\n\n## Why\n\nGoal: old."),
+                "{body}"
+            );
+        }
+
+        // Without one, it reads as it does where none is asked for.
+        t.result = Some("Done.".into());
+        t.review = Review::default();
+        assert_eq!(bodies(&t, &Reason::Missing), bodies(&t, &Reason::NotAsked));
     }
 
     #[test]
@@ -2087,7 +2232,7 @@ mod tests {
     #[test]
     fn a_fix_prompt_carries_the_blocking_reviews() {
         let p = fix_prompt(
-            "tdd",
+            &tdd(),
             "#9 Fix login (part of: auth)",
             &[("Ren".into(), "Off by one.\nVerdict: block".into())],
             1,
@@ -2102,16 +2247,16 @@ mod tests {
              changed, and why for each finding you didn't act on."
         );
         assert!(
-            review_prompt("tdd", "x", "r", 2, NitRound::Off, None).contains("sent back 2 times")
+            review_prompt(&tdd(), "x", "r", 2, NitRound::Off, None).contains("sent back 2 times")
         );
-        assert!(!review_prompt("tdd", "x", "r", 0, NitRound::Off, None).contains("sent back"));
+        assert!(!review_prompt(&tdd(), "x", "r", 0, NitRound::Off, None).contains("sent back"));
     }
 
     #[test]
     fn a_review_prompt_explains_three_verdicts_only_on_a_stage_with_a_nit_round() {
         // Today's prompt, word for word: the setting off changes nothing.
         assert_eq!(
-            review_prompt("tdd", "#9 Fix login", "Done.", 1, NitRound::Off, None),
+            review_prompt(&tdd(), "#9 Fix login", "Done.", 1, NitRound::Off, None),
             "Review the result of the tdd stage, for: #9 Fix login\n\
              Look at the work itself (for code, the changes in this folder), not only the summary \
              below. It was sent back once to fix what a review blocked: check the fixes too.\n\n\
@@ -2125,7 +2270,7 @@ mod tests {
              they are worth the agent's time, or `Verdict: pass` if nothing worth its time is \
              left.";
         assert_eq!(
-            review_prompt("tdd", "#9 Fix login", "Done.", 0, NitRound::Ahead, None),
+            review_prompt(&tdd(), "#9 Fix login", "Done.", 0, NitRound::Ahead, None),
             format!(
                 "Review the result of the tdd stage, for: #9 Fix login\n\
                  Look at the work itself (for code, the changes in this folder), not only the \
@@ -2133,7 +2278,7 @@ mod tests {
             )
         );
         assert_eq!(
-            review_prompt("tdd", "#9 Fix login", "Done.", 1, NitRound::Done, None),
+            review_prompt(&tdd(), "#9 Fix login", "Done.", 1, NitRound::Done, None),
             format!(
                 "Review the result of the tdd stage, for: #9 Fix login\n\
                  Look at the work itself (for code, the changes in this folder), not only the \
@@ -2200,7 +2345,7 @@ mod tests {
         for_each_review(|what, result, rounds, nits| {
             let before = before_slot_prompts::review_prompt("tdd", what, result, rounds, nits);
             for slot in [None, Some(&bare)] {
-                let now = review_prompt("tdd", what, result, rounds, nits, slot);
+                let now = review_prompt(&tdd(), what, result, rounds, nits, slot);
                 assert_eq!(now, before);
             }
         });
@@ -2217,7 +2362,7 @@ mod tests {
         let report = "\n\nList what must be fixed";
         for_each_review(|what, result, rounds, nits| {
             let before = before_slot_prompts::review_prompt("tdd", what, result, rounds, nits);
-            let now = review_prompt("tdd", what, result, rounds, nits, Some(&slot));
+            let now = review_prompt(&tdd(), what, result, rounds, nits, Some(&slot));
             assert_eq!(now, before.replacen(report, &format!("{added}{report}"), 1));
         });
     }
@@ -2225,7 +2370,7 @@ mod tests {
     #[test]
     fn a_nit_prompt_carries_only_the_nits_and_asks_for_an_answer_to_each() {
         let p = nit_prompt(
-            "tdd",
+            &tdd(),
             "#9 Fix login (part of: auth)",
             &[(
                 "Kai".into(),
@@ -3158,17 +3303,17 @@ mod tests {
         // Without a nit round, no part of the body is about one.
         t1.review.findings = vec![("Ren".into(), "Nit: rename x.\nVerdict: pass".into())];
         assert_eq!(
-            pr_body(&t1, "goal", None),
+            pr_body(&t1, "goal", &Reason::NotAsked, None),
             "Closes #1.\n\nPart of: goal\n\n## What was done\n\nImplemented it.\n\n\
              Review by Ren:\nNit: rename x.\nVerdict: pass\n\n---\n\
              _Opened by a Hakoniwa pipeline._"
         );
 
-        let stacked = pr_body(&t2, "goal", Some(&t1));
+        let stacked = pr_body(&t2, "goal", &Reason::NotAsked, Some(&t1));
         assert!(stacked.contains("Closes #2."));
         assert!(stacked.contains("Stacked on https://github.com/o/r/pull/1 (`hakoniwa/issue-1`)"));
 
-        let integrated = integrated_pr_body(&t1, "goal", &ig);
+        let integrated = integrated_pr_body(&t1, "goal", &Reason::NotAsked, &ig);
         assert!(integrated.contains("Merge in this order: #1, #2."));
         assert!(
             integrated.contains("The full suite failed on all of them together (1 test failed)")
@@ -3203,7 +3348,7 @@ mod tests {
         t2.result = Some("Fixes #6.".into());
         t2.review.findings = vec![("Ren".into(), "As in #7.\nVerdict: pass".into())];
         assert_eq!(
-            pr_body(&t2, "auth, not #8", None).replace('\u{200b}', "|"),
+            pr_body(&t2, "auth, not #8", &Reason::NotAsked, None).replace('\u{200b}', "|"),
             "Plan: `auth` (ticket 2).\n\nPart of: auth, not #|8\n\n## Ticket\n\n\
              # 02: Add retry\n\nCloses #|5, closes owner/repo#|5 and closes \
              https:|//github.com/o/r/issues/|5\n\n## What was done\n\nFixes #|6.\n\n\
@@ -3214,7 +3359,7 @@ mod tests {
         let mut t1 = local_run(1, "Parse timeout", "");
         t1.branch = Some("hakoniwa/plan-auth-1".into());
         t1.pr = Some("https://github.com/o/r/pull/1".into());
-        let stacked = pr_body(&t2, "auth", Some(&t1));
+        let stacked = pr_body(&t2, "auth", &Reason::NotAsked, Some(&t1));
         assert!(
             stacked.starts_with(
                 "Plan: `auth` (ticket 2).\n\nStacked on ticket 1, https://github.com/o/r/pull/1 \
@@ -3229,7 +3374,7 @@ mod tests {
             test: Some("failed: case #3 broke".into()),
             ..Integration::default()
         };
-        let integrated = integrated_pr_body(&t2, "auth", &ig);
+        let integrated = integrated_pr_body(&t2, "auth", &Reason::NotAsked, &ig);
         assert!(
             integrated.contains("Merge in this order: ticket 1, ticket 2. The full suite failed"),
             "{integrated}"

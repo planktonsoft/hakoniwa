@@ -604,7 +604,7 @@ mod tests {
         run.review
             .nits_in(who("Mina"), "é".repeat(2 * MAX_BODY_CHARS));
         let req = ShipRequest {
-            body: pr_body(&run, "goal", None),
+            body: pr_body(&run, "goal", &crate::why::Reason::NotAsked, None),
             ..request(12, "main")
         };
         ship(&tools, &work, &req).unwrap();
@@ -802,6 +802,7 @@ mod tests {
         let body = crate::pipeline::pr_body(
             &crate::pipeline::TicketRun::new(ticket.clone()),
             "auth",
+            &crate::why::Reason::NotAsked,
             None,
         );
         ShipRequest::new(ticket, body, "main".into())

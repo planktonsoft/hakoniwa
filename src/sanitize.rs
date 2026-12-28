@@ -4,7 +4,7 @@
 //! notifications all come from agents, their tools or the files they write. Such text could
 //! carry terminal escape sequences (colours, cursor moves, OSC 52 clipboard writes, DCS and
 //! APC strings) or invisible Unicode (bidirectional overrides, zero-width spaces) that make it
-//! read as something it isn't. Two functions cover every use:
+//! read as something it isn't. Three functions cover every use:
 //!
 //! - [`visible`] hides nothing: each control character becomes its Unicode control picture
 //!   (`␛`, `␊`, `␇`) and each invisible format character a `⟨U+202E⟩` marker. Use it for what a
@@ -13,8 +13,10 @@
 //! - [`display`] first drops whole escape sequences, so colour codes in run output don't turn
 //!   into noise, then treats line breaks and tabs as spaces and the rest as [`visible`] does.
 //!   Use it for logs, output, bubbles, diffs and notifications.
+//! - [`plain`] drops all of it, and keeps line breaks and tabs. Use it for text that is
+//!   published, where a marker would only be noise.
 //!
-//! Both leave ordinary text alone, Japanese and emoji included, and both are idempotent.
+//! All leave ordinary text alone, Japanese and emoji included, and all are idempotent.
 
 /// Every control and invisible format character made visible; nothing dropped.
 pub fn visible(raw: &str) -> String {
@@ -32,6 +34,19 @@ pub fn display(raw: &str) -> String {
     while let Some(c) = chars.next() {
         if !skip_sequence(&mut chars, c) {
             push_visible(&mut out, c, true);
+        }
+    }
+    out
+}
+
+/// Escape sequences and anything else hidden dropped; line breaks (as `\n`) and tabs kept.
+pub fn plain(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        let hidden = skip_sequence(&mut chars, c) || is_invisible(c);
+        if !hidden || matches!(c, '\n' | '\t') {
+            out.push(c);
         }
     }
     out
@@ -139,6 +154,23 @@ fn is_invisible(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_keeps_its_lines_and_nothing_hidden() {
+        for (raw, clean) in [
+            ("a\r\n\tb\n", "a\n\tb\n"),
+            ("I \x1b[0;36mwas\x1b[0m here\x07", "I was here"),
+            ("x\x1b\x1b]52;c;cm0=\x07y", "xy"),
+            ("a\u{202e}b\u{200b}c\u{85}", "abc"),
+            (
+                "\u{65e5}\u{672c} \u{1f468}\u{200d}\u{1f469}",
+                "\u{65e5}\u{672c} \u{1f468}\u{200d}\u{1f469}",
+            ),
+        ] {
+            assert_eq!(plain(raw), clean, "{raw:?}");
+            assert_eq!(plain(clean), clean);
+        }
+    }
 
     #[test]
     fn display_drops_escape_sequences_whole() {
