@@ -10013,6 +10013,58 @@ reviewers = ["kai"]
     }
 
     #[test]
+    fn each_stage_fills_slots_of_its_own() {
+        let two = "role = \"mina\"\nreviewers = [{ role = \"qa\" }]\n\
+                   [[pipeline]]\nname = \"docs\"\nrole = \"mina\"\n\
+                   reviewers = [{ role = \"security\" }]";
+        let mut app = slot_app(two);
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "mina", "Login added.");
+        answer_all(&mut app, &["kai"], PASS);
+        step(&mut app, "mina", "Docs written.");
+        assert_eq!(asked(&mut app), ["tara"]);
+        assert!(has_log(&app, "[Pipeline] docs review (security) → Tara"));
+    }
+
+    #[test]
+    fn a_fix_by_an_agent_who_filled_a_slot_isnt_recorded_as_a_review() {
+        // Kai reviewed the work, and after the edit is the stage's agent, so the fix is Kai's.
+        let slots = |role: &str| {
+            slot_app(&format!(
+                "role = \"{role}\"\nreviewers = [{{ role = \"qa\" }}, {{ role = \"security\" }}]"
+            ))
+        };
+        let mut app = slots("mina");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "mina", "Login added.");
+        let reviews = runs_asked(&mut app);
+        assert_eq!(reviews[0].0, "kai");
+        finish(&mut app, "kai", &reviews[0].2, true, BLOCK);
+        let mut app = restarted_with(&mut app, slots("kai"));
+        app.take_pipeline_events();
+        step(&mut app, "tara", BLOCK);
+        let fixes: Vec<Event> = app
+            .take_pipeline_events()
+            .into_iter()
+            .map(|e| e.event)
+            .collect();
+        let is_fix = |e: &&Event| {
+            matches!(
+                e,
+                Event::Run {
+                    run_kind: RunKind::Fix,
+                    ..
+                }
+            )
+        };
+        let fix = fixes.iter().find(is_fix).expect("a fix");
+        assert!(
+            matches!(fix, Event::Run { agent, review_role: None, .. } if agent == "kai"),
+            "{fix:?}"
+        );
+    }
+
+    #[test]
     fn a_new_role_label_during_a_pipeline_doesnt_change_who_reviews() {
         let stage = "role = \"dev\"\nreviewers = [\"security\", { role = \"qa\" }]";
         let mut app = slot_app(stage);
