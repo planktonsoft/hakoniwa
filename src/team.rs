@@ -4,6 +4,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 /// An agent as `hakoniwa.toml` describes it.
 pub struct Member<'a> {
     pub id: &'a str,
@@ -23,6 +25,15 @@ pub struct Worker {
     pub on_ticket: bool,
     /// How many of the pipeline's runs it has that haven't ended, reviews included.
     pub load: usize,
+}
+
+/// A review slot and the agent who fills it for a piece of work, as `pipeline.json` keeps them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Assigned {
+    /// The slot's role in the config when it was filled.
+    pub role: String,
+    /// The agent's id.
+    pub agent: String,
 }
 
 /// A role as roles are compared: ASCII case, spaces around it and a leading `/` make no
@@ -123,6 +134,32 @@ pub fn fill_slots<'a>(
         filled.push(*agent.ok_or(slots[i].as_str())?);
     }
     Ok(filled)
+}
+
+/// Who fills the slots of a piece of work already under review, in its next round: for each of
+/// `slots`, a place in `team`. A slot keeps its agent while they are in the team, have a
+/// harness and aren't `taken`, whatever roles they have now. The other slots are filled again
+/// as [`fill_slots`] does, by none of the agents kept. `Err` is the role of a slot that nobody
+/// is left for.
+pub fn refill_slots(
+    slots: &[Assigned],
+    team: &[Member],
+    taken: &[usize],
+    load: impl Fn(usize) -> usize,
+) -> Result<Vec<usize>, String> {
+    let still_reviews = |slot: &Assigned| {
+        let agent = team.iter().position(|m| m.id == slot.agent)?;
+        (team[agent].has_harness && !taken.contains(&agent)).then_some(agent)
+    };
+    let kept: Vec<Option<usize>> = slots.iter().map(still_reviews).collect();
+    let open = slots.iter().zip(&kept).filter(|(_, agent)| agent.is_none());
+    let open: Vec<String> = open.map(|(slot, _)| slot.role.clone()).collect();
+    let taken: Vec<usize> = taken.iter().chain(kept.iter().flatten()).copied().collect();
+    let mut again = fill_slots(&open, team, &taken, load)?.into_iter();
+    Ok(kept
+        .into_iter()
+        .filter_map(|k| k.or_else(|| again.next()))
+        .collect())
 }
 
 /// The first slot that can't have an agent of its own together with those before it, when
@@ -416,5 +453,59 @@ mod tests {
             }
         }
         assert!(filled > 1000 && refused > 1000, "{filled} {refused}");
+    }
+
+    #[test]
+    fn law_filling_again_changes_only_the_slots_whose_agent_cant_review() {
+        let mut random = Random(0x1f83_d9ab_fb41_bd6b);
+        let (mut kept, mut replaced, mut refused) = (0, 0, 0);
+        for _ in 0..20_000 {
+            let team = random_team(&mut random);
+            let taken: Vec<usize> = (0..team.len()).filter(|_| random.below(4) == 0).collect();
+            let load: Vec<usize> = team.iter().map(|_| random.below(3)).collect();
+            // Nobody holds two saved slots. A saved agent may be gone, or have another role now.
+            let mut ids = [&NAMES[..], &["gone"]].concat();
+            let roles = random.some(&[&NAMES[..], &ROLES[..], &ROLES[..]].concat(), 4);
+            let slots: Vec<Assigned> = roles
+                .into_iter()
+                .map(|role| Assigned {
+                    role: role.into(),
+                    agent: ids.swap_remove(random.below(ids.len())).into(),
+                })
+                .collect();
+            let may_stay = |slot: &Assigned| {
+                let mut agents = (0..team.len()).filter(|i| !taken.contains(i));
+                agents.find(|&i| team[i].id == slot.agent && team[i].has_harness)
+            };
+            let stay: Vec<usize> = slots.iter().filter_map(may_stay).collect();
+            let open = slots.iter().filter(|s| may_stay(s).is_none());
+            let open: Vec<String> = open.map(|s| s.role.clone()).collect();
+            let out = [&taken[..], &stay[..]].concat();
+            let wanted = fill_by_trying_all(&open, &team, &out, &load);
+
+            let got = refill_slots(&slots, &team, &taken, |i| load[i]);
+            let Ok(agents) = got else {
+                refused += 1;
+                assert_eq!(wanted, None, "{slots:?} {taken:?}");
+                assert!(open.contains(&got.unwrap_err()), "{slots:?} {taken:?}");
+                continue;
+            };
+            assert_eq!(agents.len(), slots.len());
+            let mut again = Vec::new();
+            for (i, (slot, agent)) in slots.iter().zip(&agents).enumerate() {
+                assert!(!taken.contains(agent) && !agents[..i].contains(agent));
+                match may_stay(slot) {
+                    Some(saved) => assert_eq!(*agent, saved, "{slots:?} {taken:?}"),
+                    None => again.push(*agent),
+                }
+            }
+            kept += stay.len();
+            replaced += again.len();
+            assert_eq!(Some(again), wanted, "{slots:?} {taken:?} {load:?}");
+        }
+        assert!(
+            kept > 1000 && replaced > 1000 && refused > 1000,
+            "{kept} {replaced} {refused}"
+        );
     }
 }

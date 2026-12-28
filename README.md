@@ -486,8 +486,9 @@ reviewers = [
 - **A fixed reviewer** (a string) is one agent, by id, name or role. They are always asked, even about their own work. A role that two agents share is an error.
 - **A review slot** (a table) is one review by an agent Hakoniwa picks. Its `role` is an id or name, or else a role, which stands for every agent that has it as in a pool: extra roles count, case and a leading `/` make no difference, and the agent needs a harness. A missing or blank `role`, or any other key, is an error at startup.
 - **Who fills a slot** is never the author, a fixed reviewer of the stage, or the agent of another slot. Of those left, it is the one with the fewest of this pipeline's runs under way or waiting, and the first in `[[agents]]` on a tie. Someone busier gets it when a later slot could otherwise not be filled.
-- The slots are filled again at every review, so after a fix round someone else may look.
-- **Before anything runs,** `/pipeline` checks that the slots can be filled whoever does the work. Otherwise it doesn't start: `can't start: stage tdd: when Mina does the work, nobody is left to review it as security`. When you edit the config before a restart and nobody is left for a slot, the work waits for your `Y` / `N` like any review that didn't settle, with `nobody left to review it as security`.
+- **The same agents look again.** The slots are filled at the first review of a piece of work, and those agents also review it after a fix or nit round, and after a restart. So whoever blocked it checks the fix. Slots you edit in the config before a restart are only for work not reviewed yet, while names (fixed reviewers) count from the next review on.
+- After such an edit, a slot is filled again only when its agent is gone, has no harness, or is now a fixed reviewer or the author. The other slots keep theirs.
+- **Before anything runs,** `/pipeline` checks that the slots can be filled whoever does the work. Otherwise it doesn't start: `can't start: stage tdd: when Mina does the work, nobody is left to review it as security`. When you edit the config before a restart and nobody is left for a slot, the work waits for your `Y` / `N` like any review that didn't settle, with `nobody left to review it as security` (or `nobody left to review it`, when work already reviewed has no reviewer left at all).
 - `hakoniwa emit --role` doesn't change who works on a stage or reviews it.
 - **A peer's review can wait for their own work.** A run is never interrupted, and a ticket is in flight until its review settles. With two devs who review each other and `max_parallel = 2`, Mina has nothing to do from the end of her ticket until Kai's own ticket is done and Kai has reviewed hers. Set `max_parallel` above the pool's size, such as 3 here, and she starts another ticket meanwhile.
 - **Ask only one reviewer of a ticket to run the test suite.** They all work in the ticket's folder at the same time, so two suites can get in each other's way.
@@ -754,8 +755,8 @@ What happens in each pipeline is appended to `.hakoniwa/metrics.jsonl`, next to 
 
 | `kind` | When | Other fields |
 |---|---|---|
-| `started` | `/pipeline` starts | `input`, `from` (the stage it starts at), `stages` (each with `name`, `agents`, `reviewers`, `max_fix_rounds`, `nit_round`, `per_ticket` and `ship`) |
-| `run` | a run is handed to its agent | `tag`, `stage`, `ticket` (on a `per_ticket` stage), `agent`, `run_kind` (`work`, `review`, `fix` or `nits`), `round` (the fix round of a `fix`; for a `review`, one more than the fix rounds done; else 1) |
+| `started` | `/pipeline` starts | `input`, `from` (the stage it starts at), `stages` (each with `name`, `agents`, `reviewers` (the fixed ones), `review_roles` (its review slots' roles in order, left out when it has none), `max_fix_rounds`, `nit_round`, `per_ticket` and `ship`) |
+| `run` | a run is handed to its agent | `tag`, `stage`, `ticket` (on a `per_ticket` stage), `agent`, `run_kind` (`work`, `review`, `fix` or `nits`), `round` (the fix round of a `fix`; for a `review`, one more than the fix rounds done; else 1), `review_role` (the slot's role, for a review by the agent in a review slot) |
 | `verdict` | a reviewer answers | `tag` (its run's), `verdict` (`pass`, `pass_with_nits`, `block`, or `none` when the answer has none) |
 | `asked` | the pipeline asks you something | `stage`, `phase` (`gate`, `hold`, `unlisted`, `unlabelled` or `unshipped`) |
 | `answered` | you answer it | `answer` (`yes`, `no`, or `stopped` when `/pipeline stop` withdrew it) |
