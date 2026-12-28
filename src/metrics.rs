@@ -97,6 +97,7 @@ pub struct StageSetup {
     pub name: String,
     /// The ids of the agents that may work it.
     pub agents: Vec<String>,
+    /// The ids of its fixed reviewers. Whoever fills a review slot isn't known at the start.
     pub reviewers: Vec<String>,
     pub max_fix_rounds: u32,
     pub nit_round: bool,

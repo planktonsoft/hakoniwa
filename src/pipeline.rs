@@ -381,6 +381,17 @@ impl Review {
         })
     }
 
+    /// Who handed in some of the work, once for each time: its first result, a fix or the
+    /// answers to its nits.
+    pub fn authors(&self) -> impl Iterator<Item = &Speaker> {
+        self.exchanges.iter().filter_map(|turn| match turn {
+            Exchange::Work { by, .. } | Exchange::Fix { by, .. } | Exchange::Nits { by, .. } => {
+                by.as_ref()
+            }
+            Exchange::Review { .. } => None,
+        })
+    }
+
     /// Its nit round started, and the worker hasn't answered yet.
     fn answering_nits(&self) -> bool {
         self.nit_round && self.nit_answer().is_none()

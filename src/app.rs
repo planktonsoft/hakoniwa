@@ -483,6 +483,14 @@ pub struct App {
     ended_threads: Vec<StageThreads>,
 }
 
+/// Reads the role an agent goes by: its label now, or the one in the config.
+type RoleOf = fn(&IsometricAgent) -> &String;
+
+/// What a query names, without the spaces around it or its leading `@`.
+fn bare(query: &str) -> &str {
+    query.trim().trim_start_matches('@')
+}
+
 /// Does a typed command, given as its words. `false`: it isn't one this can do.
 type Command = fn(&mut App, &[&str]) -> bool;
 
@@ -996,11 +1004,16 @@ impl App {
     /// difference, but a leading `/` does: `@tdd` is not `@/tdd`, though the config lets one
     /// agent have only one of the two.
     pub fn resolve_agent(&self, query: &str) -> Result<usize, String> {
-        let q = query.trim().trim_start_matches('@');
+        self.resolve_by(query, |a| &a.role)
+    }
+
+    /// [`App::resolve_agent`], with `role_of` saying what an agent's `role` is.
+    fn resolve_by(&self, query: &str, role_of: RoleOf) -> Result<usize, String> {
+        let q = bare(query);
         if let Some(idx) = self.find_agent_index(q) {
             return Ok(idx);
         }
-        let by_role = self.agents_with_role(q);
+        let by_role = self.agents_with_role(q, role_of);
         match by_role[..] {
             [idx] => Ok(idx),
             [] => Err(format!("[warn] Unknown agent '{query}'")),
@@ -1018,9 +1031,9 @@ impl App {
     }
 
     /// The agents whose `role` this is, or, when it is nobody's, those with it as an extra role.
-    fn agents_with_role(&self, role: &str) -> Vec<usize> {
+    fn agents_with_role(&self, role: &str, role_of: RoleOf) -> Vec<usize> {
         let same = |r: &String| r.eq_ignore_ascii_case(role);
-        let by_role = self.agents_where(|a| same(&a.role));
+        let by_role = self.agents_where(|a| same(role_of(a)));
         if !by_role.is_empty() {
             return by_role;
         }
@@ -2150,7 +2163,7 @@ impl App {
     /// start with them.
     fn led_to_by<'a>(&self, stage: &'a PipelineStageConfig) -> Vec<(&'a String, Vec<usize>)> {
         let one = stage.role.iter();
-        let one = one.map(|who| (who, self.resolve_agent(who).into_iter().collect()));
+        let one = one.map(|who| (who, self.agent_called(who).into_iter().collect()));
         let team = self.team();
         let pool = stage.pool.iter();
         one.chain(pool.map(|who| (who, team::led_to(who, &team))))
@@ -2200,10 +2213,21 @@ impl App {
         }
     }
 
-    /// Like [`App::resolve_agent`], with the reason in a form to go on a sentence with.
+    /// The agent a stage names. Like [`App::resolve_agent`], but by the `role` in the config,
+    /// so a label from an event never changes who works or reviews. The reason is in a form to
+    /// go on a sentence with.
     fn agent_called(&self, query: &str) -> Result<usize, String> {
-        self.resolve_agent(query)
+        self.resolve_by(query, |a| &a.configured_role)
             .map_err(|e| e.trim_start_matches("[warn] ").to_string())
+    }
+
+    /// The role in `query`, when the config gives it to several agents, so that it names none
+    /// of them. It is read as [`App::agent_called`] reads it, and comes back [`bare`], to be
+    /// suggested in another form.
+    fn shared_role<'a>(&self, query: &'a str) -> Option<&'a str> {
+        let role = bare(query);
+        let agents = self.agents_with_role(role, |a| &a.configured_role);
+        (agents.len() > 1).then_some(role)
     }
 
     /// Who stands for stage `i`: its one agent or the first of its pool, or why there is none.
@@ -2228,10 +2252,10 @@ impl App {
     fn lone_worker(&self, stage: &PipelineStageConfig, role: &str) -> Result<usize, String> {
         let idx = self.agent_called(role).map_err(|why| {
             // Only a stage that works tickets can have a list.
-            if stage.per_ticket && self.agents_with_role(role).len() > 1 {
-                format!("{why}, or all with role = [\"{role}\"]")
-            } else {
-                why
+            let shared = self.shared_role(role).filter(|_| stage.per_ticket);
+            match shared {
+                Some(role) => format!("{why}, or all with role = [\"{role}\"]"),
+                None => why,
             }
         })?;
         let agent = &self.agents[idx];
@@ -2259,8 +2283,8 @@ impl App {
         self.budget_state() != BudgetState::NotSpent
     }
 
-    /// Checks every stage has an agent that can run it, and every reviewer exists.
-    /// Whether the stages from `first` on can run.
+    /// Whether the stages from `first` on can run: each has an agent for its work, its fixed
+    /// reviewers, and agents for its review slots.
     fn check_stages(&self, first: usize) -> Result<(), String> {
         if self.stages.is_empty() {
             return Err(
@@ -2275,13 +2299,55 @@ impl App {
         self.stage_agent(i)?;
         let stage = &self.stages[i];
         let mut reviewers = stage.reviewers.iter();
-        reviewers.try_for_each(|r| self.check_reviewer(&stage.name, r))
+        reviewers.try_for_each(|r| self.check_reviewer(&stage.name, r))?;
+        self.check_slots(i)
+    }
+
+    /// Whether stage `i`'s review slots can be filled whoever of its agents does the work.
+    fn check_slots(&self, i: usize) -> Result<(), String> {
+        let stage = &self.stages[i];
+        let fixed = self.fixed_reviewers(stage)?;
+        self.stage_workers(i)?.into_iter().try_for_each(|author| {
+            let filled = self.fill_slots(stage, &[author], &fixed);
+            filled.map(drop).map_err(|role| {
+                format!(
+                    "stage {}: when {} does the work, nobody is left to review it as {role}",
+                    stage.name, self.agents[author].name
+                )
+            })
+        })
+    }
+
+    /// The agents who always review a stage's work, in the order of its `reviewers`.
+    fn fixed_reviewers(&self, stage: &PipelineStageConfig) -> Result<Vec<usize>, String> {
+        let reviewers = stage.reviewers.iter();
+        reviewers.map(|r| self.agent_called(r)).collect()
+    }
+
+    /// Who fills a stage's review slots for work by `authors`, next to its `fixed` reviewers
+    /// (see [`team::fill_slots`]), or the role nobody is left for. The least busy are those
+    /// with the fewest of the pipeline's runs.
+    fn fill_slots<'a>(
+        &self,
+        stage: &'a PipelineStageConfig,
+        authors: &[usize],
+        fixed: &[usize],
+    ) -> Result<Vec<usize>, &'a str> {
+        let taken = [authors, fixed].concat();
+        let load = |i: usize| {
+            let chain = self.chain.as_ref();
+            chain.map_or(0, |c| c.load(&self.agents[i].id))
+        };
+        team::fill_slots(&stage.review_slots, &self.team(), &taken, load)
     }
 
     fn check_reviewer(&self, stage: &str, reviewer: &str) -> Result<(), String> {
-        let idx = self
-            .agent_called(reviewer)
-            .map_err(|e| format!("stage {stage} reviewer: {e}"))?;
+        let idx = self.agent_called(reviewer).map_err(|e| {
+            let slot = self.shared_role(reviewer).map_or_else(String::new, |role| {
+                format!(", or have one picked with {{ role = \"{role}\" }}")
+            });
+            format!("stage {stage} reviewer: {e}{slot}")
+        })?;
         let agent = &self.agents[idx];
         if agent.harness.is_none() {
             return Err(format!(
@@ -2508,7 +2574,7 @@ impl App {
     /// One that isn't there, on a stage that is skipped, goes by what the config calls it.
     fn stage_setup(&self, stage: &PipelineStageConfig) -> StageSetup {
         let id = |idx: usize| self.agents[idx].id.clone();
-        let reviewer = |who: &String| self.resolve_agent(who).map_or_else(|_| who.clone(), id);
+        let reviewer = |who: &String| self.agent_called(who).map_or_else(|_| who.clone(), id);
         let mut seen = HashSet::new();
         let agents = self
             .led_to_by(stage)
@@ -4074,7 +4140,7 @@ impl App {
     /// A piece of the stage's own work is done: its reviewers look at it next.
     fn work_done(&mut self, ticket: Option<u64>) {
         let Some(chain) = &self.chain else { return };
-        if self.stages[chain.stage].reviewers.is_empty() {
+        if !self.stages[chain.stage].reviewed() {
             return self.check_settled();
         }
         self.start_review(ticket);
@@ -4082,30 +4148,87 @@ impl App {
 
     /// Asks the stage's reviewers about a piece of its work.
     fn start_review(&mut self, ticket: Option<u64>) {
+        let Some(stage) = self.stage().cloned() else {
+            return;
+        };
+        let Some(prompt) = self.open_review_round(&stage, ticket) else {
+            return;
+        };
+        match self.fixed_reviewers(&stage) {
+            Ok(fixed) => self.ask_reviewers(&stage, &fixed, ticket, &prompt),
+            Err(why) => self.fail_stage(why),
+        }
+    }
+
+    /// Asks the `fixed` reviewers, then whoever fills the stage's review slots. When nobody is
+    /// left for a slot, as after a config edit before a restart, nobody is asked and the work
+    /// waits for you.
+    fn ask_reviewers(
+        &mut self,
+        stage: &PipelineStageConfig,
+        fixed: &[usize],
+        ticket: Option<u64>,
+        prompt: &str,
+    ) {
+        let slots = match self.fill_slots(stage, &self.authors(ticket), fixed) {
+            Ok(slots) => slots,
+            Err(role) => return self.hold(ticket, format!("nobody left to review it as {role}")),
+        };
+        for &idx in fixed {
+            self.ask_reviewer(idx, "review", ticket, prompt);
+        }
+        for (idx, role) in slots.into_iter().zip(&stage.review_slots) {
+            self.ask_reviewer(idx, &format!("review ({role})"), ticket, prompt);
+        }
+    }
+
+    /// Clears the last round's reviews of a piece of the stage's work, and gives the prompt
+    /// for the reviewers of the next.
+    fn open_review_round(
+        &mut self,
+        stage: &PipelineStageConfig,
+        ticket: Option<u64>,
+    ) -> Option<String> {
         let what = self.unit_what(ticket);
         let base = self.review_base(ticket);
-        let Some(chain) = &mut self.chain else { return };
+        let chain = self.chain.as_mut()?;
         if ticket.is_none() {
             chain.phase = Phase::Review;
         }
-        let stage = self.stages[chain.stage].clone();
-        let Some((result, review)) = chain.unit_mut(ticket) else {
-            return;
-        };
+        let (result, review) = chain.unit_mut(ticket)?;
         review.findings.clear();
         let result = result.clone().unwrap_or_default();
         let rounds = review.rounds;
         self.chain_changed = true;
-        let nits = crate::pipeline::NitRound::of(&stage, review);
+        let nits = crate::pipeline::NitRound::of(stage, review);
         let note = base.map_or(String::new(), |b| {
             format!("\n\n{}", crate::pipeline::ship_review_note(&b))
         }) + &self.plans_note(ticket);
-        let prompt =
-            crate::pipeline::review_prompt(&stage.name, &what, &result, rounds, nits) + &note;
-        let mut reviewers = stage.reviewers.iter();
-        if let Err(why) = reviewers.try_for_each(|r| self.ask_reviewer(r, ticket, &prompt)) {
-            self.fail_stage(why);
-        }
+        let prompt = crate::pipeline::review_prompt(&stage.name, &what, &result, rounds, nits);
+        Some(prompt + &note)
+    }
+
+    /// Who may not fill a review slot for a piece of the stage's work, as its author: everyone
+    /// who handed in some of it, and whoever its next fix goes to. They differ when the config
+    /// was edited before a restart.
+    fn authors(&self, ticket: Option<u64>) -> Vec<usize> {
+        let review = self.review_of(ticket).into_iter();
+        let handed_in: Vec<&Speaker> = review.flat_map(|r| r.authors()).collect();
+        let mut authors = self.agents_where(|a| handed_in.iter().any(|by| by.is(&a.id, &a.name)));
+        authors.extend(self.worker(ticket));
+        authors
+    }
+
+    /// Leaves a piece of the stage's work to you, for `why`.
+    fn hold(&mut self, ticket: Option<u64>, why: String) {
+        let label = self.unit_label(ticket);
+        let unit = self.chain.as_mut().and_then(|c| c.unit_mut(ticket));
+        let Some((_, review)) = unit else { return };
+        review.held = Some(why.clone());
+        self.chain_changed = true;
+        let worker = self.worker(ticket).ok();
+        self.pipeline_log(worker, format!("{label}: {why}; you decide"));
+        self.check_settled();
     }
 
     /// On a ship stage the ticket's work sits on top of the ticket before's branch.
@@ -4115,20 +4238,14 @@ impl App {
         chain.base_branch()
     }
 
-    fn ask_reviewer(
-        &mut self,
-        reviewer: &str,
-        ticket: Option<u64>,
-        prompt: &str,
-    ) -> Result<(), String> {
-        let idx = self.agent_called(reviewer)?;
+    /// Asks an agent to review a piece of the stage's work. The log calls it `task`.
+    fn ask_reviewer(&mut self, idx: usize, task: &str, ticket: Option<u64>, prompt: &str) {
         let label = self.unit_label(ticket);
         let name = self.agents[idx].name.clone();
-        self.pipeline_log(Some(idx), format!("{label} review → {name}"));
+        self.pipeline_log(Some(idx), format!("{label} {task} → {name}"));
         let (folder, env) = (self.work_folder(ticket), self.ticket_env(ticket));
         let prompt = prompt.to_string();
         self.dispatch_stage_run(idx, prompt, RunKind::Review, ticket, folder, env);
-        Ok(())
     }
 
     /// Every reviewer answered about a piece of the stage's work: it passes, goes back to
@@ -4148,10 +4265,7 @@ impl App {
                 review.passed = true;
                 format!("{label}: review passed")
             }
-            NextStep::Hold(why) => {
-                review.held = Some(why.clone());
-                format!("{label}: {why}; you decide")
-            }
+            NextStep::Hold(why) => return self.hold(ticket, why),
             NextStep::Fix(blocking) => {
                 return self.send_back(ticket, &blocking, max);
             }
@@ -9413,6 +9527,264 @@ reviewers = ["ren"]
         app.stages.insert(0, skipped);
         let recorded: Vec<Vec<String>> = agents(&mut app);
         assert_eq!(recorded[0], ["ops", "mina", "kai"]);
+    }
+
+    /// The team of a `role_pool_app` and Tara (`qa`, and `security` as an extra role), with one
+    /// stage: `tdd`, whose `[[pipeline]]` entry goes on with `stage`.
+    fn slot_app(stage: &str) -> App {
+        let tara = "[[agents]]\nid = \"tara\"\nname = \"Tara\"\nrole = \"qa\"\n\
+                    roles = [\"security\"]\nharness = \"claude\"\n";
+        let stage = format!("[[pipeline]]\nname = \"tdd\"\n{stage}");
+        let mut app = role_pool_app(r#""mina""#, &format!("{tara}{stage}"));
+        app.stages.remove(0);
+        app.pipeline.remove(0);
+        app
+    }
+
+    /// Who the runs the app asked for go to, by id, in the order it asked.
+    fn asked(app: &mut App) -> Vec<String> {
+        runs_asked(app).into_iter().map(|run| run.0).collect()
+    }
+
+    /// A restart of the pipeline in `app`, with the config edited to `new_app` meanwhile.
+    fn restarted_with(app: &mut App, mut new_app: App) -> App {
+        new_app.resume_pipeline(app.take_chain_change().unwrap().unwrap());
+        new_app
+    }
+
+    #[test]
+    fn review_slots_go_to_others_than_the_author_the_fixed_reviewers_and_each_other() {
+        let mut app = slot_app(
+            r#"
+role = "mina"
+reviewers = [{ role = "/Dev" }, "ren", { role = "qa" }]
+"#,
+        );
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "mina", "Login added.");
+        assert_eq!(asked(&mut app), ["ren", "kai", "tara"]);
+        for line in [
+            "[Pipeline] tdd review → Ren",
+            "[Pipeline] tdd review (Dev) → Kai",
+            "[Pipeline] tdd review (qa) → Tara",
+        ] {
+            assert!(has_log(&app, line), "{line}");
+        }
+    }
+
+    #[test]
+    fn two_tickets_under_review_at_once_go_to_two_idle_reviewers() {
+        let mut app = slot_app(
+            r#"
+role = ["dev"]
+per_ticket = true
+reviewers = [{ role = "qa" }]
+"#,
+        );
+        // Kai is `qa` too, but at work on #2 when #1 needs its review, and then its author.
+        list_tickets_up_to(&mut app, 2);
+        ready_all(&mut app);
+        let work = runs_with_folders(&mut app);
+        finish(&mut app, "mina", &run_of(&work, "mina").0, true, "Did 1.");
+        finish(&mut app, "kai", &run_of(&work, "kai").0, true, "Did 2.");
+        assert!(has_log(&app, "[Pipeline] #1 Work review (qa) → Ren"));
+        assert!(has_log(&app, "[Pipeline] #2 Work review (qa) → Tara"));
+        assert_eq!(asked(&mut app), ["ren", "tara"]);
+    }
+
+    #[test]
+    fn devs_of_a_pool_review_each_others_tickets() {
+        let mut app = slot_app(
+            r#"
+role = ["dev"]
+per_ticket = true
+reviewers = [{ role = "dev" }]
+"#,
+        );
+        list_tickets_up_to(&mut app, 2);
+        ready_all(&mut app);
+        let work = runs_with_folders(&mut app);
+        finish(&mut app, "mina", &run_of(&work, "mina").0, true, "Did 1.");
+        assert_eq!(asked(&mut app), ["kai"]);
+        finish(&mut app, "kai", &run_of(&work, "kai").0, true, "Did 2.");
+        assert_eq!(asked(&mut app), ["mina"]);
+    }
+
+    #[test]
+    fn a_stage_where_an_author_would_leave_a_slot_empty_doesnt_start() {
+        for (stage, author, role) in [
+            // Tara is the only one for security, so she can't review her own ticket.
+            (
+                "role = [\"mina\", \"tara\"]\nper_ticket = true\n\
+                 reviewers = [{ role = \"security\" }]",
+                "Tara",
+                "security",
+            ),
+            (
+                "role = \"mina\"\nreviewers = [\"tara\", { role = \"qa\" }, { role = \"security\" }]",
+                "Mina",
+                "security",
+            ),
+            (
+                "role = \"mina\"\nreviewers = [{ role = \"ops\" }]",
+                "Mina",
+                "ops",
+            ),
+        ] {
+            let mut app = slot_app(stage);
+            command(&mut app, "/pipeline add login");
+            assert!(app.chain.is_none(), "{stage}");
+            let said = format!(
+                "[Pipeline] can't start: stage tdd: when {author} does the work, \
+                 nobody is left to review it as {role}"
+            );
+            assert!(has_log(&app, &said), "{}", app.last_log());
+        }
+    }
+
+    #[test]
+    fn a_slot_nobody_can_fill_after_a_config_edit_holds_the_work_for_you() {
+        let edited = r#"
+role = "mina"
+reviewers = ["ren", "tara", { role = "security" }]
+"#;
+        let mut app = slot_app("role = \"mina\"\nreviewers = [{ role = \"security\" }]");
+        command(&mut app, "/pipeline add login");
+        let mut app = restarted_with(&mut app, slot_app(edited));
+        step(&mut app, "mina", "Login added.");
+        assert!(runs_asked(&mut app).is_empty(), "nobody is asked");
+        let why = "nobody left to review it as security";
+        assert!(has_log(&app, &format!("[Pipeline] tdd: {why}; you decide")));
+        let asks = app.current_approval().unwrap().summary.clone();
+        assert!(asks.contains(why), "{asks}");
+        app.approve(true);
+        assert!(app.chain.is_none(), "your Y goes on");
+        assert_eq!(statuses(&app), [Done]);
+    }
+
+    #[test]
+    fn a_ticket_nobody_can_review_after_a_config_edit_is_held_while_others_go_on() {
+        let stage = |slot: &str| {
+            slot_app(&format!(
+                "role = [\"mina\", \"tara\"]\nper_ticket = true\nreviewers = [{{ role = \"{slot}\" }}]"
+            ))
+        };
+        let mut app = stage("qa");
+        list_tickets_up_to(&mut app, 2);
+        ready_all(&mut app);
+        let mut app = restarted_with(&mut app, stage("security"));
+        ready_all(&mut app);
+        let work = runs_with_folders(&mut app);
+        finish(&mut app, "tara", &run_of(&work, "tara").0, true, "Did 2.");
+        assert!(asked(&mut app).is_empty());
+        assert_eq!(app.approval_count(), 0, "#1 is still out");
+        finish(&mut app, "mina", &run_of(&work, "mina").0, true, "Did 1.");
+        step(&mut app, "tara", PASS);
+        let asks = app.current_approval().unwrap().summary.clone();
+        assert!(
+            asks.contains("#2 Work: nobody left to review it as security"),
+            "{asks}"
+        );
+    }
+
+    #[test]
+    fn whoever_did_the_work_doesnt_review_it_after_a_config_edit_gives_the_stage_to_another() {
+        let stage = |who: &str| {
+            slot_app(&format!(
+                "role = \"{who}\"\nreviewers = [{{ role = \"qa\" }}]"
+            ))
+        };
+        let mut app = stage("ren");
+        command(&mut app, "/pipeline add login");
+        // Ren's run goes on, though the stage is Kai's now.
+        let mut app = restarted_with(&mut app, stage("kai"));
+        step(&mut app, "ren", "Login added.");
+        assert_eq!(asked(&mut app), ["tara"]);
+    }
+
+    #[test]
+    fn slots_work_on_a_ship_stage_without_a_pool() {
+        let mut app = ship_app();
+        app.stages[1].reviewers.clear();
+        app.stages[1].review_slots = vec!["security".into()];
+        let work = up_to_first_ticket(&mut app);
+        finish(&mut app, "dev", &work.2, true, "Login fixed.");
+        step(&mut app, "sec", "No test.\nVerdict: block");
+        assert!(has_log(
+            &app,
+            "[Pipeline] #9 Fix login review (security) → Kai"
+        ));
+        step(&mut app, "dev", "Test added.");
+        step(&mut app, "sec", PASS);
+        assert_eq!(ship_asked(&mut app).1.ticket, "#9");
+    }
+
+    #[test]
+    fn a_fixed_reviewer_in_the_pool_reviews_every_ticket_their_own_too() {
+        let mut app = slot_app(
+            r#"
+role = ["mina", "kai"]
+per_ticket = true
+reviewers = ["kai"]
+"#,
+        );
+        list_tickets_up_to(&mut app, 2);
+        ready_all(&mut app);
+        let work = runs_with_folders(&mut app);
+        finish(&mut app, "mina", &run_of(&work, "mina").0, true, "Did 1.");
+        finish(&mut app, "kai", &run_of(&work, "kai").0, true, "Did 2.");
+        assert_eq!(asked(&mut app), ["kai", "kai"]);
+        assert!(has_log(&app, "[Pipeline] #2 Work review → Kai"));
+    }
+
+    #[test]
+    fn a_fixed_reviewers_role_that_two_share_is_an_error_that_suggests_a_slot() {
+        let mut app = slot_app("role = \"mina\"\nreviewers = [\"qa\"]");
+        command(&mut app, "/pipeline add login");
+        assert!(app.chain.is_none());
+        let said = "[Pipeline] can't start: stage tdd reviewer: 'qa' matches Ren, Tara; \
+                    name one of them, or have one picked with { role = \"qa\" }";
+        assert!(has_log(&app, said), "{}", app.last_log());
+
+        let mut app = slot_app("role = \"mina\"\nreviewers = [\" @qa \"]");
+        command(&mut app, "/pipeline add login");
+        let slot = "have one picked with { role = \"qa\" }";
+        assert!(app.last_log().contains(slot), "{}", app.last_log());
+
+        let mut app = slot_app("role = \"mina\"\nreviewers = [\"nobody\"]");
+        command(&mut app, "/pipeline add login");
+        assert!(!app.last_log().contains("{ role"), "{}", app.last_log());
+    }
+
+    #[test]
+    fn a_new_role_label_during_a_pipeline_doesnt_change_who_reviews() {
+        let stage = "role = \"dev\"\nreviewers = [\"security\", { role = \"qa\" }]";
+        let mut app = slot_app(stage);
+        // One dev, so the stage can name the role.
+        app.agents[1].configured_role = "ops".into();
+        app.agents[1].role = "ops".into();
+        for (agent, label) in [
+            ("mina", "resting"),
+            ("kai", "dev"),
+            ("ren", "security"),
+            ("tara", "resting"),
+        ] {
+            app.apply_event(event(&format!(r#"{{"agent":"{agent}","role":"{label}"}}"#)));
+        }
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "mina", "Login added.");
+        // Kai, `/qa` as an extra role, comes before Ren in the team.
+        assert_eq!(asked(&mut app), ["tara", "kai"]);
+    }
+
+    #[test]
+    fn a_pipelines_start_records_only_the_fixed_reviewers() {
+        let mut app = slot_app("role = \"mina\"\nreviewers = [{ role = \"dev\" }, \"REN\"]");
+        command(&mut app, "/pipeline add login");
+        let Event::Started { stages, .. } = app.take_pipeline_events().remove(0).event else {
+            panic!("no start");
+        };
+        assert_eq!(stages[0].reviewers, ["ren"]);
     }
 
     #[test]
