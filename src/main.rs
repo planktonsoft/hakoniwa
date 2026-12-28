@@ -34,6 +34,7 @@ mod tickets;
 mod tui;
 mod ui;
 mod usage;
+mod why;
 mod worktrees;
 
 use std::{

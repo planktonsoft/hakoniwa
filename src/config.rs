@@ -325,6 +325,9 @@ pub struct PipelineStageConfig {
     /// fixes, then commit, push and open it) before the next starts, each on a branch
     /// stacked on the one before.
     pub ship: bool,
+    /// With `ship`: ask the stage's agent for a short Why, which each ticket's pull request
+    /// shows (see [`crate::why`]).
+    pub why: bool,
     /// The fixed reviewers: agents (ids, names or roles) that always review the stage's
     /// result before it moves on.
     pub reviewers: Vec<String>,
@@ -382,6 +385,7 @@ impl PipelineStageConfig {
             gate: false,
             per_ticket: false,
             ship: false,
+            why: false,
             reviewers: Vec::new(),
             review_slots: Vec::new(),
             max_fix_rounds: DEFAULT_FIX_ROUNDS,
@@ -1159,6 +1163,7 @@ const STAGE_KEYS: &[Key<PipelineStageConfig>] = &[
         Ok(())
     },
     read_ship,
+    read_why,
     read_role,
     read_max_parallel,
     |o, t, scope| {
@@ -1296,6 +1301,17 @@ fn read_ship(stage: &mut PipelineStageConfig, tbl: &Table, scope: &str) -> Resul
     if stage.ship && !stage.per_ticket {
         return Err(ConfigError::new(format!(
             "{scope}.ship needs per_ticket = true: it opens a pull request per ticket"
+        )));
+    }
+    Ok(())
+}
+
+fn read_why(stage: &mut PipelineStageConfig, tbl: &Table, scope: &str) -> Result<(), ConfigError> {
+    put(&mut stage.why, opt_bool(tbl, "why")?);
+    if stage.why && !stage.ship {
+        return Err(ConfigError::new(format!(
+            "{scope}.why needs ship = true: stage '{}' opens no pull request to show it in",
+            stage.name
         )));
     }
     Ok(())
@@ -2184,6 +2200,22 @@ status = "failed"
         let slots = stage_with(slots).unwrap();
         assert!(slots.reviewed() && slots.nit_round);
         assert_eq!(slots.max_fix_rounds, 1);
+    }
+
+    #[test]
+    fn a_why_is_off_by_default_and_only_for_a_stage_that_ships() {
+        let why = |body: &str| stage_with(body).map(|stage| stage.why);
+        let ships = "per_ticket = true\nship = true\n";
+        assert_eq!(why(ships), Ok(false));
+        assert_eq!(why(&format!("{ships}why = true")), Ok(true));
+        assert_eq!(why("why = false"), Ok(false), "it asks for nothing");
+        for body in ["why = true", "per_ticket = true\nwhy = true"] {
+            let refused = why(body).unwrap_err();
+            let named = "pipeline[0].why needs ship = true: stage 'x' opens no pull request";
+            assert!(refused.contains(named), "{refused}");
+        }
+        let typed = why(&format!("{ships}why = \"yes\"")).unwrap_err();
+        assert!(typed.contains("'why' to be a boolean"), "{typed}");
     }
 
     #[test]
