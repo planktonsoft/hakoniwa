@@ -1065,6 +1065,13 @@ impl PipelineState {
             || self.waiting.iter().chain(&self.parked).any(works)
     }
 
+    /// How many of the pipeline's runs an agent has that haven't ended, of any kind, those
+    /// waiting for a worktree included.
+    pub fn load(&self, id: &str) -> usize {
+        let runs = self.waiting.iter().chain(&self.parked);
+        runs.filter(|run| run.agent == id).count()
+    }
+
     pub fn ticket(&self, n: u64) -> Option<&TicketRun> {
         self.tickets.iter().flatten().find(|t| t.ticket.number == n)
     }
@@ -2913,6 +2920,22 @@ mod tests {
         assert!(!s.is_working("kai"));
         assert!(!s.is_working("ren"));
         assert!(s.is_working("sol"));
+    }
+
+    #[test]
+    fn an_agents_load_is_its_runs_of_any_kind_out_or_waiting_for_a_worktree() {
+        let run = |agent: &str, kind: RunKind| Pending {
+            tag: String::new(),
+            agent: agent.into(),
+            prompt: String::new(),
+            kind: Some(kind),
+            ticket: Some(1),
+            folder: None,
+        };
+        let mut s = PipelineState::new("work");
+        s.waiting = vec![run("mina", RunKind::Review), run("kai", RunKind::Work)];
+        s.parked = vec![run("mina", RunKind::Fix)];
+        assert_eq!(["mina", "kai", "ren"].map(|id| s.load(id)), [2, 1, 0]);
     }
 
     #[test]

@@ -27,6 +27,7 @@ use crate::{
     short_paths::Folders,
     skills::{Skill, SkillIndex},
     studio_renderer::{IsometricAgent, WALK_SPEED},
+    team::{self, Member, Worker},
     tickets::TicketList,
     usage::{BudgetState, Cost, Tokens, UsageDelta, UsageTotal},
     worktrees::{Base, Cleaned, Failure, Integrated, Ready, WorktreeAnswer},
@@ -2140,11 +2141,26 @@ impl App {
     }
 
     fn assigned_to(&self, i: usize) -> Vec<usize> {
-        let workers = self.stages.get(i).map(PipelineStageConfig::workers);
-        let workers = workers.unwrap_or_default().into_iter();
-        workers
-            .filter_map(|who| self.resolve_agent(&who).ok())
+        let entries = self.stages.get(i).map(|stage| self.led_to_by(stage));
+        let entries = entries.into_iter().flatten();
+        entries.flat_map(|(_, agents)| agents).collect()
+    }
+
+    /// Each entry of a stage's `role`, and who it leads to, whether or not the stage could
+    /// start with them.
+    fn led_to_by<'a>(&self, stage: &'a PipelineStageConfig) -> Vec<(&'a String, Vec<usize>)> {
+        let one = stage.role.iter();
+        let one = one.map(|who| (who, self.resolve_agent(who).into_iter().collect()));
+        let team = self.team();
+        let pool = stage.pool.iter();
+        one.chain(pool.map(|who| (who, team::led_to(who, &team))))
             .collect()
+    }
+
+    /// The agents as the config describes them.
+    fn team(&self) -> Vec<Member<'_>> {
+        let agents = self.agents.iter();
+        agents.map(IsometricAgent::as_member).collect()
     }
 
     /// The stage the chain is on.
@@ -2190,48 +2206,39 @@ impl App {
             .map_err(|e| e.trim_start_matches("[warn] ").to_string())
     }
 
-    /// Who does stage `i`: its agent's index, or why there is none.
+    /// Who stands for stage `i`: its one agent or the first of its pool, or why there is none.
     fn stage_agent(&self, i: usize) -> Result<usize, String> {
-        let stage = &self.stages[i];
-        let role = stage
-            .role
-            .as_deref()
-            .ok_or_else(|| format!("stage {} has no role", stage.name))?;
-        let idx = self
-            .agent_called(role)
-            .map_err(|e| format!("stage {}: {e}", stage.name))?;
-        if self.agents[idx].harness.is_none() {
-            return Err(format!(
-                "stage {}: {} has no harness to run it",
-                stage.name, self.agents[idx].name
-            ));
-        }
-        Ok(idx)
+        let workers = self.stage_workers(i)?;
+        let first = workers.first().copied();
+        first.ok_or_else(|| format!("stage {} has no role", self.stages[i].name))
     }
 
-    /// Who may work stage `i`'s tickets: its pool, or its one agent.
+    /// Who may work stage `i`'s tickets: its pool, or its one agent. A stage without a `role`
+    /// has nobody.
     fn stage_workers(&self, i: usize) -> Result<Vec<usize>, String> {
         let stage = &self.stages[i];
-        let mut out = Vec::new();
-        for who in stage.workers() {
-            let idx = self
-                .agent_called(&who)
-                .map_err(|e| format!("stage {}: {e}", stage.name))?;
-            if self.agents[idx].harness.is_none() {
-                return Err(format!(
-                    "stage {}: {} has no harness to run it",
-                    stage.name, self.agents[idx].name
-                ));
+        let workers = match &stage.role {
+            Some(role) => self.lone_worker(stage, role).map(|idx| vec![idx]),
+            None => team::expand(&stage.pool, &self.team()),
+        };
+        workers.map_err(|why| format!("stage {}: {why}", stage.name))
+    }
+
+    /// The one agent of a stage whose `role` isn't a list.
+    fn lone_worker(&self, stage: &PipelineStageConfig, role: &str) -> Result<usize, String> {
+        let idx = self.agent_called(role).map_err(|why| {
+            // Only a stage that works tickets can have a list.
+            if stage.per_ticket && self.agents_with_role(role).len() > 1 {
+                format!("{why}, or all with role = [\"{role}\"]")
+            } else {
+                why
             }
-            if out.contains(&idx) {
-                return Err(format!(
-                    "stage {}: its role list names {} twice",
-                    stage.name, self.agents[idx].name
-                ));
-            }
-            out.push(idx);
+        })?;
+        let agent = &self.agents[idx];
+        if agent.harness.is_none() {
+            return Err(format!("{} has no harness to run it", agent.name));
         }
-        Ok(out)
+        Ok(idx)
     }
 
     /// Whether the current stage works its tickets in parallel (a pool or `max_parallel`).
@@ -2266,7 +2273,6 @@ impl App {
 
     fn check_stage(&self, i: usize) -> Result<(), String> {
         self.stage_agent(i)?;
-        self.stage_workers(i)?;
         let stage = &self.stages[i];
         let mut reviewers = stage.reviewers.iter();
         reviewers.try_for_each(|r| self.check_reviewer(&stage.name, r))
@@ -2501,14 +2507,22 @@ impl App {
     /// `stage` as `metrics.jsonl` describes it. An agent goes by its id, as it does in a run.
     /// One that isn't there, on a stage that is skipped, goes by what the config calls it.
     fn stage_setup(&self, stage: &PipelineStageConfig) -> StageSetup {
-        let id = |who: &String| {
-            let found = self.resolve_agent(who);
-            found.map_or_else(|_| who.clone(), |idx| self.agents[idx].id.clone())
-        };
+        let id = |idx: usize| self.agents[idx].id.clone();
+        let reviewer = |who: &String| self.resolve_agent(who).map_or_else(|_| who.clone(), id);
+        let mut seen = HashSet::new();
+        let agents = self
+            .led_to_by(stage)
+            .into_iter()
+            .flat_map(|(who, agents)| match agents[..] {
+                [] => vec![who.clone()],
+                _ => agents.into_iter().map(id).collect(),
+            })
+            .filter(|agent| seen.insert(agent.clone()))
+            .collect();
         StageSetup {
             name: stage.name.clone(),
-            agents: stage.workers().iter().map(id).collect(),
-            reviewers: stage.reviewers.iter().map(id).collect(),
+            agents,
+            reviewers: stage.reviewers.iter().map(reviewer).collect(),
             max_fix_rounds: stage.max_fix_rounds,
             nit_round: stage.nit_round,
             per_ticket: stage.per_ticket,
@@ -3492,9 +3506,26 @@ impl App {
         let (Some(chain), Some(ticket)) = (&self.chain, self.next_ticket()) else {
             return Ok(None);
         };
-        let mut workers = self.stage_workers(chain.stage)?.into_iter();
-        let free = workers.find(|&idx| !chain.is_working(&self.agents[idx].id));
-        Ok(free.map(|idx| (idx, ticket.clone())))
+        let pool = self.stage_workers(chain.stage)?;
+        if !self.has_room(pool.len()) {
+            return Ok(None);
+        }
+        let worker = |agent: usize| {
+            let id = &self.agents[agent].id;
+            Worker {
+                agent,
+                on_ticket: chain.is_working(id),
+                load: chain.load(id),
+            }
+        };
+        let pool: Vec<Worker> = pool.into_iter().map(worker).collect();
+        Ok(team::next_worker(&pool).map(|idx| (idx, ticket.clone())))
+    }
+
+    /// Whether another ticket may be in flight on a parallel stage worked by `workers` agents.
+    fn has_room(&self, workers: usize) -> bool {
+        self.pool()
+            .is_some_and(|(stage, tickets)| in_flight(stage, tickets) < stage.ticket_limit(workers))
     }
 
     /// The parallel stage the chain is on, and its tickets once they are listed.
@@ -3506,8 +3537,8 @@ impl App {
     /// The next ticket a pool may start. Once the budget is spent, what is out finishes, and
     /// the rest wait for you once it has.
     fn next_ticket(&self) -> Option<&Ticket> {
-        let (stage, tickets) = self.pool()?;
-        if in_flight(stage, tickets) >= stage.ticket_limit() || self.budget_spent() {
+        let (_, tickets) = self.pool()?;
+        if self.budget_spent() {
             return None;
         }
         let next = tickets.iter().find(|t| t.untouched());
@@ -9191,16 +9222,197 @@ role = "rev"
         assert_eq!(worktrees_asked(&mut app).len(), 2, "both tickets start");
     }
 
+    /// A `tdd` stage with this `role`, and `more` at the end of the config. The agents are
+    /// Mina (`dev`), Kai (`/dev`, and `/qa` as an extra role) and Ren (`qa`), the reviewer.
+    fn role_pool_app(role: &str, more: &str) -> App {
+        let toml = format!(
+            r#"
+[worktrees]
+
+[[agents]]
+id = "mina"
+name = "Mina"
+role = "dev"
+harness = "claude"
+
+[[agents]]
+id = "kai"
+name = "Kai"
+role = "/dev"
+roles = ["/qa"]
+harness = "claude"
+
+[[agents]]
+id = "ren"
+name = "Ren"
+role = "qa"
+harness = "claude"
+
+[[pipeline]]
+name = "tdd"
+role = {role}
+skill = "tdd"
+per_ticket = true
+reviewers = ["ren"]
+{more}"#
+        );
+        let mut app = App::from_config(&StudioConfig::parse_toml(&toml).unwrap());
+        app.set_project_dir(PathBuf::from("/work"));
+        app
+    }
+
+    /// Starts the pipeline of a `role_pool_app` on tickets #1 to #`count`.
+    fn list_tickets_up_to(app: &mut App, count: u64) {
+        command(app, "/pipeline the backlog");
+        let list = list_asked(app).unwrap_or_else(|| panic!("no list: {}", app.last_log()));
+        let tickets: Vec<Ticket> = (1..=count).map(|n| ticket(n, "Work")).collect();
+        app.apply_ticket_list(&list, Ok(tickets.into()));
+    }
+
+    /// Who took each ticket, by id, in the order of the tickets.
+    fn takers(app: &App) -> Vec<Option<&str>> {
+        let tickets = app.chain.as_ref().unwrap().tickets.iter().flatten();
+        tickets.map(|t| t.agent.as_deref()).collect()
+    }
+
     #[test]
-    fn a_pool_that_names_one_agent_twice_is_refused() {
-        let mut app = pool_app("");
-        app.stages[1].pool = vec!["dev".into(), "Mina".into()];
-        command(&mut app, "/pipeline build the parser");
+    fn a_pool_given_as_a_role_works_a_ticket_with_each_agent_that_has_it() {
+        let mut app = role_pool_app(r#"["dev"]"#, "");
+        list_tickets_up_to(&mut app, 3);
+        assert_eq!(ready_all(&mut app), [1, 2], "two devs, two tickets");
+        assert_eq!(takers(&app), [Some("mina"), Some("kai"), None]);
+    }
+
+    #[test]
+    fn a_pool_given_as_a_role_leaves_out_an_agent_without_a_harness() {
+        let art = "[[agents]]\nid = \"art\"\nname = \"Art\"\nrole = \"dev\"\n";
+        let mut app = role_pool_app(r#"["dev"]"#, art);
+        list_tickets_up_to(&mut app, 4);
+        assert_eq!(ready_all(&mut app), [1, 2], "Art takes no ticket");
+        assert_eq!(takers(&app), [Some("mina"), Some("kai"), None, None]);
+    }
+
+    #[test]
+    fn an_agent_a_pool_leads_to_twice_counts_once() {
+        for role in [r#"["mina", "Mina "]"#, r#"["qa", "/qa"]"#] {
+            let toml = format!(
+                "[worktrees]\n[[pipeline]]\nname = \"a\"\nper_ticket = true\nrole = {role}"
+            );
+            let said = StudioConfig::parse_toml(&toml).unwrap_err().to_string();
+            assert!(said.contains("twice"), "the same entry again: {said}");
+        }
+        let mut app = role_pool_app(r#"["kai", "dev"]"#, "");
+        list_tickets_up_to(&mut app, 3);
+        assert_eq!(ready_all(&mut app), [1, 2]);
+        assert_eq!(takers(&app), [Some("kai"), Some("mina"), None]);
+    }
+
+    #[test]
+    fn the_first_agent_of_the_expanded_pool_stands_for_the_stage() {
+        let mut app = role_pool_app(r#"["/QA", "dev"]"#, "gate = true");
+        command(&mut app, "/pipeline the backlog");
+        assert!(has_log(&app, "[Pipeline] tdd → Kai"), "{}", app.last_log());
+        let list = list_asked(&mut app).unwrap();
+        app.apply_ticket_list(&list, Ok(vec![].into()));
+        assert_eq!(app.approvals[0].agent_idx, Some(1), "Kai asks at the gate");
+    }
+
+    #[test]
+    fn a_pool_entry_that_nobody_can_work_for_stops_the_start() {
+        let more = "[[agents]]\nid = \"art\"\nname = \"Art\"\nrole = \"design\"\n";
+        for (role, why) in [
+            (
+                r#"["dev", "ops"]"#,
+                "'ops' in its role list is no agent, nor a role of one with a harness",
+            ),
+            (
+                r#"["dev", "design"]"#,
+                "'design' in its role list is no agent, nor a role of one with a harness",
+            ),
+            (
+                r#"["dev", "Art"]"#,
+                "'Art' in its role list has no harness to run it",
+            ),
+        ] {
+            let mut app = role_pool_app(role, more);
+            command(&mut app, "/pipeline the backlog");
+            assert!(app.chain.is_none());
+            let said = format!("[Pipeline] can't start: stage tdd: {why}");
+            assert!(has_log(&app, &said), "{}", app.last_log());
+        }
+    }
+
+    #[test]
+    fn a_role_two_agents_share_is_one_stage_agent_only_as_a_list() {
+        let shared =
+            "[[agents]]\nid = \"tara\"\nname = \"Tara\"\nrole = \"qa\"\nharness = \"claude\"\n";
+        let mut app = role_pool_app(r#""qa""#, shared);
+        command(&mut app, "/pipeline the backlog");
         assert!(app.chain.is_none());
+        let why = "[Pipeline] can't start: stage tdd: 'qa' matches Ren, Tara; name one of them";
         assert!(has_log(
             &app,
-            "[Pipeline] can't start: stage tdd: its role list names Mina twice"
+            &format!("{why}, or all with role = [\"qa\"]")
         ));
+
+        // A stage that is one run can't have a list.
+        app.stages[0].per_ticket = false;
+        command(&mut app, "/pipeline the backlog");
+        assert!(has_log(&app, why), "{}", app.last_log());
+    }
+
+    #[test]
+    fn the_next_ticket_goes_to_an_idle_agent_before_one_busy_with_a_review() {
+        let mut app = role_pool_app(r#"["dev"]"#, "");
+        app.stages[0].reviewers = vec!["mina".into()];
+        list_tickets_up_to(&mut app, 3);
+        ready_all(&mut app);
+        let runs = runs_with_folders(&mut app);
+        finish(&mut app, "mina", &run_of(&runs, "mina").0, true, "Did 1.");
+        let (review, _) = run_of(&runs_with_folders(&mut app), "mina");
+        finish(&mut app, "kai", &run_of(&runs, "kai").0, true, "Did 2.");
+        // Both devs are free once #1 has passed, but Mina still has #2 to review.
+        finish(&mut app, "mina", &review, true, "Fine.\nVerdict: pass");
+        assert_eq!(takers(&app), [Some("mina"), Some("kai"), Some("kai")]);
+    }
+
+    #[test]
+    fn a_new_role_label_during_a_pipeline_doesnt_change_the_pool() {
+        let mut app = role_pool_app(r#"["dev"]"#, "");
+        app.apply_event(event(r#"{"agent":"kai","role":"resting"}"#));
+        app.apply_event(event(r#"{"agent":"ren","role":"dev"}"#));
+        list_tickets_up_to(&mut app, 3);
+        app.apply_event(event(r#"{"agent":"mina","role":"resting"}"#));
+        assert_eq!(takers(&app), [Some("mina"), Some("kai"), None]);
+        ready_all(&mut app);
+        let (one, _) = run_of(&runs_with_folders(&mut app), "mina");
+        finish(&mut app, "mina", &one, true, "Did 1.");
+        let (review, _) = run_of(&runs_with_folders(&mut app), "ren");
+        finish(&mut app, "ren", &review, true, "Fine.\nVerdict: pass");
+        assert_eq!(takers(&app), [Some("mina"), Some("kai"), Some("mina")]);
+    }
+
+    #[test]
+    fn a_pipelines_start_records_the_ids_of_the_expanded_pool() {
+        let agents = |app: &mut App| {
+            command(app, "/pipeline --from tdd the backlog");
+            match app.take_pipeline_events().remove(0).event {
+                Event::Started { stages, .. } => stages.into_iter().map(|s| s.agents).collect(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let mut app = role_pool_app(r#"["qa", "Kai", "dev"]"#, "");
+        let recorded: Vec<Vec<String>> = agents(&mut app);
+        assert_eq!(recorded, [["kai", "ren", "mina"]]);
+
+        // On a skipped stage, an entry that leads to nobody stays as the config has it.
+        let mut app = role_pool_app(r#"["dev"]"#, "");
+        let mut skipped = app.stages[0].clone();
+        skipped.name = "old".into();
+        skipped.pool = vec!["ops".into(), "dev".into()];
+        app.stages.insert(0, skipped);
+        let recorded: Vec<Vec<String>> = agents(&mut app);
+        assert_eq!(recorded[0], ["ops", "mina", "kai"]);
     }
 
     #[test]

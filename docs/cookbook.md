@@ -247,6 +247,8 @@ per_ticket = true
 reviewers = ["ren"]
 ```
 
+The list can also name a role: `role = ["dev"]` is every agent with the role `dev` and a harness, so a new dev joins without a change to the stage.
+
 A ticket whose run fails doesn't stop the others: when they are all in, the approval bar lists what failed, and `Y` goes on without it. `[studio] max_parallel_runs` caps how many runs go at once across the whole office (half your cores unless you set it), and `[studio] budget_usd` stops new tickets and fix rounds once it is spent.
 
 Then the stage merges the tickets' branches, in ticket order, in `.worktrees/integration`, and runs your full suite there. A QA stage after it runs in that worktree too, so it checks all the tickets together:

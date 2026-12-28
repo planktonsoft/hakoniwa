@@ -481,7 +481,7 @@ A `per_ticket` stage can work your `ready-for-agent` issues in four ways:
 | `per_ticket` | one at a time | the agent's folder | all the changes in that folder |
 | + `ship` | one at a time | the agent's folder | stacked pull requests |
 | + `[worktrees]` | one at a time | its own worktree | a branch per ticket, or stacked pull requests with `ship` |
-| + `[worktrees]` and a pool (`role = ["mina", "kai"]`) | several at once | its own worktree | the tickets merged and tested on `hakoniwa/integration`, plus a separate pull request each with `ship` |
+| + `[worktrees]` and a pool (`role = ["mina", "kai"]` or `role = ["dev"]`) | several at once | its own worktree | the tickets merged and tested on `hakoniwa/integration`, plus a separate pull request each with `ship` |
 
 To work one issue rather than the whole backlog, name it: `/pipeline #67`, `/pipeline start issue 67`, `/pipeline issues 12 and 14`, or a link to it. The stage then runs the named issues that are labelled `ready-for-agent`, and the labelled issues filed directly under them: GitHub sub-issues, or issues whose body has the parent under a `## Parent` heading or in a line starting `Part of #67`. A named issue with no such ticket is looked up, and the log warns why it can't be worked:
 
@@ -681,18 +681,22 @@ PORT = "{port_base}"
 
 ### Several agents on one stage (`role = [...]`)
 
-With `[worktrees]`, a `per_ticket` stage can have a **pool**: a list of agents, each working one ticket at a time, in its own worktree.
+With `[worktrees]`, a `per_ticket` stage can have a **pool**: a list of agents or roles, each agent working one ticket at a time, in its own worktree.
 
 ```toml
 [[pipeline]]
 name = "tdd"
-role = ["mina", "kai"]   # the pool; Mina, the first, stands for the stage in the log and at its gate
+role = ["dev"]           # the pool: every dev with a harness; or name them: ["mina", "kai"]
 skill = "tdd"
 per_ticket = true
-max_parallel = 2         # tickets in flight at once (default: the pool's size)
+max_parallel = 2         # tickets in flight at once (default: how many agents the pool has)
 reviewers = ["ren"]
 ```
 
+- **Who is in the pool.** Each entry is an agent's id or name, or else a role. A role stands for every agent that has it as its `role` or one of its `roles` in `hakoniwa.toml` and has a harness, in the order of `[[agents]]`. Case and a leading `/` make no difference, so `dev` also means a `/dev` agent. `hakoniwa emit --role` doesn't change the pool. An agent that several entries lead to counts once, but the same entry written twice is an error. `/pipeline` doesn't start when an entry leads to nobody or names an agent without a harness.
+- The first agent of the pool stands for the stage in the log and at its gate.
+- `role = "dev"`, not a list, still means one agent, and is an error when two share the role.
+- **Who takes the next ticket:** of the pool's agents not working on one, the one with the fewest of this pipeline's runs under way or waiting, and the first in the pool on a tie. So an idle dev goes before one busy with a review. `/run` prompts don't count.
 - Tickets start in order, while a pool agent is free and fewer than `max_parallel` are in flight. A ticket is in flight from its start until its review settles. Its agent is free again once its work run ends, so it can take the next ticket while a reviewer looks at the last one.
 - Fix rounds go back to the agent that did the ticket, and wait behind whatever that agent is doing.
 - One ticket's failure doesn't stop the others. A failed work or fix run, a failed setup or no free ports takes that ticket out, and the log says why. Its worktree and branch stay. A failed review run counts as no verdict. Once everything is in, the approval bar lists the failed and held tickets: `Y` goes on without what failed, `N` stops the chain.
