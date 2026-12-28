@@ -27,7 +27,7 @@ use crate::{
     short_paths::Folders,
     skills::{Skill, SkillIndex},
     studio_renderer::{IsometricAgent, WALK_SPEED},
-    team::{self, Assigned, Member, Worker},
+    team::{self, Assigned, Member, ReviewSlot, Worker},
     tickets::TicketList,
     usage::{BudgetState, Cost, Tokens, UsageDelta, UsageTotal},
     worktrees::{Base, Cleaned, Failure, Integrated, Ready, WorktreeAnswer},
@@ -2334,8 +2334,8 @@ impl App {
         fixed: &[usize],
     ) -> Result<Vec<usize>, &'a str> {
         let taken = [authors, fixed].concat();
-        let load = |i| self.load(i);
-        team::fill_slots(&stage.review_slots, &self.team(), &taken, load)
+        let roles: Vec<&str> = stage.review_slots.iter().map(|s| s.role.as_str()).collect();
+        team::fill_slots(&roles, &self.team(), &taken, |i| self.load(i))
     }
 
     /// How many of the pipeline's runs agent `idx` has that haven't ended.
@@ -2592,7 +2592,7 @@ impl App {
             name: stage.name.clone(),
             agents,
             reviewers: stage.reviewers.iter().map(reviewer).collect(),
-            review_roles: stage.review_slots.clone(),
+            review_roles: stage.review_slots.iter().map(|s| s.role.clone()).collect(),
             max_fix_rounds: stage.max_fix_rounds,
             nit_round: stage.nit_round,
             per_ticket: stage.per_ticket,
@@ -4161,24 +4161,25 @@ impl App {
         let Some(stage) = self.stage().cloned() else {
             return;
         };
-        let Some(prompt) = self.open_review_round(&stage, ticket) else {
+        let Some(prompt_for) = self.open_review_round(&stage, ticket) else {
             return;
         };
         match self.fixed_reviewers(&stage) {
-            Ok(fixed) => self.ask_reviewers(&stage, &fixed, ticket, &prompt),
+            Ok(fixed) => self.ask_reviewers(&stage, &fixed, ticket, prompt_for),
             Err(why) => self.fail_stage(why),
         }
     }
 
     /// Asks the `fixed` reviewers, then whoever fills the work's review slots, and keeps those
-    /// for its later rounds. When nobody is left for a slot, or there is no reviewer at all, as
+    /// for its later rounds. `prompt_for` gives each one's prompt, from the slot they fill if
+    /// they fill one. When nobody is left for a slot, or there is no reviewer at all, as
     /// after a config edit before a restart, nobody is asked and the work waits for you.
     fn ask_reviewers(
         &mut self,
         stage: &PipelineStageConfig,
         fixed: &[usize],
         ticket: Option<u64>,
-        prompt: &str,
+        prompt_for: impl Fn(Option<&ReviewSlot>) -> String,
     ) {
         let slots = match self.slots_of_round(stage, fixed, ticket) {
             Ok(slots) => slots,
@@ -4187,22 +4188,23 @@ impl App {
         // Before anyone is asked: each run is recorded with the role its agent reviews as.
         self.assign_slots(ticket, &slots);
         for &idx in fixed {
-            self.ask_reviewer(idx, "review", ticket, prompt);
+            self.ask_reviewer(idx, "review", ticket, prompt_for(None));
         }
-        for (idx, role) in slots {
-            self.ask_reviewer(idx, &format!("review ({role})"), ticket, prompt);
+        for (idx, slot) in slots {
+            let task = format!("review ({})", slot.role);
+            self.ask_reviewer(idx, &task, ticket, prompt_for(Some(&slot)));
         }
     }
 
     /// Who reviews a piece of the stage's work in its next round next to the `fixed` reviewers,
-    /// each with the role of the slot they fill (see [`App::slot_agents`]). `Err` says that
+    /// each with the slot they fill (see [`App::slot_agents`]). `Err` says that
     /// nobody is left for a slot, or to review the work at all.
     fn slots_of_round(
         &self,
         stage: &PipelineStageConfig,
         fixed: &[usize],
         ticket: Option<u64>,
-    ) -> Result<Vec<(usize, String)>, String> {
+    ) -> Result<Vec<(usize, ReviewSlot)>, String> {
         let slots = self
             .slot_agents(stage, fixed, ticket)
             .map_err(|role| format!("nobody left to review it as {role}"))?;
@@ -4213,7 +4215,7 @@ impl App {
     }
 
     /// The agent for each review slot of a piece of the stage's work in its next round, with
-    /// the slot's role, or the role nobody is left for. None is a `fixed` reviewer. Its first
+    /// the slot, or the role nobody is left for. None is a `fixed` reviewer. Its first
     /// review fills the slots the stage has in the config. Later ones go to the same agents,
     /// whatever slots the config has now, and only a slot whose agent can't review any more is
     /// filled again (see [`team::refill_slots`]).
@@ -4222,7 +4224,7 @@ impl App {
         stage: &PipelineStageConfig,
         fixed: &[usize],
         ticket: Option<u64>,
-    ) -> Result<Vec<(usize, String)>, String> {
+    ) -> Result<Vec<(usize, ReviewSlot)>, String> {
         let authors = self.authors(ticket);
         let Some(saved) = self.review_of(ticket).and_then(|r| r.slots()) else {
             let agents = self.fill_slots(stage, &authors, fixed)?;
@@ -4230,14 +4232,14 @@ impl App {
         };
         let taken = [&authors, fixed].concat();
         let agents = team::refill_slots(saved, &self.team(), &taken, |i| self.load(i))?;
-        let roles = saved.iter().map(|slot| slot.role.clone());
-        Ok(agents.into_iter().zip(roles).collect())
+        let slots = saved.iter().map(|a| a.slot.clone());
+        Ok(agents.into_iter().zip(slots).collect())
     }
 
     /// Keeps who fills the review slots of a piece of the stage's work, by id.
-    fn assign_slots(&mut self, ticket: Option<u64>, slots: &[(usize, String)]) {
-        let assigned = slots.iter().map(|(idx, role)| Assigned {
-            role: role.clone(),
+    fn assign_slots(&mut self, ticket: Option<u64>, slots: &[(usize, ReviewSlot)]) {
+        let assigned = slots.iter().map(|(idx, slot)| Assigned {
+            slot: slot.clone(),
             agent: self.agents[*idx].id.clone(),
         });
         let assigned = assigned.collect();
@@ -4247,13 +4249,13 @@ impl App {
         }
     }
 
-    /// Clears the last round's reviews of a piece of the stage's work, and gives the prompt
-    /// for the reviewers of the next.
+    /// Clears the last round's reviews of a piece of the stage's work, and gives what makes the
+    /// prompt of each reviewer of the next, from the slot they fill if they fill one.
     fn open_review_round(
         &mut self,
         stage: &PipelineStageConfig,
         ticket: Option<u64>,
-    ) -> Option<String> {
+    ) -> Option<impl Fn(Option<&ReviewSlot>) -> String + use<>> {
         let what = self.unit_what(ticket);
         let base = self.review_base(ticket);
         let chain = self.chain.as_mut()?;
@@ -4269,8 +4271,10 @@ impl App {
         let note = base.map_or(String::new(), |b| {
             format!("\n\n{}", crate::pipeline::ship_review_note(&b))
         }) + &self.plans_note(ticket);
-        let prompt = crate::pipeline::review_prompt(&stage.name, &what, &result, rounds, nits);
-        Some(prompt + &note)
+        let stage = stage.name.clone();
+        Some(move |slot: Option<&ReviewSlot>| {
+            crate::pipeline::review_prompt(&stage, &what, &result, rounds, nits, slot) + &note
+        })
     }
 
     /// Who may not fill a review slot for a piece of the stage's work, as its author: everyone
@@ -4304,12 +4308,11 @@ impl App {
     }
 
     /// Asks an agent to review a piece of the stage's work. The log calls it `task`.
-    fn ask_reviewer(&mut self, idx: usize, task: &str, ticket: Option<u64>, prompt: &str) {
+    fn ask_reviewer(&mut self, idx: usize, task: &str, ticket: Option<u64>, prompt: String) {
         let label = self.unit_label(ticket);
         let name = self.agents[idx].name.clone();
         self.pipeline_log(Some(idx), format!("{label} {task} → {name}"));
         let (folder, env) = (self.work_folder(ticket), self.ticket_env(ticket));
-        let prompt = prompt.to_string();
         self.dispatch_stage_run(idx, prompt, RunKind::Review, ticket, folder, env);
     }
 
@@ -9606,14 +9609,25 @@ reviewers = ["ren"]
         app
     }
 
+    /// A review slot without a prompt.
+    fn slot(role: &str) -> ReviewSlot {
+        ReviewSlot {
+            role: role.into(),
+            prompt: None,
+        }
+    }
+
     /// Who the runs the app asked for go to, by id, in the order it asked.
     fn asked(app: &mut App) -> Vec<String> {
         runs_asked(app).into_iter().map(|run| run.0).collect()
     }
 
-    /// A restart of the pipeline in `app`, with the config edited to `new_app` meanwhile.
+    /// A restart of the pipeline in `app`, with the config edited to `new_app` meanwhile. The
+    /// state goes through JSON, as in `pipeline.json`, so a field that isn't saved is lost here
+    /// too.
     fn restarted_with(app: &mut App, mut new_app: App) -> App {
-        new_app.resume_pipeline(app.take_chain_change().unwrap().unwrap());
+        let saved = serde_json::to_string(&app.take_chain_change().unwrap().unwrap()).unwrap();
+        new_app.resume_pipeline(serde_json::from_str(&saved).unwrap());
         new_app
     }
 
@@ -9771,7 +9785,7 @@ reviewers = ["ren", "tara", { role = "security" }]
     fn slots_work_on_a_ship_stage_without_a_pool() {
         let mut app = ship_app();
         app.stages[1].reviewers.clear();
-        app.stages[1].review_slots = vec!["security".into()];
+        app.stages[1].review_slots = vec![slot("security")];
         let work = up_to_first_ticket(&mut app);
         finish(&mut app, "dev", &work.2, true, "Login fixed.");
         step(&mut app, "sec", "No test.\nVerdict: block");
@@ -9874,11 +9888,150 @@ reviewers = ["kai"]
         answer_all(&mut app, &["kai", "tara"], BLOCK);
         let mut edited = slot_app(slots);
         // Nobody is `ops`: were the config's slots used, the work would be held.
-        edited.stages[0].review_slots = vec!["ops".into()];
+        edited.stages[0].review_slots = vec![slot("ops")];
         edit(&mut edited);
         let mut app = restarted_with(&mut app, edited);
         step(&mut app, "mina", "Test added.");
         app
+    }
+
+    /// Whom the app just asked to review, by id, each with the paragraph of their prompt that
+    /// says what to look at.
+    fn focuses(app: &mut App) -> Vec<(String, Option<String>)> {
+        let focus = |prompt: &str| {
+            let mut paragraphs = prompt.split("\n\n");
+            let focus = paragraphs.find(|p| p.starts_with("Review it as "));
+            focus.map(String::from)
+        };
+        let runs = runs_asked(app).into_iter();
+        runs.map(|(who, prompt, _)| (who, focus(&prompt))).collect()
+    }
+
+    /// `agent` was asked to look at what `focus` says, or at nothing in particular.
+    fn told(agent: &str, focus: Option<&str>) -> (String, Option<String>) {
+        (agent.into(), focus.map(String::from))
+    }
+
+    #[test]
+    fn each_slots_reviewer_is_told_what_their_own_slot_asks_for() {
+        let mut app = slot_app(
+            r#"
+role = "mina"
+reviewers = [
+  "ren",
+  { role = "dev", prompt = "Check the tests." },
+  { role = "security", prompt = "Check paths." },
+]
+"#,
+        );
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "mina", "Login added.");
+        let dev = "Review it as dev: Check the tests. \
+                   Something else that must be fixed still blocks.";
+        let security = "Review it as security: Check paths. \
+                        Something else that must be fixed still blocks.";
+        assert_eq!(
+            focuses(&mut app),
+            [
+                told("ren", None),
+                told("kai", Some(dev)),
+                told("tara", Some(security))
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cookbooks_cross_functional_team_loads_and_each_ticket_gets_its_three_reviews() {
+        let cookbook = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/cookbook.md");
+        let cookbook = std::fs::read_to_string(cookbook).unwrap();
+        let example = cookbook
+            .split("### A cross-functional team\n")
+            .nth(1)
+            .unwrap();
+        let toml = example.split("```toml\n").nth(1).unwrap();
+        let toml = toml.split("```").next().unwrap();
+        let mut app = App::from_config(&StudioConfig::parse_toml(toml).unwrap());
+
+        list_tickets_up_to(&mut app, 1);
+        ready_all(&mut app);
+        step(&mut app, "mina", "Did 1.");
+        let told = focuses(&mut app);
+        let who: Vec<&str> = told.iter().map(|(who, _)| who.as_str()).collect();
+        assert_eq!(who, ["kai", "ren", "tara"]);
+        for ((_, focus), role) in told.iter().zip(["dev", "qa", "security"]) {
+            let focus = focus.as_deref().unwrap();
+            assert!(
+                focus.starts_with(&format!("Review it as {role}: ")),
+                "{focus}"
+            );
+        }
+        assert!(app.stages[0].ship);
+    }
+
+    #[test]
+    fn a_slots_reviewer_is_told_the_same_after_a_fix_a_nit_round_and_a_restart() {
+        let stage = |prompt: &str| {
+            slot_app(&format!(
+                "role = \"mina\"\nnit_round = true\n\
+                 reviewers = [{{ role = \"security\", prompt = \"{prompt}\" }}]"
+            ))
+        };
+        let same = "Review it as security: Check paths. \
+                    Something else that must be fixed still blocks.";
+        let mut app = stage("Check paths.");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "mina", "Login added.");
+        // The config is edited before each restart: during a review, a fix and a nit round.
+        let edited = || stage("Check spelling.");
+        for (verdict, answer) in [
+            (BLOCK, "Test added."),
+            ("Typo.\nVerdict: pass with nits", "Renamed."),
+        ] {
+            let mut again = restarted_with(&mut app, edited());
+            assert_eq!(focuses(&mut again), [told("tara", Some(same))]);
+            app = restarted_with(&mut again, edited());
+            step(&mut app, "tara", verdict);
+            app = restarted_with(&mut app, edited());
+            step(&mut app, "mina", answer);
+        }
+        assert_eq!(focuses(&mut app), [told("tara", Some(same))]);
+    }
+
+    #[test]
+    fn a_slot_filled_again_keeps_its_prompt() {
+        let stage = "role = \"mina\"\n\
+                     reviewers = [{ role = \"qa\", prompt = \"Check the criteria.\" }]";
+        let mut app = slot_app(stage);
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "mina", "Login added.");
+        step(&mut app, "kai", BLOCK);
+        let mut without_kai = slot_app(&stage.replace("criteria", "spelling"));
+        without_kai.agents[1].harness = None;
+        let mut app = restarted_with(&mut app, without_kai);
+        step(&mut app, "mina", "Test added.");
+        let same = "Review it as qa: Check the criteria. \
+                    Something else that must be fixed still blocks.";
+        assert_eq!(focuses(&mut app), [told("ren", Some(same))]);
+    }
+
+    #[test]
+    fn slots_saved_before_they_had_prompts_load_without_one() {
+        let mut app = slot_app("role = \"mina\"\nreviewers = [{ role = \"security\" }]");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "mina", "Login added.");
+        step(&mut app, "tara", BLOCK);
+        let saved = app.take_chain_change().unwrap().unwrap();
+        let json = serde_json::to_value(saved).unwrap();
+        // As the version before wrote it, which a slot without a prompt still is.
+        let before = serde_json::json!([{ "role": "security", "agent": "tara" }]);
+        assert_eq!(json["assigned"], before);
+        let mut app = slot_app(
+            "role = \"mina\"\n\
+             reviewers = [{ role = \"security\", prompt = \"Check paths.\" }]",
+        );
+        app.resume_pipeline(serde_json::from_value(json).unwrap());
+        step(&mut app, "mina", "Test added.");
+        assert_eq!(focuses(&mut app), [told("tara", None)]);
     }
 
     #[test]

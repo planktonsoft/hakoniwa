@@ -13,7 +13,7 @@ use ratatui::style::Color;
 use serde::{Deserialize, Serialize};
 use toml_edit::{Document, Item, Table, TableLike};
 
-use crate::team::role_key;
+use crate::team::{ReviewSlot, role_key};
 
 pub const DEFAULT_CONFIG_PATH: &str = "hakoniwa.toml";
 pub const DEFAULT_EVENTS_PATH: &str = ".hakoniwa/events.jsonl";
@@ -328,9 +328,9 @@ pub struct PipelineStageConfig {
     /// The fixed reviewers: agents (ids, names or roles) that always review the stage's
     /// result before it moves on.
     pub reviewers: Vec<String>,
-    /// `reviewers = [{ role = "dev" }]`: the review slots, each the id, name or role of who may
-    /// fill it. Hakoniwa picks the agents (see [`crate::team::fill_slots`]).
-    pub review_slots: Vec<String>,
+    /// `reviewers = [{ role = "dev" }]`: the review slots. Hakoniwa picks the agents who fill
+    /// them (see [`crate::team::fill_slots`]).
+    pub review_slots: Vec<ReviewSlot>,
     /// How often a reviewer's `Verdict: block` sends the work back to the stage's agent
     /// before you decide at a gate.
     pub max_fix_rounds: u32,
@@ -1179,8 +1179,8 @@ const STAGE_KEYS: &[Key<PipelineStageConfig>] = &[
     },
 ];
 
-/// A stage's `key`, which can't be blank.
-fn stage_text(tbl: &Table, key: &str, scope: &str) -> Result<Option<String>, ConfigError> {
+/// The `key` of a stage or of one of its review slots, which can't be blank.
+fn stage_text(tbl: &dyn TableLike, key: &str, scope: &str) -> Result<Option<String>, ConfigError> {
     not_blank(opt_str(tbl, key)?, || {
         format!("{scope}.{key} is empty; give a value or leave it out")
     })
@@ -1219,8 +1219,8 @@ fn read_reviewer(
         let agent = agent.trim_start_matches('@').to_string();
         stage.reviewers.push(agent);
     } else if let Some(slot) = entry.as_inline_table() {
-        let role = slot_role(slot, &format!("{scope}.reviewers[{i}]"))?;
-        stage.review_slots.push(role);
+        let slot = review_slot(slot, &format!("{scope}.reviewers[{i}]"))?;
+        stage.review_slots.push(slot);
     } else {
         return Err(ConfigError::new(not_reviewers(scope)));
     }
@@ -1234,11 +1234,23 @@ fn not_reviewers(scope: &str) -> String {
     )
 }
 
-/// The role of a review slot, without the `@` or `/` it may be written with.
+/// A review slot: `{ role = "security", prompt = "Check paths." }`, where `prompt` may be left
+/// out.
+fn review_slot(slot: &dyn TableLike, scope: &str) -> Result<ReviewSlot, ConfigError> {
+    only_keys(slot, scope, &["role", "prompt"])?;
+    Ok(ReviewSlot {
+        role: slot_role(slot, scope)?,
+        prompt: stage_text(slot, "prompt", scope)?.map(|p| p.trim().to_string()),
+    })
+}
+
+/// The role of a review slot, without the `@`, `/` and spaces it may be written with at its
+/// start, in any order.
 fn slot_role(slot: &dyn TableLike, scope: &str) -> Result<String, ConfigError> {
-    only_keys(slot, scope, &["role"])?;
     let role = req_str(slot, "role", scope)?;
-    let bare = role.trim().trim_start_matches(['/', '@']);
+    let bare = role
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '/' | '@'))
+        .trim_end();
     if bare.is_empty() {
         return Err(empty_field(scope, "role"));
     }
@@ -2154,11 +2166,18 @@ status = "failed"
     #[test]
     fn a_stages_reviewers_can_mix_fixed_ones_and_slots() {
         let mixed = stage_with(
-            r#"reviewers = ["@ren", { role = "dev" }, "Kai", { role = " @/security " }]"#,
+            r#"reviewers = ["@ren", { role = "dev" }, "Kai", { role = " @/security ", prompt = " Check paths. " }]"#,
         )
         .unwrap();
         assert_eq!(mixed.reviewers, ["ren", "Kai"]);
-        assert_eq!(mixed.review_slots, ["dev", "security"]);
+        let slot = |role: &str, prompt: Option<&str>| ReviewSlot {
+            role: role.into(),
+            prompt: prompt.map(String::from),
+        };
+        assert_eq!(
+            mixed.review_slots,
+            [slot("dev", None), slot("security", Some("Check paths."))]
+        );
 
         // Slots alone make a reviewed stage too.
         let slots = "reviewers = [{ role = \"qa\" }]\nmax_fix_rounds = 1\nnit_round = true";
@@ -2185,14 +2204,36 @@ status = "failed"
             ),
             (r#"[{ role = 1 }]"#, "'role' to be a string"),
             (
-                r#"[{ role = "qa", prompt = "Look hard." }]"#,
-                "unknown key 'pipeline[0].reviewers[0].prompt' (expected role)",
+                r#"[{ role = "qa", prompt = " \n" }]"#,
+                "pipeline[0].reviewers[0].prompt is empty; give a value or leave it out",
+            ),
+            (
+                r#"[{ role = "qa", prompt = 1 }]"#,
+                "'prompt' to be a string",
+            ),
+            (
+                r#"[{ role = "qa", skill = "tdd" }]"#,
+                "unknown key 'pipeline[0].reviewers[0].skill' (expected role or prompt)",
             ),
             (r#"["ren", 1]"#, list),
             (r#"{ role = "qa" }"#, list),
         ] {
             let said = stage_with(&format!("reviewers = {reviewers}")).unwrap_err();
             assert!(said.contains(why), "{reviewers}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_slots_role_needs_a_name_after_its_spaces_ats_and_slashes() {
+        let slot = |role: &str| stage_with(&format!("reviewers = [{{ role = \"{role}\" }}]"));
+        for blank in ["@", "/", "@ /", "/ @", " / / ", "@/ @ /"] {
+            let said = slot(blank).unwrap_err();
+            let why = "'pipeline[0].reviewers[0].role' cannot be empty";
+            assert!(said.contains(why), "{blank:?}: {said}");
+        }
+        for named in ["@ security", " / @security "] {
+            let stage = slot(named).unwrap();
+            assert_eq!(stage.review_slots[0].role, "security", "{named:?}");
         }
     }
 
@@ -2760,7 +2801,7 @@ APP_PORT = "{port_base}"
             stage.name
         );
         let who = stage.role.iter().chain(&stage.reviewers);
-        for target in who.chain(&stage.review_slots) {
+        for target in who.chain(stage.review_slots.iter().map(|slot| &slot.role)) {
             assert!(
                 has_runnable_agent(cfg, target),
                 "{}: stage '{}' references '{}' without a matching runnable agent",
