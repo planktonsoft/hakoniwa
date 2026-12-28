@@ -9284,6 +9284,15 @@ reviewers = ["ren"]
     }
 
     #[test]
+    fn a_pool_given_as_a_role_leaves_out_an_agent_without_a_harness() {
+        let art = "[[agents]]\nid = \"art\"\nname = \"Art\"\nrole = \"dev\"\n";
+        let mut app = role_pool_app(r#"["dev"]"#, art);
+        list_tickets_up_to(&mut app, 4);
+        assert_eq!(ready_all(&mut app), [1, 2], "Art takes no ticket");
+        assert_eq!(takers(&app), [Some("mina"), Some("kai"), None, None]);
+    }
+
+    #[test]
     fn an_agent_a_pool_leads_to_twice_counts_once() {
         for role in [r#"["mina", "Mina "]"#, r#"["qa", "/qa"]"#] {
             let toml = format!(

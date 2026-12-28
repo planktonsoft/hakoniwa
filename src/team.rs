@@ -22,14 +22,17 @@ pub struct Worker {
     pub load: usize,
 }
 
-/// A role as roles are compared: case and a leading `/` make no difference.
+/// A role as roles are compared: ASCII case, spaces around it and a leading `/` make no
+/// difference.
 pub fn role_key(role: &str) -> String {
     role.trim().trim_start_matches('/').to_ascii_lowercase()
 }
 
 /// Who one entry of a pool leads to, as places in `team`: the agent with that id or name,
 /// harness or not, or else every agent that has it as a role and has a harness, in the
-/// team's order.
+/// team's order. An id or name is the same in any ASCII case, and the first agent in the team
+/// wins when several match. A role is the same in any ASCII case, with or without spaces
+/// around it or a leading `/`.
 pub fn led_to(entry: &str, team: &[Member]) -> Vec<usize> {
     let called = |m: &Member| [m.id, m.name].iter().any(|n| n.eq_ignore_ascii_case(entry));
     if let Some(agent) = team.iter().position(called) {
@@ -45,8 +48,10 @@ pub fn led_to(entry: &str, team: &[Member]) -> Vec<usize> {
 }
 
 /// The agents of a pool, as places in `team`: those its entries lead to, in the order of the
-/// entries, each agent once. An entry that leads to nobody, or names an agent without a
-/// harness, is an error.
+/// entries, each agent once. An entry is an agent's id or name, in any ASCII case (the first
+/// agent in the team wins), or else a role, which leads to all who have it and a harness, in
+/// the team's order; ASCII case, spaces around a role and a leading `/` make no difference.
+/// An entry that leads to nobody, or names an agent without a harness, is an error.
 pub fn expand(entries: &[String], team: &[Member]) -> Result<Vec<usize>, String> {
     let mut pool = Vec::new();
     for entry in entries {
@@ -106,17 +111,35 @@ mod tests {
 
     const NAMES: [&str; 5] = ["mina", "kai", "ren", "tara", "sam"];
     /// `kai` is an agent's id too.
-    const ROLES: [&str; 6] = ["dev", "/dev", "QA", "/qa", "security", "kai"];
+    const ROLES: [&str; 7] = ["dev", "/dev", " Dev ", "QA", "/qa", "security", "kai"];
 
     fn random_team(random: &mut Random) -> Vec<Member<'static>> {
         let size = 1 + random.below(NAMES.len());
         let member = |&id: &&'static str| Member {
             id,
-            name: id,
+            // Perhaps another agent's id or name too: the first in the team wins.
+            name: NAMES[random.below(NAMES.len())],
             roles: random.some(&ROLES, 3),
             has_harness: random.below(4) > 0,
         };
         NAMES[..size].iter().map(member).collect()
+    }
+
+    /// Who `entry` should lead to, worked out from the agents' fields alone: the law's
+    /// oracle, so it must not call the code under test.
+    fn should_lead_to(entry: &str, team: &[Member]) -> Vec<usize> {
+        let lower = entry.to_lowercase();
+        let bare = |role: &str| role.to_lowercase().replace(['/', ' '], "");
+        let mut by_role = Vec::new();
+        for (i, member) in team.iter().enumerate() {
+            if member.id == lower || member.name == lower {
+                return vec![i];
+            }
+            if member.has_harness && member.roles.iter().any(|r| bare(r) == bare(entry)) {
+                by_role.push(i);
+            }
+        }
+        by_role
     }
 
     fn entries(words: &[&str]) -> Vec<String> {
@@ -146,6 +169,17 @@ mod tests {
     }
 
     #[test]
+    fn a_role_leaves_out_those_without_a_harness() {
+        let mut team = [
+            dev("mina", &["dev"]),
+            dev("kai", &["dev"]),
+            dev("ren", &["qa", "dev"]),
+        ];
+        team[0].has_harness = false;
+        assert_eq!(expand(&entries(&["dev"]), &team), Ok(vec![1, 2]));
+    }
+
+    #[test]
     fn an_id_or_name_wins_over_a_role() {
         let mut team = [dev("mina", &["kai"]), dev("kai", &["dev"])];
         assert_eq!(expand(&entries(&["Kai"]), &team), Ok(vec![1]));
@@ -162,9 +196,9 @@ mod tests {
         let (mut pools, mut refused) = (0, 0);
         for _ in 0..20_000 {
             let team = random_team(&mut random);
-            let words = [&NAMES[..], &ROLES[..], &["nobody"]].concat();
+            let words = [&NAMES[..], &ROLES[..], &["KAI", "nobody"]].concat();
             let list = entries(&random.some(&words, 4));
-            let leads = |entry: &String| led_to(entry, &team);
+            let leads = |entry: &String| should_lead_to(entry, &team);
             let good = |entry: &String| {
                 let agents = leads(entry);
                 !agents.is_empty() && agents.iter().all(|&i| team[i].has_harness)
@@ -173,13 +207,13 @@ mod tests {
                 Ok(pool) => {
                     pools += 1;
                     assert!(list.iter().all(good), "{list:?}");
-                    for i in 0..team.len() {
-                        let times = pool.iter().filter(|&&p| p == i).count();
-                        let wanted = list.iter().any(|e| leads(e).contains(&i));
-                        assert_eq!(times, usize::from(wanted), "{list:?}: {pool:?}");
-                    }
-                    let first = list.first().map(|e| leads(e)[0]);
-                    assert_eq!(pool.first().copied(), first, "it stands for the stage");
+                    // By the first entry that leads to them, then in the team's order.
+                    let first_entry = |i: usize| list.iter().position(|e| leads(e).contains(&i));
+                    let mut wanted: Vec<usize> = (0..team.len())
+                        .filter(|&i| first_entry(i).is_some())
+                        .collect();
+                    wanted.sort_by_key(|&i| first_entry(i));
+                    assert_eq!(pool, wanted, "{list:?}");
                 }
                 Err(why) => {
                     refused += 1;
