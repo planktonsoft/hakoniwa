@@ -95,6 +95,7 @@ permission_mode = "default"  # what runs may do without asking: default | accept
 id = "sora"
 name = "Sora"
 role = "/to-spec"
+roles = ["security"]         # optional: extra roles commands can find the agent by
 station = "Whiteboard"       # Whiteboard | DevDesk | ServerRack | ApprovalGate | Lounge
 command = "/to-spec"
 hotkey = "1"
@@ -115,6 +116,8 @@ skills = ["tdd"]             # optional: skills its runs get (see "Runs" below)
 ```
 
 `home_station` works as another name for `station`. Roles are free text (`dev`, `qa`, `reviewer`, `/to-spec`, …), so you can add any kind of team member without changing code. Commands can name an agent by id, name or role: `/move @qa Lounge`, `/gate @reviewer`. If two agents share a role, Hakoniwa lists them and asks you to name one instead of guessing.
+
+An agent can have extra roles besides its `role`: with `role = "dev"` and `roles = ["security"]`, `/run @security …` reaches it too. A command looks for an id or name first, then a `role`, then an extra role, so adding `roles` never changes who a command already means. `@` completion offers an extra role when it names just one agent. An empty extra role, or one given twice, is an error at startup. `role` counts, and case and a leading `/` make no difference, so `role = "/tdd"` with `roles = ["tdd"]` is one. Commands do tell `tdd` from `/tdd`. `hakoniwa emit --role` changes only the `role` label in the app, never the extra roles.
 
 Agents start out **resting** at their station and only show **working** once an event or command sends them somewhere. An agent that hears nothing for `idle_lounge_secs` walks to the Lounge, unless a run Hakoniwa started for it is still going or it is waiting at the Approval Gate. Its next event brings it back: to the station the event names or, if none, to its own station. An event from an id that isn't in `[[agents]]` (say `claude-review`) adds a character to the office. Its colours, hair, style and prop come from a hash of the id, so it looks the same every time. Set `auto_spawn_agents = false` to log `[warn] Unknown agent` instead.
 
@@ -887,7 +890,7 @@ Some commands can also be typed in plain words. No LLM reads them: each phrase b
 
 - The whole line must match: `show diff of the parser` runs nothing. A line that isn't a phrase runs nothing, and gets [a hint](#hints).
 - Case, spaces, `the`, `please`, and a comma, full stop or `!` after a word make no difference. What an agent is asked to do is passed on as you typed it.
-- Agents are named as in commands: by id, name or role. Only an `@` at the start, or right after `ask`, `resume` or `continue`, starts work, so `why did @ren block this?` and `mina fix the test` start nothing.
+- Agents are named as in commands: by id, name, role or extra role. Only an `@` at the start, or right after `ask`, `resume` or `continue`, starts work, so `why did @ren block this?` and `mina fix the test` start nothing.
 - `@mina stop` and `@mina stop, please` ask whether to cancel Mina's run. With more words, as in `@mina stop logging tokens`, it is a prompt. `ask @mina to stop` runs nothing: the hint names `/cancel @mina`.
 - `work on`, `implement` and `build` take only issues: `#67`, `issue 67`, `ticket #67`, `#67, #68 and #69`, `#67 & #68`, or a link to one. `work on the parser` and `work on #67 but skip the tests` run nothing. The pipeline starts at the first `per_ticket` stage, so a ticket that is already written doesn't pay for the stages before it. Without such a stage, it starts at the first one. [Which issues can be worked](#pipeline-pipeline) is the same as for `/pipeline #67`.
 - An agent's own `command` and lines that start with `/` come first. A phrase always runs Hakoniwa's own command, even when a skill has the same name.
@@ -920,7 +923,7 @@ Every line in **ACTIVITY** has the time it happened, and Hakoniwa keeps the last
 
 Press `Tab` to inspect an agent, and again for the next one. The inspected agent gets a light ring on the floor and a marker over its head (in Native Pixel mode, its name badge lights up), its TEAM row is marked with `›`, and the office's title says its name. Where Diorama is drawn with text cells rather than a real image (Kitty, Sixel, iTerm2), the name is over its head, too. The activity panel then shows the agent's card first:
 
-- name, role and harness;
+- name, role and harness, with any extra roles after the role: `Kai · dev (+security) · claude`;
 - what it's doing, where, and for how long;
 - its branch and worktree, once a hook event or a `/run` has told Hakoniwa;
 - what its runs used: tokens, then their cost (`12.4k in · 1.8k out · $0.42`). `in` leaves out input read from the cache; the header's total counts it. Claude Code and OpenCode report a cost. Codex and Gemini CLI report only tokens, so their cost is estimated (`~$0.42`) when [`[pricing]`](#prices-pricing) has a price for the agent's `model`, and `unpriced` otherwise. Antigravity reports neither: `usage not reported`. The header's total names the harnesses with unpriced usage, which its dollars leave out: `$0.40 excl. Codex · 310k tok`;

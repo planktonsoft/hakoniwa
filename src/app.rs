@@ -989,16 +989,17 @@ impl App {
     }
 
     /// Finds the agent a command names: `@id`, `id`, a display name, or a role such as
-    /// `@qa`. An id or name wins over a role. A role shared by several agents is an error,
-    /// so a command never picks one of them by guesswork.
+    /// `@qa`. An id or name wins over a role, and a `role` over an extra role, so giving an
+    /// agent extra roles never changes who a command means. A role shared by several agents
+    /// is an error, so a command never picks one of them by guesswork. Case makes no
+    /// difference, but a leading `/` does: `@tdd` is not `@/tdd`, though the config lets one
+    /// agent have only one of the two.
     pub fn resolve_agent(&self, query: &str) -> Result<usize, String> {
         let q = query.trim().trim_start_matches('@');
         if let Some(idx) = self.find_agent_index(q) {
             return Ok(idx);
         }
-        let by_role: Vec<usize> = (0..self.agents.len())
-            .filter(|&i| self.agents[i].role.eq_ignore_ascii_case(q))
-            .collect();
+        let by_role = self.agents_with_role(q);
         match by_role[..] {
             [idx] => Ok(idx),
             [] => Err(format!("[warn] Unknown agent '{query}'")),
@@ -1015,11 +1016,26 @@ impl App {
         }
     }
 
-    /// Whether an agent has this id, name or role; several may share the role.
+    /// The agents whose `role` this is, or, when it is nobody's, those with it as an extra role.
+    fn agents_with_role(&self, role: &str) -> Vec<usize> {
+        let same = |r: &String| r.eq_ignore_ascii_case(role);
+        let by_role = self.agents_where(|a| same(&a.role));
+        if !by_role.is_empty() {
+            return by_role;
+        }
+        self.agents_where(|a| a.roles.iter().any(same))
+    }
+
+    fn agents_where(&self, fits: impl Fn(&IsometricAgent) -> bool) -> Vec<usize> {
+        let agents = self.agents.iter().enumerate();
+        agents.filter(|(_, a)| fits(a)).map(|(i, _)| i).collect()
+    }
+
+    /// Whether an agent has this id, name, role or extra role; several may share the role.
     fn is_agent(&self, name: &str) -> bool {
         let named = |a: &IsometricAgent| {
-            let names = [&a.id, &a.name, &a.role];
-            names.iter().any(|n| n.eq_ignore_ascii_case(name))
+            let mut names = [&a.id, &a.name].into_iter().chain(a.all_roles());
+            names.any(|n| n.eq_ignore_ascii_case(name))
         };
         self.agents.iter().any(named)
     }
@@ -1785,27 +1801,28 @@ impl App {
     fn agent_completions(&self, word: &str) -> Vec<Completion> {
         let fits = |name: &str| starts_with_word(&format!("@{name}"), word);
         let ids = self.agents.iter().filter(|a| fits(&a.id) || fits(&a.name));
-        let roles = self.agents.iter().filter(|a| fits(&a.role));
+        let agents = self.agents.iter().enumerate();
+        let roles = agents.flat_map(|(i, a)| a.all_roles().map(move |role| (i, role)));
         ids.map(|a| Completion {
             text: format!("@{}", a.id),
             detail: format!("{} · {}", a.name, a.role),
         })
         .chain(
             roles
-                .filter(|a| self.role_names_one(&a.role))
-                .map(|a| Completion {
-                    text: format!("@{}", a.role),
-                    detail: format!("role · {}", a.name),
+                .filter(|&(i, role)| fits(role) && self.role_names_one(role, i))
+                .map(|(i, role)| Completion {
+                    text: format!("@{role}"),
+                    detail: format!("role · {}", self.agents[i].name),
                 }),
         )
         .collect()
     }
 
-    /// Whether `@role` can be typed and names just one agent.
-    fn role_names_one(&self, role: &str) -> bool {
-        let same = |a: &&IsometricAgent| a.role.eq_ignore_ascii_case(role);
+    /// Whether `@role` can be typed and names just agent `idx`: nobody else has it as an id,
+    /// a name or a role that a command looks for first.
+    fn role_names_one(&self, role: &str, idx: usize) -> bool {
         let plain = |c: char| c.is_alphanumeric() || "-_".contains(c);
-        !role.is_empty() && role.chars().all(plain) && self.agents.iter().filter(same).count() == 1
+        !role.is_empty() && role.chars().all(plain) && self.resolve_agent(role) == Ok(idx)
     }
 
     /// The highlighted completion, as an index into [`App::completions`].
@@ -6604,6 +6621,34 @@ role = "reviewer"
         );
         app.input.set("/run @mi");
         assert_eq!(texts_of(&app), ["@dev-claude"], "by name too");
+    }
+
+    #[test]
+    fn at_completes_an_extra_role_that_names_just_one_agent() {
+        let offered = |app: &mut App, typed: &str| -> Vec<(String, String)> {
+            app.input.set(typed);
+            let found = app.completions().into_iter();
+            found.map(|c| (c.text, c.detail)).collect()
+        };
+        let mut app = team_with_extra_roles();
+        let kai = ("@security".to_string(), "role · Kai".to_string());
+        assert_eq!(offered(&mut app, "/run @sec"), [kai]);
+        assert!(offered(&mut app, "/run @/t").is_empty(), "as for a `role`");
+
+        app.agents[1].roles = vec!["security".into()];
+        assert!(offered(&mut app, "/run @sec").is_empty(), "Ren or Kai?");
+
+        // Typed, it would name the agent whose `role` it is.
+        app.agents[1].roles.clear();
+        app.agents[0].role = "security".into();
+        let mina = ("@security".to_string(), "role · Mina".to_string());
+        assert_eq!(offered(&mut app, "/run @sec"), [mina]);
+
+        // The same for an agent with that name.
+        app.agents[0].role = "dev".into();
+        app.agents[1].name = "Security".into();
+        let ren = ("@ren".to_string(), "Security · qa".to_string());
+        assert_eq!(offered(&mut app, "/run @sec"), [ren]);
     }
 
     #[test]
@@ -11665,6 +11710,110 @@ harness = "claude"
         command(&mut app, "/gate @qa");
         assert_eq!(app.agents[1].station, Station::ApprovalGate);
         assert_eq!(app.agents[1].harness, Some(crate::config::Harness::Gemini));
+    }
+
+    /// Mina, a dev, then Ren, qa, then Kai, a dev with the extra roles `security` and `/tdd`.
+    fn team_with_extra_roles() -> App {
+        let toml = r#"
+[[agents]]
+id = "mina"
+name = "Mina"
+role = "dev"
+harness = "claude"
+
+[[agents]]
+id = "ren"
+name = "Ren"
+role = "qa"
+harness = "claude"
+
+[[agents]]
+id = "kai"
+name = "Kai"
+role = "dev"
+roles = ["security", "/tdd"]
+harness = "claude"
+"#;
+        App::from_config(&StudioConfig::parse_toml(toml).unwrap())
+    }
+
+    #[test]
+    fn commands_find_an_agent_by_an_extra_role() {
+        let mut app = team_with_extra_roles();
+        command(&mut app, "/move @security ServerRack");
+        assert_eq!(app.agents[2].station, Station::ServerRack);
+        command(&mut app, "/run @Security check the paths");
+        assert_eq!(
+            app.take_run_actions(),
+            [run("kai", "check the paths", false)]
+        );
+
+        assert_eq!(app.resolve_agent("@/tdd"), Ok(2));
+        assert_eq!(
+            app.resolve_agent("@tdd"),
+            Err("[warn] Unknown agent '@tdd'".into()),
+            "`tdd` and `/tdd` are told apart"
+        );
+    }
+
+    #[test]
+    fn law_extra_roles_never_change_who_a_command_means() {
+        const WORDS: [&str; 5] = ["kai", "dev", "/dev", "qa", "security"];
+        let mut app = team_with_extra_roles();
+        let mut found_by_extra = 0;
+        // Every way to give each agent some of the words as extra roles.
+        for picks in 0..1u32 << (3 * WORDS.len()) {
+            for (i, agent) in app.agents.iter_mut().enumerate() {
+                let picked = |w: &usize| picks >> (i * WORDS.len() + w) & 1 == 1;
+                let words = (0..WORDS.len()).filter(picked);
+                agent.roles = words.map(|w| WORDS[w].to_string()).collect();
+            }
+            // By name, by a `role` two agents share, and by a `role` of one agent.
+            assert_eq!(app.resolve_agent("Kai"), Ok(2));
+            assert_eq!(
+                app.resolve_agent("@dev"),
+                Err("[warn] '@dev' matches Mina, Kai; name one of them".into())
+            );
+            assert_eq!(app.resolve_agent("@qa"), Ok(1));
+            found_by_extra += usize::from(app.resolve_agent("@security").is_ok());
+        }
+        assert!(found_by_extra > 0, "some of these extra roles must count");
+    }
+
+    #[test]
+    fn a_shared_extra_role_is_reported_not_guessed() {
+        let mut app = team_with_extra_roles();
+        app.agents[1].roles = vec!["Security".into()];
+        command(&mut app, "/move @security Lounge");
+        assert_eq!(
+            app.last_log(),
+            "[warn] '@security' matches Ren, Kai; name one of them"
+        );
+        assert!(app.agents.iter().all(|a| a.station != Station::Lounge));
+    }
+
+    #[test]
+    fn a_new_role_label_leaves_the_extra_roles_as_they_are() {
+        let mut app = team_with_extra_roles();
+        app.apply_event(event(r#"{"agent":"kai","role":"reviewer"}"#));
+        assert_eq!(app.agents[2].role, "reviewer");
+        assert_eq!(app.agents[2].roles, ["security", "/tdd"]);
+        assert_eq!(app.resolve_agent("@security"), Ok(2));
+    }
+
+    #[test]
+    fn at_offers_a_role_label_once_when_it_is_also_an_extra_role() {
+        let mut app = team_with_extra_roles();
+        app.apply_event(event(r#"{"agent":"kai","role":"Security"}"#));
+        app.input.set("/run @sec");
+        assert_eq!(texts_of(&app), ["@Security"]);
+    }
+
+    #[test]
+    fn a_hint_knows_extra_roles() {
+        let mut app = team_with_extra_roles();
+        command(&mut app, "shwo security's logs");
+        assert_eq!(app.last_log(), "Did you mean /output @security?");
     }
 
     #[test]

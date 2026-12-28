@@ -400,6 +400,9 @@ pub struct AgentConfig {
     pub id: String,
     pub name: String,
     pub role: String,
+    /// Extra roles that commands find the agent by, after everyone's `role`. None is blank
+    /// or repeats another, `role` included (see `read_extra_roles`).
+    pub roles: Vec<String>,
     pub station: Station,
     pub command: Option<String>,
     pub hotkey: Option<char>,
@@ -507,6 +510,7 @@ impl AgentConfig {
             id: id.to_string(),
             name,
             role: "agent".to_string(),
+            roles: Vec::new(),
             station: Station::Lounge,
             command: None,
             hotkey: None,
@@ -825,6 +829,7 @@ impl Default for StudioConfig {
                     id: "sora".to_string(),
                     name: "Sora".to_string(),
                     role: "/to-spec".to_string(),
+                    roles: Vec::new(),
                     station: Station::Whiteboard,
                     command: Some("/to-spec".to_string()),
                     hotkey: Some('1'),
@@ -847,6 +852,7 @@ impl Default for StudioConfig {
                     id: "mina".to_string(),
                     name: "Mina".to_string(),
                     role: "/tdd".to_string(),
+                    roles: Vec::new(),
                     station: Station::DevDesk,
                     command: Some("/tdd".to_string()),
                     hotkey: Some('2'),
@@ -869,6 +875,7 @@ impl Default for StudioConfig {
                     id: "ren".to_string(),
                     name: "Ren".to_string(),
                     role: "/qa".to_string(),
+                    roles: Vec::new(),
                     station: Station::ServerRack,
                     command: Some("/qa".to_string()),
                     hotkey: Some('3'),
@@ -1356,6 +1363,7 @@ fn parse_agent_table(idx: usize, tbl: &Table) -> Result<AgentConfig, ConfigError
         name: id.clone(),
         id,
         role: "/work".to_string(),
+        roles: Vec::new(),
         station: Station::DevDesk,
         command: None,
         hotkey: None,
@@ -1387,6 +1395,7 @@ const AGENT_KEYS: &[Key<AgentConfig>] = &[
         put(&mut o.role, opt_str(t, "role")?);
         Ok(())
     },
+    read_extra_roles,
     |o, t, scope| {
         put(&mut o.station, agent_station(t, scope)?);
         Ok(())
@@ -1469,6 +1478,37 @@ const AGENT_KEYS: &[Key<AgentConfig>] = &[
         Ok(())
     },
 ];
+
+/// `roles`: what else the agent is besides its `role`, which is read before it. Each is a
+/// name, and an agent has it once: `tdd`, `TDD` and `/tdd` are the same role here, and `role`
+/// counts too.
+fn read_extra_roles(agent: &mut AgentConfig, tbl: &Table, scope: &str) -> Result<(), ConfigError> {
+    let list = opt(tbl, "roles", str_list, || {
+        format!("{scope}.roles must be a list of roles, like [\"security\"]")
+    })?;
+    let roles: Vec<String> = list
+        .unwrap_or_default()
+        .iter()
+        // Commands drop the `@` of the agent they name, so a role kept with one is never found.
+        .map(|r| r.trim().trim_start_matches('@').trim().to_string())
+        .collect();
+    let same_role = |r: &str| r.trim().trim_start_matches('/').to_ascii_lowercase();
+    if roles.iter().any(|r| same_role(r).is_empty()) {
+        return Err(ConfigError::new(format!(
+            "{scope}.roles has an empty role; give it a name or leave it out"
+        )));
+    }
+    let mut seen = HashSet::from([same_role(&agent.role)]);
+    if let Some(twice) = roles.iter().find(|r| !seen.insert(same_role(r))) {
+        return Err(ConfigError::new(format!(
+            "{scope}.roles gives '{twice}' twice: case and a leading '/' make no difference, \
+             and its role '{}' counts",
+            agent.role
+        )));
+    }
+    agent.roles = roles;
+    Ok(())
+}
 
 /// `station`, or its other name `home_station`.
 fn agent_station(tbl: &Table, scope: &str) -> Result<Option<Station>, ConfigError> {
@@ -2078,6 +2118,45 @@ status = "failed"
         );
         let typed = stage("reviewers = [\"kai\"]\nnit_round = \"yes\"").unwrap_err();
         assert!(typed.contains("'nit_round' to be a boolean"), "{typed}");
+    }
+
+    #[test]
+    fn an_agent_can_have_extra_roles() {
+        let roles = |keys: &str| {
+            let toml = format!("[[agents]]\nid = \"mina\"\n\n[[agents]]\nid = \"kai\"\n{keys}");
+            StudioConfig::parse_toml(&toml).map(|cfg| cfg.agents[1].roles.clone())
+        };
+        let err = |keys: &str| roles(keys).unwrap_err().to_string();
+
+        assert!(roles("role = \"dev\"").unwrap().is_empty());
+        assert!(roles("roles = []").unwrap().is_empty());
+        assert_eq!(
+            roles("role = \"dev\"\nroles = [\"security\", \" @ qa \", \"/review\"]").unwrap(),
+            ["security", "qa", "/review"],
+            "written as in a command, but `/` is part of a role"
+        );
+
+        for blank in ["", "  ", "/", "@"] {
+            let said = err(&format!("roles = [\"qa\", \"{blank}\"]"));
+            assert!(said.contains("agents[1].roles has an empty role"), "{said}");
+        }
+        for (keys, twice) in [
+            ("roles = [\"qa\", \"qa\"]", "qa"),
+            ("roles = [\"qa\", \"/QA\"]", "/QA"),
+            ("role = \"/tdd\"\nroles = [\"tdd\"]", "tdd"),
+            // The order of the keys makes no difference.
+            ("roles = [\"Dev\"]\nrole = \"dev\"", "Dev"),
+            // An agent without a `role` has the role `/work`.
+            ("roles = [\"work\"]", "work"),
+        ] {
+            let said = err(keys);
+            let problem = format!("agents[1].roles gives '{twice}' twice");
+            assert!(said.contains(&problem), "{keys}: {said}");
+        }
+        for wrong in ["\"qa\"", "[1]"] {
+            let said = err(&format!("roles = {wrong}"));
+            assert!(said.contains("agents[1].roles must be a list"), "{said}");
+        }
     }
 
     #[test]

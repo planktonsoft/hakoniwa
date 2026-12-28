@@ -8,6 +8,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 ### Added
 
+- `roles = ["security"]` on `[[agents]]` gives an agent extra roles besides its `role`. Commands find it by them (`/run @security …`), after ids, names and every agent's `role`, so adding them never changes who a command already means. `@` completion offers an extra role that names just one agent, and the Agent Card shows them: `Kai · dev (+security) · claude`. An empty extra role, or one the agent already has (ignoring case and a leading `/`), is an error at startup. `hakoniwa emit --role` leaves them as they are (#236).
+
 - `[pricing."<model>"]` in `hakoniwa.toml` gives a model's prices in USD per million tokens (`input`, `output` and an optional `cached_input`), and Hakoniwa estimates the cost of Codex and Gemini runs from them. An estimate has a `~` on the Agent Card and in the header (`~$3.40 · 310k tok`), counts towards `budget_usd`, and is kept in `runs.jsonl` with `cost_estimated: true`. A cost the harness reports is never replaced. Hakoniwa ships no prices, and the agent needs a `model` (#156).
 
 - When `/pipeline` names an issue that passes every check but isn't labelled `ready-for-agent`, the approval bar asks before working it: `Pipeline: tdd: #42 Fix the login isn't labelled ready-for-agent. Work it anyway? N works only #67.` `Y` works it, and `[A]` does so once without saving a rule. `N` works only the labelled tickets, or fails the stage when there are none. Neither `permission_mode = "auto"` nor an Always Allow rule answers it, and a restart asks it again. Shipped, such an issue keeps its labels. A chain saved while it waits can't be read by an older Hakoniwa (#166).
