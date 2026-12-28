@@ -29,6 +29,7 @@ mod ship;
 mod short_paths;
 mod skills;
 mod studio_renderer;
+mod team;
 mod tickets;
 mod tui;
 mod ui;

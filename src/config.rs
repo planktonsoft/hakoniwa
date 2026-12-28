@@ -13,6 +13,8 @@ use ratatui::style::Color;
 use serde::{Deserialize, Serialize};
 use toml_edit::{Document, Item, Table, TableLike};
 
+use crate::team::role_key;
+
 pub const DEFAULT_CONFIG_PATH: &str = "hakoniwa.toml";
 pub const DEFAULT_EVENTS_PATH: &str = ".hakoniwa/events.jsonl";
 pub const DEFAULT_DECISIONS_PATH: &str = ".hakoniwa/decisions.jsonl";
@@ -300,14 +302,14 @@ try it out. Don't change the code; report what fails.";
 pub struct PipelineStageConfig {
     pub name: String,
     pub status: StageStatus,
-    /// Who does the stage when `/pipeline` runs: an agent id, name or role. With a pool,
-    /// its first agent, who stands for the stage in the log and at its gate.
+    /// Who does the stage when `/pipeline` runs: an agent id, name or role. None with a pool.
     pub role: Option<String>,
-    /// `role = ["mina", "kai"]`: the pool of a `per_ticket` stage, each agent working one
-    /// ticket at a time. Empty when `role` is a single agent.
+    /// `role = ["mina", "dev"]`: the pool of a `per_ticket` stage, each agent working one
+    /// ticket at a time. An entry is an agent id or name, or a role, which stands for every
+    /// agent that has it (see [`crate::team::expand`]). Empty when `role` is a single agent.
     pub pool: Vec<String>,
     /// How many of a `per_ticket` stage's tickets may be in flight at once (default: the
-    /// pool's size).
+    /// number of agents in the pool).
     pub max_parallel: Option<u32>,
     /// The skill the stage runs (`tdd` sends `/tdd <input>`).
     pub skill: Option<String>,
@@ -350,21 +352,9 @@ impl PipelineStageConfig {
         !self.reviewers.is_empty()
     }
 
-    /// Who may work the stage's tickets: the pool, or the one agent.
-    pub fn workers(&self) -> Vec<String> {
-        if self.pool.is_empty() {
-            self.role.iter().cloned().collect()
-        } else {
-            self.pool.clone()
-        }
-    }
-
-    /// How many tickets may be in flight at once.
-    pub fn ticket_limit(&self) -> usize {
-        match self.max_parallel {
-            Some(n) => n as usize,
-            None => self.workers().len().max(1),
-        }
+    /// How many tickets may be in flight at once when `workers` agents work them.
+    pub fn ticket_limit(&self, workers: usize) -> usize {
+        self.max_parallel.map_or(workers, |n| n as usize)
     }
 }
 
@@ -1258,7 +1248,6 @@ fn read_role(stage: &mut PipelineStageConfig, tbl: &Table, scope: &str) -> Resul
         return Ok(());
     };
     stage.pool = parse_pool(list, scope)?;
-    stage.role = stage.pool.first().cloned();
     if !stage.per_ticket {
         return Err(ConfigError::new(format!(
             "{scope}.role is a list: a pool needs per_ticket = true, so each agent can take a ticket"
@@ -1492,14 +1481,13 @@ fn read_extra_roles(agent: &mut AgentConfig, tbl: &Table, scope: &str) -> Result
         // Commands drop the `@` of the agent they name, so a role kept with one is never found.
         .map(|r| r.trim().trim_start_matches('@').trim().to_string())
         .collect();
-    let same_role = |r: &str| r.trim().trim_start_matches('/').to_ascii_lowercase();
-    if roles.iter().any(|r| same_role(r).is_empty()) {
+    if roles.iter().any(|r| role_key(r).is_empty()) {
         return Err(ConfigError::new(format!(
             "{scope}.roles has an empty role; give it a name or leave it out"
         )));
     }
-    let mut seen = HashSet::from([same_role(&agent.role)]);
-    if let Some(twice) = roles.iter().find(|r| !seen.insert(same_role(r))) {
+    let mut seen = HashSet::from([role_key(&agent.role)]);
+    if let Some(twice) = roles.iter().find(|r| !seen.insert(role_key(r))) {
         return Err(ConfigError::new(format!(
             "{scope}.roles gives '{twice}' twice: case and a leading '/' make no difference, \
              and its role '{}' counts",
@@ -2320,17 +2308,12 @@ per_ticket = true
         let [pool, one, plain] = &cfg.pipeline[..] else {
             panic!()
         };
-        assert_eq!(
-            pool.role.as_deref(),
-            Some("mina"),
-            "the first stands for the stage"
-        );
+        assert_eq!(pool.role, None);
         assert_eq!(pool.pool, ["mina", "kai"]);
-        assert_eq!(pool.workers(), ["mina", "kai"]);
-        assert_eq!((pool.ticket_limit(), pool.parallel()), (2, true));
+        assert_eq!((pool.ticket_limit(3), pool.parallel()), (3, true));
         assert_eq!(one.max_parallel, Some(1));
-        assert_eq!((one.ticket_limit(), one.parallel()), (1, true));
-        assert_eq!(plain.workers(), ["mina"]);
+        assert_eq!((one.ticket_limit(3), one.parallel()), (1, true));
+        assert_eq!(plain.role.as_deref(), Some("mina"));
         assert!(!plain.parallel(), "a stage without either works as before");
         assert_eq!(StudioConfig::default().max_parallel_runs, None);
         assert!(default_run_cap() >= 1);

@@ -1,0 +1,223 @@
+//! Who a stage's pool is made of, and which of them takes the next ticket. It takes values
+//! and returns values: `App` looks up the agents and what they are doing.
+
+/// An agent as `hakoniwa.toml` describes it.
+pub struct Member<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    /// Its `role` and `roles` in the config, whatever label an event gave it since.
+    pub roles: Vec<&'a str>,
+    /// Whether it can run anything.
+    pub has_harness: bool,
+}
+
+/// An agent of a pool, when the next ticket is given out.
+#[derive(Clone, Copy, Debug)]
+pub struct Worker {
+    /// Its place in the team.
+    pub agent: usize,
+    /// Whether it is on a ticket now: working it, or on a fix or nit round.
+    pub on_ticket: bool,
+    /// How many of the pipeline's runs it has that haven't ended, reviews included.
+    pub load: usize,
+}
+
+/// A role as roles are compared: case and a leading `/` make no difference.
+pub fn role_key(role: &str) -> String {
+    role.trim().trim_start_matches('/').to_ascii_lowercase()
+}
+
+/// Who one entry of a pool leads to, as places in `team`: the agent with that id or name,
+/// harness or not, or else every agent that has it as a role and has a harness, in the
+/// team's order.
+pub fn led_to(entry: &str, team: &[Member]) -> Vec<usize> {
+    let called = |m: &Member| [m.id, m.name].iter().any(|n| n.eq_ignore_ascii_case(entry));
+    if let Some(agent) = team.iter().position(called) {
+        return vec![agent];
+    }
+    let role = role_key(entry);
+    let has_role = |m: &Member| m.has_harness && m.roles.iter().any(|r| role_key(r) == role);
+    let agents = team.iter().enumerate();
+    agents
+        .filter(|(_, m)| has_role(m))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The agents of a pool, as places in `team`: those its entries lead to, in the order of the
+/// entries, each agent once. An entry that leads to nobody, or names an agent without a
+/// harness, is an error.
+pub fn expand(entries: &[String], team: &[Member]) -> Result<Vec<usize>, String> {
+    let mut pool = Vec::new();
+    for entry in entries {
+        for agent in able(entry, team)? {
+            if !pool.contains(&agent) {
+                pool.push(agent);
+            }
+        }
+    }
+    Ok(pool)
+}
+
+/// Who an entry leads to, or why they can't work for the pool.
+fn able(entry: &str, team: &[Member]) -> Result<Vec<usize>, String> {
+    let agents = led_to(entry, team);
+    if agents.is_empty() {
+        return Err(format!(
+            "'{entry}' in its role list is no agent, nor a role of one with a harness"
+        ));
+    }
+    if agents.iter().any(|&i| !team[i].has_harness) {
+        return Err(format!(
+            "'{entry}' in its role list has no harness to run it"
+        ));
+    }
+    Ok(agents)
+}
+
+/// Who takes the next ticket: of the pool's agents that aren't on one, the one with the
+/// least load, and the first in the pool on a tie.
+pub fn next_worker(pool: &[Worker]) -> Option<usize> {
+    let free = pool.iter().filter(|w| !w.on_ticket);
+    free.min_by_key(|w| w.load).map(|w| w.agent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small seeded generator (xorshift), so the laws need no new dependency.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        /// Up to `most` of `words`, some perhaps twice.
+        fn some<'a>(&mut self, words: &[&'a str], most: usize) -> Vec<&'a str> {
+            let count = self.below(most + 1);
+            (0..count).map(|_| words[self.below(words.len())]).collect()
+        }
+    }
+
+    const NAMES: [&str; 5] = ["mina", "kai", "ren", "tara", "sam"];
+    /// `kai` is an agent's id too.
+    const ROLES: [&str; 6] = ["dev", "/dev", "QA", "/qa", "security", "kai"];
+
+    fn random_team(random: &mut Random) -> Vec<Member<'static>> {
+        let size = 1 + random.below(NAMES.len());
+        let member = |&id: &&'static str| Member {
+            id,
+            name: id,
+            roles: random.some(&ROLES, 3),
+            has_harness: random.below(4) > 0,
+        };
+        NAMES[..size].iter().map(member).collect()
+    }
+
+    fn entries(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    fn dev(id: &'static str, roles: &[&'static str]) -> Member<'static> {
+        Member {
+            id,
+            name: id,
+            roles: roles.to_vec(),
+            has_harness: true,
+        }
+    }
+
+    #[test]
+    fn a_role_is_the_same_with_or_without_its_slash_on_either_side() {
+        let team = [
+            dev("mina", &["/qa"]),
+            dev("kai", &["dev"]),
+            dev("ren", &["QA"]),
+            dev("tara", &["dev", "/Qa"]),
+        ];
+        for entry in ["qa", "/qa", "Qa"] {
+            assert_eq!(expand(&entries(&[entry]), &team), Ok(vec![0, 2, 3]));
+        }
+    }
+
+    #[test]
+    fn an_id_or_name_wins_over_a_role() {
+        let mut team = [dev("mina", &["kai"]), dev("kai", &["dev"])];
+        assert_eq!(expand(&entries(&["Kai"]), &team), Ok(vec![1]));
+        team[1].id = "k";
+        assert_eq!(expand(&entries(&["Kai"]), &team), Ok(vec![1]), "by name");
+        // Also when it can't run: the role isn't tried instead.
+        team[1].has_harness = false;
+        assert!(expand(&entries(&["Kai"]), &team).is_err());
+    }
+
+    #[test]
+    fn law_a_pool_has_each_agent_its_entries_lead_to_once_and_only_those_with_a_harness() {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let (mut pools, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            let team = random_team(&mut random);
+            let words = [&NAMES[..], &ROLES[..], &["nobody"]].concat();
+            let list = entries(&random.some(&words, 4));
+            let leads = |entry: &String| led_to(entry, &team);
+            let good = |entry: &String| {
+                let agents = leads(entry);
+                !agents.is_empty() && agents.iter().all(|&i| team[i].has_harness)
+            };
+            match expand(&list, &team) {
+                Ok(pool) => {
+                    pools += 1;
+                    assert!(list.iter().all(good), "{list:?}");
+                    for i in 0..team.len() {
+                        let times = pool.iter().filter(|&&p| p == i).count();
+                        let wanted = list.iter().any(|e| leads(e).contains(&i));
+                        assert_eq!(times, usize::from(wanted), "{list:?}: {pool:?}");
+                    }
+                    let first = list.first().map(|e| leads(e)[0]);
+                    assert_eq!(pool.first().copied(), first, "it stands for the stage");
+                }
+                Err(why) => {
+                    refused += 1;
+                    let bad = list.iter().find(|e| !good(e)).expect("a bad entry");
+                    assert!(why.contains(&format!("'{bad}'")), "{why}");
+                }
+            }
+        }
+        assert!(pools > 1000 && refused > 1000, "{pools} {refused}");
+    }
+
+    #[test]
+    fn law_the_next_worker_has_the_least_load_of_those_free_and_is_the_first_of_them() {
+        let mut random = Random(0x2545_f491_4f6c_dd1d);
+        let mut picked = 0;
+        for _ in 0..20_000 {
+            let size = random.below(6);
+            let pool: Vec<Worker> = (0..size)
+                .map(|i| Worker {
+                    // Not in the team's order, which must not matter.
+                    agent: size - i,
+                    on_ticket: random.below(3) == 0,
+                    load: random.below(3),
+                })
+                .collect();
+            let Some(agent) = next_worker(&pool) else {
+                assert!(pool.iter().all(|w| w.on_ticket), "{pool:?}");
+                continue;
+            };
+            picked += 1;
+            let at = pool.iter().position(|w| w.agent == agent).unwrap();
+            let taker = pool[at];
+            assert!(!taker.on_ticket, "{pool:?}");
+            for (i, other) in pool.iter().enumerate().filter(|(_, w)| !w.on_ticket) {
+                assert!(taker.load <= other.load, "{pool:?}");
+                assert!(i >= at || taker.load < other.load, "{pool:?}");
+            }
+        }
+        assert!(picked > 1000);
+    }
+}

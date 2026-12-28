@@ -10,6 +10,7 @@ use ratatui_image::{
 
 use crate::config::{AgentConfig, AgentStyle, Harness, HexColor, Station, StudioConfig, WorkProp};
 use crate::scene::{self, AgentLook, AgentSprite, BASE_H, BASE_W, MAX_DETAIL, Pose, Scene, Theme};
+use crate::team::Member;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Facing {
@@ -54,6 +55,8 @@ pub struct IsometricAgent {
     pub name: String,
     /// The role shown, which an event can change (`hakoniwa emit --role`).
     pub role: String,
+    /// The `role` from `hakoniwa.toml`, which no event changes.
+    pub configured_role: String,
     /// The extra roles from `hakoniwa.toml`, which no event changes.
     pub roles: Vec<String>,
     pub station: Station,
@@ -121,6 +124,7 @@ impl IsometricAgent {
             id: cfg.id.clone(),
             name: cfg.name.clone(),
             role: cfg.role.clone(),
+            configured_role: cfg.role.clone(),
             roles: cfg.roles.clone(),
             station: cfg.station,
             slot,
@@ -181,6 +185,7 @@ impl IsometricAgent {
         let mut agent = Self::from_config(&template, idx);
         agent.name = name.to_string();
         agent.role = role.to_string();
+        agent.configured_role = role.to_string();
         agent.station = st;
         agent.slot = idx;
         let (pos, facing) = scene::station_spot(st, idx);
@@ -188,6 +193,19 @@ impl IsometricAgent {
         agent.facing = facing;
         agent.arrive_facing = facing;
         agent
+    }
+
+    /// The agent as `hakoniwa.toml` describes it.
+    pub fn as_member(&self) -> Member<'_> {
+        let extra = self.roles.iter().map(String::as_str);
+        Member {
+            id: &self.id,
+            name: &self.name,
+            roles: std::iter::once(self.configured_role.as_str())
+                .chain(extra)
+                .collect(),
+            has_harness: self.harness.is_some(),
+        }
     }
 
     /// The agent's `role`, then its extra roles. An event can make `role` one of the extra
