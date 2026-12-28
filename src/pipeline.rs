@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{ConfigError, Harness, PipelineStageConfig};
 use crate::skills::{Skill, SkillIndex, Source};
+use crate::team::Assigned;
 use crate::usage::BudgetState;
 
 /// Version 2 added ticket worktrees, version 3 review threads; a version 1 file still loads.
@@ -342,6 +343,14 @@ pub struct Review {
     /// loads as "none yet" and one saved with the setting off is unchanged.
     #[serde(default, skip_serializing_if = "is_false")]
     pub nit_round: bool,
+    /// Who fills each of its review slots. The same agents look at it again in later rounds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assigned: Vec<Assigned>,
+    /// Its first review settled which slots it has, perhaps none: slots edited into the config
+    /// later aren't for it. `assigned` alone can't say so, as it is empty too in a file saved
+    /// before slots were kept, where work under review still needs its slots filled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub slots_filled: bool,
 }
 
 fn is_zero<N: Default + PartialEq>(n: &N) -> bool {
@@ -438,6 +447,23 @@ impl Review {
                 replies: replies.collect(),
             },
         ];
+    }
+
+    /// The review slots it was given at its first review; `None` before that.
+    pub fn slots(&self) -> Option<&[Assigned]> {
+        self.slots_filled.then_some(&self.assigned)
+    }
+
+    /// Keeps who fills its slots, for its later rounds.
+    pub fn assign(&mut self, slots: Vec<Assigned>) {
+        self.assigned = slots;
+        self.slots_filled = true;
+    }
+
+    /// The role `agent` (an id) reviews it as, when they fill one of its slots.
+    pub fn role_of(&self, agent: &str) -> Option<&str> {
+        let slot = self.assigned.iter().find(|slot| slot.agent == agent)?;
+        Some(&slot.role)
     }
 
     /// Which run of its kind starts now, from 1: a fix run's fix round, or for a review the

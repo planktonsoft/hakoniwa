@@ -52,6 +52,9 @@ pub enum Event {
         run_kind: RunKind,
         /// Which of its kind it is, as [`crate::pipeline::Review::round_of`] counts.
         round: u32,
+        /// For a review by the agent in a review slot: the slot's role.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_role: Option<String>,
     },
     /// A reviewer answered, in the run tagged `tag`. A review run that failed gave no answer.
     Verdict { tag: String, verdict: Given },
@@ -99,6 +102,9 @@ pub struct StageSetup {
     pub agents: Vec<String>,
     /// The ids of its fixed reviewers. Whoever fills a review slot isn't known at the start.
     pub reviewers: Vec<String>,
+    /// The roles of its review slots, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_roles: Vec<String>,
     pub max_fix_rounds: u32,
     pub nit_round: bool,
     pub per_ticket: bool,
@@ -736,6 +742,17 @@ mod tests {
             agent: "dev".into(),
             run_kind,
             round: 1,
+            review_role: None,
+        };
+        let setup = |review_roles| StageSetup {
+            name: stage(),
+            agents: vec!["dev".into()],
+            reviewers: vec!["sec".into()],
+            review_roles,
+            max_fix_rounds: 2,
+            nit_round: true,
+            per_ticket: true,
+            ship: false,
         };
         let verdict = |v| Event::Verdict {
             tag: "t".into(),
@@ -756,17 +773,29 @@ mod tests {
                 Event::Started {
                     input: "#42".into(),
                     from: stage(),
-                    stages: vec![StageSetup {
-                        name: stage(),
-                        agents: vec!["dev".into()],
-                        reviewers: vec!["sec".into()],
-                        max_fix_rounds: 2,
-                        nit_round: true,
-                        per_ticket: true,
-                        ship: false,
-                    }],
+                    stages: vec![setup(vec![])],
                 },
                 r##""kind":"started","input":"#42","from":"tdd","stages":[{"name":"tdd","agents":["dev"],"reviewers":["sec"],"max_fix_rounds":2,"nit_round":true,"per_ticket":true,"ship":false}]"##,
+            ),
+            (
+                Event::Started {
+                    input: "#42".into(),
+                    from: stage(),
+                    stages: vec![setup(vec!["qa".into(), "security".into()])],
+                },
+                r##""kind":"started","input":"#42","from":"tdd","stages":[{"name":"tdd","agents":["dev"],"reviewers":["sec"],"review_roles":["qa","security"],"max_fix_rounds":2,"nit_round":true,"per_ticket":true,"ship":false}]"##,
+            ),
+            (
+                Event::Run {
+                    tag: "t".into(),
+                    stage: stage(),
+                    ticket: Some(9),
+                    agent: "tara".into(),
+                    run_kind: RunKind::Review,
+                    round: 2,
+                    review_role: Some("security".into()),
+                },
+                r#""kind":"run","tag":"t","stage":"tdd","ticket":9,"agent":"tara","run_kind":"review","round":2,"review_role":"security""#,
             ),
             (
                 run(None, RunKind::Nits),
@@ -832,6 +861,7 @@ mod tests {
         let (events, fields): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
         // In two parts: the second goes after the first.
         let mut entries: Vec<Entry> = events.into_iter().map(entry).collect();
+        let recorded = entries.clone();
         let later = entries.split_off(3);
         assert!(log.append(entries, 1000).is_none());
         assert!(log.append(later, 1000).is_none());
@@ -843,6 +873,11 @@ mod tests {
             .map(|f| format!(r#"{{"v":1,"at_ms":1000,"pipeline":7,{f}}}"#))
             .collect();
         assert_eq!(lines, expected);
+        // Each reads back as it was, also a line without the optional fields.
+        for (line, entry) in lines.iter().zip(recorded) {
+            let read: Line = serde_json::from_str(line).unwrap();
+            assert_eq!(read.entry, entry, "{line}");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -871,6 +906,7 @@ mod tests {
             agent: "dev".into(),
             run_kind,
             round,
+            review_role: None,
         }
     }
 
