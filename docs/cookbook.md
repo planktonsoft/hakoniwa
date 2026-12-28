@@ -267,7 +267,7 @@ Add `ship = true` to the pool stage and each integrated ticket gets its own pull
 
 To have another agent review a stage's work and send it back until it is right, add `reviewers = ["qa"]` to the stage. Each reviewer ends its reply with `Verdict: block` or `Verdict: pass`. A block sends the work back to the stage's agent with the review, up to `max_fix_rounds` times (2 unless you set it). If it is still blocked after that, or a review has no verdict, the approval bar asks you whether to go on. Press `r` to read what the reviewers said and what the agent answered, round by round (`/reviews @agent` shows one agent's part). Reviews and fixes run where the work was done (the stage agent's folder, or the ticket's worktree), so a reviewer sees the changes even if it has a `worktree` of its own. A reviewer on a different harness from the stage's agent gives the most independent check.
 
-To have a reviewer picked for you, name a role in a table: `reviewers = [{ role = "dev" }]` asks a dev other than the one who did the work. The README's *Reviewers picked by role* has the rules.
+To have a reviewer picked for you, name a role in a table: `reviewers = [{ role = "dev" }]` asks a dev other than the one who did the work. Add a `prompt` to say what that reviewer should look at; [A cross-functional team](#a-cross-functional-team) below has an example. The README's *Reviewers picked by role* has the rules.
 
 Nits on a passing review are only handed on with the work, unless you add `nit_round = true` to the stage. Then a reviewer can end with `Verdict: pass with nits`, and the stage's agent gets those reviews once, to fix each nit or say why not, before the reviewers look again. The REVIEWS window (`r`) shows the answers under `Nit round`, and with `ship = true` the ticket's pull request shows them next to the nits, so nobody raises the same nit again. A second `pass with nits` passes, and the nit round takes no fix round. It costs up to two more rounds of runs for each piece of work, which is why it is off by default.
 
@@ -286,6 +286,67 @@ hakoniwa metrics
 It shows how long the last pipeline took, how long its agents spent on work, reviews, fixes and nit rounds, how long runs queued, how long it waited for your `Y` or `N`, and how many reviews blocked. That helps you choose `max_fix_rounds`, `nit_round` and `max_parallel_runs`. For an earlier pipeline, find its id with `hakoniwa metrics --list`, which shows every pipeline, newest first, and add it: `hakoniwa metrics 1798270200000`. To plot the figures or compare pipelines in a script, add `--json`, also with `--list`: `hakoniwa metrics --list --json | jq '.[] | [.input, .took_ms]'`. The README explains [each figure](../README.md#where-a-pipelines-time-went-hakoniwa-metrics).
 
 Until you add stages, there is no PIPELINE panel, and `/pipeline` tells you to add some.
+
+### A cross-functional team
+
+Two devs build tickets at the same time. The other dev, a QA agent and a security agent review each one, and each looks at something else:
+
+```toml
+[[agents]]
+id = "mina"
+name = "Mina"
+role = "dev"
+harness = "claude"
+permission_mode = "auto"
+
+[[agents]]
+id = "kai"
+name = "Kai"
+role = "dev"
+harness = "claude"
+permission_mode = "auto"
+
+[[agents]]
+id = "ren"
+name = "Ren"
+role = "qa"
+harness = "claude"
+permission_mode = "auto"
+
+[[agents]]
+id = "tara"
+name = "Tara"
+role = "security"
+harness = "claude"
+permission_mode = "auto"
+
+[worktrees]
+setup = "npm ci"
+test = "npm test"          # needed to ship tickets worked in parallel
+
+[[pipeline]]
+name = "tdd"
+role = ["dev"]             # the pool: every dev
+skill = "tdd"
+per_ticket = true
+ship = true
+max_parallel = 3           # one more than the devs, so neither waits for the other's review
+reviewers = [
+  { role = "dev", prompt = "Read the code for correctness and clarity. Don't run the test suite." },
+  { role = "qa", prompt = "Run the test suite and check each acceptance criterion." },
+  { role = "security", prompt = "Check input handling, paths and permissions. Don't run the test suite." },
+]
+```
+
+The log shows who looks at a ticket Mina built:
+
+```text
+#12 review (dev) → Kai
+#12 review (qa) → Ren
+#12 review (security) → Tara
+```
+
+Only the QA agent runs the test suite, as a ticket's reviewers share its folder. A `prompt` says where to look first, not what counts: each reviewer is also told that anything else that must be fixed still blocks.
 
 ## 8. Use skills
 

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{ConfigError, Harness, PipelineStageConfig};
 use crate::skills::{Skill, SkillIndex, Source};
-use crate::team::Assigned;
+use crate::team::{Assigned, ReviewSlot};
 use crate::usage::BudgetState;
 
 /// Version 2 added ticket worktrees, version 3 review threads; a version 1 file still loads.
@@ -462,8 +462,8 @@ impl Review {
 
     /// The role `agent` (an id) reviews it as, when they fill one of its slots.
     pub fn role_of(&self, agent: &str) -> Option<&str> {
-        let slot = self.assigned.iter().find(|slot| slot.agent == agent)?;
-        Some(&slot.role)
+        let assigned = self.assigned.iter().find(|a| a.agent == agent)?;
+        Some(&assigned.slot.role)
     }
 
     /// Which run of its kind starts now, from 1: a fix run's fix round, or for a review the
@@ -1694,8 +1694,16 @@ impl NitRound {
 }
 
 /// The prompt for a reviewer of `stage`'s work on `what` (the goal, or a ticket), after
-/// `rounds` fix rounds and, where its stage has one, as it stands on its nit round.
-pub fn review_prompt(stage: &str, what: &str, result: &str, rounds: u32, nits: NitRound) -> String {
+/// `rounds` fix rounds and, where its stage has one, as it stands on its nit round. A reviewer
+/// in a `slot` with a prompt is also told that; the verdicts stay the same.
+pub fn review_prompt(
+    stage: &str,
+    what: &str,
+    result: &str,
+    rounds: u32,
+    nits: NitRound,
+    slot: Option<&ReviewSlot>,
+) -> String {
     let again = match rounds {
         0 => String::new(),
         1 => " It was sent back once to fix what a review blocked: check the fixes too.".into(),
@@ -1703,15 +1711,29 @@ pub fn review_prompt(stage: &str, what: &str, result: &str, rounds: u32, nits: N
             format!(" It was sent back {n} times to fix what reviews blocked: check the fixes too.")
         }
     };
+    let focus = slot.map_or(String::new(), focus);
     format!(
         "Review the result of the {stage} stage, for: {}\n\
-         Look at the work itself (for code, the changes in this folder), not only the summary below.{again}{}\n\n\
+         Look at the work itself (for code, the changes in this folder), not only the summary below.{again}{}{focus}\n\n\
          List what must be fixed before it goes on first, then any nits. End your reply with one line: {}\n\n\
          Result:\n{}",
         what.trim(),
         nits.note(),
         nits.verdicts(),
         result.trim()
+    )
+}
+
+/// The paragraph that tells the reviewer in `slot` what to look at; empty when its config
+/// doesn't say.
+fn focus(slot: &ReviewSlot) -> String {
+    let Some(prompt) = &slot.prompt else {
+        return String::new();
+    };
+    // Without the second sentence, a reviewer could pass a bug outside their focus.
+    format!(
+        "\n\nReview it as {}: {prompt} Something else that must be fixed still blocks.",
+        slot.role
     )
 }
 
@@ -2079,15 +2101,17 @@ mod tests {
              doesn't apply, don't change the work for it: say why instead. Reply with what you \
              changed, and why for each finding you didn't act on."
         );
-        assert!(review_prompt("tdd", "x", "r", 2, NitRound::Off).contains("sent back 2 times"));
-        assert!(!review_prompt("tdd", "x", "r", 0, NitRound::Off).contains("sent back"));
+        assert!(
+            review_prompt("tdd", "x", "r", 2, NitRound::Off, None).contains("sent back 2 times")
+        );
+        assert!(!review_prompt("tdd", "x", "r", 0, NitRound::Off, None).contains("sent back"));
     }
 
     #[test]
     fn a_review_prompt_explains_three_verdicts_only_on_a_stage_with_a_nit_round() {
         // Today's prompt, word for word: the setting off changes nothing.
         assert_eq!(
-            review_prompt("tdd", "#9 Fix login", "Done.", 1, NitRound::Off),
+            review_prompt("tdd", "#9 Fix login", "Done.", 1, NitRound::Off, None),
             "Review the result of the tdd stage, for: #9 Fix login\n\
              Look at the work itself (for code, the changes in this folder), not only the summary \
              below. It was sent back once to fix what a review blocked: check the fixes too.\n\n\
@@ -2101,7 +2125,7 @@ mod tests {
              they are worth the agent's time, or `Verdict: pass` if nothing worth its time is \
              left.";
         assert_eq!(
-            review_prompt("tdd", "#9 Fix login", "Done.", 0, NitRound::Ahead),
+            review_prompt("tdd", "#9 Fix login", "Done.", 0, NitRound::Ahead, None),
             format!(
                 "Review the result of the tdd stage, for: #9 Fix login\n\
                  Look at the work itself (for code, the changes in this folder), not only the \
@@ -2109,7 +2133,7 @@ mod tests {
             )
         );
         assert_eq!(
-            review_prompt("tdd", "#9 Fix login", "Done.", 1, NitRound::Done),
+            review_prompt("tdd", "#9 Fix login", "Done.", 1, NitRound::Done, None),
             format!(
                 "Review the result of the tdd stage, for: #9 Fix login\n\
                  Look at the work itself (for code, the changes in this folder), not only the \
@@ -2118,6 +2142,84 @@ mod tests {
                  changes made for them.\n\n{three}\n\nResult:\nDone."
             )
         );
+    }
+
+    /// The review prompt before slots had a `prompt`, word for word.
+    mod before_slot_prompts {
+        use super::NitRound;
+
+        pub fn review_prompt(
+            stage: &str,
+            what: &str,
+            result: &str,
+            rounds: u32,
+            nits: NitRound,
+        ) -> String {
+            let again = match rounds {
+                0 => String::new(),
+                1 => " It was sent back once to fix what a review blocked: check the fixes too."
+                    .into(),
+                n => {
+                    format!(
+                        " It was sent back {n} times to fix what reviews blocked: check the fixes too."
+                    )
+                }
+            };
+            format!(
+                "Review the result of the {stage} stage, for: {}\n\
+                 Look at the work itself (for code, the changes in this folder), not only the summary below.{again}{}\n\n\
+                 List what must be fixed before it goes on first, then any nits. End your reply with one line: {}\n\n\
+                 Result:\n{}",
+                what.trim(),
+                nits.note(),
+                nits.verdicts(),
+                result.trim()
+            )
+        }
+    }
+
+    /// `f` on every mix of a goal, a result, a count of fix rounds and a nit round.
+    fn for_each_review(f: impl Fn(&str, &str, u32, NitRound)) {
+        for what in ["#9 Fix login", " add login\n"] {
+            for result in ["", " Done.\nVerdict: block\n"] {
+                for rounds in 0..4 {
+                    for nits in [NitRound::Off, NitRound::Ahead, NitRound::Done] {
+                        f(what, result, rounds, nits);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reviewer_without_a_slot_prompt_is_told_what_they_always_were() {
+        let bare = ReviewSlot {
+            role: "security".into(),
+            prompt: None,
+        };
+        for_each_review(|what, result, rounds, nits| {
+            let before = before_slot_prompts::review_prompt("tdd", what, result, rounds, nits);
+            for slot in [None, Some(&bare)] {
+                let now = review_prompt("tdd", what, result, rounds, nits, slot);
+                assert_eq!(now, before);
+            }
+        });
+    }
+
+    #[test]
+    fn a_slots_prompt_only_adds_a_paragraph_before_what_to_report() {
+        let slot = ReviewSlot {
+            role: "security".into(),
+            prompt: Some("Check paths and permissions.".into()),
+        };
+        let added = "\n\nReview it as security: Check paths and permissions. \
+                     Something else that must be fixed still blocks.";
+        let report = "\n\nList what must be fixed";
+        for_each_review(|what, result, rounds, nits| {
+            let before = before_slot_prompts::review_prompt("tdd", what, result, rounds, nits);
+            let now = review_prompt("tdd", what, result, rounds, nits, Some(&slot));
+            assert_eq!(now, before.replacen(report, &format!("{added}{report}"), 1));
+        });
     }
 
     #[test]

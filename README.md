@@ -473,7 +473,7 @@ Then type `/pipeline fix the login timeout` in the prompt bar. Each stage runs i
 reviewers = [
   "ren",                    # a fixed reviewer: always Ren
   { role = "dev" },         # a review slot: a dev other than the author
-  { role = "security" },    # another slot, for someone else again
+  { role = "security", prompt = "Check input handling, paths and permissions." }, # someone else again
 ]
 ```
 
@@ -484,9 +484,10 @@ reviewers = [
 ```
 
 - **A fixed reviewer** (a string) is one agent, by id, name or role. They are always asked, even about their own work. A role that two agents share is an error.
-- **A review slot** (a table) is one review by an agent Hakoniwa picks. Its `role` is an id or name, or else a role, which stands for every agent that has it as in a pool: extra roles count, case and a leading `/` make no difference, and the agent needs a harness. A missing or blank `role`, or any other key, is an error at startup.
+- **A review slot** (a table) is one review by an agent Hakoniwa picks. Its `role` is an id or name, or else a role, which stands for every agent that has it as in a pool: extra roles count, case and a leading `/` make no difference, and the agent needs a harness. A missing or blank `role` is an error at startup, and so is any key other than `role` and `prompt`.
+- **What a slot's reviewer looks at** is up to its optional `prompt`. Only the agent in that slot is told: `Review it as security: Check input handling, paths and permissions. Something else that must be fixed still blocks.` The rest of the review prompt, with the verdicts to choose from, is the same for every reviewer. End the `prompt` with a full stop, as that last sentence follows it. A blank `prompt` is an error at startup.
 - **Who fills a slot** is never the author, a fixed reviewer of the stage, or the agent of another slot. Of those left, it is the one with the fewest of this pipeline's runs under way or waiting, and the first in `[[agents]]` on a tie. Someone busier gets it when a later slot could otherwise not be filled.
-- **The same agents look again.** The slots are filled at the first review of a piece of work, and those agents also review it after a fix or nit round, and after a restart. So whoever blocked it checks the fix. Slots you edit in the config before a restart are only for work not reviewed yet, while names (fixed reviewers) count from the next review on.
+- **The same agents look again.** The slots are filled at the first review of a piece of work, and those agents also review it after a fix or nit round, and after a restart, with the `prompt` the slot had then. So whoever blocked it checks the fix. Slots you edit in the config before a restart are only for work not reviewed yet, while names (fixed reviewers) count from the next review on.
 - After such an edit, a slot is filled again only when its agent is gone, has no harness, or is now a fixed reviewer or the author. The other slots keep theirs.
 - **Before anything runs,** `/pipeline` checks that the slots can be filled whoever does the work. Otherwise it doesn't start: `can't start: stage tdd: when Mina does the work, nobody is left to review it as security`. When you edit the config before a restart and nobody is left for a slot, the work waits for your `Y` / `N` like any review that didn't settle, with `nobody left to review it as security` (or `nobody left to review it`, when work already reviewed has no reviewer left at all).
 - `hakoniwa emit --role` doesn't change who works on a stage or reviews it.
