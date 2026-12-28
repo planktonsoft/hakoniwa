@@ -52,7 +52,10 @@ pub enum AnimState {
 pub struct IsometricAgent {
     pub id: String,
     pub name: String,
+    /// The role shown, which an event can change (`hakoniwa emit --role`).
     pub role: String,
+    /// The extra roles from `hakoniwa.toml`, which no event changes.
+    pub roles: Vec<String>,
     pub station: Station,
     /// Which of the station's spots this agent holds (see [`free_slot`]).
     pub slot: usize,
@@ -118,6 +121,7 @@ impl IsometricAgent {
             id: cfg.id.clone(),
             name: cfg.name.clone(),
             role: cfg.role.clone(),
+            roles: cfg.roles.clone(),
             station: cfg.station,
             slot,
             home_station: cfg.station,
@@ -155,6 +159,7 @@ impl IsometricAgent {
                 id: id.to_string(),
                 name: name.to_string(),
                 role: role.to_string(),
+                roles: Vec::new(),
                 station: st,
                 command: None,
                 hotkey: None,
@@ -183,6 +188,14 @@ impl IsometricAgent {
         agent.facing = facing;
         agent.arrive_facing = facing;
         agent
+    }
+
+    /// The agent's `role`, then its extra roles. An event can make `role` one of the extra
+    /// ones, which is then left out, so no role comes twice.
+    pub fn all_roles(&self) -> impl Iterator<Item = &String> {
+        let extra = self.roles.iter();
+        let extra = extra.filter(|r| !r.eq_ignore_ascii_case(&self.role));
+        std::iter::once(&self.role).chain(extra)
     }
 
     fn set_pos(&mut self, pos: (f32, f32)) {

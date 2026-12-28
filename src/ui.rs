@@ -1027,11 +1027,19 @@ fn agent_card<'a>(app: &'a App, i: usize, p: &Palette) -> Vec<Line<'a>> {
 }
 
 fn card_who<'a>(a: &'a IsometricAgent, p: &Palette) -> Line<'a> {
-    let role = Some(a.role.as_str()).filter(|role| !role.is_empty());
-    let more = [role, a.harness.map(|h| h.as_str())].into_iter().flatten();
+    let harness = a.harness.map(|h| h.as_str().to_string());
+    let more = [card_roles(a), harness].into_iter().flatten();
     let more = more.map(|text| Span::styled(format!(" · {text}"), fg(p.dim)));
     let name = Span::styled(a.name.as_str(), bold(p.text));
     Line::from_iter(std::iter::once(name).chain(more))
+}
+
+/// The agent's role with its extra ones, `dev (+security, qa)`, or None without any.
+fn card_roles(a: &IsometricAgent) -> Option<String> {
+    let role = Some(a.role.clone()).filter(|role| !role.is_empty());
+    let extra = (!a.roles.is_empty()).then(|| format!("(+{})", a.roles.join(", ")));
+    let roles: Vec<String> = [role, extra].into_iter().flatten().collect();
+    (!roles.is_empty()).then(|| roles.join(" "))
 }
 
 fn card_place(app: &App, i: usize, p: &Palette) -> Line<'static> {
@@ -3074,6 +3082,29 @@ mod tests {
         let i = app.agents.iter().position(|a| a.id == agent).unwrap();
         let lines = agent_card(app, i, &palette(app));
         lines.iter().map(row_text).collect()
+    }
+
+    #[test]
+    fn the_card_shows_extra_roles_after_the_role() {
+        let heading = |keys: &str| {
+            let toml = format!("[[agents]]\nid = \"kai\"\nname = \"Kai\"\n{keys}");
+            let app = App::from_config(&StudioConfig::parse_toml(&toml).unwrap());
+            card(&app, "kai").swap_remove(0)
+        };
+        let dev = "role = \"dev\"\nharness = \"claude\"\n";
+        assert_eq!(heading(dev), "Kai · dev · claude");
+        assert_eq!(
+            heading(&format!("{dev}roles = [\"security\"]")),
+            "Kai · dev (+security) · claude"
+        );
+        assert_eq!(
+            heading("role = \"dev\"\nroles = [\"security\", \"/qa\"]"),
+            "Kai · dev (+security, /qa)"
+        );
+        assert_eq!(
+            heading("role = \"\"\nroles = [\"security\"]"),
+            "Kai · (+security)"
+        );
     }
 
     #[test]
