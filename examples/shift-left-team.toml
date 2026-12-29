@@ -11,12 +11,18 @@
 #      dev, QA (on a second harness), and Security, then merged and verified by
 #      `[worktrees] test` before pull requests open.
 #
+# One run works only the tickets that nothing open blocks: in a pool, tickets don't build
+# on each other. The log names the ones it skips. Merge the pull requests, then run
+# `/pipeline --from tdd #12 #15` with the numbers of the next ones, until none are left.
+#
 # Fast-feedback defaults:
-#   - `permission_mode = "auto"` and `notify = true` avoid human-wait stalls.
+#   - `permission_mode = "auto"` lets agents work without asking you, and `notify = true`
+#     tells you when something does wait for you.
 #   - `max_parallel = 3` (above the 2-dev pool) keeps devs working instead of
 #     idling while their peer finishes a ticket and reviews theirs.
-#   - `max_fix_rounds = 1` and `nit_round = false` fail fast instead of looping.
-#   - Only QA runs the test suite in a ticket's worktree; repeat reviews inspect
+#   - `max_fix_rounds = 1` and `nit_round = false` keep rounds short: what a review still
+#     blocks after one fix waits for your Y / N.
+#   - Of a ticket's reviewers, only QA runs the test suite; repeat reviews inspect
 #     only the fixes and affected code.
 #   - No heavy trailing `qa` stage: QA already ran on the spec, per ticket, and
 #     via `[worktrees] test`.
@@ -39,7 +45,7 @@ office_bg = "assets/office_bg.png"
 auto_spawn_agents = true
 idle_lounge_secs = 120
 notify = true
-# max_parallel_runs = 4            # raise if `hakoniwa metrics` shows high Queued time
+# max_parallel_runs = 4            # raise if the log often says "waiting: 4 runs already going"
 # budget_usd = 20.0                # optional: stop new tickets and fix rounds once reached
 # tickets = "local"                # optional: work `.scratch/` ticket files instead of GitHub issues
 # plans_dir = ".scratch"           # where local specs and tickets live (the default)
@@ -145,7 +151,7 @@ gate = true                        # approve the spec before any code is written
 name = "tickets"
 role = "sora"
 skill = "to-tickets"
-prompt = "Publish the tickets now, blockers first, labelled ready-for-agent. Don't ask for approval: nobody can answer during this run. Decide open questions yourself and say what you chose. If the goal names an issue, make every ticket a sub-issue of that issue. Keep each ticket small enough for one short run (one behaviour, few files), naming the files, functions, and test cases that prove it done."
+prompt = "Publish the tickets now, blockers first, labelled ready-for-agent. Don't ask for approval: nobody can answer during this run. Decide open questions yourself and say what you chose. If the goal names an issue, make every ticket a sub-issue of that issue. If the spec's tickets already exist, create no duplicates: list them. Let one ticket block another only when it can't be built without the other's code: a blocked ticket waits for a later run. Keep each ticket small enough for one short run (one behaviour, few files), naming the files, functions, and test cases that prove it done."
 reviewers = [
   { role = "dev", prompt = "Check that each ticket is small enough for one run, ordered cleanly, and states the tests that prove it done." },
 ]

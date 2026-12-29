@@ -2811,64 +2811,6 @@ APP_PORT = "{port_base}"
         paths
     }
 
-    fn team_members(cfg: &StudioConfig) -> Vec<crate::team::Member<'_>> {
-        cfg.agents
-            .iter()
-            .map(|agent| {
-                let mut roles = vec![agent.role.as_str()];
-                roles.extend(agent.roles.iter().map(String::as_str));
-                crate::team::Member {
-                    id: &agent.id,
-                    name: &agent.name,
-                    roles,
-                    has_harness: agent.harness.is_some(),
-                }
-            })
-            .collect()
-    }
-
-    fn assert_stage_valid(
-        path: &Path,
-        cfg: &StudioConfig,
-        stage: &PipelineStageConfig,
-        is_local: bool,
-    ) {
-        assert!(
-            !is_local || (!stage.per_ticket && !stage.ship),
-            "{}: local example stage '{}' must not require GitHub (per_ticket/ship)",
-            path.display(),
-            stage.name
-        );
-        let team = team_members(cfg);
-        let workers: Vec<String> = stage.role.iter().chain(&stage.pool).cloned().collect();
-        let authors = crate::team::expand(&workers, &team).unwrap_or_else(|err| {
-            panic!(
-                "{}: stage '{}' workers invalid: {err}",
-                path.display(),
-                stage.name
-            )
-        });
-        let fixed = crate::team::expand(&stage.reviewers, &team).unwrap_or_else(|err| {
-            panic!(
-                "{}: stage '{}' reviewers invalid: {err}",
-                path.display(),
-                stage.name
-            )
-        });
-        let slots: Vec<&str> = stage.review_slots.iter().map(|s| s.role.as_str()).collect();
-        for author in authors {
-            let taken = [&[author][..], &fixed[..]].concat();
-            crate::team::fill_slots(&slots, &team, &taken, |_| 0).unwrap_or_else(|role| {
-                panic!(
-                    "{}: stage '{}': when '{}' does the work, nobody can fill review slot '{role}'",
-                    path.display(),
-                    stage.name,
-                    cfg.agents[author].name
-                )
-            });
-        }
-    }
-
     #[test]
     fn example_configs_parse_cleanly() {
         let paths = example_toml_paths();
@@ -2889,7 +2831,17 @@ APP_PORT = "{port_base}"
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("local-"));
             for stage in &cfg.pipeline {
-                assert_stage_valid(path, &cfg, stage, is_local);
+                assert!(
+                    !is_local || (!stage.per_ticket && !stage.ship),
+                    "{}: local example stage '{}' must not require GitHub (per_ticket/ship)",
+                    path.display(),
+                    stage.name
+                );
+            }
+            // What `/pipeline` checks before it starts. A watch-only example has no stages.
+            if !cfg.pipeline.is_empty() {
+                let ready = crate::app::App::from_config(&cfg).check_stages(0);
+                assert_eq!(ready, Ok(()), "{} can't start", path.display());
             }
         }
         let watch_only = StudioConfig::load_file(Path::new("examples/local-watch-only.toml"))
