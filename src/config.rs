@@ -326,7 +326,7 @@ pub struct PipelineStageConfig {
     /// stacked on the one before.
     pub ship: bool,
     /// With `ship`: ask the stage's agent for a short Why, which each ticket's pull request
-    /// shows (see [`crate::why`]).
+    /// and last commit show (see [`crate::why`]).
     pub why: bool,
     /// The fixed reviewers: agents (ids, names or roles) that always review the stage's
     /// result before it moves on.
@@ -2789,6 +2789,7 @@ APP_PORT = "{port_base}"
         assert_eq!(cfg.pipeline[2].reviewers, ["ren"]);
         assert_eq!(cfg.pipeline[2].max_fix_rounds, 2);
         assert!(cfg.pipeline[2].nit_round, "his nits go back to her once");
+        assert!(cfg.pipeline[2].why, "git log says why");
         assert_eq!(cfg.agents[2].harness, Some(Harness::Antigravity));
         // Ren checks the work; without a prompt the QA stage would redo it.
         let qa = &cfg.pipeline[3];

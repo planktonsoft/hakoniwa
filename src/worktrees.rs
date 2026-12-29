@@ -853,7 +853,7 @@ pub struct Integrated {
 
 /// `-c` options naming Hakoniwa as the committer, when git has no identity in `dir` (a
 /// fresh machine or CI): a merge commit can't be made without one.
-fn identity(tools: &Tools, dir: &Path) -> Vec<&'static str> {
+pub(crate) fn identity(tools: &Tools, dir: &Path) -> Vec<&'static str> {
     let set =
         |key: &str| run(&tools.git, dir, &["config", key]).is_ok_and(|v| !v.trim().is_empty());
     if set("user.name") && set("user.email") {
@@ -1566,6 +1566,52 @@ mod tests {
         ] {
             assert!(!ours(name), "{name}");
         }
+    }
+
+    #[test]
+    fn an_integrated_ticket_ships_with_its_why_in_the_commit_made_for_it() {
+        let (dir, project) = project("integrate-why");
+        let worktree = WorktreeRequest {
+            setup: None,
+            ..request(&project, 2)
+        };
+        let ticket = ensure(&tools(), &worktree).unwrap().path;
+        fs::write(ticket.join("b.txt"), "two").unwrap();
+        // git knows nobody to commit as: an integration works then, so shipping must too.
+        for key in ["user.name", "user.email"] {
+            git(&project, &["config", key, ""]);
+        }
+        let req = IntegrateRequest {
+            worktree: WorktreeRequest {
+                path: project.join(".worktrees/integration"),
+                branch: Some(INTEGRATION_BRANCH.into()),
+                ..worktree
+            },
+            tickets: vec![(2, ticket.clone())],
+            test: None,
+        };
+        assert_eq!(integrate(&tools(), &req).unwrap().merged, [2]);
+
+        let issue = crate::pipeline::Ticket {
+            number: 2,
+            title: "Two".into(),
+            parents: vec![],
+            unlabelled: true,
+            open_blockers: Some(Default::default()),
+            local: None,
+        };
+        let why = crate::why::Reason::Given("Goal: b.".into());
+        let ship = crate::ship::ShipRequest::new(&issue, String::new(), &why, "main".into());
+        let with_gh = Tools {
+            gh: crate::tickets::tests::fake_gh(&dir, "exit 0"),
+            ..tools()
+        };
+        crate::ship::ship(&with_gh, &ticket, &ship).unwrap();
+        assert_eq!(
+            git(&project, &["log", "-1", "--format=%B", "hakoniwa/issue-2"]),
+            "Work on #2 left uncommitted\n\nGoal: b.\n\nRefs #2"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

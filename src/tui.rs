@@ -927,6 +927,7 @@ role = "dev"
                     branch: "hakoniwa/issue-1".into(),
                     trailer: "Refs #1".into(),
                     title: "One".into(),
+                    why: None,
                     body: String::new(),
                     base_branch: "main".into(),
                     afterwards: Afterwards::KeepLabels,

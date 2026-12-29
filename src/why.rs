@@ -1,8 +1,10 @@
-//! The Why of a ticket: what its pull request says about the reasons for the work.
+//! The Why of a ticket: what its pull request and its last commit say about the reasons for the
+//! work.
 //!
 //! A `ship` stage with `why = true` asks its agent to end each reply with a section headed
 //! `## Why`. [`reason`] turns the ticket's replies into the text to show. The agent wrote it, so
 //! [`harmless`] keeps it from closing an issue, notifying anyone or posing as a git trailer.
+//! [`add_to_message`] puts it in the message of a commit that is there already.
 
 use crate::pipeline::is_round_marker;
 
@@ -298,6 +300,45 @@ fn without_trailers(text: &str) -> String {
         format!("{indent}{mark}{trailer}")
     });
     lines.collect::<Vec<_>>().join("\n")
+}
+
+/// A commit's `message` with `why` added to its end, above the trailers it ends with. Those are
+/// `trailers`, as git finds them, and the paragraph with the ticket's own `refs` line, which git
+/// takes for text. `None` when the message holds the Why already.
+pub fn add_to_message(message: &str, trailers: &str, refs: &str, why: &str) -> Option<String> {
+    if holds(message, why) {
+        return None;
+    }
+    let (text, end) = message.split_at(end_of_text(message, trailers.trim(), refs));
+    let whole = [text.trim_end(), why, end.trim()].join("\n\n");
+    Some(whole.trim_end().to_string())
+}
+
+/// Whether the lines of `why` are in `message`, one after the other. Blank lines and the spaces
+/// at the end of a line don't count, as git tidies those in a message.
+fn holds(message: &str, why: &str) -> bool {
+    let lines = |text: &str| -> Vec<String> {
+        let lines = text.lines().map(|line| line.trim_end().to_string());
+        lines.filter(|line| !line.is_empty()).collect()
+    };
+    let (message, why) = (lines(message), lines(why));
+    why.is_empty() || message.windows(why.len()).any(|part| part == why)
+}
+
+/// Where the text of `message` ends and what closes it starts (see [`add_to_message`]).
+fn end_of_text(message: &str, trailers: &str, refs: &str) -> usize {
+    let found = message.rfind(trailers).filter(|_| !trailers.is_empty());
+    let end = found.unwrap_or(message.len());
+    match message[..end].trim_end().rsplit_once("\n\n") {
+        Some((text, last)) if names_ticket(last, refs) => text.len(),
+        _ => end,
+    }
+}
+
+/// Whether `paragraph` is the ticket's `refs` line, alone or among trailers.
+fn names_ticket(paragraph: &str, refs: &str) -> bool {
+    let mut lines = paragraph.lines();
+    lines.clone().any(|line| line == refs) && lines.all(|line| line == refs || is_trailer(line))
 }
 
 /// Trailers of one word. git takes any word before a colon for one, but `Goal:` and
@@ -677,6 +718,39 @@ mod tests {
                 assert_eq!(why, Reason::Given(start + &end), "{written} at {room}");
             }
         }
+    }
+
+    #[test]
+    fn a_why_is_added_to_any_message_once_and_nothing_else_changes() {
+        let why = "Goal: x.\n\n- A. Rejected: B.";
+        let parts = [
+            "Fix it",
+            "\n",
+            "\n\n",
+            "Refs #5",
+            "Goal: x.",
+            "Co-authored-by: Kai",
+            "\u{e9}",
+        ];
+        for_random_texts(&parts, |text| {
+            let message = format!("Subject\n\n{text}");
+            let message = message.trim_end();
+            let added = add_to_message(message, "", "Refs #5", why).expect("it has no Why yet");
+            assert_eq!(
+                add_to_message(&added, "", "Refs #5", why),
+                None,
+                "{added:?}"
+            );
+            let words = |text: &str| text.split_whitespace().collect::<String>();
+            let (before, after) = added.split_once(&format!("\n\n{why}")).unwrap();
+            assert_eq!(words(before) + &words(after), words(message), "{added:?}");
+        });
+        // The spaces that git took from its lines make it no other Why.
+        let tidied = "Subject\n\nGoal: x.\n\n- A.";
+        assert_eq!(
+            add_to_message(tidied, "", "Refs #5", "Goal: x.  \n\n\n- A."),
+            None
+        );
     }
 
     /// `check` on many texts, each made of a few `parts`. Seeded, so a failure comes back.

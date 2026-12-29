@@ -11,8 +11,9 @@
 //!   ticket starts from it.
 //! - **Ship**, once a ticket's work passed review: what the agent left becomes branch
 //!   `hakoniwa/issue-<n>`, or `hakoniwa/plan-<feature>-<n>` for a local ticket (its
-//!   uncommitted changes committed), which is pushed and opened as a pull request into the
-//!   ticket before's branch (or the default branch for the first).
+//!   uncommitted changes committed, its Why in the last commit's message), which is pushed
+//!   and opened as a pull request into the ticket before's branch (or the default branch for
+//!   the first).
 //!   The folder stays at that commit, detached, so the next ticket builds on it without
 //!   moving a branch that is already shipped. An issue that had the `ready-for-agent` label
 //!   loses it: it isn't waiting for an agent any more. One worked without it keeps its labels.
@@ -25,6 +26,7 @@ use std::sync::mpsc;
 
 use crate::pipeline::Ticket;
 use crate::tickets::READY_LABEL;
+use crate::why::Reason;
 
 /// GitHub's limit on a pull request body is 65536 characters; leave room.
 const MAX_BODY_CHARS: usize = 60_000;
@@ -39,6 +41,8 @@ pub struct ShipRequest {
     /// The last line of the commit.
     pub trailer: String,
     pub title: String,
+    /// The Why for the message of the ticket's last commit, made harmless already.
+    pub why: Option<String>,
     pub body: String,
     /// The branch the pull request goes into: the ticket before's, or the default branch.
     /// The ticket's commits are counted from its copy on `origin`.
@@ -69,14 +73,19 @@ impl Afterwards {
 }
 
 impl ShipRequest {
-    /// Ships `ticket` into `base_branch`, with a pull request that says `body`.
-    pub fn new(ticket: &Ticket, body: String, base_branch: String) -> Self {
+    /// Ships `ticket` into `base_branch`, with a pull request that says `body` and a last commit
+    /// that says `why`.
+    pub fn new(ticket: &Ticket, body: String, why: &Reason, base_branch: String) -> Self {
         let name = ticket.name();
         Self {
             ticket: name.label(),
             branch: name.branch(),
             trailer: name.trailer(),
             title: ticket.on_github(ticket.title.trim()),
+            why: match why {
+                Reason::Given(why) => Some(ticket.on_github(why)),
+                Reason::NotAsked | Reason::Missing => None,
+            },
             body,
             base_branch,
             afterwards: Afterwards::of(ticket),
@@ -345,16 +354,72 @@ fn mark_shipped(file: &Path, req: &ShipRequest, url: &str) -> Option<String> {
     ))
 }
 
-/// Moves to the ticket's branch and commits what is in the folder, if anything.
+/// Moves to the ticket's branch and commits what is in the folder, if anything. The ticket's
+/// last commit, that one or the agent's own, gets its Why.
 fn commit_ticket(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<(), String> {
-    let git = |args: &[&str]| run(&tools.git, dir, args);
     // `-C`: the hakoniwa/ branches are Hakoniwa's own, so a rerun takes the name back.
-    git(&["switch", "--quiet", "-C", &req.branch])?;
-    git(&["add", "--all"])?;
-    if git(&["diff", "--cached", "--quiet"]).is_err() {
-        git(&["commit", "--quiet", "-m", &req.title, "-m", &req.trailer])?;
+    run(&tools.git, dir, &["switch", "--quiet", "-C", &req.branch])?;
+    let committed = commit_leftovers(tools, dir, req)?;
+    match &req.why {
+        Some(why) if !committed => add_why(tools, dir, why, &req.trailer),
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+/// Commits what is uncommitted in the folder. `false` when there was nothing.
+fn commit_leftovers(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<bool, String> {
+    let git = |args: &[&str]| run(&tools.git, dir, args);
+    git(&["add", "--all"])?;
+    if git(&["diff", "--cached", "--quiet"]).is_ok() {
+        return Ok(false);
+    }
+    git(&commit_args(req))?;
+    Ok(true)
+}
+
+/// The `git` command that commits a ticket's work: its title, its Why if there is one, and
+/// its trailer.
+fn commit_args(req: &ShipRequest) -> Vec<&str> {
+    let mut args = vec!["commit", "--quiet", "-m", &req.title];
+    if let Some(why) = &req.why {
+        // `commit.cleanup = strip` would take the Why's headings for comments.
+        args.extend(["--cleanup=whitespace", "-m", why]);
+    }
+    args.extend(["-m", &req.trailer]);
+    args
+}
+
+/// Adds `why` to the message of the last commit, which the agent or a pool's integration made.
+/// Its files and author stay. Does nothing when the message has it, or when the commit is on
+/// `origin` already: then an earlier ship step pushed it, or the ticket left no changes and it
+/// is the base branch's.
+fn add_why(tools: &Tools, dir: &Path, why: &str, trailer: &str) -> Result<(), String> {
+    let git = |args: &[&str]| run(&tools.git, dir, args);
+    if git(&["rev-list", "--count", "HEAD", "--not", "--remotes=origin"])? == "0" {
+        return Ok(());
+    }
+    let last = |format: &str| git(&["log", "-1", "--no-show-signature", format]);
+    let (message, trailers) = (last("--format=%B")?, last("--format=%(trailers)")?);
+    let Some(message) = crate::why::add_to_message(&message, &trailers, trailer, why) else {
+        return Ok(());
+    };
+    let amend = [
+        "commit",
+        "--amend",
+        "--quiet",
+        // The files are as they were committed, so there is nothing for a hook to check.
+        "--no-verify",
+        // git refuses to amend a commit that changes no file without it.
+        "--allow-empty",
+        "--cleanup=verbatim",
+        "-m",
+        &message,
+    ];
+    // An integration commits without an identity set, so its commit must be amended so too.
+    let id = crate::worktrees::identity(tools, dir);
+    git(&[&id[..], &amend].concat())
+        .map(|_| ())
+        .map_err(|e| format!("couldn't add the Why to the last commit's message: {e}"))
 }
 
 /// Pushes the ticket's branch, unless it has nothing the base branch lacks.
@@ -517,7 +582,7 @@ mod tests {
 
     fn request(ticket: u64, base: &str) -> ShipRequest {
         let body = format!("Closes #{ticket}");
-        ShipRequest::new(&issue(ticket), body, base.into())
+        ShipRequest::new(&issue(ticket), body, &Reason::NotAsked, base.into())
     }
 
     fn issue(number: u64) -> Ticket {
@@ -588,6 +653,212 @@ mod tests {
         let _ = fs::remove_dir_all(work.parent().unwrap());
     }
 
+    const WHY: &str = "Goal: sessions ended early.\n\n### Decisions\n\n- Use the server's time. \
+                       Rejected: a longer timeout.";
+
+    /// Ticket `n`, whose agent gave [`WHY`].
+    fn request_with_why(n: u64, base: &str) -> ShipRequest {
+        let why = Reason::Given(WHY.into());
+        ShipRequest::new(&issue(n), format!("Closes #{n}"), &why, base.into())
+    }
+
+    fn message(work: &Path, commit: &str) -> String {
+        git(work, &["log", "-1", "--format=%B", commit])
+    }
+
+    /// Commits a new file `name` as the ticket's agent, whose name isn't the committer's.
+    fn agent_commits(work: &Path, name: &str, message: &str) {
+        fs::write(work.join(name), name).unwrap();
+        git(work, &["add", name]);
+        let author = "--author=Mina <mina@example.com>";
+        git(
+            work,
+            &["commit", "--quiet", "--no-verify", author, "-m", message],
+        );
+    }
+
+    /// All of a commit that an amended message must leave as it is.
+    fn work_of(work: &Path, commit: &str) -> String {
+        git(work, &["log", "-1", "--format=%an %ae %ad %T %P", commit])
+    }
+
+    #[test]
+    fn uncommitted_work_is_committed_with_its_why_above_the_trailer() {
+        let (work, tools) = repo("why-uncommitted", "");
+        prepare(&tools, &work).unwrap();
+        // The agent's own commit comes before: only the last one gets the Why.
+        agent_commits(&work, "a.txt", "Half of it");
+        fs::write(work.join("b.txt"), "b\n").unwrap();
+        // With this setting git would take the Why's heading for a comment.
+        git(&work, &["config", "commit.cleanup", "strip"]);
+        ship(&tools, &work, &request_with_why(12, "main")).unwrap();
+        let whole = format!("Ticket 12\n\n{WHY}\n\nRefs #12");
+        assert_eq!(message(&work, "hakoniwa/issue-12"), whole);
+        assert_eq!(message(&work, "hakoniwa/issue-12~1"), "Half of it");
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn the_agents_last_commit_gains_the_why_above_its_trailers_and_keeps_the_rest() {
+        let (work, tools) = repo("why-amended", "");
+        prepare(&tools, &work).unwrap();
+        // A hook that refuses any commit has no say: the work was committed already.
+        let hook = work.join(".git/hooks/pre-commit");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let refuses = crate::tickets::tests::fake_gh(hook.parent().unwrap(), "exit 1");
+        fs::rename(refuses, &hook).unwrap();
+        let co = "Co-authored-by: Kai <kai@example.com>";
+        let signed = "Signed-off-by: Mina <mina@example.com>";
+        let cases = [
+            ("Fix it".to_string(), "Fix it", String::new()),
+            (
+                "Fix it\n\n# Not a comment\n\nNote: prose.\n\nMore of it.".into(),
+                "Fix it\n\n# Not a comment\n\nNote: prose.\n\nMore of it.",
+                String::new(),
+            ),
+            (format!("Fix it\n\n{co}"), "Fix it", co.to_string()),
+            (
+                format!("Fix it\n\nBody.\n\n{co}\n{signed}"),
+                "Fix it\n\nBody.",
+                format!("{co}\n{signed}"),
+            ),
+            // git takes `Refs #12` for no trailer, but it is the ticket's.
+            ("Fix it\n\nRefs #12".into(), "Fix it", "Refs #12".into()),
+            (
+                format!("Fix it\n\nRefs #12\n{co}"),
+                "Fix it",
+                format!("Refs #12\n{co}"),
+            ),
+            (
+                format!("Fix it\n\nBody.\n\nRefs #12\n\n{co}"),
+                "Fix it\n\nBody.",
+                format!("Refs #12\n\n{co}"),
+            ),
+            // A subject is never a trailer.
+            ("Refs #12".into(), "Refs #12", String::new()),
+        ];
+        for (i, (written, text, end)) in cases.into_iter().enumerate() {
+            agent_commits(&work, &format!("{i}-a.txt"), "Before it");
+            agent_commits(&work, &format!("{i}-b.txt"), &written);
+            let before = work_of(&work, "HEAD");
+            let trailers = ["log", "-1", "--format=%(trailers)"];
+            let trailers_before = git(&work, &trailers);
+
+            let req = ShipRequest {
+                branch: format!("hakoniwa/case-{i}"),
+                ..request_with_why(12, "main")
+            };
+            ship(&tools, &work, &req).unwrap();
+            let whole = format!("{text}\n\n{WHY}\n\n{end}");
+            assert_eq!(message(&work, &req.branch), whole.trim_end(), "{written:?}");
+            // The same parent too: the commits before it are untouched.
+            assert_eq!(work_of(&work, &req.branch), before, "{written:?}");
+            if !end.is_empty() {
+                assert_eq!(git(&work, &trailers), trailers_before, "{written:?}");
+            }
+        }
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn a_repeated_ship_step_adds_no_second_why_and_amends_no_pushed_commit() {
+        let (work, mut tools) = repo("why-again", "");
+        let working_gh = tools.gh.clone();
+        let origin = git(&work, &["remote", "get-url", "origin"]);
+        prepare(&tools, &work).unwrap();
+        // The first ticket's work is left uncommitted; the second, stacked on it, commits its own.
+        let tickets = [
+            (12, "main", format!("Ticket 12\n\n{WHY}\n\nRefs #12")),
+            (13, "hakoniwa/issue-12", format!("Mina's\n\n{WHY}")),
+        ];
+        for (n, base, whole) in tickets {
+            if n == 12 {
+                fs::write(work.join("a.txt"), "a\n").unwrap();
+            } else {
+                agent_commits(&work, "b.txt", "Mina's");
+            }
+            let req = request_with_why(n, base);
+            // The push fails, then `gh` does once it is pushed.
+            git(&work, &["remote", "set-url", "origin", "/nowhere"]);
+            ship(&tools, &work, &req).unwrap_err();
+            assert_eq!(message(&work, "HEAD"), whole);
+            let made = git(&work, &["rev-parse", "HEAD"]);
+            git(&work, &["remote", "set-url", "origin", &origin]);
+            tools.gh = PathBuf::from("/no/such/gh");
+            ship(&tools, &work, &req).unwrap_err();
+            tools.gh = working_gh.clone();
+
+            // By now the Why may read differently, as when a folder's name was changed.
+            let req = ShipRequest {
+                why: Some("Another.".into()),
+                ..req
+            };
+            let shipped = ship(&tools, &work, &req).unwrap();
+            assert_eq!(shipped.url, "https://github.com/o/r/pull/7");
+            let pushed = git(&work, &["ls-remote", "origin", &req.branch]);
+            assert!(pushed.starts_with(&made), "{made}: {pushed}");
+            assert_eq!(git(&work, &["rev-parse", "HEAD"]), made);
+        }
+        let commits = git(&work, &["log", "--format=%s", "origin/main..HEAD"]);
+        assert_eq!(commits, "Mina's\nTicket 12");
+
+        // Its pull request is open: that one is found.
+        tools.gh = crate::tickets::tests::fake_gh(
+            work.parent().unwrap(),
+            "[ \"$1 $2\" = 'pr create' ] && exit 1; echo 'https://github.com/o/r/pull/8'",
+        );
+        let again = request_with_why(13, "hakoniwa/issue-12");
+        let shipped = ship(&tools, &work, &again).unwrap();
+        assert_eq!(shipped.url, "https://github.com/o/r/pull/8");
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn a_ticket_without_changes_puts_its_why_in_no_commit_of_its_base() {
+        let (work, tools) = repo("why-no-changes", "");
+        prepare(&tools, &work).unwrap();
+        let refused = |n: u64, base: &str| {
+            let before = git(&work, &["rev-parse", "HEAD"]);
+            let err = ship(&tools, &work, &request_with_why(n, base)).unwrap_err();
+            let ticket = format!("#{n}");
+            assert_eq!(err, ShipError::NoChanges { ticket });
+            assert_eq!(git(&work, &["rev-parse", "HEAD"]), before);
+        };
+        refused(12, "main");
+        // Nor is the commit of the ticket before, which is on a branch of its own.
+        agent_commits(&work, "a.txt", "Mina's");
+        ship(&tools, &work, &request(13, "main")).unwrap();
+        refused(14, "hakoniwa/issue-13");
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn without_a_why_the_agents_last_commit_stays_the_same_commit() {
+        let (work, tools) = repo("why-none", "");
+        prepare(&tools, &work).unwrap();
+        for (n, why) in [(12, Reason::NotAsked), (13, Reason::Missing)] {
+            agent_commits(&work, &format!("{n}.txt"), "Mina's");
+            let made = git(&work, &["rev-parse", "HEAD"]);
+            let req = ShipRequest::new(&issue(n), String::new(), &why, "main".into());
+            ship(&tools, &work, &req).unwrap();
+            assert_eq!(git(&work, &["rev-parse", &req.branch]), made);
+        }
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn a_last_commit_that_changes_no_file_gains_the_why_too() {
+        let (work, tools) = repo("why-empty", "");
+        prepare(&tools, &work).unwrap();
+        agent_commits(&work, "a.txt", "Mina's");
+        let empty = ["commit", "--quiet", "--allow-empty", "-m", "Run CI again"];
+        git(&work, &empty);
+        ship(&tools, &work, &request_with_why(12, "main")).unwrap();
+        let whole = format!("Run CI again\n\n{WHY}");
+        assert_eq!(message(&work, "hakoniwa/issue-12"), whole);
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
     #[test]
     fn a_long_pull_request_body_is_cut_and_still_closes_its_issue() {
         use crate::pipeline::{Speaker, TicketRun, pr_body};
@@ -604,7 +875,7 @@ mod tests {
         run.review
             .nits_in(who("Mina"), "é".repeat(2 * MAX_BODY_CHARS));
         let req = ShipRequest {
-            body: pr_body(&run, "goal", &crate::why::Reason::NotAsked, None),
+            body: pr_body(&run, "goal", &Reason::NotAsked, None),
             ..request(12, "main")
         };
         ship(&tools, &work, &req).unwrap();
@@ -627,7 +898,12 @@ mod tests {
             unlabelled: true,
             ..issue(12)
         };
-        let req = ShipRequest::new(&ticket, "Closes #12".into(), "main".into());
+        let req = ShipRequest::new(
+            &ticket,
+            "Closes #12".into(),
+            &Reason::NotAsked,
+            "main".into(),
+        );
         let shipped = ship(&tools, &work, &req).unwrap();
         assert_eq!(shipped.warning, None);
         assert_eq!(
@@ -802,10 +1078,10 @@ mod tests {
         let body = crate::pipeline::pr_body(
             &crate::pipeline::TicketRun::new(ticket.clone()),
             "auth",
-            &crate::why::Reason::NotAsked,
+            &Reason::NotAsked,
             None,
         );
-        ShipRequest::new(ticket, body, "main".into())
+        ShipRequest::new(ticket, body, &Reason::NotAsked, "main".into())
     }
 
     #[test]

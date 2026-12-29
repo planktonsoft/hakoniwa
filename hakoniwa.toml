@@ -135,6 +135,11 @@ max_fix_rounds = 2
 # answers. It costs up to two more rounds of runs per ticket (the nit round and the review
 # after it).
 nit_round = true
+# Mina ends each reply with a short Why: the goal, and up to three decisions with what she
+# rejected. Ren and Sora check that it is true, the pull request shows it, and `git log` keeps it
+# in the ticket's last commit. It costs a slightly longer reply and review prompt, but no extra
+# runs.
+why = true
 
 # To work each ticket in a git worktree of its own (.worktrees/issue-<n>), instead of
 # Mina's folder, add this. setup runs in each new worktree before she starts.
