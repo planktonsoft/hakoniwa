@@ -20,7 +20,7 @@ use crate::{
     phrases::Hint,
     pipeline::{
         Exchange, NextStep, NoStart, Pending, Phase, PipelineState, RunKind, Speaker, StageThreads,
-        Standing, Thread, Ticket, TicketRun,
+        Standing, Thread, Ticket, TicketRun, Verdict,
     },
     prompt::Prompt,
     ship::{Prepared, ShipAnswer, ShipError, ShipRequest, Shipped},
@@ -4135,15 +4135,24 @@ impl App {
         Some(())
     }
 
+    /// While other reviews of the same work are out, only the log changes: one fix round answers
+    /// them all, and nobody edits the folder a reviewer still tests in.
     fn review_in(&mut self, ticket: Option<u64>, by: Speaker, text: String) -> Option<()> {
-        let chain = self.chain.as_mut()?;
-        let (_, review) = chain.unit_mut(ticket)?;
+        let (_, review) = self.chain.as_mut()?.unit_mut(ticket)?;
         review.reply_in(by, text);
-        let another = |p: &Pending| p.kind == Some(RunKind::Review) && p.ticket == ticket;
-        if !chain.waiting.iter().any(another) {
-            self.review_done(ticket);
+        match self.awaited_reviews(ticket) {
+            Some(note) => self.pipeline_log(self.worker(ticket).ok(), note),
+            None => self.review_done(ticket),
         }
         Some(())
+    }
+
+    /// Whose reviews a piece of the stage's work still waits for, for the log. `None`: none.
+    fn awaited_reviews(&self, ticket: Option<u64>) -> Option<String> {
+        let out = self.chain.as_ref()?.reviewers_out(ticket);
+        let names: Vec<String> = out.iter().map(|id| self.speaker(id).name).collect();
+        let note = crate::pipeline::awaited_note(&names)?;
+        Some(format!("{}: {note}", self.unit_label(ticket)))
     }
 
     /// A piece of the stage's own work is done: its reviewers look at it next.
@@ -5622,42 +5631,113 @@ fn wall_clock() -> String {
 
 /// What a review, fix or nit reply on `stage` comes to, its outcome first so a bubble shows
 /// it: the verdict (`passed`, `passed with nits`, `blocked`, `no verdict`), the fix round
-/// (`fix 1/2`) or `nit round`, then its first point. `round` is the fix round the reply
-/// answers. `None` for other runs.
+/// (`fix 1/2`) or `nit round`, then a review's first finding or another reply's first point.
+/// `round` is the fix round the reply answers. `None` for other runs.
 fn digest(kind: RunKind, reply: &str, round: u32, stage: &PipelineStageConfig) -> Option<String> {
-    let outcome = match kind {
+    let (outcome, point) = match kind {
         RunKind::Review => {
-            verdict_word(crate::pipeline::verdict(reply), stage.nit_round).to_string()
+            let verdict = counted_verdict(reply, stage.nit_round);
+            (verdict_word(verdict).into(), first_finding(reply, verdict))
         }
-        RunKind::Fix => format!("fix {round}/{}", stage.max_fix_rounds),
-        RunKind::Nits => "nit round".to_string(),
+        RunKind::Fix => (
+            format!("fix {round}/{}", stage.max_fix_rounds),
+            first_point(reply.lines()),
+        ),
+        RunKind::Nits => ("nit round".into(), first_point(reply.lines())),
         RunKind::Work => return None,
     };
-    let point = first_point(reply).unwrap_or("(nothing said)");
-    Some(format!("{outcome} · {}", first_line(point)))
+    let point = first_line(point.unwrap_or("(nothing said)"));
+    Some(format!("{outcome} · {point}"))
 }
 
-/// A verdict in the log. On a stage without a nit round, `pass with nits` is a pass.
-fn verdict_word(verdict: Option<crate::pipeline::Verdict>, nit_round: bool) -> &'static str {
-    use crate::pipeline::Verdict;
+/// The verdict of a review as its stage counts it: without a nit round, `pass with nits` is
+/// a pass.
+fn counted_verdict(reply: &str, nit_round: bool) -> Option<Verdict> {
+    match crate::pipeline::verdict(reply)? {
+        Verdict::PassWithNits if !nit_round => Some(Verdict::Pass),
+        verdict => Some(verdict),
+    }
+}
+
+/// A verdict in the log.
+fn verdict_word(verdict: Option<Verdict>) -> &'static str {
     match verdict {
-        Some(Verdict::PassWithNits) if nit_round => "passed with nits",
-        Some(Verdict::Pass | Verdict::PassWithNits) => "passed",
-        Some(crate::pipeline::Verdict::Block) => "blocked",
+        Some(Verdict::PassWithNits) => "passed with nits",
+        Some(Verdict::Pass) => "passed",
+        Some(Verdict::Block) => "blocked",
         None => "no verdict",
     }
 }
 
-/// A reply's first line that says something: not blank, a heading or its `Verdict:` line.
-fn first_point(reply: &str) -> Option<&str> {
+/// Whether a word, given in lower case, is one looked for.
+type WordTest = fn(&str) -> bool;
+
+/// Which heading a review lists the findings behind its verdict under: the first with a word
+/// this accepts. The other verdicts have no such heading.
+const FINDINGS_UNDER: [(Verdict, WordTest); 2] = [
+    (Verdict::Block, |word| word == "must"),
+    (Verdict::PassWithNits, |word| word.starts_with("nit")),
+];
+
+/// The finding that best says why a review gave its `verdict`: the first point below the
+/// heading its findings are under (see [`FINDINGS_UNDER`]), or else the reply's first point.
+/// "Below" is anywhere after that heading, as the findings may have headings of their own.
+fn first_finding(reply: &str, verdict: Option<Verdict>) -> Option<&str> {
+    let under = FINDINGS_UNDER.iter().find(|(v, _)| Some(*v) == verdict);
+    under
+        .and_then(|(_, names_it)| {
+            let mut lines = reply.lines();
+            lines.find(|l| is_section_heading(l.trim()) && has_word(l, *names_it))?;
+            first_point(lines)
+        })
+        .or_else(|| first_point(reply.lines()))
+}
+
+/// A heading that starts a section. A `Verdict:` line may be formatted as a heading, but its
+/// words (`pass with nits`) name the outcome, not what is below it.
+fn is_section_heading(line: &str) -> bool {
+    is_heading(line) && crate::pipeline::verdict(line).is_none()
+}
+
+/// Whether `accepts` takes a word of `line`.
+fn has_word(line: &str, accepts: WordTest) -> bool {
+    let line = line.to_lowercase();
+    line.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(accepts)
+}
+
+/// The first of a reply's `lines` that says something: not blank, a heading or its `Verdict:`
+/// line.
+fn first_point<'a>(lines: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let says = |l: &&str| !l.is_empty() && !is_heading(l) && crate::pipeline::verdict(l).is_none();
-    reply.lines().map(str::trim).find(says)
+    lines.map(str::trim).find(says)
+}
+
+/// A heading: a markdown one, or a line in bold, as agents often write them.
+fn is_heading(line: &str) -> bool {
+    is_hash_heading(line) || is_bold_heading(line)
 }
 
 /// A markdown heading: `#` to `######`, then a space or nothing.
-fn is_heading(line: &str) -> bool {
+fn is_hash_heading(line: &str) -> bool {
     let rest = line.trim_start_matches('#');
     rest.len() < line.len() && (rest.is_empty() || rest.starts_with(' '))
+}
+
+/// A line that is bold from start to end, unless its text is a list item: that is a point.
+fn is_bold_heading(line: &str) -> bool {
+    let bold = line.strip_prefix("**").and_then(|l| l.strip_suffix("**"));
+    bold.is_some_and(|text| !text.contains("**") && !is_list_item(text))
+}
+
+/// Whether `text` starts with a markdown list marker (`-`, `*`, `1.` or `1)`) and a space.
+fn is_list_item(text: &str) -> bool {
+    let Some((marker, _)) = text.split_once(' ') else {
+        return false;
+    };
+    let number = marker.strip_suffix(['.', ')']).unwrap_or("");
+    let is_number = !number.is_empty() && number.chars().all(|c| c.is_ascii_digit());
+    ["-", "*"].contains(&marker) || is_number
 }
 
 /// The feature `tickets` belong to, when they are local: a stage works one feature's.
@@ -7019,7 +7099,6 @@ role = "Ren"
         app.pipeline.iter().map(|s| s.status).collect()
     }
 
-    use crate::pipeline::Verdict;
     use StageStatus::{Active, Done, Failed, Pending};
 
     #[test]
@@ -11952,6 +12031,281 @@ reviewers = ["security", "qa"]
             logs_of(&app, 1).last(),
             Some(&"[Kai] #9 Fix login: no verdict · Hmm, not sure.")
         );
+    }
+
+    /// What the log says a review by Kai with this `reply` comes to, on a stage with `extra`.
+    /// Kai's bubble says the same, cut short.
+    fn review_shown(extra: &str, reply: &str) -> String {
+        let mut app = loop_app(r#"["security"]"#, extra);
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        step(&mut app, "sec", reply);
+        let line = logs_of(&app, 1).pop().unwrap().to_string();
+        let gist = line.strip_prefix("[Kai] build: ").unwrap().to_string();
+        let bubble = app.info[1]
+            .bubble
+            .as_ref()
+            .unwrap()
+            .text
+            .trim_end_matches('…');
+        assert!(gist.starts_with(bubble), "{bubble} / {gist}");
+        gist
+    }
+
+    #[test]
+    fn a_blocking_review_shows_its_first_finding() {
+        for (reply, shown) in [
+            (
+                "**Must be fixed**\n\n1. **`a.rs:1`: leaks**",
+                "1. **`a.rs:1`: leaks**",
+            ),
+            ("### Must fix\n- It leaks.", "- It leaks."),
+            (
+                "I read it all.\n\n## MUST be fixed\n\nIt leaks.",
+                "It leaks.",
+            ),
+            ("I read it all.\n**Must fix (1):**\nIt leaks.", "It leaks."),
+            // The findings may have headings of their own, and nits may come first.
+            ("Read it.\n## Must fix\n### 1. Leak\nIt leaks.", "It leaks."),
+            ("## Nits\nName it.\n## Must fix\nIt leaks.", "It leaks."),
+            // Bold text with a list marker is a point, and so is text that is bold in part.
+            (
+                "**1. The path is published**\nMore.",
+                "**1. The path is published**",
+            ),
+            ("**2) The path**\nMore.", "**2) The path**"),
+            ("**- The path**\nMore.", "**- The path**"),
+            ("*** The path**\nMore.", "*** The path**"),
+            ("**Must** be a **path**\nMore.", "**Must** be a **path**"),
+            ("**1.5 seconds**\nToo slow.", "Too slow."),
+            // `must` as a part of a word, or in plain text, is no such heading.
+            ("Read it.\n## Mustard\nYellow.", "Read it."),
+            ("You must read this.\nIt leaks.", "You must read this."),
+            // Nor is a verdict line with `must` in it.
+            ("It leaks.\n**Verdict: block, must fix**\nBye.", "It leaks."),
+            // Nothing below the heading: the first point of all.
+            ("It leaks.\n## Must fix", "It leaks."),
+            ("## Review\n\nIt leaks.\nMore.", "It leaks."),
+        ] {
+            let review = format!("{reply}\n\nVerdict: block");
+            assert_eq!(review_shown("", &review), format!("blocked · {shown}"));
+        }
+    }
+
+    #[test]
+    fn a_review_that_passes_with_nits_shows_its_first_nit() {
+        let nits = "nit_round = true";
+        for (reply, shown) in [
+            ("**Must fix**\nNone.\n\n**Nits**\n- Name it.", "- Name it."),
+            ("## Must fix\nNone.\n## Nitpicks\nName it.", "Name it."),
+            ("## Must fix\nNone.\n## Minor NIT\nName it.", "Name it."),
+            ("Fine.\n## Unit tests\nThey pass.", "Fine."),
+            // A verdict line is no `Nits` heading, however it is formatted.
+            (
+                "**Verdict: pass with nits**\n\n**Must fix**\nNone.\n\n**Nits**\n- Name it.",
+                "- Name it.",
+            ),
+            (
+                "## Verdict: pass with nits\n## Must fix\nNone.\n## Nits\nName it.",
+                "Name it.",
+            ),
+            ("Name it.\n**Verdict: pass with nits**\nThanks.", "Name it."),
+        ] {
+            let review = format!("{reply}\nVerdict: pass with nits");
+            let gist = format!("passed with nits · {shown}");
+            assert_eq!(review_shown(nits, &review), gist);
+        }
+        // Any other verdict shows the first point, as does a stage without a nit round.
+        let reply = "Fine.\n## Must fix\nNone.\n## Nits\nName it.\n";
+        for (extra, end, outcome) in [
+            ("", "Verdict: pass with nits", "passed"),
+            (nits, "Verdict: pass", "passed"),
+            (nits, "", "no verdict"),
+        ] {
+            let gist = review_shown(extra, &format!("{reply}{end}"));
+            assert_eq!(gist, format!("{outcome} · Fine."));
+        }
+    }
+
+    #[test]
+    fn a_fix_or_nit_reply_only_skips_bold_headings() {
+        let mut app = loop_app(r#"["security"]"#, "nit_round = true");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        let reply = "**Answers**\nAll done.\n## Must fix\nFixed.\n## Nits\nRenamed.";
+        step(&mut app, "sec", NITS);
+        step(&mut app, "dev", reply);
+        assert!(has_log(&app, "[Mina] build: nit round · All done."));
+        step(&mut app, "sec", "Bug.\nVerdict: block");
+        step(&mut app, "dev", reply);
+        assert!(has_log(&app, "[Mina] build: fix 1/2 · All done."));
+    }
+
+    #[test]
+    fn a_finding_below_its_heading_is_drawn_clean() {
+        let reply = "Read it.\n**Must \u{202e}fix**\n\x1b[2J\x1b]52;c;cm0=\x07Logs \
+                     \u{202e}drowssap\nVerdict: block";
+        assert_eq!(review_shown("", reply), "blocked · Logs ⟨U+202E⟩drowssap");
+    }
+
+    /// The log lines that say whose review is still awaited, in order.
+    fn awaited_lines(app: &App) -> Vec<&str> {
+        let texts = app.logs.iter().map(|l| l.text.as_str());
+        texts.filter(|t| t.contains("waiting for")).collect()
+    }
+
+    #[test]
+    fn the_first_of_two_reviews_to_end_is_followed_by_who_is_awaited() {
+        let replies = [
+            PASS,
+            "Bug.\nVerdict: block",
+            "Name it.\nVerdict: pass with nits",
+            "Hmm.",
+        ];
+        for reply in replies {
+            for (first, last, awaited) in [(0, 1, "Ren"), (1, 0, "Kai")] {
+                let mut app = loop_app(r#"["security", "qa"]"#, "nit_round = true");
+                command(&mut app, "/pipeline add login");
+                step(&mut app, "dev", "Done.");
+                let runs = runs_asked(&mut app);
+                finish(&mut app, &runs[first].0, &runs[first].2, true, reply);
+                let line = format!("[Pipeline] build: waiting for {awaited}'s review");
+                assert_eq!(app.last_log(), line, "{reply}");
+                assert!(runs_asked(&mut app).is_empty(), "every review is awaited");
+                finish(&mut app, &runs[last].0, &runs[last].2, true, reply);
+                assert_eq!(awaited_lines(&app), [line], "{reply}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_lone_reviewer_is_never_awaited_in_the_log() {
+        let mut app = loop_app(r#"["security"]"#, "");
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "dev", "Done.");
+        step(&mut app, "sec", "Bug.\nVerdict: block");
+        step(&mut app, "dev", "Fixed.");
+        step(&mut app, "sec", PASS);
+        assert_eq!(awaited_lines(&app), [""; 0]);
+    }
+
+    /// An app whose `build` stage Mina does, reviewed by agents with these `names`, in order.
+    fn reviewed_by(names: &[&str]) -> App {
+        let agent = |name: &&str| {
+            format!("[[agents]]\nid = \"{name}\"\nname = \"{name}\"\nharness = \"claude\"\n")
+        };
+        let agents: String = ["Mina"].iter().chain(names).map(agent).collect();
+        let stage = "[[pipeline]]\nname = \"build\"\nrole = \"Mina\"\nreviewers = ";
+        let cfg = StudioConfig::parse_toml(&format!("{agents}{stage}{names:?}\n")).unwrap();
+        App::from_config(&cfg)
+    }
+
+    #[test]
+    fn three_reviewers_are_awaited_in_the_order_they_were_asked_also_after_a_restart() {
+        for restart in [false, true] {
+            let new_app = || reviewed_by(&["Tara", "Ren", "Kai"]);
+            let mut app = new_app();
+            command(&mut app, "/pipeline add login");
+            step(&mut app, "Mina", "Done.");
+            let runs = runs_asked(&mut app);
+            finish(&mut app, "Tara", &runs[0].2, true, PASS);
+            let both = "[Pipeline] build: waiting for the reviews of Ren and Kai";
+            assert_eq!(app.last_log(), both);
+            let mut out = runs[1..].to_vec();
+            if restart {
+                app = restarted_with(&mut app, new_app());
+                out = runs_asked(&mut app);
+            }
+            finish(&mut app, "Ren", &out[0].2, true, PASS);
+            assert_eq!(
+                app.last_log(),
+                "[Pipeline] build: waiting for Kai's review",
+                "restart: {restart}"
+            );
+        }
+    }
+
+    #[test]
+    fn four_reviewers_are_awaited_as_a_list_of_three() {
+        let mut app = reviewed_by(&["Tara", "Ren", "Kai", "Ana"]);
+        command(&mut app, "/pipeline add login");
+        step(&mut app, "Mina", "Done.");
+        let runs = runs_asked(&mut app);
+        finish(&mut app, "Ren", &runs[1].2, true, PASS);
+        assert_eq!(
+            app.last_log(),
+            "[Pipeline] build: waiting for the reviews of Tara, Kai and Ana"
+        );
+    }
+
+    #[test]
+    fn a_ticket_awaits_only_its_own_reviewers() {
+        let mut app = slot_app(
+            r#"
+role = ["dev"]
+per_ticket = true
+reviewers = ["ren", "tara"]
+"#,
+        );
+        command(&mut app, "/pipeline add login");
+        let list = list_asked(&mut app).unwrap();
+        app.apply_ticket_list(&list, Ok(vec![ticket(1, "A"), ticket(2, "B")].into()));
+        ready_all(&mut app);
+        for (agent, _, tag) in runs_asked(&mut app) {
+            finish(&mut app, &agent, &tag, true, "Did it.");
+        }
+        let reviews = runs_asked(&mut app);
+        let of = |agent: &str, heading: &str| {
+            let mut runs = reviews.iter();
+            let run = runs.find(|r| r.0 == agent && r.1.contains(heading));
+            run.unwrap().2.clone()
+        };
+        finish(&mut app, "ren", &of("ren", "#1 A"), true, PASS);
+        // A review that failed is one that ended, too.
+        finish(&mut app, "tara", &of("tara", "#2 B"), false, "no network");
+        finish(&mut app, "tara", &of("tara", "#1 A"), true, PASS);
+        finish(&mut app, "ren", &of("ren", "#2 B"), true, PASS);
+        assert_eq!(
+            awaited_lines(&app),
+            [
+                "[Pipeline] #1 A: waiting for Tara's review",
+                "[Pipeline] #2 B: waiting for Ren's review",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_reviewers_awaited_are_always_those_who_have_not_answered() {
+        const NAMES: [&str; 6] = ["Ana", "Bo", "Cleo", "Dov", "Eri", "Finn"];
+        let mut seed = 7_u32;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % n
+        };
+        for _ in 0..60 {
+            let mut names = NAMES.to_vec();
+            while names.len() > 1 && next(4) > 0 {
+                names.remove(next(names.len()));
+            }
+            let mut app = reviewed_by(&names);
+            command(&mut app, "/pipeline add login");
+            step(&mut app, "Mina", "Done.");
+            let mut out = runs_asked(&mut app);
+            while !out.is_empty() {
+                let (agent, _, tag) = out.remove(next(out.len()));
+                let before = awaited_lines(&app).len();
+                let reply = [PASS, "Bug.\nVerdict: block", "Hmm."][next(3)];
+                finish(&mut app, &agent, &tag, true, reply);
+                let lines = awaited_lines(&app)[before..].join("\n");
+                let mut named: Vec<(usize, &str)> =
+                    NAMES.iter().flat_map(|n| lines.match_indices(n)).collect();
+                named.sort_unstable();
+                let named: Vec<&str> = named.into_iter().map(|(_, name)| name).collect();
+                let left: Vec<&str> = out.iter().map(|run| run.0.as_str()).collect();
+                assert_eq!(named, left, "{names:?}: {lines}");
+                assert_eq!(lines.is_empty(), left.is_empty(), "{lines}");
+            }
+        }
     }
 
     const NITS: &str = "Name it `parse`.\nVerdict: pass with nits";
