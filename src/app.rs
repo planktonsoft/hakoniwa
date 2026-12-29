@@ -3479,7 +3479,7 @@ impl App {
         };
         let why = self.reason_of(&t);
         let body = crate::pipeline::integrated_pr_body(&t, &chain.input, &why, &ig);
-        let request = self.ship_request(&t, &body, &base_branch);
+        let request = self.ship_request(&t, &body, &why, &base_branch);
         let Some(chain) = &mut self.chain else { return };
         let tag = chain.next_tag();
         chain.shipping = Some(tag.clone());
@@ -4542,9 +4542,15 @@ impl App {
     }
 
     /// What to ship `t` with. Its description, `body`, shows no folder of this machine.
-    fn ship_request(&self, t: &TicketRun, body: &str, base_branch: &str) -> ShipRequest {
+    fn ship_request(
+        &self,
+        t: &TicketRun,
+        body: &str,
+        why: &Reason,
+        base_branch: &str,
+    ) -> ShipRequest {
         let body = self.folders_of(t).shorten(body);
-        ShipRequest::new(&t.ticket, body, base_branch.to_string())
+        ShipRequest::new(&t.ticket, body, why, base_branch.to_string())
     }
 
     /// The folders `t` can have been worked, reviewed or integrated in, and your home folder.
@@ -4572,7 +4578,7 @@ impl App {
         };
         let why = self.reason_of(ticket);
         let body = crate::pipeline::pr_body(ticket, &chain.input, &why, previous.as_ref());
-        let request = self.ship_request(ticket, &body, &base_branch);
+        let request = self.ship_request(ticket, &body, &why, &base_branch);
         let Some(chain) = &mut self.chain else { return };
         let tag = chain.next_tag();
         chain.shipping = Some(tag.clone());
@@ -12261,6 +12267,7 @@ reviewers = ["security", "qa"]
         let shown = "\n\n## Why\n\nGoal: fixes issue 5.\n\n## What was done\n\nDone.\n\n\
                      After fix round 1:\nFixed.\n\n## Nits";
         assert!(req.body.contains(shown), "{}", req.body);
+        assert_eq!(req.why.as_deref(), Some("Goal: fixes issue 5."));
         assert!(!app.logs.iter().any(|l| l.text.contains("no Why given")));
 
         app.apply_ship_answer(&tag, shipped(9, 1));
@@ -12268,6 +12275,7 @@ reviewers = ["security", "qa"]
         step(&mut app, "sec", PASS);
         let (_, req) = ship_asked(&mut app);
         assert!(!req.body.contains("## Why"), "{}", req.body);
+        assert_eq!(req.why, None);
         assert!(has_log(&app, "[Pipeline] #12 Add a parser: no Why given"));
     }
 
@@ -12286,6 +12294,7 @@ reviewers = ["security", "qa"]
         step(&mut app, "sec", PASS);
         let (_, req) = ship_asked(&mut app);
         let shown = "## What was done\n\nDone.\n\n## Why\n\nFixes #5.\n\nReview by Kai:";
+        assert_eq!(req.why, None);
         assert!(req.body.contains(shown), "{}", req.body);
         assert!(!app.logs.iter().any(|l| l.text.contains("no Why given")));
     }
@@ -12307,7 +12316,12 @@ reviewers = ["security", "qa"]
             run.worktree = Some("/elsewhere/a".into());
             run.result = Some(reply.into());
             app.apply_worktree_answer(&asked[0].0, integrated(&[1], None, Some(Ok(()))));
-            let body = &ships_asked(&mut app)[0].4;
+            let asked = git_asked(&mut app);
+            let [RunAction::Ticket(TicketAction::Ship { request, .. })] = asked.as_slice() else {
+                panic!("expected one Ship, got {asked:?}");
+            };
+            let (body, why) = (&request.body, request.why.as_deref());
+            assert_eq!(why, given.then_some("As @ x says."));
             // The path was made short before the name it left was set apart from the `@`.
             let shown = "## Why\n\nAs @ x says.\n\n## What was done\n\nDid A.";
             assert_eq!(body.contains(shown), given, "{body}");
