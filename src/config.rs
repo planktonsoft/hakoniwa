@@ -2811,13 +2811,20 @@ APP_PORT = "{port_base}"
         paths
     }
 
-    fn has_runnable_agent(cfg: &StudioConfig, target: &str) -> bool {
-        cfg.agents.iter().any(|agent| {
-            agent.harness.is_some()
-                && (agent.id.eq_ignore_ascii_case(target)
-                    || agent.name.eq_ignore_ascii_case(target)
-                    || agent.role.eq_ignore_ascii_case(target))
-        })
+    fn team_members(cfg: &StudioConfig) -> Vec<crate::team::Member<'_>> {
+        cfg.agents
+            .iter()
+            .map(|agent| {
+                let mut roles = vec![agent.role.as_str()];
+                roles.extend(agent.roles.iter().map(String::as_str));
+                crate::team::Member {
+                    id: &agent.id,
+                    name: &agent.name,
+                    roles,
+                    has_harness: agent.harness.is_some(),
+                }
+            })
+            .collect()
     }
 
     fn assert_stage_valid(
@@ -2832,15 +2839,33 @@ APP_PORT = "{port_base}"
             path.display(),
             stage.name
         );
-        let who = stage.role.iter().chain(&stage.reviewers);
-        for target in who.chain(stage.review_slots.iter().map(|slot| &slot.role)) {
-            assert!(
-                has_runnable_agent(cfg, target),
-                "{}: stage '{}' references '{}' without a matching runnable agent",
+        let team = team_members(cfg);
+        let workers: Vec<String> = stage.role.iter().chain(&stage.pool).cloned().collect();
+        let authors = crate::team::expand(&workers, &team).unwrap_or_else(|err| {
+            panic!(
+                "{}: stage '{}' workers invalid: {err}",
                 path.display(),
-                stage.name,
-                target
-            );
+                stage.name
+            )
+        });
+        let fixed = crate::team::expand(&stage.reviewers, &team).unwrap_or_else(|err| {
+            panic!(
+                "{}: stage '{}' reviewers invalid: {err}",
+                path.display(),
+                stage.name
+            )
+        });
+        let slots: Vec<&str> = stage.review_slots.iter().map(|s| s.role.as_str()).collect();
+        for author in authors {
+            let taken = [&[author][..], &fixed[..]].concat();
+            crate::team::fill_slots(&slots, &team, &taken, |_| 0).unwrap_or_else(|role| {
+                panic!(
+                    "{}: stage '{}': when '{}' does the work, nobody can fill review slot '{role}'",
+                    path.display(),
+                    stage.name,
+                    cfg.agents[author].name
+                )
+            });
         }
     }
 

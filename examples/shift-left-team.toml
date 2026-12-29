@@ -1,0 +1,170 @@
+# Cross-functional shift-left team — fast feedback with parallel worktrees and review slots.
+#
+# Shifts quality left across the whole lifecycle so defects are caught before code
+# exists or inside each ticket's own worktree instead of a late QA bottleneck:
+#   1. `spec` (Sora) is reviewed by QA (testability, edge cases) and Security
+#      (threat model, inputs, permissions) before you approve it at a gate.
+#   2. `tickets` (Sora) slices work into small, testable tickets; a dev checks
+#      sizing and test cases.
+#   3. `tdd` (`role = ["dev"]` pool: Mina + Kai) works tickets in parallel inside
+#      isolated git worktrees. Each ticket is reviewed in parallel by the other
+#      dev, QA (on a second harness), and Security, then merged and verified by
+#      `[worktrees] test` before pull requests open.
+#
+# Fast-feedback defaults:
+#   - `permission_mode = "auto"` and `notify = true` avoid human-wait stalls.
+#   - `max_parallel = 3` (above the 2-dev pool) keeps devs working instead of
+#     idling while their peer finishes a ticket and reviews theirs.
+#   - `max_fix_rounds = 1` and `nit_round = false` fail fast instead of looping.
+#   - Only QA runs the test suite in a ticket's worktree; repeat reviews inspect
+#     only the fixes and affected code.
+#   - No heavy trailing `qa` stage: QA already ran on the spec, per ticket, and
+#     via `[worktrees] test`.
+#
+# Requirements:
+#   - GitHub CLI (`gh`) logged in for `per_ticket = true` + `ship = true`, OR
+#     uncomment `tickets = "local"` under `[studio]` for local `.scratch/` tickets.
+#   - Skills `to-spec`, `to-tickets`, and `tdd` installed (`hakoniwa skills list`).
+#   - Already have ready tickets? Skip straight to code: `/pipeline --from tdd #67`
+#
+# Try it directly:  hakoniwa --config examples/shift-left-team.toml
+# Or copy it:       cp examples/shift-left-team.toml hakoniwa.toml
+
+[studio]
+title = "HAKONIWA"
+midnight_mode = false
+events_file = ".hakoniwa/events.jsonl"
+decisions_file = ".hakoniwa/decisions.jsonl"
+office_bg = "assets/office_bg.png"
+auto_spawn_agents = true
+idle_lounge_secs = 120
+notify = true
+# max_parallel_runs = 4            # raise if `hakoniwa metrics` shows high Queued time
+# budget_usd = 20.0                # optional: stop new tickets and fix rounds once reached
+# tickets = "local"                # optional: work `.scratch/` ticket files instead of GitHub issues
+# plans_dir = ".scratch"           # where local specs and tickets live (the default)
+permission_mode = "auto"
+
+[[agents]]
+id = "sora"
+name = "Sora"
+role = "plan"
+station = "Whiteboard"
+hotkey = "1"
+hotkey_station = "DevDesk"
+outfit = "#70C6FF"
+hair = "#2A2E3E"
+open_cardigan = true
+style = "glasses"
+prop = "notebook"
+sprite = "assets/chars/sora.png"
+harness = "claude"
+# model = "sonnet"                 # optional: pick a faster model for tighter loops
+effort = "high"                    # a wrong spec is the most expensive mistake
+
+[[agents]]
+id = "mina"
+name = "Mina"
+role = "dev"
+station = "DevDesk"
+hotkey = "2"
+hotkey_station = "Whiteboard"
+outfit = "#FF86B4"
+hair = "#5C382C"
+style = "ponytail"
+prop = "headphones"
+sprite = "assets/chars/mina.png"
+harness = "claude"
+# model = "sonnet"
+effort = "medium"
+
+[[agents]]
+id = "kai"
+name = "Kai"
+role = "dev"
+station = "DevDesk"
+hotkey = "3"
+hotkey_station = "Whiteboard"
+outfit = "#FFD166"
+hair = "#2D3142"
+style = "cap"
+prop = "mug"
+harness = "claude"
+# model = "sonnet"
+effort = "medium"
+
+[[agents]]
+id = "ren"
+name = "Ren"
+role = "qa"
+station = "ServerRack"
+hotkey = "4"
+hotkey_station = "ApprovalGate"
+outfit = "#8AE8A8"
+hair = "#242830"
+style = "plain"
+prop = "tablet"
+sprite = "assets/chars/ren.png"
+harness = "antigravity"            # independent second harness (or "gemini")
+
+[[agents]]
+id = "tara"
+name = "Tara"
+role = "security"
+station = "ApprovalGate"
+hotkey = "5"
+hotkey_station = "Whiteboard"
+outfit = "#C792EA"
+hair = "#1F2430"
+style = "glasses"
+prop = "notebook"
+harness = "claude"
+# model = "sonnet"
+effort = "medium"
+
+[worktrees]
+# copy = [".env"]                  # gitignored files copied into each new ticket worktree
+setup = "cargo fetch"              # swap for your stack (e.g. "npm ci", "uv sync")
+test = "cargo test"                # full suite on merged tickets before PRs open (required for parallel ship)
+
+# 1. Shift QA and Security left into the spec before any code is written.
+[[pipeline]]
+name = "spec"
+role = "sora"
+skill = "to-spec"
+prompt = "Leave the spec issue without the ready-for-agent label: the tickets stage files the work. Include concrete acceptance criteria, edge cases, and testable invariants."
+reviewers = [
+  { role = "qa", prompt = "Review for testability: check that every requirement has verifiable acceptance criteria, edge cases, failure modes, and invariants or laws to test. Block gaps." },
+  { role = "security", prompt = "Review threat model, untrusted inputs, paths, and permissions before implementation. Block gaps." },
+]
+max_fix_rounds = 1
+gate = true                        # approve the spec before any code is written
+
+# 2. Slice into small, independently testable vertical tickets.
+[[pipeline]]
+name = "tickets"
+role = "sora"
+skill = "to-tickets"
+prompt = "Publish the tickets now, blockers first, labelled ready-for-agent. Don't ask for approval: nobody can answer during this run. Decide open questions yourself and say what you chose. If the goal names an issue, make every ticket a sub-issue of that issue. Keep each ticket small enough for one short run (one behaviour, few files), naming the files, functions, and test cases that prove it done."
+reviewers = [
+  { role = "dev", prompt = "Check that each ticket is small enough for one run, ordered cleanly, and states the tests that prove it done." },
+]
+max_fix_rounds = 1
+
+# 3. Parallel test-first build + immediate cross-functional verification per ticket.
+[[pipeline]]
+name = "tdd"
+role = ["dev"]                     # pool: every dev with a harness (Mina and Kai)
+skill = "tdd"
+prompt = "Write failing tests first (including property/law tests where applicable). Make independent reads and searches in one turn, and read only the parts of large files you need. Run only affected tests while iterating. Before finishing, check CODING_STANDARDS.md on every unit you added or touched, then run the project's full checks once."
+per_ticket = true
+ship = true
+# why = true                       # optional: ask devs for a short `## Why` shown in each PR
+max_parallel = 3                   # one above the dev pool so neither dev idles waiting on peer review
+reviewers = [
+  { role = "dev", prompt = "Check correctness, clarity, and CODING_STANDARDS.md against the ticket and spec. Don't change files and don't build or run the test suite (QA runs it in this worktree). On a repeat review after a fix, check only the fixes and the code they affect." },
+  { role = "qa", prompt = "Run the test suite and verify every acceptance criterion and edge case has a test that catches regressions. Don't change files. On a repeat review after a fix, check the fixes and re-run the suite." },
+  { role = "security", prompt = "Check input validation, paths, escaping, and permissions. Don't change files and don't run the test suite. On a repeat review after a fix, check only the fixes and the code they affect." },
+]
+max_fix_rounds = 1
+nit_round = false                  # keep off for faster feedback; set true to add a nit pass
