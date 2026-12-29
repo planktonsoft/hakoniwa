@@ -227,6 +227,20 @@ pub fn reviewers_of(reviews: &[(String, String)]) -> String {
     names.join(", ")
 }
 
+/// Whose reviews a piece of work still waits for, for the log. `None` when `names` is empty:
+/// every review is in.
+pub fn awaited_note(names: &[String]) -> Option<String> {
+    let (last, others) = names.split_last()?;
+    Some(if others.is_empty() {
+        format!("waiting for {last}'s review")
+    } else {
+        format!(
+            "waiting for the reviews of {} and {last}",
+            others.join(", ")
+        )
+    })
+}
+
 /// What follows a block with a fix round left: that round, unless the budget is spent.
 fn blocked(blocking: Vec<(String, String)>, budget: BudgetState) -> NextStep {
     match budget {
@@ -1108,6 +1122,14 @@ impl PipelineState {
     pub fn load(&self, id: &str) -> usize {
         let runs = self.waiting.iter().chain(&self.parked);
         runs.filter(|run| run.agent == id).count()
+    }
+
+    /// The ids of the agents whose review of a piece of the stage's work is still out, in the
+    /// order they were asked.
+    pub fn reviewers_out(&self, ticket: Option<u64>) -> Vec<&str> {
+        let reviews = |p: &&Pending| p.kind == Some(RunKind::Review) && p.ticket == ticket;
+        let out = self.waiting.iter().filter(reviews);
+        out.map(|p| p.agent.as_str()).collect()
     }
 
     pub fn ticket(&self, n: u64) -> Option<&TicketRun> {
