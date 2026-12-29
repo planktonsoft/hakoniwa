@@ -29,7 +29,7 @@ GitHub. Build first (`cargo build --locked`), then write a scenario anywhere out
         box.git("log", "--oneline", cwd=box.origin)
 
 The log panel is narrow and wraps its lines. Press "l" first to wait for a long one: the log then
-fills the window.
+fills the window. A line there reads `22:59 Ren      #7 Add login: passed`, with no brackets.
 
 Each reply is used once: a run takes the first unused one for its agent (whose `match`, if set, is
 in the prompt). A run with none left fails, and says so in the log. `box.fail_gh("pr create",
@@ -87,8 +87,11 @@ CLAUDE = STAND_IN + """
 agent, prompt = os.environ.get("HAKONIWA_AGENT_ID", ""), args[-1] if args else ""
 if "-p" not in args:
     sys.exit(0)
+# Held for as long as this process lives, so that the script can tell whether it does.
+alive = open(f"{{box}}/{{os.getpid()}}.alive", "w")
+fcntl.flock(alive, fcntl.LOCK_EX)
 note("claude", agent=agent, ticket=os.environ.get("HAKONIWA_TICKET"), folder=os.getcwd(),
-     prompt=prompt, pid=os.getpid())
+     prompt=prompt)
 reply = take("replies", lambda r: r["agent"] == agent and r["match"] in prompt)
 if reply is None:
     sys.exit(f"qa_app: no reply left for {{agent}}")
@@ -351,11 +354,13 @@ class App:
         return False
 
     def _stop_stand_ins(self):
-        for pid in {call["pid"] for call in self.box.calls("claude")}:
-            shown = ["ps", "-o", "command=", "-p", str(pid)]
-            command = subprocess.run(shown, capture_output=True, text=True).stdout
-            if str(self.box.root) in command:  # not another program that got its number
-                os.kill(pid, signal.SIGKILL)
+        # Not with `ps`: an agent's sandbox may refuse to run it.
+        for file in self.box.root.glob("*.alive"):
+            with open(file) as held:
+                try:
+                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    os.kill(int(file.stem), signal.SIGKILL)
 
 
 class Screen:
