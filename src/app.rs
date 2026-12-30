@@ -2286,7 +2286,7 @@ impl App {
 
     /// Whether the stages from `first` on can run: each has an agent for its work, its fixed
     /// reviewers, and agents for its review slots.
-    fn check_stages(&self, first: usize) -> Result<(), String> {
+    pub(crate) fn check_stages(&self, first: usize) -> Result<(), String> {
         if self.stages.is_empty() {
             return Err(
                 "no stages: add [[pipeline]] entries with a role to hakoniwa.toml (see docs/cookbook.md)"

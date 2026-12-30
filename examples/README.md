@@ -1,8 +1,10 @@
-# Local configuration examples (no GitHub required)
+# Configuration examples
 
-The repository's own [`hakoniwa.toml`](../hakoniwa.toml) is wired to GitHub Issues and pull requests (`per_ticket = true`, `ship = true`, and the `gh` CLI). If you work locally — without GitHub, without `gh`, or without a ticket backlog — start from one of these configurations instead.
+The repository's own [`hakoniwa.toml`](../hakoniwa.toml) runs a three-agent serial pipeline (`sora`, `mina`, `ren`) wired to GitHub Issues and pull requests. Pick an example below to start from a different workflow.
 
-None of these examples use `per_ticket`, `ship`, GitHub issues, or third-party skills.
+## Local configurations (no GitHub required)
+
+None of the `local-*.toml` examples use `per_ticket`, `ship`, GitHub issues, or third-party skills.
 
 | File | Agents | Pipeline | When to use it |
 | --- | --- | --- | --- |
@@ -10,6 +12,12 @@ None of these examples use `per_ticket`, `ship`, GitHub issues, or third-party s
 | [`local-team.toml`](local-team.toml) | 3 (`sora`, `mina`, `ren`) | `plan` (gate) → `build` (reviewed by `ren`) → `qa` (gate) | Full plan → build → cross-harness review → QA workflow, entirely local |
 | [`local-review-loop.toml`](local-review-loop.toml) | 2 (`builder` on Claude, `reviewer` on Codex) | `build` (reviewed, `nit_round = true`) → `verify` (gate) | Fast local build + cross-harness review loop with a `budget_usd` cap |
 | [`local-watch-only.toml`](local-watch-only.toml) | 3 (`claude`, `gemini`, `codex`) | None (panel hidden) | Watch and gate your own terminal sessions with `hakoniwa connect ... --gate` |
+
+## Cross-functional & shift-left team
+
+| File | Agents | Pipeline | When to use it |
+| --- | --- | --- | --- |
+| [`shift-left-team.toml`](shift-left-team.toml) | 5 (`sora`, `mina`, `kai`, `ren`, `tara`) | `spec` (QA + security review, gate) → `tickets` (dev review) → `tdd` (parallel `dev` pool, peer + QA + security reviews, `[worktrees] test`, `ship`) | Fast-feedback cross-functional team with shift-left testing, isolated ticket worktrees, and parallel PR shipping (supports `tickets = "local"` too) |
 
 ## Try or copy an example
 

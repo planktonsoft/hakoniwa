@@ -2812,39 +2812,6 @@ APP_PORT = "{port_base}"
         paths
     }
 
-    fn has_runnable_agent(cfg: &StudioConfig, target: &str) -> bool {
-        cfg.agents.iter().any(|agent| {
-            agent.harness.is_some()
-                && (agent.id.eq_ignore_ascii_case(target)
-                    || agent.name.eq_ignore_ascii_case(target)
-                    || agent.role.eq_ignore_ascii_case(target))
-        })
-    }
-
-    fn assert_stage_valid(
-        path: &Path,
-        cfg: &StudioConfig,
-        stage: &PipelineStageConfig,
-        is_local: bool,
-    ) {
-        assert!(
-            !is_local || (!stage.per_ticket && !stage.ship),
-            "{}: local example stage '{}' must not require GitHub (per_ticket/ship)",
-            path.display(),
-            stage.name
-        );
-        let who = stage.role.iter().chain(&stage.reviewers);
-        for target in who.chain(stage.review_slots.iter().map(|slot| &slot.role)) {
-            assert!(
-                has_runnable_agent(cfg, target),
-                "{}: stage '{}' references '{}' without a matching runnable agent",
-                path.display(),
-                stage.name,
-                target
-            );
-        }
-    }
-
     #[test]
     fn example_configs_parse_cleanly() {
         let paths = example_toml_paths();
@@ -2865,7 +2832,17 @@ APP_PORT = "{port_base}"
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("local-"));
             for stage in &cfg.pipeline {
-                assert_stage_valid(path, &cfg, stage, is_local);
+                assert!(
+                    !is_local || (!stage.per_ticket && !stage.ship),
+                    "{}: local example stage '{}' must not require GitHub (per_ticket/ship)",
+                    path.display(),
+                    stage.name
+                );
+            }
+            // What `/pipeline` checks before it starts. A watch-only example has no stages.
+            if !cfg.pipeline.is_empty() {
+                let ready = crate::app::App::from_config(&cfg).check_stages(0);
+                assert_eq!(ready, Ok(()), "{} can't start", path.display());
             }
         }
         let watch_only = StudioConfig::load_file(Path::new("examples/local-watch-only.toml"))

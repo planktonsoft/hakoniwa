@@ -52,6 +52,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 - `why = true` on a `ship` stage asks its agent to end each reply with a short `## Why`: the goal, and up to three decisions with what was rejected. The ticket's pull request shows the newest one above "What was done", with issue references, `@` names and trailer lines in it made harmless, and reviewers are told to block one that isn't true. Without one, the ticket ships as before and the log says `#42 Fix the login: no Why given`. It makes replies and review prompts slightly longer, and adds no runs. Off by default, and refused on a stage without `ship = true` (#199).
 
+- [`examples/shift-left-team.toml`](examples/shift-left-team.toml) is a five-agent team to copy: QA and security review the spec before any code is written, and two devs work tickets in parallel, each reviewed by the other dev, QA and security (#268).
+
 ### Changed
 
 - In a pool, the next ticket goes to the agent with the fewest of the pipeline's runs under way or waiting, among those not working on a ticket, and to the first in the pool on a tie. It used to go to the first one, even when that agent was busy with a review and another was idle (#237).
