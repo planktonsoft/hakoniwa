@@ -961,6 +961,23 @@ When a plain line isn't a phrase, Hakoniwa logs it (`> shwo diff`) and says belo
 
 Each word of a phrase may have one typo: a letter missing, added or changed, or two neighbours swapped. When several commands are equally close, the hint names them all. A line about an agent you don't have gets no suggestion.
 
+#### Which lines are understood
+
+Hakoniwa saves what became of each plain line, so that you can see how many are understood and which phrases you use. Each line you type adds one JSON object to one of two files next to the events file, with a `v` and the time (`at_ms`, in Unix milliseconds):
+
+| File | Which lines | Other fields |
+| --- | --- | --- |
+| `.hakoniwa/matched.jsonl` | those that are a phrase, also when you then answer `N` or the command is refused | `phrase`: its words, with `@agent` for any agent, such as `show @agent diff`. `@agent` alone is `@mina <text>`. What you typed and the agent's name are left out. |
+| `.hakoniwa/unmatched.jsonl` | those that aren't, or that name an agent you don't have, such as `show me the diff` | `line`: what you typed; `reason`: `no phrase` or `unknown agent`; `commands`: those the hint named, left out when there are none |
+
+To count the matches of each phrase, the most used first:
+
+```bash
+jq -r .phrase .hakoniwa/matched.jsonl | sort | uniq -c | sort -rn
+```
+
+The files stay on this machine: Hakoniwa sends them nowhere, and doesn't read them itself. `unmatched.jsonl` holds what you typed, so keep `.hakoniwa/` out of git. Neither file is ever trimmed. You can delete them at any time, and the next line makes them again. When one can't be written, the log says why, and the line does what it would have done. Lines that start with `/` and an agent's own `command` aren't saved, and `--demo` and `--replay` save nothing.
+
 ## Activity Log & Agent Inspector
 
 Every line in **ACTIVITY** has the time it happened, and Hakoniwa keeps the last `log_history` lines (200 by default) to scroll back through. While you're scrolled up, the title shows how far (`ACTIVITY ↑12`), and new lines arrive below without moving what you're reading.

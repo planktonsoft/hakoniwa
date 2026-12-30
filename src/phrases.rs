@@ -118,6 +118,11 @@ pub struct Command {
     pub line: String,
     /// Whether you are asked before it runs.
     pub asks: bool,
+    /// The phrase that gave it: its words, with `@agent` for any agent, such as
+    /// `show @agent diff`. It has nothing in it that was typed.
+    pub phrase: String,
+    /// The agent the line names, without the `@`. There may be no such agent.
+    pub agent: Option<String>,
 }
 
 /// The `/` command a plain line stands for, or none.
@@ -138,11 +143,8 @@ pub fn command_for(
 ) -> Option<Command> {
     let readings = PHRASES.iter().filter_map(|p| p.read(line, ticket_stage));
     let mut exact = readings.filter(|reading| reading.typos == 0);
-    let (agent, command) = exact.find_map(|reading| match reading.meaning {
-        Meaning::Command(command) => Some((reading.agent, command)),
-        Meaning::NoText | Meaning::Stop => None,
-    })?;
-    let stranger = agent.is_some_and(|name| !is_agent(name));
+    let command = exact.find_map(Reading::command)?;
+    let stranger = command.agent.as_deref().is_some_and(|name| !is_agent(name));
     let typo = stranger && matches!(hint_for(line, ticket_stage, is_agent), Hint::DidYouMean(_));
     (!typo).then_some(command)
 }
@@ -199,6 +201,7 @@ fn closest(
 
 /// A line read as one of the phrases.
 struct Reading<'a> {
+    phrase: &'a Phrase,
     /// How many of the phrase's words have a typo.
     typos: usize,
     /// The agent it names, without the `@`.
@@ -207,8 +210,8 @@ struct Reading<'a> {
 }
 
 enum Meaning {
-    /// This command.
-    Command(Command),
+    /// The command with this line.
+    Command(String),
     /// Work for an agent, without saying what.
     NoText,
     /// Work for an agent, but the text is only one of [`STOPS`].
@@ -216,6 +219,19 @@ enum Meaning {
 }
 
 impl<'a> Reading<'a> {
+    /// The command it stands for, if it is one.
+    fn command(self) -> Option<Command> {
+        let Meaning::Command(line) = self.meaning else {
+            return None;
+        };
+        Some(Command {
+            line,
+            asks: self.phrase.asks,
+            phrase: self.phrase.name(),
+            agent: self.agent.map(str::to_string),
+        })
+    }
+
     /// The agent, if the line doesn't say what it should do.
     fn lacks_text(&self) -> Option<&'a str> {
         self.agent
@@ -225,7 +241,7 @@ impl<'a> Reading<'a> {
     /// The command to suggest.
     fn suggestion(&self) -> Option<String> {
         match &self.meaning {
-            Meaning::Command(command) => Some(command.line.clone()),
+            Meaning::Command(line) => Some(line.clone()),
             Meaning::Stop => self.agent.map(|agent| format!("/cancel @{agent}")),
             Meaning::NoText => None,
         }
@@ -233,8 +249,18 @@ impl<'a> Reading<'a> {
 }
 
 impl Phrase {
+    /// Its words, with `@agent` for any agent. No two phrases have the same.
+    fn name(&self) -> String {
+        let word = |part: &Part| match part {
+            Word(word) => *word,
+            Mention | Agent => "@agent",
+        };
+        let words: Vec<&str> = self.words.iter().map(word).collect();
+        words.join(" ")
+    }
+
     /// `line` as this phrase, if each word is the phrase's or one typo away from it.
-    fn read<'a>(&self, line: &'a str, ticket_stage: Option<&str>) -> Option<Reading<'a>> {
+    fn read<'a>(&'a self, line: &'a str, ticket_stage: Option<&str>) -> Option<Reading<'a>> {
         let words: Vec<&str> = line.split_whitespace().collect();
         let start = (0, None, &words[..]);
         let (typos, agent, rest) =
@@ -249,6 +275,7 @@ impl Phrase {
         let command = format!("{}{argument}", self.command);
         let meaning = self.meaning(command, rest, ticket_stage)?;
         Some(Reading {
+            phrase: self,
             typos,
             agent,
             meaning,
@@ -259,12 +286,11 @@ impl Phrase {
     /// `command` has the agent already.
     fn meaning(&self, command: String, rest: &[&str], stage: Option<&str>) -> Option<Meaning> {
         let input = match self.end {
-            Prompt => return Some(work(&command, rest, self.asks)),
+            Prompt => return Some(work(&command, rest)),
             Line => next_word(rest).is_none().then(String::new),
             Issues => pipeline_input(rest, stage),
         };
-        let (line, asks) = (command + &input?, self.asks);
-        Some(Meaning::Command(Command { line, asks }))
+        Some(Meaning::Command(command + &input?))
     }
 }
 
@@ -278,14 +304,11 @@ fn pipeline_input(words: &[&str], stage: Option<&str>) -> Option<String> {
 }
 
 /// What a phrase that gives an agent work means with these words after it.
-fn work(command: &str, words: &[&str], asks: bool) -> Meaning {
+fn work(command: &str, words: &[&str]) -> Meaning {
     match next_word(words) {
         None => Meaning::NoText,
         Some((word, rest)) if is_stop(word) && next_word(rest).is_none() => Meaning::Stop,
-        Some(_) => Meaning::Command(Command {
-            line: format!("{command} {}", words.join(" ")),
-            asks,
-        }),
+        Some(_) => Meaning::Command(format!("{command} {}", words.join(" "))),
     }
 }
 
@@ -485,6 +508,30 @@ pub(crate) mod tests {
         ] {
             assert_eq!(command_line(line).as_deref(), Some(command), "{line}");
         }
+    }
+
+    #[test]
+    fn a_command_says_which_phrase_gave_it_and_whom_it_names() {
+        for (line, phrase, agent) in [
+            ("@mina fix the test", "@agent", Some("mina")),
+            ("Ask @mina to fix it", "ask @agent to", Some("mina")),
+            ("show diff", "show diff", None),
+            ("please show Mina's diff.", "show @agent diff", Some("Mina")),
+            ("show me the diff", "show @agent diff", Some("me")),
+            ("stop the pipeline", "stop pipeline", None),
+            ("@mina stop", "@agent stop", Some("mina")),
+            ("work on #67", "work on", None),
+        ] {
+            let command = command_for(line, TDD, is_agent).unwrap();
+            assert_eq!(command.phrase, phrase, "{line}");
+            assert_eq!(command.agent.as_deref(), agent, "{line}");
+        }
+    }
+
+    #[test]
+    fn no_two_phrases_have_the_same_name() {
+        let names: std::collections::HashSet<String> = PHRASES.iter().map(Phrase::name).collect();
+        assert_eq!(names.len(), PHRASES.len(), "{names:?}");
     }
 
     #[test]

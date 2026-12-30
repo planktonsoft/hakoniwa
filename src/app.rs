@@ -22,6 +22,7 @@ use crate::{
         Exchange, NextStep, NoStart, Pending, Phase, PipelineState, RunKind, Speaker, StageThreads,
         Standing, Thread, Ticket, TicketRun, Verdict,
     },
+    plain_lines::{Misfit, PlainLine},
     prompt::Prompt,
     ship::{Prepared, ShipAnswer, ShipError, ShipRequest, Shipped},
     short_paths::Folders,
@@ -480,6 +481,8 @@ pub struct App {
     last_pipeline: u64,
     /// What happened in pipelines since [`App::take_pipeline_events`].
     pipeline_events: Vec<Entry>,
+    /// Plain lines typed since [`App::take_plain_lines`].
+    plain_lines: Vec<PlainLine>,
     /// The last chain's review threads, once it ended, until the next starts.
     ended_threads: Vec<StageThreads>,
 }
@@ -495,14 +498,13 @@ fn bare(query: &str) -> &str {
 /// Does a typed command, given as its words. `false`: it isn't one this can do.
 type Command = fn(&mut App, &[&str]) -> bool;
 
-/// What a typed line can be, the first that knows it.
-const COMMANDS: [Command; 6] = [
+/// What a typed line can be, the first that knows it. Any other line is a plain one.
+const COMMANDS: [Command; 5] = [
     App::agent_command,
     App::hk_command,
     App::skill_command,
     App::run_builtin,
     App::harness_command,
-    App::phrase_command,
 ];
 
 /// One of Hakoniwa's own commands. Each also works as `/hk:name`, which is the only way to
@@ -694,6 +696,7 @@ impl App {
             unix_time: 0,
             last_pipeline: 0,
             pipeline_events: Vec::new(),
+            plain_lines: Vec::new(),
             run_status: Vec::new(),
         };
         for line in ready {
@@ -1031,6 +1034,12 @@ impl App {
         }
     }
 
+    /// Whether [`App::resolve_agent`] finds no agent at all, rather than several.
+    fn names_nobody(&self, query: &str) -> bool {
+        let q = bare(query);
+        self.find_agent_index(q).is_none() && self.agents_with_role(q, |a| &a.role).is_empty()
+    }
+
     /// The agents whose `role` this is, or, when it is nobody's, those with it as an extra role.
     fn agents_with_role(&self, role: &str, role_of: RoleOf) -> Vec<usize> {
         let same = |r: &String| r.eq_ignore_ascii_case(role);
@@ -1345,16 +1354,50 @@ impl App {
         }
         let parts: Vec<&str> = cmd.split_whitespace().collect();
         if !COMMANDS.iter().any(|run| run(self, &parts)) {
-            self.push_log(format!("> {cmd}"));
-            self.push_log(self.hint(&cmd));
+            self.plain_line(&cmd);
         }
     }
 
-    /// What to say about a line that ran nothing (see [`crate::phrases::hint_for`]).
-    fn hint(&self, line: &str) -> String {
-        match crate::phrases::hint_for(line, self.ticket_stage(), |name| self.is_agent(name)) {
+    /// Runs the command a plain line stands for, or logs a hint. Each line is saved once: as
+    /// matched when it is a phrase that names no unknown agent, and else as unmatched. That is
+    /// settled before anything runs, so neither your answer nor a refusal changes it.
+    fn plain_line(&mut self, line: &str) {
+        let is_agent = |name: &str| self.is_agent(name);
+        match crate::phrases::command_for(line, self.ticket_stage(), is_agent) {
+            Some(command) => {
+                self.plain_lines.push(self.phrase_to_save(line, &command));
+                self.run_phrase(line, command);
+            }
+            None => {
+                let hint = crate::phrases::hint_for(line, self.ticket_stage(), is_agent);
+                self.plain_lines.push(PlainLine::no_phrase(line, &hint));
+                self.push_log(format!("> {line}"));
+                self.push_log(self.say_hint(&hint));
+            }
+        }
+    }
+
+    /// How to save `line`, a phrase that stands for `command`. An agent whose role others
+    /// share isn't unknown: the line was understood, and the command asks which one.
+    fn phrase_to_save(&self, line: &str, command: &crate::phrases::Command) -> PlainLine {
+        let agent = command.agent.as_deref();
+        if agent.is_some_and(|name| self.names_nobody(name)) {
+            return PlainLine::Unmatched {
+                line: line.to_string(),
+                reason: Misfit::UnknownAgent,
+                commands: Vec::new(),
+            };
+        }
+        PlainLine::Matched {
+            phrase: command.phrase.clone(),
+        }
+    }
+
+    /// What to say about a line that ran nothing.
+    fn say_hint(&self, hint: &Hint) -> String {
+        match hint {
             Hint::DidYouMean(commands) => format!("Did you mean {}?", commands.join(" or ")),
-            Hint::NoText(name) => self.ask_for_text(&name),
+            Hint::NoText(name) => self.ask_for_text(name),
             Hint::NotUnderstood => {
                 "Not understood. Start with @agent to give someone work, or press / for commands."
                     .into()
@@ -1445,19 +1488,14 @@ impl App {
     /// A plain phrase (`show mina's diff`) runs the command it stands for, as Hakoniwa's own:
     /// a skill of the same name doesn't get it. One that stops or deletes something, or
     /// starts a pipeline, asks you first. The log teaches the command.
-    fn phrase_command(&mut self, parts: &[&str]) -> bool {
-        let line = parts.join(" ");
-        let command =
-            crate::phrases::command_for(&line, self.ticket_stage(), |name| self.is_agent(name));
-        let Some(command) = command else {
-            return false;
-        };
-        self.push_log(format!("> {line} → {}", command.line));
+    fn run_phrase(&mut self, line: &str, command: crate::phrases::Command) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        self.push_log(format!("> {} → {}", words.join(" "), command.line));
         if command.asks {
             self.ask_to_run(command.line);
-            return true;
+        } else {
+            self.run_line(&command.line);
         }
-        self.run_line(&command.line)
     }
 
     /// The stage that works tickets: the first `per_ticket` one.
@@ -2112,6 +2150,12 @@ impl App {
     /// What happened in pipelines since the last call, in order, for `metrics.jsonl`.
     pub fn take_pipeline_events(&mut self) -> Vec<Entry> {
         std::mem::take(&mut self.pipeline_events)
+    }
+
+    /// The plain lines typed since the last call, in order, for `matched.jsonl` and
+    /// `unmatched.jsonl`.
+    pub fn take_plain_lines(&mut self) -> Vec<PlainLine> {
+        std::mem::take(&mut self.plain_lines)
     }
 
     /// Records `event` for the running chain, unless it was saved before chains had an id.
@@ -6543,6 +6587,142 @@ role = "reviewer"
             app.take_run_actions(),
             [run("dev-claude", "show diff", false)]
         );
+    }
+
+    fn matched(phrase: &str) -> PlainLine {
+        PlainLine::Matched {
+            phrase: phrase.into(),
+        }
+    }
+
+    fn unmatched(line: &str, reason: Misfit, commands: &[&str]) -> PlainLine {
+        PlainLine::Unmatched {
+            line: line.into(),
+            reason,
+            commands: commands.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_no_phrase_is_saved_with_the_commands_its_hint_named() {
+        for (line, commands) in [
+            ("shwo  the diff", &["/diff"][..]),
+            ("ask @mina to stop", &["/cancel @mina"]),
+            ("the login page is slow", &[]),
+            ("@mina", &[]),
+            // Not even a phrase with an unknown agent: it doesn't say what to do.
+            ("@nobody", &[]),
+        ] {
+            let mut app = team();
+            command(&mut app, line);
+            let saved = unmatched(line, Misfit::NoPhrase, commands);
+            assert_eq!(app.take_plain_lines(), [saved]);
+            assert_eq!(app.take_plain_lines(), [], "it is handed on once");
+        }
+    }
+
+    #[test]
+    fn a_phrase_about_an_unknown_agent_is_saved_as_not_understood() {
+        for line in [
+            "show me  the diff",
+            "stop working",
+            "@nobody fix it",
+            "resume @nobody fix it",
+        ] {
+            let mut app = team();
+            command(&mut app, line);
+            assert!(app.last_log().starts_with("[warn] Unknown agent"), "{line}");
+            let saved = unmatched(line, Misfit::UnknownAgent, &[]);
+            assert_eq!(app.take_plain_lines(), [saved]);
+        }
+    }
+
+    #[test]
+    fn an_understood_line_is_counted_under_its_phrase() {
+        for (line, phrase) in [
+            ("@mina fix the login", "@agent"),
+            ("show MINA'S diff, please", "show @agent diff"),
+            ("show diff", "show diff"),
+            // Found by its name, as `/run @@mina` finds it.
+            ("@@mina fix it", "@agent"),
+            // Refused, but not for an unknown agent: two have this role, and Kai no harness.
+            ("logs of reviewer", "logs of @agent"),
+            ("@reviewer stop", "@agent stop"),
+            ("@kai fix it", "@agent"),
+            ("work on #67", "work on"),
+        ] {
+            let mut app = team();
+            command(&mut app, line);
+            assert_eq!(app.take_plain_lines(), [matched(phrase)], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_phrase_that_asks_is_counted_once_whatever_the_answer() {
+        for accepted in [true, false] {
+            let mut app = team();
+            command(&mut app, "stop mina");
+            app.approve(accepted);
+            assert_eq!(app.take_plain_lines(), [matched("stop @agent")]);
+        }
+    }
+
+    #[test]
+    fn commands_and_empty_lines_are_not_plain_lines() {
+        let mut app = team();
+        app.agents[0].command = Some("show".into());
+        for line in [
+            "/diff",
+            "/hk:diff",
+            "/nonsense @mina",
+            "/",
+            "show diff",
+            "",
+            "  ",
+        ] {
+            command(&mut app, line);
+            assert_eq!(app.take_plain_lines(), [], "{line:?}");
+        }
+    }
+
+    /// Says from the log alone, which says what happened, where each line belongs.
+    #[test]
+    fn law_a_plain_line_is_either_matched_or_unmatched_and_any_other_neither() {
+        let (mut understood, mut strangers, mut misfits, mut others) = (0, 0, 0, 0);
+        for line in crate::phrases::tests::random_lines(10_000) {
+            let mut app = team();
+            command(&mut app, &line);
+            let saved = app.take_plain_lines();
+            if line.is_empty() || line.starts_with('/') {
+                assert_eq!(saved, [], "{line}");
+                others += 1;
+                continue;
+            }
+            let log = logged(&app);
+            let is_phrase = log[0].starts_with(&format!("> {line} → /"));
+            let stranger = log.iter().any(|l| l.contains("Unknown agent"));
+            match &saved[..] {
+                [PlainLine::Matched { .. }] => {
+                    assert!(is_phrase && !stranger, "{line}");
+                    understood += 1;
+                }
+                [
+                    PlainLine::Unmatched {
+                        line: l, reason, ..
+                    },
+                ] => {
+                    assert_eq!(l, &line);
+                    assert!(!is_phrase || stranger, "{line}");
+                    let expected = [Misfit::NoPhrase, Misfit::UnknownAgent][usize::from(is_phrase)];
+                    assert_eq!(*reason, expected, "{line}");
+                    strangers += usize::from(is_phrase);
+                    misfits += usize::from(!is_phrase);
+                }
+                _ => panic!("{line} is saved once, not as {saved:?}"),
+            }
+        }
+        let reached = [understood, strangers, misfits, others];
+        assert!(reached.iter().all(|n| *n > 50), "{reached:?}");
     }
 
     /// The requests in the approval bar, the one that `Y` answers first.

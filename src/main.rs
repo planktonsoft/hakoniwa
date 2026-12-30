@@ -20,6 +20,7 @@ mod micro_studio;
 mod notify;
 mod phrases;
 mod pipeline;
+mod plain_lines;
 mod plans;
 mod policy;
 mod prompt;

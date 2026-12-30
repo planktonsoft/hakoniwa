@@ -33,7 +33,7 @@ use crate::{
     gate,
     keys::{self, Effect},
     metrics::{self, MetricsLog},
-    notify, pipeline,
+    notify, pipeline, plain_lines,
     plans::{self, Keeper},
     ship::{Shipper, Tools},
     skills::SkillIndex,
@@ -109,6 +109,9 @@ struct Live {
     chain_file: PathBuf,
     /// `None` for a replay, which records no pipeline.
     metrics: Option<MetricsLog>,
+    /// The events file, which plain lines are saved next to. `None` for a replay, which saves
+    /// none.
+    plain_lines: Option<PathBuf>,
 }
 
 impl Live {
@@ -123,6 +126,7 @@ impl Live {
             },
             chain_file: pipeline::state_file(&cfg.events_file),
             metrics: (!replay).then(|| MetricsLog::new(&cfg.events_file)),
+            plain_lines: (!replay).then(|| cfg.events_file.clone()),
         }
     }
 
@@ -256,6 +260,7 @@ impl Office {
         self.workers.report_to(&mut self.app);
         self.workers.exchange_diffs(&mut self.app);
         self.log_pipeline_events();
+        self.save_plain_lines();
         self.save_chain();
     }
 
@@ -298,6 +303,21 @@ impl Office {
         let log = self.source.metrics();
         if let Some(e) = log.and_then(|log| log.append(entries, metrics::unix_ms())) {
             self.app.push_log(format!("[warn] {e}"));
+        }
+    }
+
+    /// Writes the plain lines you typed to `matched.jsonl` and `unmatched.jsonl`.
+    fn save_plain_lines(&mut self) {
+        // Taken also when nothing is saved, so that they don't pile up.
+        let lines = self.app.take_plain_lines();
+        let live = self.source.live();
+        let Some(events_file) = live.and_then(|live| live.plain_lines.as_deref()) else {
+            return;
+        };
+        for line in &lines {
+            if let Err(e) = plain_lines::append(events_file, line, metrics::unix_ms()) {
+                self.app.push_log(format!("[warn] {e}"));
+            }
         }
     }
 
@@ -581,6 +601,21 @@ mod tests {
             decisions_file: dir.join("state/decisions.jsonl"),
             ..StudioConfig::default()
         };
+        open_with(cfg, dir, true, demo)
+    }
+
+    /// An office that isn't a replay, with this events file.
+    fn open_live(events_file: &Path) -> Office {
+        let dir = events_file.parent().unwrap();
+        let cfg = StudioConfig {
+            events_file: events_file.to_path_buf(),
+            decisions_file: dir.join("decisions.jsonl"),
+            ..StudioConfig::default()
+        };
+        open_with(cfg, dir, false, None)
+    }
+
+    fn open_with(cfg: StudioConfig, dir: &Path, replay: bool, demo: Option<Demo>) -> Office {
         let paths = RunPaths {
             project: dir.to_path_buf(),
             home: Some(dir.join("home")),
@@ -589,7 +624,7 @@ mod tests {
         let opts = Options {
             cfg,
             rules: None,
-            replay: true,
+            replay,
             demo,
         };
         Office::open(opts, paths)
@@ -608,6 +643,14 @@ mod tests {
             press(office, KeyCode::Char(c));
         }
         press(office, KeyCode::Enter);
+    }
+
+    /// Has the office take in a plain line. Only a `/` opens the prompt bar by itself.
+    fn say(office: &mut Office, line: &str) {
+        press(office, KeyCode::Esc);
+        press(office, KeyCode::Enter);
+        submit(office, line);
+        office.catch_up(Instant::now());
     }
 
     fn logged(office: &Office, text: &str) -> bool {
@@ -708,6 +751,11 @@ mod tests {
         submit(&mut office, "/pipeline Build it");
         assert!(office.app.chain.is_some());
         office.catch_up(start);
+        for line in ["pipeline status", "nice office"] {
+            say(&mut office, line);
+        }
+        assert!(logged(&office, "> pipeline status → /pipeline"));
+        assert!(logged(&office, "Not understood."));
         assert!(logged(&office, "[demo] Agents don't run in the demo"));
         office.close();
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
@@ -844,6 +892,88 @@ role = "dev"
         let cause = fs::write(dir.join(".hakoniwa/metrics.jsonl"), "").unwrap_err();
         assert!(warnings[0].text.contains(&cause.to_string()));
         office.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_lines_are_added_to_the_files_next_to_the_events_file() {
+        let dir = temp_dir("plain-lines");
+        let events_file = dir.join("elsewhere/my-events.jsonl");
+        let before = metrics::unix_ms();
+        // Two sessions: the second leaves the lines of the first.
+        for lines in [["show diff", "shwo diff"], ["show me the diff", "nice"]] {
+            let mut office = open_live(&events_file);
+            for line in lines {
+                say(&mut office, line);
+            }
+            assert!(!logged(&office, "[warn] failed"));
+            office.close();
+        }
+        let after = metrics::unix_ms();
+        // Without the time, which only has to be that of the test.
+        let saved = |name: &str| -> Vec<serde_json::Value> {
+            let mut lines = json_lines(&dir.join("elsewhere").join(name));
+            for line in &mut lines {
+                let at = line.as_object_mut().unwrap().remove("at_ms").unwrap();
+                assert!((before..=after).contains(&at.as_u64().unwrap()));
+            }
+            lines
+        };
+        let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        assert_eq!(
+            saved("matched.jsonl"),
+            [json(r#"{"v":1,"phrase":"show diff"}"#)]
+        );
+        assert_eq!(
+            saved("unmatched.jsonl"),
+            [
+                json(r#"{"v":1,"line":"shwo diff","reason":"no phrase","commands":["/diff"]}"#),
+                json(r#"{"v":1,"line":"show me the diff","reason":"unknown agent"}"#),
+                json(r#"{"v":1,"line":"nice","reason":"no phrase"}"#),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plain_line_that_cant_be_saved_is_a_warning_and_does_what_it_does() {
+        for (name, line, said) in [
+            (
+                "matched.jsonl",
+                "pipeline status",
+                "> pipeline status → /pipeline",
+            ),
+            ("unmatched.jsonl", "shwo diff", "Did you mean /diff?"),
+        ] {
+            let dir = temp_dir(&format!("no-{name}"));
+            // A folder where the file should be.
+            let file = dir.join(name);
+            fs::create_dir_all(&file).unwrap();
+            let mut office = open_live(&dir.join("events.jsonl"));
+            say(&mut office, line);
+            assert!(logged(&office, said), "{name}");
+            let warning = office.app.last_log();
+            assert!(warning.starts_with("[warn] "), "{warning}");
+            assert!(warning.contains(&file.display().to_string()), "{warning}");
+            let cause = fs::write(&file, "").unwrap_err().to_string();
+            assert!(warning.contains(&cause), "{warning}");
+            office.close();
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_replay_saves_no_plain_lines() {
+        let dir = temp_dir("replay-plain-lines");
+        let mut office = open(&dir, None);
+        for line in ["show diff", "shwo diff"] {
+            say(&mut office, line);
+        }
+        assert!(logged(&office, "Did you mean /diff?"));
+        office.close();
+        for name in ["matched.jsonl", "unmatched.jsonl"] {
+            assert!(!dir.join("state").join(name).exists(), "{name}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
