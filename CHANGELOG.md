@@ -6,6 +6,10 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+### Added
+
+- Hakoniwa tells GitLab projects from GitHub ones. A project is on GitLab when the host of `origin` is `gitlab.com` or starts with `gitlab.`, and on GitHub otherwise; `[studio] forge = "github"` or `"gitlab"` overrides that, and any other value is an error at startup. What doesn't work on GitLab yet now stops `/pipeline` before any agent starts, whichever stage needs it: a `per_ticket` stage without `tickets = "local"`, as GitLab issues can't be listed, and `ship = true`, as merge requests can't be opened. The log names the stage and what to change. It used to fail with an error about `gh`, for `ship` only after an agent had done the work. Nothing changes for GitHub projects (#282).
+
 ## [0.11.0] - 2026-12-30
 
 ### Added

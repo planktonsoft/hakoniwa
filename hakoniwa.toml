@@ -12,6 +12,7 @@ idle_lounge_secs = 120     # seconds without events before an agent rests in the
 # max_parallel_runs = 4    # most agent runs, setups, teardowns and suites at once (default: half the cores)
 # tickets = "local"        # work the ticket files in plans_dir instead of GitHub issues; once a shipped one is merged, set its Status to done
 # plans_dir = ".scratch"   # where local specs and tickets are (the default)
+# forge = "gitlab"         # where the project is hosted, "github" or "gitlab" (default: origin's host says)
 # What the runs Hakoniwa starts may do without asking: "default" (Claude asks here before an
 # edit, Gemini is denied it), "accept-edits" or "auto". An agent can have its own.
 permission_mode = "auto"

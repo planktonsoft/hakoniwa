@@ -13,6 +13,7 @@ use ratatui::style::Color;
 use serde::{Deserialize, Serialize};
 use toml_edit::{Document, Item, Table, TableLike};
 
+use crate::forge::Forge;
 use crate::team::{ReviewSlot, role_key};
 
 pub const DEFAULT_CONFIG_PATH: &str = "hakoniwa.toml";
@@ -566,6 +567,8 @@ pub struct StudioConfig {
     pub pipeline: Vec<PipelineStageConfig>,
     /// `[studio] tickets`: where a `per_ticket` stage's tickets come from.
     pub tickets: TicketSource,
+    /// `[studio] forge`: where the project is hosted. `None`: its `origin` says.
+    pub forge: Option<Forge>,
     /// `[studio] plans_dir`: with local tickets, the folder the features are in, relative to
     /// the project unless it is a full path.
     pub plans_dir: PathBuf,
@@ -821,6 +824,7 @@ impl Default for StudioConfig {
             max_parallel_runs: None,
             permission_mode: PermissionMode::Default,
             tickets: TicketSource::Github,
+            forge: None,
             plans_dir: PathBuf::from(".scratch"),
             notify: true,
             agents: vec![
@@ -1059,6 +1063,10 @@ const STUDIO_KEYS: &[Key<StudioConfig>] = &[
     },
     |o, t, _| {
         put(&mut o.tickets, opt_with(t, "tickets", TicketSource::parse)?);
+        Ok(())
+    },
+    |o, t, _| {
+        o.forge = opt_with(t, "forge", Forge::parse)?;
         Ok(())
     },
     |o, t, _| {
@@ -2052,6 +2060,27 @@ mod tests {
             ("plans_dir = \"a/..\"", "without '..'"),
         ] {
             let e = read(studio).unwrap_err().to_string();
+            assert!(e.contains(why), "{studio}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_forge_is_left_open_unless_set_and_an_unknown_one_is_an_error() {
+        let forge = |studio: &str| {
+            StudioConfig::parse_toml(&format!("[studio]\n{studio}\n")).map(|cfg| cfg.forge)
+        };
+        assert_eq!(forge("").unwrap(), None);
+        assert_eq!(forge("forge = \"github\"").unwrap(), Some(Forge::Github));
+        assert_eq!(forge("forge = \"gitlab\"").unwrap(), Some(Forge::Gitlab));
+        for (studio, why) in [
+            (
+                "forge = \"gitea\"",
+                "invalid studio.forge 'gitea' (expected \"github\" or \"gitlab\")",
+            ),
+            ("forge = \"\"", "invalid studio.forge ''"),
+            ("forge = true", "expected 'forge' to be a string"),
+        ] {
+            let e = forge(studio).unwrap_err().to_string();
             assert!(e.contains(why), "{studio}: {e}");
         }
     }
