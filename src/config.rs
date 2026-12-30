@@ -2880,8 +2880,11 @@ APP_PORT = "{port_base}"
             "Mina's tdd works through the tickets"
         );
         // Ren reviews each ticket, on another harness than the code was written with, and
-        // a block goes back to Mina.
-        assert_eq!(cfg.pipeline[2].reviewers, ["ren"]);
+        // a block goes back to Mina. A slot, as only a slot can say what later rounds skip.
+        assert_eq!(cfg.pipeline[2].review_slots[0].role, "qa");
+        let is_qa = |a: &&AgentConfig| role_key(&a.role) == "qa";
+        let qa_agents: Vec<_> = cfg.agents.iter().filter(is_qa).map(|a| &a.id).collect();
+        assert_eq!(qa_agents, ["ren"]);
         assert_eq!(cfg.pipeline[2].max_fix_rounds, 2);
         assert!(cfg.pipeline[2].nit_round, "his nits go back to her once");
         assert!(cfg.pipeline[2].why, "git log says why");
