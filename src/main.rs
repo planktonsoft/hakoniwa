@@ -9,6 +9,7 @@ mod diff;
 mod dispatch;
 mod events;
 mod flags;
+mod forge;
 mod gate;
 mod guards;
 mod help;

@@ -89,6 +89,7 @@ budget_usd = 20.0            # optional: the header warns near it; once spent, n
 max_parallel_runs = 4        # most agent runs, setups and teardowns at once (default: half the cores)
 # tickets = "local"          # work ticket files in plans_dir instead of GitHub issues (see Local tickets)
 # plans_dir = ".scratch"     # the folder with local specs and tickets (the default)
+# forge = "gitlab"           # where the project is hosted: github | gitlab (default: origin's host says; see GitHub or GitLab)
 permission_mode = "default"  # what runs may do without asking: default | accept-edits | auto
 
 [[agents]]
@@ -552,7 +553,23 @@ A `ready-for-agent` ticket that an open issue blocks isn't started either, wheth
 
 An input that names no issue works the whole backlog, and makes no extra `gh` calls. One limit: a closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having no sub-issues.
 
-The next three sections cover `ship`, `[worktrees]` and pools. Without `ship`, Hakoniwa opens no pull requests and leaves the issues open and labelled, so the next `/pipeline` would work them again: merge the work and close them, or take the label off, first.
+*Shipping tickets*, *A worktree per ticket* and *Several agents on one stage* below cover `ship`, `[worktrees]` and pools. Without `ship`, Hakoniwa opens no pull requests and leaves the issues open and labelled, so the next `/pipeline` would work them again: merge the work and close them, or take the label off, first.
+
+### GitHub or GitLab (`forge`)
+
+Hakoniwa works out once, at startup, which of the two a project is on. It is GitLab when the host of the `origin` remote is `gitlab.com` or starts with `gitlab.` (`gitlab.example.org`), over SSH or HTTPS and with any port. It is GitHub for any other host, and without an `origin`. When that is wrong, such as for a GitLab at `code.example.org`, say it yourself:
+
+```toml
+[studio]
+forge = "gitlab"         # or "github"
+```
+
+Two things don't work on GitLab yet:
+
+- **Issues:** a `per_ticket` stage can't list them. Set `tickets = "local"` to work ticket files instead (see *Local tickets*).
+- **Merge requests:** Hakoniwa can't open them, so leave out `ship = true`, also with local tickets.
+
+`/pipeline` checks every stage it will run before it starts any agent. If one of them needs either, it doesn't start, and the log says which stage and what to change. A pipeline that a restart picks up is checked too, from the stage it was on, and fails if it can't go on. Hakoniwa never runs `gh` for a GitLab project. Pipelines without `per_ticket`, and local tickets without `ship`, work as they do on GitHub.
 
 ### Local tickets (`tickets = "local"`)
 

@@ -7,7 +7,7 @@
 use std::{
     error::Error,
     io::{self, Stdout, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
@@ -30,6 +30,7 @@ use crate::{
     diff::DiffWorker,
     dispatch::{self, Dispatcher, Resume, RunCap, RunPaths},
     events::{EventTailer, StudioEvent, WireDecision, append_decision},
+    forge::Forge,
     gate,
     keys::{self, Effect},
     metrics::{self, MetricsLog},
@@ -162,6 +163,17 @@ impl Source {
     }
 }
 
+/// Tells `app` the forge of the project's `origin`.
+fn learn_forge(app: &mut App, project: &Path) {
+    match Forge::of_project(&Tools::from_env().git, project) {
+        Ok(forge) => app.set_forge(forge),
+        // Without git, or with a repository it can't read, the office still opens.
+        Err(e) => app.push_log(format!(
+            "[warn] couldn't read origin's URL, so taking the project to be on GitHub: {e}"
+        )),
+    }
+}
+
 struct Office {
     app: App,
     source: Source,
@@ -180,7 +192,12 @@ impl Office {
         app.skills = SkillIndex::discover(&paths.project, paths.home.as_deref());
         let source = match opts.demo {
             Some(demo) => Source::Demo(demo),
-            None => Source::Live(Live::new(&opts.cfg, opts.replay)),
+            None => {
+                if opts.cfg.forge.is_none() {
+                    learn_forge(&mut app, &paths.project);
+                }
+                Source::Live(Live::new(&opts.cfg, opts.replay))
+            }
         };
         let mut office = Self {
             app,
@@ -586,7 +603,7 @@ mod tests {
         worktrees::{Base, CleanRequest, IntegrateRequest, Removal, WorktreeRequest},
     };
     use crossterm::event::KeyCode;
-    use std::{collections::BTreeSet, fs, path::Path};
+    use std::{collections::BTreeSet, fs};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("hakoniwa-tui-{name}-{}", std::process::id()));
@@ -759,6 +776,67 @@ mod tests {
         assert!(logged(&office, "[demo] Agents don't run in the demo"));
         office.close();
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What the log says after `/pipeline` on a stage that works issues, in an office opened
+    /// with `studio` in `[studio]`, where `origin` is as given.
+    fn pipeline_on(studio: &str, origin: Option<&str>) -> (Vec<String>, bool) {
+        let dir = temp_dir("forge");
+        let git = |args: &[&str]| crate::ship::run(Path::new("git"), &dir, args).unwrap();
+        git(&["init", "-q"]);
+        if let Some(url) = origin {
+            git(&["remote", "add", "origin", url]);
+        }
+        let toml = format!(
+            "[studio]\n{studio}\n[[agents]]\nid = \"dev\"\nharness = \"claude\"\n\
+             [[pipeline]]\nname = \"tdd\"\nrole = \"dev\"\nper_ticket = true\n"
+        );
+        let mut cfg = StudioConfig::parse_toml(&toml).unwrap();
+        cfg.events_file = dir.join("state/events.jsonl");
+        let mut office = open_with(cfg, &dir, false, None);
+        submit(&mut office, "/pipeline go");
+        // Dropped, not carried out: a test must not start the real `gh`.
+        let lists = !office.app.take_run_actions().is_empty();
+        let _ = fs::remove_dir_all(&dir);
+        let logs = office.app.logs.iter().map(|l| l.text.clone()).collect();
+        (logs, lists)
+    }
+
+    #[test]
+    fn the_forge_is_the_configured_one_or_else_that_of_origin() {
+        let gitlab = Some("git@gitlab.example.org:o/r.git");
+        let github = Some("https://github.com/o/r.git");
+        for (studio, origin, lists_issues) in [
+            ("", gitlab, false),
+            ("", github, true),
+            ("", None, true),
+            ("forge = \"github\"", gitlab, true),
+            ("forge = \"gitlab\"", github, false),
+            ("forge = \"gitlab\"", None, false),
+        ] {
+            let (logs, lists) = pipeline_on(studio, origin);
+            assert_eq!(lists, lists_issues, "{studio} {origin:?}: {logs:?}");
+            let told = logs.iter().any(|l| l.contains("can't list on GitLab yet"));
+            assert_eq!(told, !lists_issues, "{studio} {origin:?}: {logs:?}");
+            assert!(!logs.iter().any(|l| l.contains("[warn]")), "{logs:?}");
+        }
+    }
+
+    #[test]
+    fn an_origin_that_cant_be_read_is_a_warning() {
+        let dir = temp_dir("no-origin");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        // A repository git refuses to read.
+        fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(dir.join(".git/objects")).unwrap();
+        fs::create_dir_all(dir.join(".git/refs")).unwrap();
+        fs::write(dir.join(".git/config"), "[core\n").unwrap();
+        let office = open(&dir, None);
+        assert!(logged(
+            &office,
+            "[warn] couldn't read origin's URL, so taking the project to be on GitHub: git ls-remote failed:"
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 

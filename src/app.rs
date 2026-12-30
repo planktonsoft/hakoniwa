@@ -10,11 +10,12 @@ use crate::{
     clock::DateTime,
     config::{
         AgentConfig, Harness, PipelineStageConfig, StageStatus, Station, StudioConfig,
-        WorktreesConfig,
+        TicketSource, WorktreesConfig,
     },
     diff::{DiffLine, DiffResult},
     dispatch::{RunRecord, RunUpdate},
     events::{StudioEvent, WIRE_VERSION, WireDecision},
+    forge::Forge,
     guards::{Decision, Skip},
     metrics::{Answered, Entry, Event, Given, Outcome, StageSetup},
     phrases::Hint,
@@ -450,6 +451,10 @@ pub struct App {
     pub home_dir: Option<PathBuf>,
     /// `[worktrees]`: `per_ticket` tickets get worktrees of their own.
     worktrees: Option<WorktreesConfig>,
+    /// `[studio] tickets`.
+    ticket_source: TicketSource,
+    /// Where the project is hosted.
+    forge: Forge,
     /// `[studio] plans_dir`, when tickets are local.
     plans: Option<PathBuf>,
     /// The pipeline that starts once the plans' folder is ready.
@@ -679,6 +684,8 @@ impl App {
             project_dir: PathBuf::from("."),
             home_dir: None,
             worktrees: cfg.worktrees.clone(),
+            ticket_source: cfg.tickets,
+            forge: cfg.forge.unwrap_or_default(),
             plans: cfg.local_plans().map(Path::to_path_buf),
             starting: None,
             auto_spawn_agents: cfg.auto_spawn_agents,
@@ -707,6 +714,11 @@ impl App {
 
     pub fn set_project_dir(&mut self, dir: PathBuf) {
         self.project_dir = dir;
+    }
+
+    /// Tells the app where the project is hosted, when the config doesn't say.
+    pub fn set_forge(&mut self, forge: Forge) {
+        self.forge = forge;
     }
 
     /// Tells the app the time, in Unix milliseconds: a pipeline's id is when it started.
@@ -2546,7 +2558,13 @@ impl App {
             return Err("already starting; /pipeline stop first".into());
         }
         self.check_stages(first)
+            .and_then(|()| self.check_forge(first))
             .map_err(|why| format!("can't start: {why}"))
+    }
+
+    /// Whether the forge has what the stages from `first` on need (see [`crate::forge::check`]).
+    fn check_forge(&self, first: usize) -> Result<(), String> {
+        crate::forge::check(&self.stages[first..], self.ticket_source, self.forge)
     }
 
     /// The folder of local tickets as a full path, when tickets are local.
@@ -2664,13 +2682,18 @@ impl App {
             );
         }
         self.mark_stages(state.first, state.stage);
+        let fits_forge = self.check_forge(state.stage);
         let name = self.stages[state.stage].name.clone();
         self.pipeline_log(None, format!("resuming at {name}"));
         let stopped = state.take_runs();
         let phase = state.phase;
         self.chain = Some(state);
         self.chain_changed = true;
-        self.resume_phase(phase, stopped);
+        match fits_forge {
+            Ok(()) => self.resume_phase(phase, stopped),
+            // Saved before the forge was known, or the config changed since.
+            Err(why) => self.fail_stage(why),
+        }
     }
 
     /// Shows each stage of a chain that started at `first` and is now at `current`.
@@ -7751,6 +7774,68 @@ role = "Ren"
         assert_eq!(app.approval_count(), 0);
         command(&mut app, "/pipeline stop");
         assert!(app.last_log().contains("nothing to stop"));
+    }
+
+    /// `ticket_app` on GitLab, with `studio` in `[studio]` and `tdd` in its second stage.
+    fn gitlab_app(studio: &str, tdd: &str) -> App {
+        let stages = TICKET_APP.replace("skill = \"tdd\"", &format!("skill = \"tdd\"\n{tdd}"));
+        let toml = format!("[studio]\nforge = \"gitlab\"\n{studio}\n{stages}");
+        App::from_config(&StudioConfig::parse_toml(&toml).unwrap())
+    }
+
+    const LOCAL: &str = "tickets = \"local\"";
+
+    #[test]
+    fn a_pipeline_that_cant_work_on_gitlab_stops_before_its_first_stage() {
+        for (studio, tdd, why) in [
+            ("", "", "set tickets = \"local\" under [studio]"),
+            (LOCAL, "ship = true", "leave out ship"),
+        ] {
+            let mut app = gitlab_app(studio, tdd);
+            command(&mut app, "/pipeline build the parser");
+            assert!(app.chain.is_none());
+            assert_eq!(app.take_run_actions(), [], "{studio} {tdd}");
+            let log = app.last_log();
+            assert!(log.contains("[Pipeline] can't start: tdd "), "{log}");
+            assert!(log.contains(why), "{log}");
+        }
+    }
+
+    #[test]
+    fn a_pipeline_that_needs_nothing_of_gitlab_runs_there() {
+        // It starts after the stage that can't work.
+        let mut app = gitlab_app("", "ship = true");
+        command(&mut app, "/pipeline --from test check it");
+        assert_eq!(runs_asked(&mut app).len(), 1);
+        // Local tickets that don't ship.
+        let mut app = gitlab_app(LOCAL, "");
+        command(&mut app, "/pipeline auth");
+        let RunAction::Ticket(TicketAction::ReadyPlans { tag, .. }) =
+            app.take_run_actions().remove(0)
+        else {
+            panic!("the plans' folder comes first");
+        };
+        app.apply_plans_ready(&tag, Ok(()));
+        assert_eq!(runs_asked(&mut app).len(), 1);
+    }
+
+    #[test]
+    fn a_saved_pipeline_that_cant_work_on_gitlab_fails_instead_of_going_on() {
+        let mut before = ticket_app();
+        up_to_tickets(&mut before);
+        let saved = before.chain.clone().unwrap();
+        let mut app = gitlab_app("", "");
+        app.resume_pipeline(saved.clone());
+        assert_eq!(app.take_run_actions(), []);
+        assert!(app.chain.is_none());
+        assert!(
+            app.last_log()
+                .contains("tdd failed: tdd needs the project's issues")
+        );
+        // The stages it is past don't matter.
+        let mut app = gitlab_app("", "");
+        app.resume_pipeline(PipelineState { stage: 2, ..saved });
+        assert!(app.chain.is_some());
     }
 
     #[test]
