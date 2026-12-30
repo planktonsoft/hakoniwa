@@ -1,0 +1,122 @@
+# Local tickets on GitLab — specs and tickets are files in your project, and each finished
+# ticket becomes a merge request. No GitHub, no `gh`, and no GitLab issues.
+#
+# Lifecycle:
+#   1. Sora writes a spec in `.scratch/<feature>/spec.md`. Mina and Ren review it, and you
+#      approve it at a gate.
+#   2. Sora splits it into ticket files in `.scratch/<feature>/issues/`, and Mina checks them.
+#   3. Mina builds one ticket at a time, blockers first, each on top of the one before. Ren
+#      reviews it on a second harness. Then Hakoniwa pushes it and opens its merge request.
+#
+# Set up once:
+#   - Install `glab` (https://gitlab.com/gitlab-org/cli) and log in: `glab auth login`, or
+#     `glab auth login --hostname gitlab.example.org` for a GitLab of your own. If it isn't on
+#     your PATH, set HAKONIWA_GLAB_BIN to it.
+#   - Install the skills `to-spec`, `to-tickets` and `tdd` (`hakoniwa skills list` shows them).
+#   - Run `/setup-matt-pocock-skills`, pick local Markdown files as the issue tracker, and
+#     commit and push the `docs/agents/` files it writes: the team works in a folder of its own.
+#   - Add `.hakoniwa/` and `.worktrees/` to your .gitignore.
+#
+# Use it:
+#   /pipeline let people reset their password     spec, tickets, code, merge requests
+#   /pipeline --from tdd password-reset           only the code, for tickets you already have
+#
+# Afterwards:
+#   - Merge the merge requests in order, and leave "Delete source branch" on: GitLab moves the
+#     next one onto the default branch only when the merge deletes the branch.
+#   - Then change `shipped` to `done` in each merged ticket's file. Hakoniwa doesn't see merges.
+#   - `.scratch/` is kept out of git, so it has no history and no backup.
+#
+# Try it directly:  hakoniwa --config examples/gitlab-local-tickets.toml
+# Or copy it:       cp examples/gitlab-local-tickets.toml /path/to/your/project/hakoniwa.toml
+
+[studio]
+title = "HAKONIWA"
+midnight_mode = false
+events_file = ".hakoniwa/events.jsonl"
+decisions_file = ".hakoniwa/decisions.jsonl"
+office_bg = "assets/office_bg.png"
+auto_spawn_agents = true
+idle_lounge_secs = 120
+notify = true                    # the spec's gate waits for you
+forge = "gitlab"                 # needed when origin's host isn't gitlab.com or gitlab.*
+tickets = "local"                # required: Hakoniwa can't work GitLab issues yet
+plans_dir = ".scratch"           # where specs and tickets are (the default)
+# budget_usd = 20.0              # optional: start no new ticket or fix round once spent
+permission_mode = "auto"         # nobody has to approve each edit; the spec still waits for you
+
+[[agents]]
+id = "sora"
+name = "Sora"
+role = "plan"
+station = "Whiteboard"
+hotkey = "1"
+hotkey_station = "DevDesk"
+outfit = "#70C6FF"
+hair = "#2A2E3E"
+open_cardigan = true
+style = "glasses"
+prop = "notebook"
+sprite = "assets/chars/sora.png"
+harness = "claude"
+effort = "high"                  # a wrong spec is the most expensive mistake
+worktree = ".worktrees/team"     # the team shares one checkout, so yours isn't touched
+
+[[agents]]
+id = "mina"
+name = "Mina"
+role = "dev"
+station = "DevDesk"
+hotkey = "2"
+hotkey_station = "Whiteboard"
+outfit = "#FF86B4"
+hair = "#5C382C"
+style = "ponytail"
+prop = "headphones"
+sprite = "assets/chars/mina.png"
+harness = "claude"
+effort = "medium"
+worktree = ".worktrees/team"
+
+[[agents]]
+id = "ren"
+name = "Ren"
+role = "qa"
+station = "ServerRack"
+hotkey = "3"
+hotkey_station = "ApprovalGate"
+outfit = "#8AE8A8"
+hair = "#242830"
+style = "plain"
+prop = "tablet"
+sprite = "assets/chars/ren.png"
+harness = "antigravity"          # a second harness for an independent check (or "claude")
+worktree = ".worktrees/team"
+
+[[pipeline]]
+name = "spec"
+role = "sora"
+skill = "to-spec"
+prompt = "Write the spec only: the next stage writes the tickets."
+reviewers = ["mina", "ren"]      # who builds it and who tests it: a gap found here costs no code
+max_fix_rounds = 1
+gate = true                      # you approve the spec before any code is written
+
+[[pipeline]]
+name = "tickets"
+role = "sora"
+skill = "to-tickets"
+# A run can't wait for an answer: if Sora asks first, the stage ends with no tickets.
+prompt = "Write the ticket files now, blockers first, with the status ready-for-agent. Don't ask for approval: nobody can answer during this run. Decide open questions yourself and say what you chose. If the spec's tickets already exist, create no duplicates: list them. Keep each ticket small enough for one short run: one behaviour, few files."
+reviewers = ["mina"]             # she builds them: small enough, in order, nothing missing?
+max_fix_rounds = 1
+
+[[pipeline]]
+name = "tdd"
+role = "mina"
+skill = "tdd"
+prompt = "While working, run only the tests your change affects. Before you finish, run the project's full checks once."
+per_ticket = true                # once for each ticket with the status ready-for-agent
+ship = true                      # push each finished ticket and open its merge request
+reviewers = ["ren"]              # a block sends the ticket back to Mina
+max_fix_rounds = 2

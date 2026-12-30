@@ -73,7 +73,7 @@ The built-in team (Sora, Mina and Ren) acts out a short story on a loop: a spec,
 
 ## Configure Agents (`hakoniwa.toml`)
 
-Edit [`hakoniwa.toml`](hakoniwa.toml) to customize studio settings, pipeline stages, and any number of agents — no recompilation needed. Ready-to-copy configurations — local-only setups (single-agent, three-agent team, cross-harness review loop, watch-only) and a parallel cross-functional shift-left team — live in [`examples/`](examples/README.md):
+Edit [`hakoniwa.toml`](hakoniwa.toml) to customize studio settings, pipeline stages, and any number of agents — no recompilation needed. Ready-to-copy configurations — local-only setups (single-agent, three-agent team, cross-harness review loop, watch-only), local tickets on GitLab, and a parallel cross-functional shift-left team — live in [`examples/`](examples/README.md):
 
 ```toml
 [studio]

@@ -212,7 +212,7 @@ reviewers = ["qa"]
 
 If the log warns that a ticket's file doesn't say it is shipped, set the three lines it gives in the file it names. Otherwise the next `/pipeline` works that ticket again.
 
-On GitLab the same `hakoniwa.toml` opens merge requests, with `glab` instead of `gh`:
+On GitLab the same `hakoniwa.toml` opens merge requests, with `glab` instead of `gh`. For a full team to copy, see [`examples/gitlab-local-tickets.toml`](../examples/gitlab-local-tickets.toml).
 
 1. Install [`glab`](https://gitlab.com/gitlab-org/cli) and log in: `glab auth login`. For a GitLab of your own, add its host: `glab auth login --hostname gitlab.example.org`. If `glab` isn't on your `PATH`, set `HAKONIWA_GLAB_BIN` to it.
 2. A project whose `origin` is on `gitlab.com` or a host that starts with `gitlab.` is known to be on GitLab. For any other host, say so:
