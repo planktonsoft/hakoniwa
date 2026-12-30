@@ -6,6 +6,8 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-30
+
 ### Added
 
 - `roles = ["security"]` on `[[agents]]` gives an agent extra roles besides its `role`. Commands find it by them (`/run @security …`), after ids, names and every agent's `role`, so adding them never changes who a command already means. `@` completion offers an extra role that names just one agent, and the Agent Card shows them: `Kai · dev (+security) · claude`. An empty extra role, or one the agent already has (ignoring case and a leading `/`), is an error at startup. `hakoniwa emit --role` leaves them as they are (#236).
@@ -50,9 +52,9 @@ Each release's section here becomes its notes on the GitHub release.
 
 - What became of each plain line is saved next to the events file, to show how many are understood. `.hakoniwa/matched.jsonl` gets the phrase of each line that was understood, such as `show @agent diff`, without what you typed. `.hakoniwa/unmatched.jsonl` gets each other line as you typed it, with the `reason` (`no phrase` or `unknown agent`) and the commands its hint named. Nothing in Hakoniwa reads the files, they stay on this machine, and you can delete them. The demo and a replay save nothing (#235).
 
-- With `why = true`, the Why is also kept in git, in the message of the ticket's last commit: between the title and `Refs #n` in a commit Hakoniwa makes, and otherwise added to the end of the last commit's message, above its trailers. That commit's own text, files and author stay, and one that is on `origin` already is never amended. With several commits only the last one holds the Why, and a squash merge keeps it only if GitHub is set to use the commit messages (#200).
-
 - `why = true` on a `ship` stage asks its agent to end each reply with a short `## Why`: the goal, and up to three decisions with what was rejected. The ticket's pull request shows the newest one above "What was done", with issue references, `@` names and trailer lines in it made harmless, and reviewers are told to block one that isn't true. Without one, the ticket ships as before and the log says `#42 Fix the login: no Why given`. It makes replies and review prompts slightly longer, and adds no runs. Off by default, and refused on a stage without `ship = true` (#199).
+
+- With `why = true`, the Why is also kept in git, in the message of the ticket's last commit: between the title and `Refs #n` in a commit Hakoniwa makes, and otherwise added to the end of the last commit's message, above its trailers. That commit's own text, files and author stay, and one that is on `origin` already is never amended. With several commits only the last one holds the Why, and a squash merge keeps it only if GitHub is set to use the commit messages (#200).
 
 - [`examples/shift-left-team.toml`](examples/shift-left-team.toml) is a five-agent team to copy: QA and security review the spec before any code is written, and two devs work tickets in parallel, each reviewed by the other dev, QA and security (#268).
 
@@ -279,7 +281,8 @@ Each release's section here becomes its notes on the GitHub release.
 - `hakoniwa connect` and `hakoniwa disconnect` for Claude Code and Gemini CLI.
 - Install with Homebrew: `brew install planktonsoft/tap/hakoniwa`.
 
-[Unreleased]: https://github.com/planktonsoft/hakoniwa/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/planktonsoft/hakoniwa/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/planktonsoft/hakoniwa/compare/v0.8.0...v0.8.1
