@@ -950,19 +950,82 @@ impl StudioConfig {
         let text = fs::read_to_string(path).map_err(|e| {
             ConfigError::with_cause(format!("failed to read config '{}'", path.display()), e)
         })?;
-        Self::parse_toml(&text).map_err(|e| ConfigError {
+        Self::parse_on(&text, origin_forge).map_err(|e| ConfigError {
             context: format!("{}: {}", path.display(), e.context),
             cause: e.cause,
         })
     }
 
+    /// Reads `text` as the config of a project whose `origin` is on GitHub.
     pub fn parse_toml(text: &str) -> Result<Self, ConfigError> {
+        Self::parse_on(text, Forge::default)
+    }
+
+    /// Reads `text`. A mistake about shipping is told in the words of the forge it names, or
+    /// else of `origin`'s, which is only looked up for that.
+    fn parse_on(text: &str, origin: fn() -> Forge) -> Result<Self, ConfigError> {
         let doc =
             Document::parse(text).map_err(|e| ConfigError::with_cause("TOML syntax error", e))?;
         let mut cfg = Self::default();
         read(SECTIONS, &mut cfg, &doc, "")?;
+        check_shipping(&cfg, origin)?;
         Ok(cfg)
     }
+}
+
+/// The forge of the project Hakoniwa runs in. GitHub when git can't tell: it is only asked to
+/// word an error, which matters more than what git has to say.
+fn origin_forge() -> Forge {
+    Forge::of_project(Path::new("git"), Path::new(".")).unwrap_or_default()
+}
+
+/// Something a stage that ships its tickets, or asks for a Why, needs.
+struct ShippingNeed {
+    /// Whether a stage lacks it; `tested` when `[worktrees]` sets a `test`, if only to `""`.
+    lacks: fn(&PipelineStageConfig, tested: bool) -> bool,
+    /// The mistake, after the stage's place, given the stage's name and what the forge calls a
+    /// request to merge a branch.
+    why: fn(&str, &str) -> String,
+}
+
+const SHIPPING_NEEDS: &[ShippingNeed] = &[
+    ShippingNeed {
+        lacks: |stage, _| stage.ship && !stage.per_ticket,
+        why: |_, request| format!(".ship needs per_ticket = true: it opens a {request} per ticket"),
+    },
+    ShippingNeed {
+        lacks: |stage, _| stage.why && !stage.ship,
+        why: |name, request| {
+            format!(".why needs ship = true: stage '{name}' opens no {request} to show it in")
+        },
+    },
+    // Parallel tickets' requests open once they were tested together.
+    ShippingNeed {
+        lacks: |stage, tested| stage.ship && stage.parallel() && !tested,
+        why: |_, request| {
+            format!(
+                " ships tickets worked in parallel, which needs [worktrees] test: your full \
+                 suite, run on all of them merged together before any {request} opens (or \
+                 test = \"\" to open them without one)"
+            )
+        },
+    },
+];
+
+/// Whether each stage that ships, or asks for a Why, has what it needs. A mistake is told in the
+/// words of the forge the config names, or else of `origin`.
+fn check_shipping(cfg: &StudioConfig, origin: fn() -> Forge) -> Result<(), ConfigError> {
+    let tested = cfg.worktrees.as_ref().is_some_and(|w| w.test.is_some());
+    let mistake = cfg.pipeline.iter().enumerate().find_map(|(i, stage)| {
+        let need = SHIPPING_NEEDS.iter().find(|n| (n.lacks)(stage, tested))?;
+        Some((i, stage, need))
+    });
+    let Some((i, stage, need)) = mistake else {
+        return Ok(());
+    };
+    let request = cfg.forge.unwrap_or_else(origin).request();
+    let why = (need.why)(&stage.name, request);
+    Err(ConfigError::new(format!("pipeline[{i}]{why}")))
 }
 
 /// Reads one key (or a few that belong together) of a table into `T`. The last argument is
@@ -1170,8 +1233,14 @@ const STAGE_KEYS: &[Key<PipelineStageConfig>] = &[
         put(&mut o.per_ticket, opt_bool(t, "per_ticket")?);
         Ok(())
     },
-    read_ship,
-    read_why,
+    |o, t, _| {
+        put(&mut o.ship, opt_bool(t, "ship")?);
+        Ok(())
+    },
+    |o, t, _| {
+        put(&mut o.why, opt_bool(t, "why")?);
+        Ok(())
+    },
     read_role,
     read_max_parallel,
     |o, t, scope| {
@@ -1304,27 +1373,6 @@ fn read_nit_round(
     Ok(())
 }
 
-fn read_ship(stage: &mut PipelineStageConfig, tbl: &Table, scope: &str) -> Result<(), ConfigError> {
-    put(&mut stage.ship, opt_bool(tbl, "ship")?);
-    if stage.ship && !stage.per_ticket {
-        return Err(ConfigError::new(format!(
-            "{scope}.ship needs per_ticket = true: it opens a pull request per ticket"
-        )));
-    }
-    Ok(())
-}
-
-fn read_why(stage: &mut PipelineStageConfig, tbl: &Table, scope: &str) -> Result<(), ConfigError> {
-    put(&mut stage.why, opt_bool(tbl, "why")?);
-    if stage.why && !stage.ship {
-        return Err(ConfigError::new(format!(
-            "{scope}.why needs ship = true: stage '{}' opens no pull request to show it in",
-            stage.name
-        )));
-    }
-    Ok(())
-}
-
 /// `role`: an agent, or a list of them, which is the stage's pool.
 fn read_role(stage: &mut PipelineStageConfig, tbl: &Table, scope: &str) -> Result<(), ConfigError> {
     let Some(list) = tbl.get("role").filter(|i| i.is_array()) else {
@@ -1379,26 +1427,13 @@ fn read_max_parallel(
     Ok(())
 }
 
-/// What stages that work tickets in parallel need from `[worktrees]`.
+/// Stages that work tickets in parallel need `[worktrees]`.
 fn check_parallel_stages(cfg: &mut StudioConfig, _: &Table, _: &str) -> Result<(), ConfigError> {
-    let first = |wanted: fn(&PipelineStageConfig) -> bool| {
-        cfg.pipeline.iter().position(|s| s.parallel() && wanted(s))
-    };
-    let Some(worktrees) = &cfg.worktrees else {
-        return match first(|_| true) {
-            Some(i) => Err(ConfigError::new(format!(
-                "pipeline[{i}] works tickets in parallel (a role list or max_parallel), \
-                 which needs a [worktrees] section: each ticket gets a worktree of its own"
-            ))),
-            None => Ok(()),
-        };
-    };
-    // Parallel tickets' pull requests open once they were tested together.
-    match first(|s| s.ship) {
-        Some(i) if worktrees.test.is_none() => Err(ConfigError::new(format!(
-            "pipeline[{i}] ships tickets worked in parallel, which needs [worktrees] test: \
-             your full suite, run on all of them merged together before any pull request \
-             opens (or test = \"\" to open them without one)"
+    let parallel = cfg.pipeline.iter().position(PipelineStageConfig::parallel);
+    match parallel {
+        Some(i) if cfg.worktrees.is_none() => Err(ConfigError::new(format!(
+            "pipeline[{i}] works tickets in parallel (a role list or max_parallel), \
+             which needs a [worktrees] section: each ticket gets a worktree of its own"
         ))),
         _ => Ok(()),
     }
@@ -2245,6 +2280,37 @@ status = "failed"
         }
         let typed = why(&format!("{ships}why = \"yes\"")).unwrap_err();
         assert!(typed.contains("'why' to be a boolean"), "{typed}");
+    }
+
+    #[test]
+    fn a_mistake_about_shipping_is_told_in_the_words_of_the_forge() {
+        let pool = "per_ticket = true\nmax_parallel = 2\nship = true\n[worktrees]";
+        for (stage, on_gitlab) in [
+            ("ship = true", "it opens a merge request per ticket"),
+            (
+                "why = true",
+                "stage 'x' opens no merge request to show it in",
+            ),
+            (pool, "before any merge request opens"),
+        ] {
+            let told = |studio: &str, origin: fn() -> Forge| {
+                let toml = format!(
+                    "[studio]\n{studio}\n[[agents]]\nid = \"dev\"\n\
+                     [[pipeline]]\nname = \"x\"\nrole = \"dev\"\n{stage}"
+                );
+                let refused = StudioConfig::parse_on(&toml, origin);
+                refused.unwrap_err().to_string()
+            };
+            let (github, gitlab) = ("forge = \"github\"", "forge = \"gitlab\"");
+            for on in [told("", || Forge::Gitlab), told(gitlab, || Forge::Github)] {
+                assert!(on.contains(on_gitlab), "{on}");
+                assert!(!on.contains("pull request"), "{on}");
+            }
+            let on_github = on_gitlab.replace("merge request", "pull request");
+            for on in [told("", || Forge::Github), told(github, || Forge::Gitlab)] {
+                assert!(on.contains(&on_github), "{on}");
+            }
+        }
     }
 
     #[test]

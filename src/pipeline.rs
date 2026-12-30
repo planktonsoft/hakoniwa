@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ConfigError, Harness, PipelineStageConfig};
+use crate::forge::Forge;
 use crate::skills::{Skill, SkillIndex, Source};
 use crate::team::{Assigned, ReviewSlot};
 use crate::usage::BudgetState;
@@ -788,11 +789,11 @@ impl Ticket {
         }
     }
 
-    /// `text` as Hakoniwa may write it to GitHub about this ticket. A local ticket has nothing
+    /// `text` as Hakoniwa may write it to `forge` about this ticket. A local ticket has nothing
     /// to do with the issues its text names, so none may be linked or closed from there.
-    pub fn on_github(&self, text: &str) -> String {
+    pub fn on_forge(&self, forge: Forge, text: &str) -> String {
         match self.local {
-            Some(_) => crate::issues::without_references(text),
+            Some(_) => crate::issues::without_references(forge, text),
             None => text.to_string(),
         }
     }
@@ -1068,9 +1069,9 @@ impl PipelineState {
     }
 
     /// Which ticket couldn't be shipped and why, for the question and the log.
-    pub fn ship_failure(&self) -> String {
-        let why = self.ship_error.as_deref();
-        why.unwrap_or("couldn't open a pull request").to_string()
+    pub fn ship_failure(&self, forge: Forge) -> String {
+        let why = self.ship_error.clone();
+        why.unwrap_or_else(|| format!("couldn't open a {}", forge.request()))
     }
 
     /// Takes the runs that were out, and those waiting for a worktree, to start them again.
@@ -1207,7 +1208,7 @@ impl PipelineState {
     }
 
     /// A `per_ticket` stage's result: each ticket's, under its heading.
-    pub fn tickets_result(&self) -> String {
+    pub fn tickets_result(&self, forge: Forge) -> String {
         self.tickets
             .iter()
             .flatten()
@@ -1220,7 +1221,7 @@ impl PipelineState {
                 }
                 push_reviews(&mut out, &t.review.findings);
                 if let Some(pr) = &t.pr {
-                    out.push_str(&format!("\n\nPull request: {pr}"));
+                    out.push_str(&format!("\n\n{}: {pr}", forge.request_label()));
                 }
                 out
             })
@@ -1381,9 +1382,14 @@ impl PipelineState {
 }
 
 /// What a `ship` stage's agent is told about the git work, after its ticket's prompt.
-pub const SHIP_NOTE: &str = "Hakoniwa commits, pushes and opens the pull request for this \
-ticket once your work passes review. Leave your changes in this folder (committing them is \
-fine), and don't switch branches, push or open a pull request yourself.";
+pub fn ship_note(forge: Forge) -> String {
+    let request = forge.request();
+    format!(
+        "Hakoniwa commits, pushes and opens the {request} for this ticket once your work passes \
+         review. Leave your changes in this folder (committing them is fine), and don't switch \
+         branches, push or open a {request} yourself."
+    )
+}
 
 /// What a reviewer of a `ship` stage's ticket is told about where its changes are.
 pub fn ship_review_note(base_branch: &str) -> String {
@@ -1396,11 +1402,16 @@ pub fn ship_review_note(base_branch: &str) -> String {
 /// The body of a ticket's pull request: it closes the issue (or holds the text of the local
 /// ticket), says what the work did and what its reviewers said, and, when it is stacked, what
 /// to merge first. `why` comes before what the work did.
-pub fn pr_body(t: &TicketRun, goal: &str, why: &Reason, stacked_on: Option<&TicketRun>) -> String {
+pub fn pr_body(
+    forge: Forge,
+    t: &TicketRun,
+    goal: &str,
+    why: &Reason,
+    stacked_on: Option<&TicketRun>,
+) -> String {
     let note = stacked_on.map(|prev| {
         format!(
-            "Stacked on {}{} (`{}`): merge that first. When its branch is deleted after \
-             the merge, GitHub moves this pull request onto the branch it merged into.",
+            "Stacked on {}{} (`{}`): merge that first. {}",
             // The link alone names an issue's; a local ticket's number is nowhere on GitHub.
             match prev.ticket.local {
                 Some(_) => format!("{}, ", prev.ticket.label()),
@@ -1408,14 +1419,35 @@ pub fn pr_body(t: &TicketRun, goal: &str, why: &Reason, stacked_on: Option<&Tick
             },
             prev.pr.as_deref().unwrap_or("the ticket before"),
             prev.branch.as_deref().unwrap_or("?"),
+            after_the_merge(forge),
         )
     });
-    body_with(t, goal, why, note)
+    body_with(forge, t, goal, why, note)
+}
+
+/// What becomes of a stacked request once the one below it is merged.
+fn after_the_merge(forge: Forge) -> &'static str {
+    match forge {
+        Forge::Github => {
+            "When its branch is deleted after the merge, GitHub moves this pull request onto the \
+             branch it merged into."
+        }
+        Forge::Gitlab => {
+            "When the merge deletes its branch, GitLab moves this merge request onto the branch \
+             it merged into. A branch deleted later doesn't move it."
+        }
+    }
 }
 
 /// The body of a pull request for a ticket worked in parallel: into the default branch, with
 /// the order the integrated tickets merge in and how the suite went on all of them.
-pub fn integrated_pr_body(t: &TicketRun, goal: &str, why: &Reason, ig: &Integration) -> String {
+pub fn integrated_pr_body(
+    forge: Forge,
+    t: &TicketRun,
+    goal: &str,
+    why: &Reason,
+    ig: &Integration,
+) -> String {
     let feature = t.ticket.name().feature;
     let labels = ig
         .merged
@@ -1450,18 +1482,24 @@ pub fn integrated_pr_body(t: &TicketRun, goal: &str, why: &Reason, ig: &Integrat
         )
     };
     // The suite's own words may name issues.
-    body_with(t, goal, why, Some(t.ticket.on_github(&note)))
+    body_with(forge, t, goal, why, Some(t.ticket.on_forge(forge, &note)))
 }
 
 /// A pull request's body: the issue it closes comes first, as a body over GitHub's limit is
-/// cut at its end. For a local ticket, which nobody can see on GitHub, that is what it is and
-/// then its text. `note` is as it goes to GitHub.
-fn body_with(t: &TicketRun, goal: &str, why: &Reason, note: Option<String>) -> String {
+/// cut at its end. For a local ticket, which nobody can see on the forge, that is what it is and
+/// then its text. `note` is as it goes to the forge.
+fn body_with(
+    forge: Forge,
+    t: &TicketRun,
+    goal: &str,
+    why: &Reason,
+    note: Option<String>,
+) -> String {
     let mut out = opening(&t.ticket);
     if let Some(note) = note {
         out.push_str(&format!("\n\n{note}"));
     }
-    out + &t.ticket.on_github(&account(t, goal, why))
+    out + &t.ticket.on_forge(forge, &account(t, goal, why))
 }
 
 /// What a pull request's body opens with.
@@ -1923,6 +1961,7 @@ fn parse_state(text: &str) -> Result<PipelineState, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forge::Forge::Github;
 
     fn stage(name: &str, skill: Option<&str>, prompt: Option<&str>) -> PipelineStageConfig {
         PipelineStageConfig {
@@ -1995,9 +2034,9 @@ mod tests {
         let ig = Integration::default();
         let bodies = |t: &TicketRun, why: &Reason| {
             [
-                pr_body(t, "goal", why, None),
-                pr_body(t, "goal", why, Some(t)),
-                integrated_pr_body(t, "goal", why, &ig),
+                pr_body(Github, t, "goal", why, None),
+                pr_body(Github, t, "goal", why, Some(t)),
+                integrated_pr_body(Github, t, "goal", why, &ig),
             ]
         };
 
@@ -2527,7 +2566,7 @@ mod tests {
         assert!(text.contains(r#""number": 12"#), "{text}");
         assert_eq!(load(&path).unwrap(), Some(s.clone()));
         assert_eq!(
-            s.tickets_result(),
+            s.tickets_result(Github),
             "## #9 Fix login\nDone.\n\nReview by Ren:\nNit: rename x.\nVerdict: pass\n\nPull request: https://github.com/o/r/pull/1\n\n## #10 Fix logout\nNot done: Kai's run failed: boom\n\n## #12 Add a parser\n"
         );
 
@@ -3325,17 +3364,17 @@ mod tests {
         // Without a nit round, no part of the body is about one.
         t1.review.findings = vec![("Ren".into(), "Nit: rename x.\nVerdict: pass".into())];
         assert_eq!(
-            pr_body(&t1, "goal", &Reason::NotAsked, None),
+            pr_body(Github, &t1, "goal", &Reason::NotAsked, None),
             "Closes #1.\n\nPart of: goal\n\n## What was done\n\nImplemented it.\n\n\
              Review by Ren:\nNit: rename x.\nVerdict: pass\n\n---\n\
              _Opened by a Hakoniwa pipeline._"
         );
 
-        let stacked = pr_body(&t2, "goal", &Reason::NotAsked, Some(&t1));
+        let stacked = pr_body(Github, &t2, "goal", &Reason::NotAsked, Some(&t1));
         assert!(stacked.contains("Closes #2."));
         assert!(stacked.contains("Stacked on https://github.com/o/r/pull/1 (`hakoniwa/issue-1`)"));
 
-        let integrated = integrated_pr_body(&t1, "goal", &Reason::NotAsked, &ig);
+        let integrated = integrated_pr_body(Github, &t1, "goal", &Reason::NotAsked, &ig);
         assert!(integrated.contains("Merge in this order: #1, #2."));
         assert!(
             integrated.contains("The full suite failed on all of them together (1 test failed)")
@@ -3370,7 +3409,7 @@ mod tests {
         t2.result = Some("Fixes #6.".into());
         t2.review.findings = vec![("Ren".into(), "As in #7.\nVerdict: pass".into())];
         assert_eq!(
-            pr_body(&t2, "auth, not #8", &Reason::NotAsked, None).replace('\u{200b}', "|"),
+            pr_body(Github, &t2, "auth, not #8", &Reason::NotAsked, None).replace('\u{200b}', "|"),
             "Plan: `auth` (ticket 2).\n\nPart of: auth, not #|8\n\n## Ticket\n\n\
              # 02: Add retry\n\nCloses #|5, closes owner/repo#|5 and closes \
              https:|//github.com/o/r/issues/|5\n\n## What was done\n\nFixes #|6.\n\n\
@@ -3381,7 +3420,7 @@ mod tests {
         let mut t1 = local_run(1, "Parse timeout", "");
         t1.branch = Some("hakoniwa/plan-auth-1".into());
         t1.pr = Some("https://github.com/o/r/pull/1".into());
-        let stacked = pr_body(&t2, "auth", &Reason::NotAsked, Some(&t1));
+        let stacked = pr_body(Github, &t2, "auth", &Reason::NotAsked, Some(&t1));
         assert!(
             stacked.starts_with(
                 "Plan: `auth` (ticket 2).\n\nStacked on ticket 1, https://github.com/o/r/pull/1 \
@@ -3396,7 +3435,7 @@ mod tests {
             test: Some("failed: case #3 broke".into()),
             ..Integration::default()
         };
-        let integrated = integrated_pr_body(&t2, "auth", &Reason::NotAsked, &ig);
+        let integrated = integrated_pr_body(Github, &t2, "auth", &Reason::NotAsked, &ig);
         assert!(
             integrated.contains("Merge in this order: ticket 1, ticket 2. The full suite failed"),
             "{integrated}"
@@ -3404,6 +3443,44 @@ mod tests {
         assert!(
             integrated.contains("(case #\u{200b}3 broke)"),
             "{integrated}"
+        );
+    }
+
+    #[test]
+    fn a_stacked_request_says_what_its_forge_does_once_the_one_below_is_merged() {
+        let t2 = local_run(2, "Add retry", "");
+        let mut t1 = local_run(1, "Parse timeout", "");
+        t1.branch = Some("hakoniwa/plan-auth-1".into());
+        t1.pr = Some("https://x/1".into());
+        for (forge, moves) in [
+            (
+                Github,
+                "When its branch is deleted after the merge, GitHub moves this pull request onto \
+                 the branch it merged into.",
+            ),
+            (
+                Forge::Gitlab,
+                "When the merge deletes its branch, GitLab moves this merge request onto the \
+                 branch it merged into. A branch deleted later doesn't move it.",
+            ),
+        ] {
+            let stacked = pr_body(forge, &t2, "auth", &Reason::NotAsked, Some(&t1));
+            let note = format!("(`hakoniwa/plan-auth-1`): merge that first. {moves}\n\nPart of: ");
+            assert!(stacked.contains(&note), "{stacked}");
+        }
+    }
+
+    #[test]
+    fn a_ship_stages_agent_is_told_who_opens_the_request() {
+        assert_eq!(
+            ship_note(Github),
+            "Hakoniwa commits, pushes and opens the pull request for this ticket once your work \
+             passes review. Leave your changes in this folder (committing them is fine), and \
+             don't switch branches, push or open a pull request yourself."
+        );
+        assert_eq!(
+            ship_note(Forge::Gitlab),
+            ship_note(Github).replace("pull request", "merge request")
         );
     }
 

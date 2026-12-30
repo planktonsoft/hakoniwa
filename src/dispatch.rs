@@ -2573,6 +2573,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
         crate::ship::Tools {
             git: PathBuf::from("git"),
             gh: dir.join("fake-gh"),
+            glab: dir.join("fake-glab"),
         }
     }
 
@@ -2915,7 +2916,7 @@ esac"#,
         // One ticket at a time, each told that Hakoniwa ships it.
         assert_eq!(prompts.len(), 3, "{prompts:?}");
         assert!(prompts[0].starts_with("/tdd #20 Fix login\n\n"));
-        assert!(prompts[0].ends_with(crate::pipeline::SHIP_NOTE));
+        assert!(prompts[0].ends_with(&crate::pipeline::ship_note(crate::forge::Forge::Github)));
         assert!(prompts[1].starts_with("/tdd #21 Add a parser"));
         assert!(prompts[2].contains("Pull request: https://github.com/o/r/pull/20"));
         assert!(prompts[2].contains("Pull request: https://github.com/o/r/pull/21"));
@@ -3637,6 +3638,128 @@ ship = true
         let left = fs::read_dir(dir.join(".worktrees")).unwrap();
         let left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, ["plan-mine"]);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&origin);
+    }
+
+    /// What `glab` was told, and that `gh` never ran.
+    fn told_to_gitlab(dir: &Path) -> String {
+        assert!(!dir.join("gh.log").exists(), "gh ran");
+        let calls = fs::read_to_string(dir.join("glab-calls.log")).unwrap();
+        let commands = |line: &&str| line.starts_with("mr ") || line.starts_with("issue ");
+        assert!(calls.lines().filter(commands).all(|l| l.starts_with("mr ")));
+        calls
+    }
+
+    /// Nothing an agent or you read on a GitLab project may speak of GitHub.
+    fn assert_speaks_gitlab(app: &crate::app::App, prompts: &[String], calls: &str) {
+        let logs = app.logs.iter().map(|l| l.text.as_str());
+        let read = logs
+            .chain(prompts.iter().map(String::as_str))
+            .chain([calls]);
+        for text in read {
+            let text = text.to_lowercase();
+            assert!(
+                !text.contains("pull request") && !text.contains("github"),
+                "{text}"
+            );
+        }
+    }
+
+    fn on_gitlab(toml: &str) -> String {
+        toml.replace("[studio]", "[studio]\nforge = \"gitlab\"")
+    }
+
+    #[test]
+    fn local_tickets_ship_as_stacked_merge_requests_through_a_fake_glab() {
+        use crate::config::StageStatus::Done;
+        let dir = temp_dir("ship-gitlab");
+        let origin = repo_with_origin(&dir);
+        gh_without_issues(&dir, "");
+        crate::gitlab::tests::fake_glab(&dir, "");
+        let first = put_ticket(&dir, 1, "Fix #5", "None");
+        let second = put_ticket(&dir, 2, "Add retry", "1");
+        let text = fs::read_to_string(&second).unwrap();
+        fs::write(
+            &second,
+            text.replace("Closes #5.", "/merge\n  /approve\n\n/close"),
+        )
+        .unwrap();
+        let toml = on_gitlab(SHIP_LOCAL).replace("46000", "49000");
+        let (app, prompts) = drive_pipeline(&dir, &toml, "auth", true);
+        assert_eq!(app.pipeline[0].status, Done, "{:?}", app.logs);
+
+        let calls = told_to_gitlab(&dir);
+        let link = |n: u64| format!("https://gitlab.example.org/o/r/-/merge_requests/{n}");
+        for (n, base, file) in [(1, "main", &first), (2, "hakoniwa/plan-auth-1", &second)] {
+            let create =
+                format!("mr create --source-branch hakoniwa/plan-auth-{n} --target-branch {base} ");
+            assert!(calls.contains(&create), "{calls}");
+            let marked = format!(
+                "**Status:** shipped\nPR: {}\nBranch: hakoniwa/plan-auth-{n}\n",
+                link(n)
+            );
+            assert!(fs::read_to_string(file).unwrap().ends_with(&marked));
+            let logged = format!("merge request {}", link(n));
+            assert!(
+                app.logs.iter().any(|l| l.text.ends_with(&logged)),
+                "{:?}",
+                app.logs
+            );
+        }
+        let stacked = format!(
+            "Plan: `auth` (ticket 2).\n\nStacked on ticket 1, {} (`hakoniwa/plan-auth-1`): merge \
+             that first. When the merge deletes its branch, GitLab moves this merge request",
+            link(1)
+        );
+        assert!(calls.contains(&stacked), "{calls}");
+        assert!(
+            calls.contains("\n\\/merge\n  \\/approve\n\n\\/close\n"),
+            "{calls}"
+        );
+        assert!(
+            !calls.lines().any(|l| l.trim_start().starts_with('/')),
+            "{calls}"
+        );
+        assert_no_issue_told(&calls);
+        assert_speaks_gitlab(&app, &prompts, &calls);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&origin);
+    }
+
+    #[test]
+    fn a_pools_local_tickets_open_merge_requests_into_the_default_branch() {
+        let dir = temp_dir("ship-gitlab-pool");
+        let origin = repo_with_origin(&dir);
+        fs::write(dir.join(".fake-writes-own"), "").unwrap();
+        for args in [
+            &["add", ".fake-writes-own"][..],
+            &["commit", "-qm", "own"],
+            &["push", "-q", "origin", "main"],
+        ] {
+            git(&dir, args).unwrap();
+        }
+        gh_without_issues(&dir, "");
+        crate::gitlab::tests::fake_glab(&dir, "");
+        put_ticket(&dir, 1, "Fix login", "None");
+        put_ticket(&dir, 2, "Add retry", "None");
+        let pool = on_gitlab(SHIP_LOCAL)
+            .replace(
+                "role = \"dev\"\nper_ticket",
+                "role = [\"dev\", \"kai\"]\nper_ticket",
+            )
+            .replace("port_base = 46000", "port_base = 50000\ntest = \"true\"");
+        let (app, prompts) = drive_pipeline(&dir, &pool, "auth", true);
+        let done = crate::config::StageStatus::Done;
+        assert_eq!(app.pipeline[0].status, done, "{:?}", app.logs);
+        let calls = told_to_gitlab(&dir);
+        for n in [1, 2] {
+            let create =
+                format!("mr create --source-branch hakoniwa/plan-auth-{n} --target-branch main ");
+            assert!(calls.contains(&create), "{calls}");
+        }
+        assert!(calls.contains("Merge in this order: ticket 1, ticket 2. The full suite passed"));
+        assert_speaks_gitlab(&app, &prompts, &calls);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&origin);
     }

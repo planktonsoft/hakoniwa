@@ -1131,6 +1131,7 @@ role = "dev"
                 tag: tag.into(),
                 agent: agent.clone(),
                 request: ShipRequest {
+                    forge: Forge::Github,
                     ticket: "#1".into(),
                     branch: "hakoniwa/issue-1".into(),
                     trailer: "Refs #1".into(),

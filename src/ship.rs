@@ -1,4 +1,5 @@
-//! Takes a `ship` stage's tickets to pull requests: the git and `gh` work around each one.
+//! Takes a `ship` stage's tickets to pull requests: the git and `gh` work around each one. On
+//! GitLab they are merge requests, opened by [`crate::gitlab`].
 //!
 //! The app core never runs them. It asks with [`crate::app::TicketAction::Prepare`] and
 //! [`crate::app::TicketAction::Ship`]; the shell calls [`Shipper`], and hands each answer
@@ -24,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
 
+use crate::forge::Forge;
 use crate::pipeline::Ticket;
 use crate::tickets::READY_LABEL;
 use crate::why::Reason;
@@ -34,6 +36,8 @@ const MAX_BODY_CHARS: usize = 60_000;
 /// One ticket to ship, as the core decided it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShipRequest {
+    /// Where the project is hosted.
+    pub forge: Forge,
     /// What messages call the ticket: `#12` or `ticket 2`.
     pub ticket: String,
     /// The branch its work is shipped on.
@@ -54,7 +58,8 @@ pub struct ShipRequest {
 /// ticket again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Afterwards {
-    /// Nothing: an issue worked unlabelled keeps the labels it has.
+    /// Nothing: an issue worked unlabelled keeps the labels it has, as does one on GitLab, where
+    /// Hakoniwa doesn't work issues yet.
     KeepLabels,
     /// Take the `ready-for-agent` label off this issue.
     RemoveLabel(u64),
@@ -63,10 +68,10 @@ pub enum Afterwards {
 }
 
 impl Afterwards {
-    fn of(ticket: &Ticket) -> Self {
+    fn of(ticket: &Ticket, forge: Forge) -> Self {
         match &ticket.local {
             Some(local) => Self::MarkShipped(local.file.clone()),
-            None if ticket.unlabelled => Self::KeepLabels,
+            None if ticket.unlabelled || forge == Forge::Gitlab => Self::KeepLabels,
             None => Self::RemoveLabel(ticket.number),
         }
     }
@@ -75,20 +80,27 @@ impl Afterwards {
 impl ShipRequest {
     /// Ships `ticket` into `base_branch`, with a pull request that says `body` and a last commit
     /// that says `why`.
-    pub fn new(ticket: &Ticket, body: String, why: &Reason, base_branch: String) -> Self {
+    pub fn new(
+        forge: Forge,
+        ticket: &Ticket,
+        body: String,
+        why: &Reason,
+        base_branch: String,
+    ) -> Self {
         let name = ticket.name();
         Self {
+            forge,
             ticket: name.label(),
             branch: name.branch(),
             trailer: name.trailer(),
-            title: ticket.on_github(ticket.title.trim()),
+            title: ticket.on_forge(forge, ticket.title.trim()),
             why: match why {
-                Reason::Given(why) => Some(ticket.on_github(why)),
+                Reason::Given(why) => Some(ticket.on_forge(forge, why)),
                 Reason::NotAsked | Reason::Missing => None,
             },
             body,
             base_branch,
-            afterwards: Afterwards::of(ticket),
+            afterwards: Afterwards::of(ticket, forge),
         }
     }
 }
@@ -107,8 +119,8 @@ pub struct Shipped {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShipError {
     /// Its work changed nothing, so shipping it again can't help.
-    NoChanges { ticket: String },
-    /// A git or `gh` step failed. That often passes (a rate limit, no network) or can be put
+    NoChanges { ticket: String, forge: Forge },
+    /// A git, `gh` or `glab` step failed. That often passes (a rate limit, no network) or can be put
     /// right, and [`ship`] is safe to repeat.
     Failed(String),
 }
@@ -116,9 +128,10 @@ pub enum ShipError {
 impl fmt::Display for ShipError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoChanges { ticket } => write!(
+            Self::NoChanges { ticket, forge } => write!(
                 f,
-                "{ticket} left no changes, so there is no pull request to open"
+                "{ticket} left no changes, so there is no {} to open",
+                forge.request()
             ),
             Self::Failed(why) => f.write_str(why),
         }
@@ -182,14 +195,16 @@ pub enum ShipAnswer {
 pub struct Tools {
     pub git: PathBuf,
     pub gh: PathBuf,
+    pub glab: PathBuf,
 }
 
 impl Tools {
-    /// `git` on the `PATH`, and the `gh` tickets are listed with.
+    /// `git` on the `PATH`, the `gh` tickets are listed with, and `glab`.
     pub fn from_env() -> Self {
         Self {
             git: PathBuf::from("git"),
             gh: crate::tickets::gh_bin(),
+            glab: crate::gitlab::glab_bin(),
         }
     }
 }
@@ -312,7 +327,7 @@ fn move_to_default(tools: &Tools, dir: &Path) -> Result<String, String> {
 pub fn ship(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<Shipped, ShipError> {
     commit_ticket(tools, dir, req)?;
     push_branch(tools, dir, req)?;
-    let url = pull_request(tools, dir, req)?;
+    let url = open_request(tools, dir, req)?;
     Ok(Shipped {
         branch: req.branch.clone(),
         warning: do_afterwards(tools, dir, req, &url),
@@ -429,6 +444,7 @@ fn push_branch(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<(), ShipE
     if git(&["rev-list", "--count", &range])? == "0" {
         return Err(ShipError::NoChanges {
             ticket: req.ticket.clone(),
+            forge: req.forge,
         });
     }
     git(&["push", "--quiet", "--set-upstream", "origin", &req.branch])?;
@@ -437,9 +453,19 @@ fn push_branch(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<(), ShipE
     Ok(())
 }
 
-/// The URL of the branch's open pull request, or of a new one.
-fn pull_request(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<String, String> {
-    let gh = |args: &[&str]| run(&tools.gh, dir, args);
+/// The link to the branch's request on its forge: the open one, or a new one.
+fn open_request(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<String, String> {
+    // GitLab takes more than GitHub does, but a command's argument can't be much longer.
+    let body: String = req.body.chars().take(MAX_BODY_CHARS).collect();
+    match req.forge {
+        Forge::Github => pull_request(&tools.gh, dir, req, &body),
+        Forge::Gitlab => crate::gitlab::merge_request(&tools.glab, dir, req, &body),
+    }
+}
+
+/// The URL of the branch's open pull request, or of a new one that says `body`.
+fn pull_request(gh: &Path, dir: &Path, req: &ShipRequest, body: &str) -> Result<String, String> {
+    let gh = |args: &[&str]| run(gh, dir, args);
     let open = gh(&[
         "pr",
         "list",
@@ -455,7 +481,6 @@ fn pull_request(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<String, 
     if !open.is_empty() {
         return Ok(open);
     }
-    let body: String = req.body.chars().take(MAX_BODY_CHARS).collect();
     let out = gh(&[
         "pr",
         "create",
@@ -466,13 +491,13 @@ fn pull_request(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<String, 
         "--title",
         &req.title,
         "--body",
-        &body,
+        body,
     ])?;
     // `gh pr create` prints the new pull request's URL last.
     Ok(out.lines().last().unwrap_or("").trim().to_string())
 }
 
-/// Does the git and `gh` work off the UI thread.
+/// Does the git, `gh` and `glab` work off the UI thread.
 pub struct Shipper {
     tools: Tools,
     tx: mpsc::Sender<(String, ShipAnswer)>,
@@ -568,6 +593,7 @@ mod tests {
             Tools {
                 git: PathBuf::from("git"),
                 gh,
+                glab: "/no/glab".into(),
             },
         )
     }
@@ -582,7 +608,13 @@ mod tests {
 
     fn request(ticket: u64, base: &str) -> ShipRequest {
         let body = format!("Closes #{ticket}");
-        ShipRequest::new(&issue(ticket), body, &Reason::NotAsked, base.into())
+        ShipRequest::new(
+            Forge::Github,
+            &issue(ticket),
+            body,
+            &Reason::NotAsked,
+            base.into(),
+        )
     }
 
     fn issue(number: u64) -> Ticket {
@@ -659,7 +691,13 @@ mod tests {
     /// Ticket `n`, whose agent gave [`WHY`].
     fn request_with_why(n: u64, base: &str) -> ShipRequest {
         let why = Reason::Given(WHY.into());
-        ShipRequest::new(&issue(n), format!("Closes #{n}"), &why, base.into())
+        ShipRequest::new(
+            Forge::Github,
+            &issue(n),
+            format!("Closes #{n}"),
+            &why,
+            base.into(),
+        )
     }
 
     fn message(work: &Path, commit: &str) -> String {
@@ -821,7 +859,13 @@ mod tests {
             let before = git(&work, &["rev-parse", "HEAD"]);
             let err = ship(&tools, &work, &request_with_why(n, base)).unwrap_err();
             let ticket = format!("#{n}");
-            assert_eq!(err, ShipError::NoChanges { ticket });
+            assert_eq!(
+                err,
+                ShipError::NoChanges {
+                    ticket,
+                    forge: Forge::Github
+                }
+            );
             assert_eq!(git(&work, &["rev-parse", "HEAD"]), before);
         };
         refused(12, "main");
@@ -839,7 +883,8 @@ mod tests {
         for (n, why) in [(12, Reason::NotAsked), (13, Reason::Missing)] {
             agent_commits(&work, &format!("{n}.txt"), "Mina's");
             let made = git(&work, &["rev-parse", "HEAD"]);
-            let req = ShipRequest::new(&issue(n), String::new(), &why, "main".into());
+            let req =
+                ShipRequest::new(Forge::Github, &issue(n), String::new(), &why, "main".into());
             ship(&tools, &work, &req).unwrap();
             assert_eq!(git(&work, &["rev-parse", &req.branch]), made);
         }
@@ -875,7 +920,7 @@ mod tests {
         run.review
             .nits_in(who("Mina"), "é".repeat(2 * MAX_BODY_CHARS));
         let req = ShipRequest {
-            body: pr_body(&run, "goal", &Reason::NotAsked, None),
+            body: pr_body(Forge::Github, &run, "goal", &Reason::NotAsked, None),
             ..request(12, "main")
         };
         ship(&tools, &work, &req).unwrap();
@@ -899,6 +944,7 @@ mod tests {
             ..issue(12)
         };
         let req = ShipRequest::new(
+            Forge::Github,
             &ticket,
             "Closes #12".into(),
             &Reason::NotAsked,
@@ -1022,7 +1068,13 @@ mod tests {
         assert_eq!(prepare(&tools, &work).unwrap().stashed, None);
         let err = ship(&tools, &work, &request(12, "main")).unwrap_err();
         let ticket = "#12".to_string();
-        assert_eq!(err, ShipError::NoChanges { ticket });
+        assert_eq!(
+            err,
+            ShipError::NoChanges {
+                ticket,
+                forge: Forge::Github
+            }
+        );
         assert!(err.to_string().contains("#12 left no changes"), "{err}");
         assert!(gh_calls(&work).is_empty());
         let _ = fs::remove_dir_all(work.parent().unwrap());
@@ -1076,12 +1128,19 @@ mod tests {
 
     fn local_request(ticket: &Ticket) -> ShipRequest {
         let body = crate::pipeline::pr_body(
+            Forge::Github,
             &crate::pipeline::TicketRun::new(ticket.clone()),
             "auth",
             &Reason::NotAsked,
             None,
         );
-        ShipRequest::new(ticket, body, &Reason::NotAsked, "main".into())
+        ShipRequest::new(
+            Forge::Github,
+            ticket,
+            body,
+            &Reason::NotAsked,
+            "main".into(),
+        )
     }
 
     #[test]
@@ -1199,6 +1258,7 @@ mod tests {
         let tools = Tools {
             git: PathBuf::from("git"),
             gh: PathBuf::from("gh"),
+            glab: PathBuf::from("glab"),
         };
         let err = prepare(&tools, &dir).unwrap_err();
         assert!(err.contains("stashing them failed"), "{err}");

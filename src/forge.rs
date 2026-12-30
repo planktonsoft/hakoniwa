@@ -1,4 +1,4 @@
-//! Which forge a project is on, and what Hakoniwa can't do there yet (#282).
+//! Which forge a project is on, its words for things, and what Hakoniwa can't do there yet.
 //!
 //! `[studio] forge` says it, or else the host of `origin` does. It is settled once, as the
 //! office opens.
@@ -23,6 +23,29 @@ impl Forge {
             _ => Err(ConfigError::new(format!(
                 "invalid studio.forge '{raw}' (expected \"github\" or \"gitlab\")"
             ))),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Github => "GitHub",
+            Self::Gitlab => "GitLab",
+        }
+    }
+
+    /// What the forge calls a request to merge a branch.
+    pub fn request(self) -> &'static str {
+        match self {
+            Self::Github => "pull request",
+            Self::Gitlab => "merge request",
+        }
+    }
+
+    /// [`Forge::request`] at the start of a sentence.
+    pub fn request_label(self) -> &'static str {
+        match self {
+            Self::Github => "Pull request",
+            Self::Gitlab => "Merge request",
         }
     }
 
@@ -69,22 +92,15 @@ struct Gap {
     why: &'static str,
 }
 
-const GITLAB_GAPS: &[Gap] = &[
-    Gap {
-        needed: |stage, tickets| stage.per_ticket && tickets != TicketSource::Local,
-        why: "needs the project's issues, which Hakoniwa can't list on GitLab yet: \
-              set tickets = \"local\" under [studio] to work ticket files",
-    },
-    Gap {
-        needed: |stage, _| stage.ship,
-        why: "has ship = true, but Hakoniwa can't open merge requests on GitLab yet: \
-              leave out ship",
-    },
-];
+const GITLAB_GAPS: &[Gap] = &[Gap {
+    needed: |stage, tickets| stage.per_ticket && tickets != TicketSource::Local,
+    why: "needs the project's issues, which Hakoniwa can't list on GitLab yet: \
+          set tickets = \"local\" under [studio] to work ticket files",
+}];
 
 /// Whether `stages` can all run on `forge`, or everything that is in the way: a stage that
-/// lists the forge's issues, or that ships, can't on GitLab yet. Local tickets need no forge
-/// until they ship.
+/// works the forge's issues can't on GitLab yet. One that works local tickets can on both, and
+/// ship them too.
 pub fn check(
     stages: &[PipelineStageConfig],
     tickets: TicketSource,
@@ -115,20 +131,17 @@ mod tests {
 
     const NO_ISSUES: &str = "tdd needs the project's issues, which Hakoniwa can't list on GitLab \
                              yet: set tickets = \"local\" under [studio] to work ticket files";
-    const NO_SHIPPING: &str = "tdd has ship = true, but Hakoniwa can't open merge requests on \
-                               GitLab yet: leave out ship";
 
     #[test]
-    fn a_stage_that_needs_issues_or_ships_cant_run_on_gitlab() {
+    fn a_stage_that_needs_issues_cant_run_on_gitlab() {
         use TicketSource::{Github as Issues, Local};
-        let both = format!("{NO_ISSUES}; {NO_SHIPPING}");
         for (keys, tickets, on_gitlab) in [
             ("", Issues, None),
             ("", Local, None),
             ("per_ticket = true", Issues, Some(NO_ISSUES)),
             ("per_ticket = true", Local, None),
-            ("per_ticket = true\nship = true", Issues, Some(&*both)),
-            ("per_ticket = true\nship = true", Local, Some(NO_SHIPPING)),
+            ("per_ticket = true\nship = true", Issues, Some(NO_ISSUES)),
+            ("per_ticket = true\nship = true", Local, None),
         ] {
             let toml = format!(
                 "[[pipeline]]\nname = \"spec\"\nrole = \"dev\"\n\

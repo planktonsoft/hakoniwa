@@ -1,7 +1,9 @@
 //! Finds the GitHub issues a text refers to: the ones a `/pipeline` input names, the ones a
-//! ticket's body says it was filed under, and those a text must not refer to on GitHub.
+//! ticket's body says it was filed under, and those a text must not refer to on its forge.
 
 use std::collections::BTreeSet;
+
+use crate::forge::Forge;
 
 /// The issues `input` names: `#67`, a link to an issue, `issue 67`, `issues 12, 13 and 14`,
 /// or just `67`. Any other number is only a number (`retry 3 times`). A link counts
@@ -119,14 +121,58 @@ fn reference(word: &str) -> Option<u64> {
     number.parse().ok()
 }
 
-/// A zero-width space: nobody sees it, and GitHub reads no reference across it.
+/// How a forge writes a reference: what comes right before its number.
+struct Marks {
+    /// What opens a short reference, in any case.
+    short: &'static [&'static str],
+    /// What opens a reference in brackets, which may name a project before the number, as in
+    /// `[issue:group/app/5]`.
+    brackets: &'static [&'static str],
+    /// The end of a link.
+    folders: &'static [&'static str],
+    /// The end of a link that is surely the forge's own, given the word up to the number. The
+    /// forge reads the number after that whatever follows it.
+    is_own: fn(&str) -> bool,
+}
+
+const ON_GITHUB: Marks = Marks {
+    short: &["#", "gh-"],
+    brackets: &[],
+    folders: &["/issues/", "/pull/", "/discussions/"],
+    is_own: is_on_github,
+};
+
+const ON_GITLAB: Marks = Marks {
+    short: &["#", "!", "gl-"],
+    brackets: &["[issue:", "[work_item:"],
+    folders: &[
+        "/issues/",
+        "/issues/incident/",
+        "/work_items/",
+        "/merge_requests/",
+    ],
+    is_own: is_on_gitlab,
+};
+
+fn marks(forge: Forge) -> &'static Marks {
+    match forge {
+        Forge::Github => &ON_GITHUB,
+        Forge::Gitlab => &ON_GITLAB,
+    }
+}
+
+/// A zero-width space: nobody sees it, and no forge reads a reference across it.
 const GAP: char = '\u{200b}';
 
-/// `text` with every reference to an issue broken, so that GitHub links none and closes none:
-/// `#5`, `owner/repo#5`, `GH-5`, and links to issues, pull requests and discussions. It reads
-/// the same, and one in code is broken too, as a commit message has no code.
-pub fn without_references(text: &str) -> String {
-    let gaps: BTreeSet<usize> = numbers(text).flat_map(|at| gaps_for(text, at)).collect();
+/// `text` with every reference to an issue broken, so that `forge` links none and closes none:
+/// `#5`, `owner/repo#5`, and links to issues; `GH-5`, pull requests and discussions on GitHub;
+/// `GL-5`, `[issue:5]`, work items and merge requests on GitLab. It reads the same, and one in
+/// code is broken too, as a commit message has no code.
+pub fn without_references(forge: Forge, text: &str) -> String {
+    let marks = marks(forge);
+    let gaps: BTreeSet<usize> = numbers(text)
+        .flat_map(|at| gaps_for(marks, text, at))
+        .collect();
     let mut out = String::new();
     let mut from = 0;
     for at in gaps {
@@ -144,22 +190,27 @@ fn numbers(text: &str) -> impl Iterator<Item = usize> {
 }
 
 /// Where to break the reference whose number starts at `at`; nowhere when it isn't one.
-fn gaps_for(text: &str, at: usize) -> Vec<usize> {
+fn gaps_for(marks: &Marks, text: &str, at: usize) -> Vec<usize> {
     let (before, number) = text.split_at(at);
     let after = number.trim_start_matches(|c: char| c.is_ascii_digit());
     if is_harmless_code(before, number) {
         return Vec::new();
     }
-    if is_short(before) && !goes_on(after) {
+    let word = last_word(before);
+    if is_short(marks, before, after) || is_in_brackets(marks, word, after) {
         return vec![at];
     }
-    let word = before.rsplit(char::is_whitespace).next().unwrap_or(before);
-    if !is_link_to_issue(word, after) {
+    if !is_link_to_issue(marks, word, after) {
         return Vec::new();
     }
-    // Broken before `//` too, or GitHub would still make it a link, to nowhere.
+    // Broken before `//` too, or the forge would still make it a link, to nowhere.
     let scheme = word.rfind("://").map(|i| at - word.len() + i + 1);
     scheme.into_iter().chain([at]).collect()
+}
+
+/// What `before` ends with, back to the last space.
+fn last_word(before: &str) -> &str {
+    before.rsplit(char::is_whitespace).next().unwrap_or(before)
 }
 
 /// Whether a short reference that `after` follows is another word, such as a colour. Only ASCII
@@ -182,35 +233,62 @@ fn is_harmless_code(before: &str, number: &str) -> bool {
     before.ends_with("&#") && code.is_some_and(is_harmless)
 }
 
-/// Whether `before` ends as `#5` and `GH-5` start.
-fn is_short(before: &str) -> bool {
-    let gh = before
-        .len()
-        .checked_sub(3)
-        .and_then(|i| before.split_at_checked(i));
-    let is_gh = gh.is_some_and(|(word, gh)| {
-        gh.eq_ignore_ascii_case("gh-") && !word.ends_with(char::is_alphanumeric)
-    });
-    is_gh || before.ends_with('#')
+/// Whether the number between `before` and `after` is that of a short reference, such as `#5` or
+/// `GH-5`.
+fn is_short(marks: &Marks, before: &str, after: &str) -> bool {
+    marks.short.iter().any(|mark| ends_with_mark(before, mark)) && !goes_on(after)
 }
 
-/// Whether `before` ends as a link to an issue, pull request or discussion does.
-fn is_link(before: &str) -> bool {
-    ["/issues/", "/pull/", "/discussions/"]
-        .iter()
-        .any(|folder| before.ends_with(folder))
+/// Whether `before` ends with `mark`, in any case. One that starts with a letter must be a word
+/// of its own: `high-5` refers to nothing.
+fn ends_with_mark(before: &str, mark: &str) -> bool {
+    let parts = before
+        .len()
+        .checked_sub(mark.len())
+        .and_then(|i| before.split_at_checked(i));
+    parts.is_some_and(|(word, end)| {
+        let goes_on =
+            mark.starts_with(char::is_alphabetic) && word.ends_with(char::is_alphanumeric);
+        end.eq_ignore_ascii_case(mark) && !goes_on
+    })
+}
+
+/// Whether the number between `word` and `after` ends a reference in brackets, right after what
+/// opens it or after a project's path.
+fn is_in_brackets(marks: &Marks, word: &str, after: &str) -> bool {
+    let is_project = |path: &str| path.is_empty() || (path.ends_with('/') && !path.contains(']'));
+    // Any of them, as `word` may hold other references before this one: `[issue:5],[work_item:6]`.
+    let is_open = marks.brackets.iter().any(|open| {
+        word.rsplit_once(open)
+            .is_some_and(|(_, path)| is_project(path))
+    });
+    after.starts_with(']') && is_open
 }
 
 /// Whether the number between `word` and `after` is that of an issue `word` links to.
-fn is_link_to_issue(word: &str, after: &str) -> bool {
-    is_link(word) && (is_on_github(word) || !is_name(after))
+fn is_link_to_issue(marks: &Marks, word: &str, after: &str) -> bool {
+    let is_link = marks.folders.iter().any(|folder| word.ends_with(folder));
+    is_link && ((marks.is_own)(word) || !is_name(after))
 }
 
-/// Whether a `word` that [`is_link`] is a repository's own, `github.com/owner/repo/issues/`, and
-/// not a folder in it. GitHub reads the number after that whatever follows it.
+/// Whether a `word` that ends as a link is a repository's own, `github.com/owner/repo/issues/`,
+/// and not a folder in it.
 fn is_on_github(word: &str) -> bool {
     let path = word.rsplit_once("github.com/").map(|(_, path)| path);
     path.is_some_and(|path| path.matches('/').count() == 3)
+}
+
+/// Whether a `word` that ends as a link is a project's own, `group/project/-/issues/`, and not a
+/// folder in it. GitLab has the `/-/` on any host. It also reads its old links, which have none:
+/// any full link without it may be one, as a GitLab can be on any host.
+fn is_on_gitlab(word: &str) -> bool {
+    // Only the last link counts, as `word` may hold others before it, joined by a comma.
+    let link = word.rsplit_once("://").map(|(_, link)| link);
+    let path = link.unwrap_or(word);
+    match path.rfind("/-/") {
+        Some(i) => ON_GITLAB.folders.contains(&&path[i + 2..]),
+        None => link.is_some(),
+    }
 }
 
 /// Whether a number that `after` follows only starts a file's name, as in `issues/01-parser.md`.
@@ -272,10 +350,95 @@ mod tests {
             ("Closes &#35;5", "Closes &#|35;5"),
             ("Closes #&#53;", "Closes #&#|53;"),
         ] {
-            let out = without_references(text);
+            let out = without_references(Forge::Github, text);
             assert_eq!(out, broken.replace('|', "\u{200b}"), "{text}");
             assert_eq!(seen(&out), text);
-            assert_eq!(without_references(&out), out, "nothing left to break");
+            assert_eq!(
+                without_references(Forge::Github, &out),
+                out,
+                "nothing left to break"
+            );
+        }
+    }
+
+    #[test]
+    fn gitlabs_own_references_are_broken_only_there() {
+        for (text, broken) in [
+            (
+                "Closes #5, group/sub/repo#5",
+                "Closes #|5, group/sub/repo#|5",
+            ),
+            ("closes GL-5, see !7", "closes GL-|5, see !|7"),
+            (
+                "Closes [issue:5] and [work_item:6]",
+                "Closes [issue:|5] and [work_item:|6]",
+            ),
+            (
+                "Closes https://gitlab.example.org/g/r/-/work_items/5",
+                "Closes https:|//gitlab.example.org/g/r/-/work_items/|5",
+            ),
+            (
+                "Closes https://gitlab.com/g/sub/r/-/issues/5-login",
+                "Closes https:|//gitlab.com/g/sub/r/-/issues/|5-login",
+            ),
+            ("g/r/-/merge_requests/7", "g/r/-/merge_requests/|7"),
+            (
+                "Closes [issue:group/app/5], [issue:app/5] and [work_item:g2/7sub/app/6]",
+                "Closes [issue:group/app/|5], [issue:app/|5] and [work_item:g2/7sub/app/|6]",
+            ),
+            // Several in one word, in any order.
+            (
+                "Closes [issue:5],[work_item:6]",
+                "Closes [issue:|5],[work_item:|6]",
+            ),
+            (
+                "[work_item:6]/[issue:5]/[work_item:7]",
+                "[work_item:|6]/[issue:|5]/[work_item:|7]",
+            ),
+            (
+                "[issue:g/r/5]/[work_item:g/r/6]",
+                "[issue:g/r/|5]/[work_item:g/r/|6]",
+            ),
+            (
+                "Closes https://gitlab.com/g/r/-/issues/incident/5",
+                "Closes https:|//gitlab.com/g/r/-/issues/incident/|5",
+            ),
+            (
+                "Closes https://gitlab.com/g/r/-/issues/incident/5-login",
+                "Closes https:|//gitlab.com/g/r/-/issues/incident/|5-login",
+            ),
+            // GitLab still reads its old links, without the `/-/`.
+            (
+                "Closes https://gitlab.com/g/r/issues/5-login",
+                "Closes https:|//gitlab.com/g/r/issues/|5-login",
+            ),
+            (
+                "https://gitlab.com/g/r/-/issues/3,https://gitlab.com/g/r/issues/5-login",
+                "https:|//gitlab.com/g/r/-/issues/|3,https:|//gitlab.com/g/r/issues/|5-login",
+            ),
+            // GitHub's, and no references at all.
+            ("GH-5", "GH-5"),
+            ("sgl-5, a!b, 5", "sgl-5, a!b, 5"),
+            (
+                "[issue:src/5-parser], [issue:x](a/5]",
+                "[issue:src/5-parser], [issue:x](a/5]",
+            ),
+            ("issues/01-parser.md", "issues/01-parser.md"),
+            (
+                "https://gitlab.com/g/r/-/blob/main/issues/01-parser.md",
+                "https://gitlab.com/g/r/-/blob/main/issues/01-parser.md",
+            ),
+        ] {
+            let out = without_references(Forge::Gitlab, text);
+            assert_eq!(out, broken.replace('|', "\u{200b}"), "{text}");
+            assert_eq!(without_references(Forge::Gitlab, &out), out);
+        }
+        for text in [
+            "GL-5, !7",
+            "[issue:5], [issue:g/r/5]",
+            "https://gitlab.com/g/r/-/work_items/5",
+        ] {
+            assert_eq!(without_references(Forge::Github, text), text);
         }
     }
 
@@ -297,7 +460,7 @@ mod tests {
             "https://example.com/a/5",
             "é5 #é5",
         ] {
-            assert_eq!(without_references(text), text);
+            assert_eq!(without_references(Forge::Github, text), text);
         }
     }
 

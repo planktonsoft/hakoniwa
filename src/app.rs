@@ -2868,14 +2868,14 @@ impl App {
     /// The current stage's prompt for agent `idx`, on `ticket`.
     fn ticket_prompt_for(&self, idx: usize, ticket: &Ticket) -> String {
         let prompt = self.stage_prompt_for(idx, &ticket.heading());
-        prompt + &crate::plans::prompt_note(self.plans_dir().as_deref(), Some(ticket))
+        prompt + &crate::plans::prompt_note(self.forge, self.plans_dir().as_deref(), Some(ticket))
     }
 
     /// What a prompt about a piece of the stage's work says about local tickets; nothing when
     /// there are none.
     fn plans_note(&self, ticket: Option<u64>) -> String {
         let ticket = ticket.and_then(|n| self.ticket(n)).map(|t| &t.ticket);
-        crate::plans::prompt_note(self.plans_dir().as_deref(), ticket)
+        crate::plans::prompt_note(self.forge, self.plans_dir().as_deref(), ticket)
     }
 
     /// The current stage's prompt for agent `idx`, on `input`.
@@ -3329,7 +3329,7 @@ impl App {
         if tickets.is_empty() {
             chain.integration = Some(ig).filter(|ig| !ig.skipped.is_empty());
             chain.phase = Phase::Main;
-            chain.result = Some(chain.tickets_result());
+            chain.result = Some(chain.tickets_result(self.forge));
             self.chain_changed = true;
             self.pipeline_log(None, format!("{stage}: no tickets to integrate"));
             return self.finish_stage();
@@ -3490,7 +3490,7 @@ impl App {
     fn integrated_stage_done(&mut self) {
         let Some(chain) = &mut self.chain else { return };
         chain.phase = Phase::Main;
-        chain.result = Some(chain.tickets_result());
+        chain.result = Some(chain.tickets_result(self.forge));
         self.chain_changed = true;
         if chain
             .integration
@@ -3538,14 +3538,14 @@ impl App {
             return;
         };
         let Some(base_branch) = chain.default_branch.clone() else {
-            return self.fail_stage(
-                "can't open the pull requests: origin's default branch isn't known; run \
-                 git remote set-head origin --auto"
-                    .into(),
-            );
+            return self.fail_stage(format!(
+                "can't open the {}s: origin's default branch isn't known; run \
+                 git remote set-head origin --auto",
+                self.forge.request()
+            ));
         };
         let why = self.reason_of(&t);
-        let body = crate::pipeline::integrated_pr_body(&t, &chain.input, &why, &ig);
+        let body = crate::pipeline::integrated_pr_body(self.forge, &t, &chain.input, &why, &ig);
         let request = self.ship_request(&t, &body, &why, &base_branch);
         let Some(chain) = &mut self.chain else { return };
         let tag = chain.next_tag();
@@ -3561,8 +3561,9 @@ impl App {
         self.pipeline_log(
             idx,
             format!(
-                "{}: opening its pull request into {base_branch}",
-                t.ticket.heading()
+                "{}: opening its {} into {base_branch}",
+                t.ticket.heading(),
+                self.forge.request()
             ),
         );
     }
@@ -4541,7 +4542,7 @@ impl App {
     /// The stage's result is what its tickets handed back.
     fn take_tickets_result(&mut self) {
         if let Some(chain) = &mut self.chain {
-            chain.result = Some(chain.tickets_result());
+            chain.result = Some(chain.tickets_result(self.forge));
             self.chain_changed = true;
         }
     }
@@ -4595,7 +4596,7 @@ impl App {
         }
         if current.result.is_none() && current.tag.is_none() {
             let prompt = self.ticket_prompt_for(idx, &current.ticket);
-            let prompt = format!("{prompt}\n\n{}", crate::pipeline::SHIP_NOTE);
+            let prompt = format!("{prompt}\n\n{}", crate::pipeline::ship_note(self.forge));
             self.start_ticket(idx, &current.ticket, prompt);
         }
     }
@@ -4626,7 +4627,7 @@ impl App {
         base_branch: &str,
     ) -> ShipRequest {
         let body = self.folders_of(t).shorten(body);
-        ShipRequest::new(&t.ticket, body, why, base_branch.to_string())
+        ShipRequest::new(self.forge, &t.ticket, body, why, base_branch.to_string())
     }
 
     /// The folders `t` can have been worked, reviewed or integrated in, and your home folder.
@@ -4653,7 +4654,8 @@ impl App {
                 .fail_stage("the default branch isn't known; start the pipeline again".into());
         };
         let why = self.reason_of(ticket);
-        let body = crate::pipeline::pr_body(ticket, &chain.input, &why, previous.as_ref());
+        let body =
+            crate::pipeline::pr_body(self.forge, ticket, &chain.input, &why, previous.as_ref());
         let request = self.ship_request(ticket, &body, &why, &base_branch);
         let Some(chain) = &mut self.chain else { return };
         let tag = chain.next_tag();
@@ -4670,8 +4672,9 @@ impl App {
         self.pipeline_log(
             Some(idx),
             format!(
-                "{}: opening its pull request into {base_branch}",
-                ticket.ticket.heading()
+                "{}: opening its {} into {base_branch}",
+                ticket.ticket.heading(),
+                self.forge.request()
             ),
         );
     }
@@ -4730,8 +4733,9 @@ impl App {
     /// stage: trying again would end the same.
     fn not_shipped(&mut self, ticket: &Ticket, error: &ShipError) {
         let why = format!(
-            "{}: couldn't open its pull request: {}",
+            "{}: couldn't open its {}: {}",
             ticket.heading(),
+            self.forge.request(),
             on_one_line(&error.to_string())
         );
         if matches!(error, ShipError::NoChanges { .. }) {
@@ -4751,7 +4755,7 @@ impl App {
         let Some(chain) = &mut self.chain else { return };
         chain.phase = Phase::Unshipped;
         self.chain_changed = true;
-        let why = chain.ship_failure();
+        let why = chain.ship_failure(self.forge);
         self.ask_at_gate(format!("Pipeline: {stage}: {why}. Try again?"));
     }
 
@@ -4771,7 +4775,7 @@ impl App {
     /// Your N on shipping the ticket again.
     fn give_up_shipping(&mut self) {
         let Some(chain) = &self.chain else { return };
-        self.fail_stage(chain.ship_failure());
+        self.fail_stage(chain.ship_failure(self.forge));
     }
 
     fn pull_request_opened(&mut self, ticket: &Ticket, shipped: Shipped) {
@@ -4786,7 +4790,12 @@ impl App {
         self.remove_ticket_worktree(ticket.number);
         self.pipeline_log(
             agent,
-            format!("{}: pull request {}", ticket.heading(), shipped.url),
+            format!(
+                "{}: {} {}",
+                ticket.heading(),
+                self.forge.request(),
+                shipped.url
+            ),
         );
         if let Some(w) = shipped.warning {
             // In full, as it may say what to put right by hand.
@@ -5142,7 +5151,7 @@ impl App {
     fn doing(&self, chain: &PipelineState) -> String {
         let in_turn = self.flow() == Some(Flow::InTurn);
         if in_turn && matches!(chain.phase, Phase::Main | Phase::Hold) {
-            shipping_status(chain)
+            shipping_status(chain, self.forge)
         } else if chain.phase == Phase::Main {
             working_status(chain, self.reviewed())
         } else {
@@ -5153,7 +5162,7 @@ impl App {
     /// What a chain that isn't at a stage's own work does.
     fn waiting_status(&self, chain: &PipelineState) -> String {
         match chain.phase {
-            Phase::Integrate => integrating_status(chain),
+            Phase::Integrate => integrating_status(chain, self.forge),
             Phase::Hold | Phase::Unlisted | Phase::Unshipped => {
                 format!("waiting for you on {}", self.asking_about(chain))
             }
@@ -5162,15 +5171,15 @@ impl App {
     }
 
     /// What a chain on hold asks you about.
-    fn asking_about(&self, chain: &PipelineState) -> &'static str {
+    fn asking_about(&self, chain: &PipelineState) -> String {
         if chain.phase == Phase::Unlisted {
-            "its ticket list"
+            "its ticket list".into()
         } else if chain.phase == Phase::Unshipped {
-            "a ticket's pull request"
+            format!("a ticket's {}", self.forge.request())
         } else if self.integration_asking().is_some() {
-            "the integration"
+            "the integration".into()
         } else {
-            "its review"
+            "its review".into()
         }
     }
 
@@ -5460,25 +5469,29 @@ fn in_flight(stage: &PipelineStageConfig, tickets: &[TicketRun]) -> usize {
 }
 
 /// What `/pipeline` says about a stage that ships its tickets in turn.
-fn shipping_status(chain: &PipelineState) -> String {
+fn shipping_status(chain: &PipelineState, forge: Forge) -> String {
     let tickets = || chain.tickets.iter().flatten();
     let shipped = tickets().filter(|t| t.pr.is_some()).count();
     let on = chain.current_ticket().map_or(String::new(), |t| {
-        format!("{} {}, ", shipping_step(chain, t), t.ticket.heading())
+        format!(
+            "{} {}, ",
+            shipping_step(chain, t, forge),
+            t.ticket.heading()
+        )
     });
     let all = tickets().count();
-    format!("{on}{shipped}/{all} tickets have pull requests")
+    format!("{on}{shipped}/{all} tickets have {}s", forge.request())
 }
 
-fn shipping_step(chain: &PipelineState, current: &TicketRun) -> &'static str {
+fn shipping_step(chain: &PipelineState, current: &TicketRun, forge: Forge) -> String {
     if chain.shipping.is_some() {
-        "opening the pull request for"
+        format!("opening the {} for", forge.request())
     } else if current.result.is_none() {
-        "working on"
+        "working on".into()
     } else if chain.phase == Phase::Hold {
-        "waiting for you on"
+        "waiting for you on".into()
     } else {
-        "reviewing"
+        "reviewing".into()
     }
 }
 
@@ -5514,13 +5527,13 @@ fn tickets_status(tickets: &[TicketRun], reviewed: bool) -> String {
     format!("working ({done}/{} tickets done{failed})", tickets.len())
 }
 
-fn integrating_status(chain: &PipelineState) -> String {
+fn integrating_status(chain: &PipelineState, forge: Forge) -> String {
     let Some(tickets) = chain.tickets.as_ref().filter(|_| chain.shipping.is_some()) else {
         return "integrating its tickets".to_string();
     };
     let open = tickets.iter().filter(|t| t.pr.is_some()).count();
     let all = chain.integration.as_ref().map_or(0, |ig| ig.merged.len());
-    format!("opening pull requests ({open}/{all} open)")
+    format!("opening {}s ({open}/{all} open)", forge.request())
 }
 
 /// The integration suite's outcome as the chain keeps it; `None` when a conflict stopped the
@@ -7789,7 +7802,7 @@ role = "Ren"
     fn a_pipeline_that_cant_work_on_gitlab_stops_before_its_first_stage() {
         for (studio, tdd, why) in [
             ("", "", "set tickets = \"local\" under [studio]"),
-            (LOCAL, "ship = true", "leave out ship"),
+            ("", "ship = true", "set tickets = \"local\" under [studio]"),
         ] {
             let mut app = gitlab_app(studio, tdd);
             command(&mut app, "/pipeline build the parser");
@@ -7817,6 +7830,123 @@ role = "Ren"
         };
         app.apply_plans_ready(&tag, Ok(()));
         assert_eq!(runs_asked(&mut app).len(), 1);
+    }
+
+    /// `app` on `forge`, up to the ship step of its first ticket, a local one.
+    fn shipping_local(mut app: App, forge: Forge) -> (App, String, ShipRequest) {
+        app.set_forge(forge);
+        app.ticket_source = TicketSource::Local;
+        let list = up_to_tickets(&mut app);
+        // Only now, as getting the plans' folder ready would come first.
+        app.plans = Some(".scratch".into());
+        let mut tickets = vec![ticket(9, "Fix login"), ticket(12, "Add a parser")];
+        for t in &mut tickets {
+            t.local = Some(crate::pipeline::LocalTicket {
+                feature: "auth".into(),
+                file: format!("/p/.scratch/auth/issues/{}.md", t.number).into(),
+                text: "Closes #5.".into(),
+                waits_for: String::new(),
+            });
+        }
+        app.apply_ticket_list(&list, Ok(tickets.into()));
+        let tag = prepare_tag(&mut app);
+        let ready = crate::ship::ShipAnswer::Prepared(Ok(prepared_on("main")));
+        app.apply_ship_answer(&tag, ready);
+        let run = runs_asked(&mut app).remove(0);
+        assert!(
+            run.1.contains(&crate::pipeline::ship_note(forge)),
+            "{}",
+            run.1
+        );
+        assert!(
+            run.1.contains(&format!("not {} issues", forge.name())),
+            "{}",
+            run.1
+        );
+        finish(&mut app, "dev", &run.2, true, "Done.");
+        step(&mut app, "sec", PASS);
+        let (tag, request) = ship_asked(&mut app);
+        (app, tag, request)
+    }
+
+    #[test]
+    fn a_shipping_pipeline_speaks_the_language_of_its_forge() {
+        for (forge, request, other) in [
+            (Forge::Github, "pull request", "merge request"),
+            (Forge::Gitlab, "merge request", "pull request"),
+        ] {
+            let (mut app, tag, asked) = shipping_local(ship_app(), forge);
+            assert_eq!(asked.forge, forge);
+            let said = |app: &App, text: String| {
+                assert!(has_log(app, &text), "{text}: {:?}", app.logs);
+            };
+            said(
+                &app,
+                format!("[Pipeline] auth ticket 9: Fix login: opening its {request} into main"),
+            );
+            command(&mut app, "/pipeline");
+            let status = format!(
+                "opening the {request} for auth ticket 9: Fix login, 0/2 tickets have {request}s"
+            );
+            assert!(app.last_log().contains(&status), "{}", app.last_log());
+
+            // It fails, waits for you, and is asked for again.
+            app.apply_ship_answer(&tag, unshipped("no network"));
+            said(
+                &app,
+                format!(
+                    "[GATE] Pipeline: tdd: auth ticket 9: Fix login: couldn't open its {request}: no network. Try again?"
+                ),
+            );
+            command(&mut app, "/pipeline");
+            assert!(
+                app.last_log().contains(&format!("on a ticket's {request}")),
+                "{}",
+                app.last_log()
+            );
+            app.approve(true);
+            let (tag, _) = ship_asked(&mut app);
+            app.apply_ship_answer(&tag, shipped(9, 1));
+            said(
+                &app,
+                format!(
+                    "[Pipeline] auth ticket 9: Fix login: {request} https://github.com/o/r/pull/1"
+                ),
+            );
+            let handed_on = app.chain.as_ref().unwrap().tickets_result(forge);
+            let label = format!("{}{}: https", request[..1].to_uppercase(), &request[1..]);
+            assert!(handed_on.contains(&label), "{handed_on}");
+
+            // The next one changes nothing.
+            let run = runs_asked(&mut app).remove(0);
+            finish(&mut app, "dev", &run.2, true, "Done.");
+            step(&mut app, "sec", PASS);
+            let (tag, _) = ship_asked(&mut app);
+            let ticket = "ticket 12".into();
+            let nothing = crate::ship::ShipError::NoChanges { ticket, forge };
+            app.apply_ship_answer(&tag, crate::ship::ShipAnswer::Shipped(Err(nothing)));
+            let why = format!("so there is no {request} to open");
+            assert!(
+                app.logs.iter().any(|l| l.text.ends_with(&why)),
+                "{:?}",
+                app.logs
+            );
+            let wrong = [
+                other,
+                if forge == Forge::Gitlab {
+                    "GitHub"
+                } else {
+                    "GitLab"
+                },
+            ];
+            for line in &app.logs {
+                assert!(
+                    !wrong.iter().any(|w| line.text.contains(w)),
+                    "{}",
+                    line.text
+                );
+            }
+        }
     }
 
     #[test]
@@ -8048,7 +8178,13 @@ role = "qa"
         let first = up_to_first_ticket(&mut app);
         assert_eq!(first.0, "dev");
         assert!(first.1.starts_with("/tdd #9 Fix login\n\n"), "{}", first.1);
-        assert!(first.1.ends_with(crate::pipeline::SHIP_NOTE), "{}", first.1);
+        assert!(
+            first
+                .1
+                .ends_with(&crate::pipeline::ship_note(Forge::Github)),
+            "{}",
+            first.1
+        );
 
         finish(&mut app, "dev", &first.2, true, "Login fixed.");
         let review = runs_asked(&mut app);
@@ -8256,6 +8392,7 @@ role = "qa"
             &tag,
             ShipAnswer::Shipped(Err(crate::ship::ShipError::NoChanges {
                 ticket: "#9".into(),
+                forge: Forge::Github,
             })),
         );
         assert!(app.chain.is_none());
@@ -12852,7 +12989,13 @@ reviewers = ["ren", "tara"]
         let first = up_to_first_ticket(&mut app);
         let asked = "End your reply with a section headed `## Why`";
         assert!(first.1.contains(asked), "{}", first.1);
-        assert!(first.1.ends_with(crate::pipeline::SHIP_NOTE), "{}", first.1);
+        assert!(
+            first
+                .1
+                .ends_with(&crate::pipeline::ship_note(Forge::Github)),
+            "{}",
+            first.1
+        );
         finish(
             &mut app,
             "dev",

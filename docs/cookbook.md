@@ -156,7 +156,7 @@ plans_dir = ".scratch" # the default
 
 Run `/setup-matt-pocock-skills` once and pick local Markdown files as the issue tracker, so `to-spec` and `to-tickets` write `.scratch/<feature>/spec.md` and `.scratch/<feature>/issues/01-….md`. The `per_ticket` stage then works the tickets with `Status: ready-for-agent`, blockers first. Name the feature when several have such tickets: `/pipeline --from tdd auth`. When a ticket's work is merged, set its file to `Status: done`: until then, tickets it blocks may not start, and the next `/pipeline` works it again. The folder is kept out of git, so these files have no history, no backup, and nobody else sees them. The README's *Local tickets* section has every rule, and which harnesses can write there from a worktree. To work without tickets, use the configurations in [`examples/`](../examples/README.md).
 
-To have each local ticket opened as a GitHub pull request, add `ship = true` to the stage. A full `hakoniwa.toml`:
+To have each local ticket opened as a pull request (a merge request on GitLab, see below), add `ship = true` to the stage. A full `hakoniwa.toml`:
 
 ```toml
 [studio]
@@ -211,6 +211,21 @@ reviewers = ["qa"]
 4. Merge the pull requests in order, then change each merged ticket's `shipped` to `done`. Until you do, later pipelines skip it and the tickets that wait for it.
 
 If the log warns that a ticket's file doesn't say it is shipped, set the three lines it gives in the file it names. Otherwise the next `/pipeline` works that ticket again.
+
+On GitLab the same `hakoniwa.toml` opens merge requests, with `glab` instead of `gh`:
+
+1. Install [`glab`](https://gitlab.com/gitlab-org/cli) and log in: `glab auth login`. For a GitLab of your own, add its host: `glab auth login --hostname gitlab.example.org`. If `glab` isn't on your `PATH`, set `HAKONIWA_GLAB_BIN` to it.
+2. A project whose `origin` is on `gitlab.com` or a host that starts with `gitlab.` is known to be on GitLab. For any other host, say so:
+
+   ```toml
+   [studio]
+   tickets = "local"
+   forge = "gitlab"
+   ```
+
+3. Merge the merge requests in order, and leave "Delete source branch" on: GitLab moves the next one onto the default branch only when the merge deletes the branch.
+
+GitLab issues can't be worked yet, so `per_ticket` needs `tickets = "local"` there.
 
 To finish each issue before the next one starts, add `ship = true` next to `per_ticket = true`. Each ticket is then worked on, reviewed and fixed, and then Hakoniwa commits it to its own branch, pushes it and opens a pull request that closes the issue. Only then does the next ticket start, on top of that work. The pull requests stack (each goes into the one before), so merge them in order. Anything uncommitted in the agent's folder when the stage starts is stashed first, and the log says how to get it back. If the commit, the push or `gh` fails once a ticket is done, the approval bar gives the reason and asks: `Y` tries only that step again, without running an agent, and `N` fails the stage.
 
@@ -391,6 +406,7 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | The log says `Stashed N uncommitted files left in the folder` | An earlier stage, or you, left changes in the ship stage's folder. They're in a git stash: run the command in the log line (`git -C <folder> stash apply <commit>`) to get them back. |
 | A `ship` stage fails with `stashing them failed` | Git couldn't stash the folder's changes (for example, no `user.name` is set). Commit or stash them yourself, then start the pipeline again. |
 | The approval bar asks `couldn't open its pull request: … Try again?` | The ticket is done and reviewed, but git or `gh` failed. Press `v` for the whole reason. Wait out a rate limit, or put the cause right, then press `Y`: only the ship step is repeated. You can also quit and answer after a restart. `N` ends the pipeline, and running it again works the ticket again. |
+| `couldn't open its merge request: couldn't find 'glab': …` | Install [`glab`](https://gitlab.com/gitlab-org/cli), or set `HAKONIWA_GLAB_BIN` and start Hakoniwa again. For `glab mr … failed: …`, check that `glab mr list` works in the project folder (`glab auth login` first, with `--hostname` for a GitLab of your own). Then press `Y`: only the ship step is repeated. |
 | A `ship` stage fails with `couldn't tell origin's default branch` | Run `git remote set-head origin --auto` in the agent's folder. |
 | The approval bar says `found nothing to work for #67: …` | Each reason says what to fix: label the issue `ready-for-agent`, name its tickets instead of a spec that has sub-issues, or unblock it. `… wasn't in the ready list; try again` means it was labelled meanwhile, or the ready list hit its limit of 200. Then press `Y` to list again. |
 | The approval bar says `… isn't labelled ready-for-agent. Work it anyway?` | You named an issue that passed every check but lacks the label. `Y` works it, `N` works only the labelled ones. To skip the question, label it `ready-for-agent` before `/pipeline`. |

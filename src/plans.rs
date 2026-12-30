@@ -19,6 +19,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 
+use crate::forge::Forge;
 use crate::guards::Skip;
 use crate::pipeline::{LocalTicket, OpenBlockers, Ticket, TicketRef};
 use crate::tickets::{READY_LABEL, TicketList};
@@ -1117,14 +1118,15 @@ fn with_value(line: &str, key: &str, value: &str) -> String {
 
 /// What every agent of a pipeline is told: where the plans are (`dir`), and where the `ticket`
 /// it works on is. Full paths, as it may work in another folder.
-pub fn prompt_note(dir: Option<&Path>, ticket: Option<&Ticket>) -> String {
+pub fn prompt_note(forge: Forge, dir: Option<&Path>, ticket: Option<&Ticket>) -> String {
     let mut note = String::new();
     if let Some(dir) = dir {
         note.push_str(&format!(
-            "\n\nThis project's specs and tickets are files in {0}, not GitHub issues: \
+            "\n\nThis project's specs and tickets are files in {0}, not {1} issues: \
              {0}/<feature>/spec.md and {0}/<feature>/issues/<NN>-<name>.md. Use that full path \
              to read or write them, also when you work in another folder.",
-            dir.display()
+            dir.display(),
+            forge.name()
         ));
     }
     if let Some(local) = ticket.and_then(|t| t.local.as_ref()) {
@@ -1993,6 +1995,7 @@ mod tests {
         let tools = crate::ship::Tools {
             git: "git".into(),
             gh: "/no/gh".into(),
+            glab: "/no/glab".into(),
         };
         let mut prompts = Vec::new();
         while app.has_run_actions() {

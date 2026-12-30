@@ -564,12 +564,16 @@ Hakoniwa works out once, at startup, which of the two a project is on. It is Git
 forge = "gitlab"         # or "github"
 ```
 
-Two things don't work on GitLab yet:
+**Issues don't work on GitLab yet:** a `per_ticket` stage can't list them. Set `tickets = "local"` to work ticket files instead (see *Local tickets*). `/pipeline` checks every stage it will run before it starts any agent. If one of them needs issues, it doesn't start, and the log says which stage and what to change. A pipeline that a restart picks up is checked too, from the stage it was on, and fails if it can't go on.
 
-- **Issues:** a `per_ticket` stage can't list them. Set `tickets = "local"` to work ticket files instead (see *Local tickets*).
-- **Merge requests:** Hakoniwa can't open them, so leave out `ship = true`, also with local tickets.
+**Local tickets ship as merge requests.** With `ship = true`, all that this README says about shipping them as pull requests goes for merge requests too, with these differences:
 
-`/pipeline` checks every stage it will run before it starts any agent. If one of them needs either, it doesn't start, and the log says which stage and what to change. A pipeline that a restart picks up is checked too, from the stage it was on, and fails if it can't go on. Hakoniwa never runs `gh` for a GitLab project. Pipelines without `per_ticket`, and local tickets without `ship`, work as they do on GitHub.
+- Hakoniwa opens them with [`glab`](https://gitlab.com/gitlab-org/cli), the GitLab CLI, and never runs `gh`. Install it and log in once: `glab auth login`, or `glab auth login --hostname gitlab.example.org` for a GitLab of your own. Set `HAKONIWA_GLAB_BIN` to use a `glab` that isn't on your `PATH`.
+- Each merge request asks GitLab to delete its branch when it merges. Leave that on: GitLab moves the next stacked merge request onto the default branch only when the merge itself deletes the branch, not when you delete it later.
+- GitLab runs a line such as `/merge`, `/approve` or `/close` in a description as a command. The ticket's text, results and reviews are in there, so every line of the description that starts with `/` gets a `\` before it. It reads the same, except in a code block, where the `\` shows.
+- The log, the approval bar, prompts, errors and `hakoniwa metrics` say "merge request". The line in the ticket's file is still `PR: <url>`, and `metrics --json` still has `pull_requests`.
+
+Pipelines without `per_ticket`, and local tickets without `ship`, work as they do on GitHub.
 
 ### Local tickets (`tickets = "local"`)
 
@@ -621,11 +625,11 @@ A feature's name has only `a-z`, `0-9` and `-`. A ticket's file starts with its 
 
 **After the work:** set each merged ticket to `Status: done` yourself, as Hakoniwa doesn't see merges. Without `ship = true` it doesn't change ticket files, so a ticket left `ready-for-agent` is worked again by the next `/pipeline`.
 
-**With `ship = true`**, each ticket gets a GitHub pull request, as an issue does (see *Shipping tickets*), with these differences:
+**With `ship = true`**, each ticket gets a pull request (on GitLab a merge request, see *GitHub or GitLab*), as an issue does (see *Shipping tickets*), with these differences:
 
 - Its branch is `hakoniwa/plan-<feature>-<n>`, and its commit ends with `Plan: <feature> ticket <n>`.
-- The description opens with ``Plan: `<feature>` (ticket <n>).`` and holds the ticket's text, as nobody can see the file on GitHub.
-- It links to no issue and closes none. References such as `#5`, `Closes owner/repo#5` or a link to an issue, in the ticket, its title or an agent's words, get an invisible character that GitHub doesn't read across. The ticket file keeps them as they were. A commit message that an agent writes itself isn't changed.
+- The description opens with ``Plan: `<feature>` (ticket <n>).`` and holds the ticket's text, as nobody else can see the file.
+- It links to no issue and closes none. References such as `#5`, `Closes owner/repo#5` or a link to an issue, in the ticket, its title or an agent's words, get an invisible character that GitHub and GitLab don't read across. The ticket file keeps them as they were. A commit message that an agent writes itself isn't changed.
 - No issue or label is touched. The ticket's file is changed instead: its status becomes `shipped`, and the lines `PR: <url>` and `Branch: <branch>` go below it. Nothing else in the file changes.
 
   ```markdown
@@ -777,7 +781,7 @@ Two limits apply across everything Hakoniwa runs:
 - **`[studio] max_parallel_runs`** caps the agent runs (pipeline and `/run`), `setup` and `teardown` commands, and the integration's suite, going at once. It defaults to half the machine's cores (at least one), since each ticket usually starts builds and tests of its own. Runs over it wait in order, and the log says `waiting: 4 runs already going (max_parallel_runs)`. Hakoniwa can't see free memory, so set it lower for memory-hungry projects.
 - **`[studio] budget_usd`**: once the runs' cost, reported or [estimated](#prices-pricing), reaches it, no new ticket and no new fix round starts. What is out finishes. A review that would send work back is held instead, and a parallel stage then asks you, listing the tickets it didn't start (`budget spent: 2 tickets not started`). The header's warning and this stop both count reported and estimated cost. Unpriced usage isn't counted; the header and the stop messages name its harnesses instead (`$0.40 excl. Codex`, `budget spent (excl. Codex): 2 tickets not started`). A team with only unpriced usage never reaches its budget.
 
-Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`. The PIPELINE panel shows each stage as `·` pending or skipped, `▶` active, `✓` done or `✗` failed, and who is on it: the agents at work on it now, else the one whose event reported it, else those it is assigned to. A failed run fails its stage and stops the chain (except a pool's, see above). `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs (only the chain's: an agent's own `/run` prompts are left alone). The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
+Set `HAKONIWA_GH_BIN` to use a `gh` that isn't on your `PATH`, and `HAKONIWA_GLAB_BIN` for `glab` on a GitLab project. The PIPELINE panel shows each stage as `·` pending or skipped, `▶` active, `✓` done or `✗` failed, and who is on it: the agents at work on it now, else the one whose event reported it, else those it is assigned to. A failed run fails its stage and stops the chain (except a pool's, see above). `/pipeline` on its own says where the chain is, and `/pipeline stop` stops it and its runs (only the chain's: an agent's own `/run` prompts are left alone). The chain is saved in `.hakoniwa/pipeline.json`, so if you quit, the next start picks it up at the stage it was on.
 
 What happens in each pipeline is appended to `.hakoniwa/metrics.jsonl`, next to the events file, and stays there when the pipeline ends. The file is never trimmed, so delete it when you no longer want it. Each line is one event, with `v`, the pipeline's id (`pipeline`: when it started, in Unix milliseconds, or one more than the last id where that is later), when it was recorded (`at_ms`) and its `kind`:
 

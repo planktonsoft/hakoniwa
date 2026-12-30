@@ -11,6 +11,7 @@ mod events;
 mod flags;
 mod forge;
 mod gate;
+mod gitlab;
 mod guards;
 mod help;
 mod hook;
@@ -52,6 +53,7 @@ use events::{
     AgentCommand, CliCommand, MetricsOptions, SetupCommand, ShowCommand, Which, append_wire_event,
     cli_usage, parse_cli_args, resolve_events_path,
 };
+use forge::Forge;
 
 #[tokio::main]
 async fn main() {
@@ -132,22 +134,31 @@ fn show(command: ShowCommand) -> Result<(), ConfigError> {
 
 /// Prints the figures of one pipeline, or a list of them all.
 fn show_metrics(opts: MetricsOptions) -> Result<(), ConfigError> {
-    let events_file = resolve_events_path(None, opts.config_path.as_deref())?;
-    let recorded = metrics::Recorded::read(&events_file)?;
+    let cfg = StudioConfig::load_or_default(opts.config_path.as_deref())?;
+    let recorded = metrics::Recorded::read(&cfg.events_file)?;
     for note in &recorded.skipped {
         eprintln!("hakoniwa metrics: {note}");
     }
     let shown = if opts.json {
         metrics_json(&recorded, opts.which)
     } else {
-        metrics_text(&recorded, opts.which)
+        metrics_text(&recorded, opts.which, cfg.forge)
     };
     shown.map(|shown| print!("{shown}"))
 }
 
-fn metrics_text(recorded: &metrics::Recorded, which: Which) -> Result<String, ConfigError> {
+/// `forge` is the configured one; without it, the project's `origin` says.
+fn metrics_text(
+    recorded: &metrics::Recorded,
+    which: Which,
+    forge: Option<Forge>,
+) -> Result<String, ConfigError> {
     Ok(match which {
-        Which::One(id) => metrics::report(&recorded.figures(id)?, local_time),
+        Which::One(id) => {
+            let figures = recorded.figures(id)?;
+            let request = forge.unwrap_or_else(origin_forge).request();
+            metrics::report(&figures, request, local_time)
+        }
         Which::All => metrics::list(&recorded.all()?, local_time),
     })
 }
@@ -158,6 +169,17 @@ fn metrics_json(recorded: &metrics::Recorded, which: Which) -> Result<String, Co
         Which::All => recorded.all()?.iter().map(metrics::json).collect(),
     };
     Ok(format!("{json}\n"))
+}
+
+/// The forge of this project's `origin`. The figures are worth showing without it too.
+fn origin_forge() -> Forge {
+    Forge::of_project(Path::new("git"), Path::new(".")).unwrap_or_else(|e| {
+        eprintln!(
+            "hakoniwa metrics: couldn't read origin's URL, so taking the project to be on \
+             GitHub: {e}"
+        );
+        Forge::default()
+    })
 }
 
 /// `unix_ms` as local date and time.
