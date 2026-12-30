@@ -207,6 +207,38 @@ fn metrics_shows_the_last_pipeline_or_the_one_you_name() {
 }
 
 #[test]
+fn a_project_on_gitlab_reads_of_merge_requests() {
+    let project = Project::new("on-gitlab");
+    record_pipelines(&project);
+    let log = project.0.join("state/metrics.jsonl");
+    let shipped = r##"{"v":1,"at_ms":1,"pipeline":1,"kind":"started","input":"auth","from":"tdd","stages":[]}
+{"v":1,"at_ms":2,"pipeline":1,"kind":"shipped","ticket":1}
+"##;
+    fs::write(log, shipped).unwrap();
+    let bad = "[[pipeline]]\nname = \"tdd\"\nrole = \"dev\"\nship = true\n";
+    fs::write(project.0.join("bad.toml"), bad).unwrap();
+    let git = |args: &[&str]| {
+        let mut git = Command::new("git");
+        let done = git.args(args).current_dir(&project.0).status().unwrap();
+        assert!(done.success(), "{args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "git@github.com:o/r.git"]);
+    for (origin, request) in [
+        ("git@github.com:o/r.git", "pull request"),
+        ("git@gitlab.example.org:o/r.git", "merge request"),
+    ] {
+        git(&["remote", "set-url", "origin", origin]);
+        let report = project.run(&["metrics", "1", "-c", "office.toml"], "");
+        let shown = stdout(&report);
+        let title = format!("auth · not ended · 1 {request}\n");
+        assert!(shown.starts_with(&title), "{shown}{}", stderr(&report));
+        let told = format!("it opens a {request} per ticket");
+        fails(&project, &["-c", "bad.toml"], &told);
+    }
+}
+
+#[test]
 fn metrics_lists_every_pipeline_newest_first() {
     let project = Project::new("metrics-list");
     fails(

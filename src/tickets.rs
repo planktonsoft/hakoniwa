@@ -27,10 +27,14 @@ pub const READY_LABEL: &str = "ready-for-agent";
 
 /// The `gh` to run: `HAKONIWA_GH_BIN`, else `gh` on the `PATH`.
 pub fn gh_bin() -> PathBuf {
-    std::env::var_os(GH_BIN_ENV)
+    program(GH_BIN_ENV, "gh")
+}
+
+/// The program the environment variable `var` names, else `name` on the `PATH`.
+pub(crate) fn program(var: &str, name: &str) -> PathBuf {
+    std::env::var_os(var)
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("gh"))
+        .map_or_else(|| PathBuf::from(name), PathBuf::from)
 }
 
 /// What to ask `gh` about each issue. `blockedBy` comes with the list, so a large backlog
@@ -401,10 +405,15 @@ pub(crate) mod tests {
 
     /// A stand-in for `gh` that records its arguments and folder, then runs `body`.
     pub(crate) fn fake_gh(dir: &Path, body: &str) -> PathBuf {
-        let bin = dir.join("fake-gh");
+        fake_cli(dir, "gh", body)
+    }
+
+    /// A stand-in for the program `name`, as [`fake_gh`] is for `gh`.
+    pub(crate) fn fake_cli(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let bin = dir.join(format!("fake-{name}"));
         let script = format!(
             "#!/bin/sh\n[ \"$1\" = \"--probe\" ] && exit 0\n\
-             {{ printf 'cwd=%s\\n' \"$(pwd)\"; for a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done; }} > \"$(dirname \"$0\")/gh.log\"\n{body}\n"
+             {{ printf 'cwd=%s\\n' \"$(pwd)\"; for a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done; }} > \"$(dirname \"$0\")/{name}.log\"\n{body}\n"
         );
         fs::write(&bin, script).unwrap();
         #[cfg(unix)]

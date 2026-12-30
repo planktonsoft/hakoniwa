@@ -492,15 +492,13 @@ fn waited(lines: &[&Line], span: Option<(u64, u64)>) -> Waited {
 }
 
 /// `figures` as text to read in a terminal. `local_time` gives a Unix time in milliseconds as
-/// local date and time. A part of agent time that had no runs is left out.
-pub fn report(figures: &Figures, local_time: impl Fn(u64) -> String) -> String {
+/// local date and time, and `request` is what the project's forge calls a request to merge a
+/// branch. A part of agent time that had no runs is left out.
+pub fn report(figures: &Figures, request: &str, local_time: impl Fn(u64) -> String) -> String {
     let started = local_time(figures.started_at_ms);
     let mut title = format!("{} · {}", display(&figures.input), figures.outcome());
     if figures.pull_requests > 0 {
-        title.push_str(&format!(
-            " · {}",
-            counted(figures.pull_requests, "pull request")
-        ));
+        title.push_str(&format!(" · {}", counted(figures.pull_requests, request)));
     }
     let took = figures
         .end
@@ -1299,7 +1297,7 @@ Waited for you  14m   (2 questions, longest 11m)
 
 Reviews: 4, of which 2 blocked · fix rounds: 2 · nit rounds: 0
 ";
-        assert_eq!(report(&example(), half_past_two), expected);
+        assert_eq!(report(&example(), "pull request", half_past_two), expected);
     }
 
     #[test]
@@ -1332,11 +1330,11 @@ Waited for you        0s   (1 question, 1 not answered yet)
 
 Reviews: 4, of which 2 blocked · fix rounds: 2 · nit rounds: 0
 ";
-        assert_eq!(report(&figures, half_past_two), expected);
+        assert_eq!(report(&figures, "pull request", half_past_two), expected);
         for (outcome, word) in [(Outcome::Failed, "failed"), (Outcome::Stopped, "stopped")] {
             let took_ms = 0;
             figures.end = Some(End { outcome, took_ms });
-            let text = report(&figures, half_past_two);
+            let text = report(&figures, "pull request", half_past_two);
             assert!(text.starts_with(&format!("#42 and #45 · {word} · ")));
         }
     }
@@ -1345,7 +1343,7 @@ Reviews: 4, of which 2 blocked · fix rounds: 2 · nit rounds: 0
     fn a_pipelines_input_reaches_the_terminal_without_escapes_or_bidi_overrides() {
         let mut figures = example();
         figures.input = "fix\u{1b}]52;c;aGk=\u{7} \u{1b}[31mthis\u{202e}\nnow".into();
-        let text = report(&figures, half_past_two);
+        let text = report(&figures, "pull request", half_past_two);
         let first = text.lines().next().unwrap();
         let shown = "fix this⟨U+202E⟩ now · completed · 2 pull requests";
         assert_eq!(first, shown);

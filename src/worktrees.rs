@@ -1225,6 +1225,7 @@ mod tests {
         Tools {
             git: PathBuf::from("git"),
             gh: PathBuf::from("gh"),
+            glab: PathBuf::from("glab"),
         }
     }
 
@@ -1601,7 +1602,13 @@ mod tests {
             local: None,
         };
         let why = crate::why::Reason::Given("Goal: b.".into());
-        let ship = crate::ship::ShipRequest::new(&issue, String::new(), &why, "main".into());
+        let ship = crate::ship::ShipRequest::new(
+            crate::forge::Forge::Github,
+            &issue,
+            String::new(),
+            &why,
+            "main".into(),
+        );
         let with_gh = Tools {
             gh: crate::tickets::tests::fake_gh(&dir, "exit 0"),
             ..tools()

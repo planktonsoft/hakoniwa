@@ -13,6 +13,12 @@ None of the `local-*.toml` examples use `per_ticket`, `ship`, GitHub issues, or 
 | [`local-review-loop.toml`](local-review-loop.toml) | 2 (`builder` on Claude, `reviewer` on Codex) | `build` (reviewed, `nit_round = true`) → `verify` (gate) | Fast local build + cross-harness review loop with a `budget_usd` cap |
 | [`local-watch-only.toml`](local-watch-only.toml) | 3 (`claude`, `gemini`, `codex`) | None (panel hidden) | Watch and gate your own terminal sessions with `hakoniwa connect ... --gate` |
 
+## Local tickets on GitLab
+
+| File | Agents | Pipeline | When to use it |
+| --- | --- | --- | --- |
+| [`gitlab-local-tickets.toml`](gitlab-local-tickets.toml) | 3 (`sora`, `mina`, `ren`) | `spec` (reviewed, gate) → `tickets` (reviewed) → `tdd` (`per_ticket`, reviewed by `ren`, `ship`) | Specs and tickets as files in your project, and a GitLab merge request for each finished ticket. Needs `glab`, and the `to-spec`, `to-tickets` and `tdd` skills |
+
 ## Cross-functional & shift-left team
 
 | File | Agents | Pipeline | When to use it |
