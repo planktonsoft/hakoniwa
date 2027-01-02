@@ -87,7 +87,7 @@ log_history = 200            # activity log entries kept for scrolling back
 notify = true                # desktop notification and bell on approvals and pipeline stops
 budget_usd = 20.0            # optional: the header warns near it; once spent, no new ticket or fix round (unpriced usage isn't counted)
 max_parallel_runs = 4        # most agent runs, setups and teardowns at once (default: half the cores)
-# tickets = "local"          # work ticket files in plans_dir instead of GitHub issues (see Local tickets)
+# tickets = "local"          # work ticket files in plans_dir instead of the project's issues (see Local tickets)
 # plans_dir = ".scratch"     # the folder with local specs and tickets (the default)
 # forge = "gitlab"           # where the project is hosted: github | gitlab (default: origin's host says; see GitHub or GitLab)
 permission_mode = "default"  # what runs may do without asking: default | accept-edits | auto
@@ -455,7 +455,7 @@ Then type `/pipeline fix the login timeout` in the prompt bar. Each stage runs i
 1. The stage's agent walks to its station and gets the stage's skill on your input (`/to-spec fix the login timeout`), followed by what the previous stage handed on: its result, and its reviewers' findings.
    - A stage's `prompt` says what its agent should do. It follows the skill, or, with no skill, it is the agent's task and your input is given as the chain's goal.
    - A later stage with neither is told which stage it does and that the earlier stages have done theirs. Without that, a `test` stage told only "fix the login timeout" would fix it all over again.
-   - A `per_ticket` stage first lists the project's open GitHub issues labelled `ready-for-agent` (with `gh`), and runs once per issue, oldest first: `/tdd #12 Add a parser`. The runs go to its agent one at a time, unless the stage has several agents (see *Working the backlog* below). The stage is done when every issue's run has finished, and it hands on each issue's result under a `## #12 Add a parser` heading. With one agent, one failed run fails the stage, naming the issue. With no ready issues, the stage says so and is done. When your input names issues (`/pipeline start issue 67`, `#67`, a link), the stage runs only those and the issues filed under them, not the rest of the backlog; see *Working the backlog*. If the list fails (GitHub's rate limit, no network), the approval bar asks: `Y` lists again, `N` fails the stage. The list is saved with the chain, so a restart reruns only the issues that weren't finished.
+   - A `per_ticket` stage first lists the project's open issues labelled `ready-for-agent` (with `gh`, or `glab` on GitLab), and runs once per issue, oldest first: `/tdd #12 Add a parser`. The runs go to its agent one at a time, unless the stage has several agents (see *Working the backlog* below). The stage is done when every issue's run has finished, and it hands on each issue's result under a `## #12 Add a parser` heading. With one agent, one failed run fails the stage, naming the issue. With no ready issues, the stage says so and is done. When your input names issues (`/pipeline start issue 67`, `#67`, a link), the stage runs only those and the issues filed under them, not the rest of the backlog; see *Working the backlog*. If the list fails (GitHub's rate limit, no network), the approval bar asks: `Y` lists again, `N` fails the stage. The list is saved with the chain, so a restart reruns only the issues that weren't finished.
    - A run can finish its work and reply, and its program still exit with a non-zero code. When the harness reported no error, the reply isn't empty and only the exit code is wrong, the approval bar asks instead of failing the run: `Pipeline: #12 Add a parser: Mina replied, but the program exited with code 1. Go on with the reply?` `Y` goes on as if the run had succeeded (its reviews, then shipping). `N` fails it like any other run: the stage fails, or on a pool only that ticket. This goes for reviews, fix rounds and nit rounds too. Other runs go on meanwhile, and a restart asks again without redoing the work. A reported error (a usage limit, for one), an empty reply, and a run that was cancelled or killed still fail at once. So does a Codex or OpenCode run, as those don't report that a run went well.
    - With `ship = true`, a one-agent `per_ticket` stage takes **each ticket all the way to a pull request before the next starts**. See *Shipping tickets* below.
 2. Its `reviewers` then each review that result; on a `per_ticket` stage, each issue's, as soon as its run ends. Reviews run where the work was done (the stage agent's folder, or the ticket's worktree with `[worktrees]`), even when a reviewer has a `worktree` of its own. A reviewer lists what must be fixed, then any nits, and ends with `Verdict: block` or `Verdict: pass`. As each review ends, the log says under the reviewer's name what it came to and its first finding (`[Ren] #12 Add a parser: blocked · The parser drops the last line.`), and so does the reviewer's speech bubble. For a review that blocks, that is the first point below its heading with the word `must` (`### Must fix`, or a line in bold such as `**Must be fixed**`), and for one that passes with nits, below its `Nits` heading. Without such a heading, it is the review's first point. While other reviews of the same work are still out, the next line says whose: `#12 Add a parser: waiting for Kai's review`, or `waiting for the reviews of Kai and Tara`.
@@ -516,7 +516,7 @@ A `per_ticket` stage can work your `ready-for-agent` issues in four ways:
 | + `[worktrees]` | one at a time | its own worktree | a branch per ticket, or stacked pull requests with `ship` |
 | + `[worktrees]` and a pool (`role = ["mina", "kai"]` or `role = ["dev"]`) | several at once | its own worktree | the tickets merged and tested on `hakoniwa/integration`, plus a separate pull request each with `ship` |
 
-To work one issue rather than the whole backlog, name it: `/pipeline #67`, `/pipeline start issue 67`, `/pipeline issues 12 and 14`, or a link to it. The stage then runs the named issues that are labelled `ready-for-agent`, and the labelled issues filed directly under them: GitHub sub-issues, or issues whose body has the parent under a `## Parent` heading or in a line starting `Part of #67`. A named issue with no such ticket is looked up, and the log warns why it can't be worked:
+To work one issue rather than the whole backlog, name it: `/pipeline #67`, `/pipeline start issue 67`, `/pipeline issues 12 and 14`, or a link to it. The stage then runs the named issues that are labelled `ready-for-agent`, and the labelled issues filed directly under them: GitHub sub-issues, or issues whose body has the parent under a `## Parent` heading or in a line starting `Part of #67`. A named issue with no such ticket is refused on GitLab (see *GitHub or GitLab*). On GitHub it is looked up, and the log warns why it can't be worked:
 
 - `couldn't check #n: couldn't see every open issue (1000 or more)`
 - `#n is closed, a pull request, or not found`
@@ -565,24 +565,36 @@ Hakoniwa works out once, at startup, which of the two a project is on. It is Git
 forge = "gitlab"         # or "github"
 ```
 
-**Issues don't work on GitLab yet:** a `per_ticket` stage can't list them. Set `tickets = "local"` to work ticket files instead (see *Local tickets*). `/pipeline` checks every stage it will run before it starts any agent. If one of them needs issues, it doesn't start, and the log says which stage and what to change. A pipeline that a restart picks up is checked too, from the stage it was on, and fails if it can't go on.
+Without `tickets`, a `per_ticket` stage works the issues of the project's own forge. `tickets = "github"` on a GitLab project is an error at startup.
 
-**Local tickets ship as merge requests.** With `ship = true`, all that this README says about shipping them as pull requests goes for merge requests too, with these differences:
+**GitLab issues** are worked as GitHub's are (see *Working the backlog*), with these differences:
+
+- Hakoniwa lists them with `glab`, page by page. More than 20 pages of 100 open `ready-for-agent` issues is an error, so a list that is cut off is never worked.
+- `/pipeline` takes a link to an issue in either form, `…/-/issues/67` or `…/-/work_items/67`. A link to an epic names no issue, so `/pipeline` with only that works the whole backlog.
+- An issue's parents are only those its description names, under a `## Parent` heading or in a line starting `Part of #67`. Its epic isn't one: epics are numbered per group, so the epic's number may be another issue's.
+- A named issue without the `ready-for-agent` label isn't looked up or asked about. It is refused, and the log says `#67 isn't an open issue labelled ready-for-agent …`. Label it, then try again.
+- Hakoniwa doesn't read what blocks an issue there. It works each labelled one, lowest number first, and the log warns `couldn't tell whether #n is blocked; working it anyway`. Label an issue only once it can start, or create blockers first and work the issues in one stage, each on top of the last.
+- With `ship = true`, an issue's merge request says `Closes #n`, and the issue then loses its `ready-for-agent` label. If the label can't be removed, that is only a warning.
+- **GitLab closes the issue only when the work is merged into the default branch**, and only if the project allows it: *Settings > Repository > Branch defaults > Auto-close referenced issues on default branch*. A stacked merge request targets the branch before it, so merge in order and let GitLab move each one onto the default branch first.
+
+The cookbook has a [setup guide](docs/cookbook.md#work-a-gitlab-projects-issues), with an issue-tracker file for the `to-spec` and `to-tickets` skills.
+
+**Work ships as merge requests.** With `ship = true`, all that this README says about pull requests goes for merge requests too, for issues and local tickets, with these differences:
 
 - Hakoniwa opens them with [`glab`](https://gitlab.com/gitlab-org/cli), the GitLab CLI, and never runs `gh`. Install it and log in once: `glab auth login`, or `glab auth login --hostname gitlab.example.org` for a GitLab of your own. Set `HAKONIWA_GLAB_BIN` to use a `glab` that isn't on your `PATH`.
 - Each merge request asks GitLab to delete its branch when it merges. Leave that on: GitLab moves the next stacked merge request onto the default branch only when the merge itself deletes the branch, not when you delete it later.
 - GitLab runs a line such as `/merge`, `/approve` or `/close` in a description as a command. The ticket's text, results and reviews are in there, so every line of the description that starts with `/` gets a `\` before it. It reads the same, except in a code block, where the `\` shows.
 - The log, the approval bar, prompts, errors and `hakoniwa metrics` say "merge request". The line in the ticket's file is still `PR: <url>`, and `metrics --json` still has `pull_requests`.
 
-Pipelines without `per_ticket`, and local tickets without `ship`, work as they do on GitHub.
+Everything else works as it does on GitHub.
 
 ### Local tickets (`tickets = "local"`)
 
-With `tickets = "local"`, a `per_ticket` stage works ticket files in your project instead of GitHub issues, and never runs `gh` to list them:
+With `tickets = "local"`, a `per_ticket` stage works ticket files in your project instead of its GitHub or GitLab issues, and never runs `gh` or `glab` to list them:
 
 ```toml
 [studio]
-tickets = "local"        # or "github" (the default)
+tickets = "local"        # or "github"; leave it out to work the issues of the project's own forge
 plans_dir = ".scratch"   # where specs and tickets are (the default); a full path may be outside the project
 ```
 
@@ -673,7 +685,7 @@ On a `per_ticket` stage with one agent, `ship = true` finishes one issue before 
 **The Why (`why = true`).** The stage's agent is asked to end each reply with a section headed `## Why`: the goal in one or two sentences, and up to three decisions, each with what was rejected. The pull request shows it above "What was done", also for local tickets and tickets worked in parallel.
 
 - The first run, each fix round and the nit round ask for all of it, for the work as it is now. Only the newest one is shown, and a round without one keeps the one before. Reviewers are told to check that it is true, and to block when it isn't.
-- Its text can't act on GitHub: `fixes #12` becomes `fixes issue 12`, as do `owner/repo#12`, `GH-12` and links to issues and pull requests. `@name` becomes `@ name`, a line like `Co-authored-by: …` becomes a list item, and hidden characters are removed. That goes for code in it too. After 1,500 characters, counted with its paths made short, it is cut with `…`.
+- Its text can't act on GitHub, or on GitLab, whose own forms such as `GL-12` get an invisible character: `fixes #12` becomes `fixes issue 12`, as do `owner/repo#12`, `GH-12` and links to issues and pull requests. `@name` becomes `@ name`, a line like `Co-authored-by: …` becomes a list item, and hidden characters are removed. That goes for code in it too. After 1,500 characters, counted with its paths made short, it is cut with `…`.
 - git keeps it too, in the message of the ticket's last commit, so `git log` gives the reasons in any clone. In a commit Hakoniwa makes for work the agent left uncommitted, it is between the title and `Refs #n`. When everything is committed already, the last commit is amended before the push: the Why goes at the end of its message, above any trailers, and its text, files and author stay. A commit that is on `origin` is never amended.
 - That has limits. When the agent made several commits, only the last one holds the Why, so `git log -- <file>` shows it only for files in that commit. A squash merge keeps it only if GitHub is set to use the commit messages for the squash commit (the repository's settings, under *Pull Requests*).
 - When no reply has one, the ticket ships without it, and the log says `#42 Fix the login: no Why given`.

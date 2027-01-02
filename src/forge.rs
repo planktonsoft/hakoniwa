@@ -1,11 +1,11 @@
-//! Which forge a project is on, its words for things, and what Hakoniwa can't do there yet.
+//! Which forge a project is on, and its words for things.
 //!
 //! `[studio] forge` says it, or else the host of `origin` does. It is settled once, as the
 //! office opens.
 
 use std::path::Path;
 
-use crate::config::{ConfigError, PipelineStageConfig, TicketSource};
+use crate::config::ConfigError;
 
 /// Where a project's issues are, and the requests to merge its work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,75 +84,9 @@ fn host(url: &str) -> &str {
     place.and_then(|p| p.rsplit('@').next()).unwrap_or_default()
 }
 
-/// Something Hakoniwa can't do on a forge yet.
-struct Gap {
-    /// Whether a stage needs it, with tickets from this source.
-    needed: fn(&PipelineStageConfig, TicketSource) -> bool,
-    /// What to tell you, after the stage's name.
-    why: &'static str,
-}
-
-const GITLAB_GAPS: &[Gap] = &[Gap {
-    needed: |stage, tickets| stage.per_ticket && tickets != TicketSource::Local,
-    why: "needs the project's issues, which Hakoniwa can't list on GitLab yet: \
-          set tickets = \"local\" under [studio] to work ticket files",
-}];
-
-/// Whether `stages` can all run on `forge`, or everything that is in the way: a stage that
-/// works the forge's issues can't on GitLab yet. One that works local tickets can on both, and
-/// ship them too.
-pub fn check(
-    stages: &[PipelineStageConfig],
-    tickets: TicketSource,
-    forge: Forge,
-) -> Result<(), String> {
-    let gaps = match forge {
-        Forge::Github => &[],
-        Forge::Gitlab => GITLAB_GAPS,
-    };
-    let problems: Vec<String> = stages
-        .iter()
-        .flat_map(|stage| {
-            let missing = gaps.iter().filter(move |gap| (gap.needed)(stage, tickets));
-            missing.map(move |gap| format!("{} {}", stage.name, gap.why))
-        })
-        .collect();
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(problems.join("; "))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::StudioConfig;
-
-    const NO_ISSUES: &str = "tdd needs the project's issues, which Hakoniwa can't list on GitLab \
-                             yet: set tickets = \"local\" under [studio] to work ticket files";
-
-    #[test]
-    fn a_stage_that_needs_issues_cant_run_on_gitlab() {
-        use TicketSource::{Github as Issues, Local};
-        for (keys, tickets, on_gitlab) in [
-            ("", Issues, None),
-            ("", Local, None),
-            ("per_ticket = true", Issues, Some(NO_ISSUES)),
-            ("per_ticket = true", Local, None),
-            ("per_ticket = true\nship = true", Issues, Some(NO_ISSUES)),
-            ("per_ticket = true\nship = true", Local, None),
-        ] {
-            let toml = format!(
-                "[[pipeline]]\nname = \"spec\"\nrole = \"dev\"\n\
-                 [[pipeline]]\nname = \"tdd\"\nrole = \"dev\"\n{keys}"
-            );
-            let stages = StudioConfig::parse_toml(&toml).unwrap().pipeline;
-            let why = check(&stages, tickets, Forge::Gitlab).err();
-            assert_eq!(why.as_deref(), on_gitlab, "{keys} {tickets:?}");
-            assert_eq!(check(&stages, tickets, Forge::Github), Ok(()), "{keys}");
-        }
-    }
 
     #[test]
     fn a_remote_is_on_gitlab_only_when_its_host_says_so() {

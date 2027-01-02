@@ -144,13 +144,13 @@ Then, in the prompt bar:
 
 For complete local configurations without GitHub (`per_ticket` or `ship`), see [`examples/`](../examples/README.md) — you can try one directly with `hakoniwa --config examples/local-team.toml` or copy it into your project as `hakoniwa.toml`.
 
-To work through your GitHub backlog, add `per_ticket = true` to a stage. It then runs once for each open issue labelled `ready-for-agent`, oldest first, and is done when they all are. An issue that another open issue blocks isn't started, unless the stage works the blocker first and the tickets build on each other; the log says so. It needs the GitHub CLI (`gh`), logged in, in the project folder. To work a single issue and the tickets filed under it, name it: `/pipeline start issue 67`. If a named issue has no `ready-for-agent` ticket, the log says why it can't be worked: it's closed or a pull request, it has sub-issues, it's labelled `wontfix`, `needs-info` or `ready-for-human`, it's blocked, or `gh` couldn't say. Those reasons are in the approval bar too when nothing named can be worked. A named issue that only lacks the label is asked about first: `Y` works it anyway, `N` works only the labelled ones (and fails the stage when there are none). Auto mode and `[A]` don't answer it for you, so label the issues first for an unattended run. Shipped, it keeps its labels. A closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having no sub-issues.
+To work through your GitHub backlog (for GitLab, see [below](#work-a-gitlab-projects-issues)), add `per_ticket = true` to a stage. It then runs once for each open issue labelled `ready-for-agent`, oldest first, and is done when they all are. An issue that another open issue blocks isn't started, unless the stage works the blocker first and the tickets build on each other; the log says so. It needs the GitHub CLI (`gh`), logged in, in the project folder. To work a single issue and the tickets filed under it, name it: `/pipeline start issue 67`. If a named issue has no `ready-for-agent` ticket, the log says why it can't be worked: it's closed or a pull request, it has sub-issues, it's labelled `wontfix`, `needs-info` or `ready-for-human`, it's blocked, or `gh` couldn't say. Those reasons are in the approval bar too when nothing named can be worked. A named issue that only lacks the label is asked about first: `Y` works it anyway, `N` works only the labelled ones (and fails the stage when there are none). Auto mode and `[A]` don't answer it for you, so label the issues first for an unattended run. Shipped, it keeps its labels. A closed ticket linked to its spec only in text isn't seen, so a finished spec whose tickets were linked that way reads as having no sub-issues.
 
-To keep specs and tickets as files in your project instead of GitHub issues, set the source:
+To keep specs and tickets as files in your project instead of issues, set the source:
 
 ```toml
 [studio]
-tickets = "local"      # default "github"
+tickets = "local"      # default: the issues of the project's forge
 plans_dir = ".scratch" # the default
 ```
 
@@ -224,8 +224,6 @@ On GitLab the same `hakoniwa.toml` opens merge requests, with `glab` instead of 
    ```
 
 3. Merge the merge requests in order, and leave "Delete source branch" on: GitLab moves the next one onto the default branch only when the merge deletes the branch.
-
-GitLab issues can't be worked yet, so `per_ticket` needs `tickets = "local"` there.
 
 To finish each issue before the next one starts, add `ship = true` next to `per_ticket = true`. Each ticket is then worked on, reviewed and fixed, and then Hakoniwa commits it to its own branch, pushes it and opens a pull request that closes the issue. Only then does the next ticket start, on top of that work. The pull requests stack (each goes into the one before), so merge them in order. Anything uncommitted in the agent's folder when the stage starts is stashed first, and the log says how to get it back. If the commit, the push or `gh` fails once a ticket is done, the approval bar gives the reason and asks: `Y` tries only that step again, without running an agent, and `N` fails the stage.
 
@@ -303,6 +301,46 @@ hakoniwa metrics
 It shows how long the last pipeline took, how long its agents spent on work, reviews, fixes and nit rounds, how long runs queued, how long it waited for your `Y` or `N`, and how many reviews blocked. That helps you choose `max_fix_rounds`, `nit_round` and `max_parallel_runs`. For an earlier pipeline, find its id with `hakoniwa metrics --list`, which shows every pipeline, newest first, and add it: `hakoniwa metrics 1798270200000`. To plot the figures or compare pipelines in a script, add `--json`, also with `--list`: `hakoniwa metrics --list --json | jq '.[] | [.input, .took_ms]'`. The README explains [each figure](../README.md#where-a-pipelines-time-went-hakoniwa-metrics).
 
 Until you add stages, there is no PIPELINE panel, and `/pipeline` tells you to add some.
+
+### Work a GitLab project's issues
+
+Leave `tickets` out, and a `per_ticket` stage on a GitLab project works its open issues labelled `ready-for-agent`, lowest number first. With `ship = true`, each becomes a merge request that closes its issue.
+
+1. Install [`glab`](https://gitlab.com/gitlab-org/cli) and log in with `glab auth login` (`--hostname gitlab.example.org` for a GitLab of your own). Check that `glab issue list --label ready-for-agent` works in the project folder.
+2. Create the label `ready-for-agent` in the project (*Manage > Labels*).
+3. Check that merging closes issues: *Settings > Repository > Branch defaults > Auto-close referenced issues on default branch*. GitLab does so only on a merge into the default branch, so merge stacked merge requests in order.
+4. For `spec` and `tickets` stages that create the issues, tell the skills how. Save this in your project as `docs/agents/issue-tracker.md`, then commit and push it, so agents in worktrees have it too. (`/setup-matt-pocock-skills` can write a longer one: pick GitLab, then add the *For Hakoniwa* part.)
+
+   ````markdown
+   # Issue tracker: GitLab
+
+   Issues and specs for this project are GitLab issues. Use the `glab` CLI for all of them. It
+   finds the project from `git remote -v`.
+
+   - **Create an issue**: `glab issue create --title "..." --description "..." --yes`, with
+     `--label "..."` for a label. Use a heredoc for a description of several lines.
+   - **Read an issue**: `glab issue view <number> --comments`, or `-F json`.
+   - **List issues**: `glab issue list -O json --per-page 100`, with `--label "..."` to filter.
+   - **Comment on an issue**: `glab issue note <number> --message "..."`.
+   - **Add or remove a label**: `glab issue update <number> --label "..."` or `--unlabel "..."`.
+   - **Close an issue**: `glab issue close <number>`.
+
+   When a skill says "publish to the issue tracker", create a GitLab issue. When it says "fetch
+   the relevant ticket", read the issue with its comments.
+
+   ## For Hakoniwa
+
+   - A spec is one issue. Don't label it `ready-for-agent`: it would be worked as a ticket.
+   - Each ticket is an issue of its own, labelled `ready-for-agent`. Its description has the
+     spec's number under a `## Parent` heading, as `#67`. An epic isn't a parent.
+   - Create the tickets blockers first: they are worked lowest number first. Name what blocks a
+     ticket under a `## Blocked by` heading.
+   - End with the spec's number and the list of tickets, so the next stage can read them.
+   ````
+
+5. Run it: `/pipeline let people reset their password`. For issues you already have, name them or paste a link: `/pipeline --from tdd https://gitlab.com/you/app/-/issues/67` works #67 and the labelled issues filed under it. `/work_items/67` links work too.
+
+Three things differ from GitHub. A named issue without the label is refused instead of asked about. Hakoniwa can't tell what blocks an issue, so it works every labelled one and warns. And an issue belongs to a parent only if its description says so.
 
 ### A cross-functional team
 
@@ -408,10 +446,12 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | The approval bar asks `couldn't open its pull request: … Try again?` | The ticket is done and reviewed, but git or `gh` failed. Press `v` for the whole reason. Wait out a rate limit, or put the cause right, then press `Y`: only the ship step is repeated. You can also quit and answer after a restart. `N` ends the pipeline, and running it again works the ticket again. |
 | The approval bar asks `… replied, but the program exited with code 1. Go on with the reply?` | The agent finished and its harness reported no error, but its program exited with a non-zero code. Read the reply in its output, and look at its changes. `Y` goes on with its reviews and shipping; `N` fails the run. |
 | `couldn't open its merge request: couldn't find 'glab': …` | Install [`glab`](https://gitlab.com/gitlab-org/cli), or set `HAKONIWA_GLAB_BIN` and start Hakoniwa again. For `glab mr … failed: …`, check that `glab mr list` works in the project folder (`glab auth login` first, with `--hostname` for a GitLab of your own). Then press `Y`: only the ship step is repeated. |
+| `… isn't an open issue labelled ready-for-agent …` on a GitLab project | Label the issue `ready-for-agent`, or reopen it, then press `Y` or run `/pipeline` again. |
+| `studio.tickets = "github" can't be used, as the project is on GitLab` at startup | Leave `tickets` out to work its GitLab issues, or set `"local"`. If the project isn't on GitLab, set `forge = "github"`. |
 | A `ship` stage fails with `couldn't tell origin's default branch` | Run `git remote set-head origin --auto` in the agent's folder. |
 | The approval bar says `found nothing to work for #67: …` | Each reason says what to fix: label the issue `ready-for-agent`, name its tickets instead of a spec that has sub-issues, or unblock it. `… wasn't in the ready list; try again` means it was labelled meanwhile, or the ready list hit its limit of 200. Then press `Y` to list again. |
 | The approval bar says `… isn't labelled ready-for-agent. Work it anyway?` | You named an issue that passed every check but lacks the label. `Y` works it, `N` works only the labelled ones. To skip the question, label it `ready-for-agent` before `/pipeline`. |
-| The approval bar says `couldn't list tickets: …` | Check `gh issue list --label ready-for-agent` works in the project folder (`gh auth login` first), or wait until GitHub's rate limit resets (`gh api rate_limit` says when). Then press `Y` to list again: the stages before it aren't run again. `N` stops the pipeline. |
+| The approval bar says `couldn't list tickets: …` | Check `gh issue list --label ready-for-agent` works in the project folder (`gh auth login` first), or wait until GitHub's rate limit resets (`gh api rate_limit` says when). On GitLab, check `glab issue list --label ready-for-agent` (`glab auth login` first). Then press `Y` to list again: the stages before it aren't run again. `N` stops the pipeline. |
 | The log says `.env wasn't copied: git doesn't ignore it` | Add the file to `.gitignore`. Hakoniwa only copies files git ignores, so a secret can't end up in a commit. |
 | The approval bar says `#17 … conflicts with #12 in src/app.rs` | Two tickets changed the same lines. `Y` goes on without #17: its issue stays open, and its worktree and branch `hakoniwa/issue-17` stay. Merge the default branch into that branch (in `.worktrees/issue-17`) and resolve the conflict before a later `/pipeline` picks it up. |
 | A ticket fails with `couldn't get its worktree ready: it holds …` | An earlier run left work in `.worktrees/issue-<n>` that Hakoniwa couldn't save safely, so it left the worktree alone. Finish or abort any merge or rebase there, commit the work to `hakoniwa/issue-<n>` or discard it, then start the pipeline again. |

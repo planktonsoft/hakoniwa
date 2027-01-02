@@ -1,19 +1,128 @@
-//! Opens merge requests on GitLab, through `glab`.
+//! Works with a project on GitLab through `glab`: what [`crate::tickets`] and [`crate::ship`] ask
+//! of `gh` on GitHub.
 
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Deserialize;
 
+use crate::guards::Skip;
+use crate::pipeline::{Ticket, choose_tickets, without_tickets};
 use crate::ship::ShipRequest;
+use crate::tickets::{READY_LABEL, TicketList};
 
-/// Overrides the `glab` program Hakoniwa opens merge requests with.
+/// Overrides the `glab` program Hakoniwa works a GitLab project with.
 pub const GLAB_BIN_ENV: &str = "HAKONIWA_GLAB_BIN";
 
 /// The `glab` to run: `HAKONIWA_GLAB_BIN`, else `glab` on the `PATH`.
 pub fn glab_bin() -> PathBuf {
     crate::tickets::program(GLAB_BIN_ENV, "glab")
+}
+
+/// The most issues GitLab puts on one page, whatever is asked for.
+const PER_PAGE: usize = 100;
+/// How many pages are read before giving up. Far more than a backlog has, it stops a `glab`
+/// that never runs out of them.
+const MAX_PAGES: usize = 20;
+
+/// The ticket list a stage is given: the ready issues, with a refusal of each `named` one that
+/// none of them is or belongs to. Unlike on GitHub, that one is never looked up.
+pub fn list_tickets(
+    glab: &Path,
+    project: &Path,
+    named: &BTreeSet<u64>,
+) -> Result<TicketList, String> {
+    let tickets = list_ready(glab, project)?;
+    let missing = without_tickets(named, &choose_tickets(tickets.clone(), named));
+    Ok(TicketList {
+        tickets,
+        skips: missing.into_iter().map(refused).collect(),
+        ..TicketList::default()
+    })
+}
+
+/// The refusal of issue `number`, which has no ready ticket.
+fn refused(number: u64) -> Skip {
+    Skip {
+        number,
+        reason: format!(
+            "#{number} isn't an open issue labelled {READY_LABEL} and no such issue is filed \
+             under it: on GitLab, Hakoniwa works only labelled ones"
+        ),
+    }
+}
+
+/// Every open `ready-for-agent` issue of the project, once each. The list ends at an empty page,
+/// not at a short one: GitLab leaves out of a page the issues you may not see. A list that goes
+/// on past `MAX_PAGES` is an error: working part of a backlog would look like working all of it.
+fn list_ready(glab: &Path, project: &Path) -> Result<Vec<Ticket>, String> {
+    let mut tickets = Vec::new();
+    // One page more than is worked, to see that nothing is on it.
+    for page in 1..=MAX_PAGES + 1 {
+        let found = list_page(glab, project, page)?;
+        if found.is_empty() {
+            return Ok(without_repeats(tickets));
+        }
+        tickets.extend(found);
+    }
+    Err(format!(
+        "glab issue list still gave {READY_LABEL} issues after {MAX_PAGES} pages of {PER_PAGE}, \
+         too many to work: take the label off some"
+    ))
+}
+
+/// One page of the open `ready-for-agent` issues.
+fn list_page(glab: &Path, project: &Path, page: usize) -> Result<Vec<Ticket>, String> {
+    let (per_page, page) = (PER_PAGE.to_string(), page.to_string());
+    // Open is the default. For this command `-F` isn't the JSON flag it is for `glab mr list`.
+    let args = [
+        "--label",
+        READY_LABEL,
+        "-O",
+        "json",
+        "--per-page",
+        &per_page,
+        "--page",
+        &page,
+    ];
+    let json = run(glab, project, ["issue", "list"], &args)?;
+    parse_issues(&json).map_err(|e| format!("couldn't read page {page} of glab's issue list: {e}"))
+}
+
+/// `glab issue list -O json` output.
+fn parse_issues(json: &str) -> Result<Vec<Ticket>, serde_json::Error> {
+    // An issue's epic is left out on purpose: epics are numbered per group, so its number would
+    // be another issue's here.
+    #[derive(Deserialize)]
+    struct Issue {
+        iid: u64,
+        title: String,
+        /// `null` for an issue without one.
+        #[serde(default)]
+        description: Option<String>,
+    }
+    let issues: Vec<Issue> = serde_json::from_str(json)?;
+    Ok(issues
+        .into_iter()
+        .map(|i| Ticket {
+            number: i.iid,
+            title: i.title,
+            parents: crate::issues::parents_in(i.description.as_deref().unwrap_or_default()),
+            unlabelled: false,
+            open_blockers: None,
+            local: None,
+        })
+        .collect())
+}
+
+/// The first of each issue in `tickets`: one moves to the next page when a new issue comes
+/// while they are read.
+fn without_repeats(mut tickets: Vec<Ticket>) -> Vec<Ticket> {
+    let mut seen = BTreeSet::new();
+    tickets.retain(|t| seen.insert(t.number));
+    tickets
 }
 
 /// The link to the branch's open merge request, or to a new one that says `body`.
@@ -26,7 +135,7 @@ pub fn merge_request(
     let branch = &req.branch;
     // Open is the default, and there is no `--state`.
     let list = ["--source-branch", branch, "-F", "json"];
-    let listed = run_mr(glab, dir, "list", &list)?;
+    let listed = run(glab, dir, ["mr", "list"], &list)?;
     let open = first_link(&listed)
         .map_err(|e| format!("couldn't read what glab mr list says about {branch}: {e}"))?;
     match open {
@@ -61,7 +170,7 @@ fn create(glab: &Path, dir: &Path, req: &ShipRequest, body: &str) -> Result<Stri
         "--remove-source-branch",
         "--yes",
     ];
-    let out = run_mr(glab, dir, "create", &args)?;
+    let out = run(glab, dir, ["mr", "create"], &args)?;
     let link = out
         .lines()
         .last()
@@ -75,10 +184,15 @@ fn create(glab: &Path, dir: &Path, req: &ShipRequest, body: &str) -> Result<Stri
     })
 }
 
-/// What `glab mr <verb> <args>` printed, trimmed, or an error with `glab`'s own message.
-fn run_mr(glab: &Path, dir: &Path, verb: &str, args: &[&str]) -> Result<String, String> {
+/// Takes `label` off `issue`.
+pub fn remove_label(glab: &Path, dir: &Path, issue: &str, label: &str) -> Result<String, String> {
+    run(glab, dir, ["issue", "update"], &[issue, "--unlabel", label])
+}
+
+/// What `glab <command> <args>` printed, trimmed, or an error with `glab`'s own message.
+fn run(glab: &Path, dir: &Path, command: [&str; 2], args: &[&str]) -> Result<String, String> {
     let out = Command::new(glab)
-        .args(["mr", verb])
+        .args(command)
         .args(args)
         .current_dir(dir)
         .output()
@@ -98,7 +212,7 @@ fn run_mr(glab: &Path, dir: &Path, verb: &str, args: &[&str]) -> Result<String, 
     } else {
         said
     };
-    Err(format!("glab mr {verb} failed: {why}"))
+    Err(format!("glab {} failed: {why}", command.join(" ")))
 }
 
 /// `text` with a `\` before the `/` of every line that starts with one, after spaces or not:
@@ -123,8 +237,9 @@ pub(crate) mod tests {
     use std::fs;
 
     /// A stand-in for `glab` in `dir` that runs `first`, then knows only the flags of the real
-    /// `glab mr list` and `glab mr create` (1.141.0), and no other command. It logs each call,
-    /// keeps the merge requests it opens, and lists those that are open.
+    /// `glab mr list`, `mr create`, `issue list` and `issue update` (1.141.0), and no other
+    /// command. It logs each call, keeps the merge requests it opens, and lists those that are
+    /// open. Page `n` of the issues is what [`put_page`] wrote, or empty.
     pub(crate) fn fake_glab(dir: &Path, first: &str) -> PathBuf {
         let script = r#"
 here="$(dirname "$0")"
@@ -143,10 +258,23 @@ case "$command" in
       --signoff --squash-before-merge --web -w --wip --yes -y'
     values='--assignee -a --description -d --head -H --label -l --milestone -m --related-issue -i
       --repo -R --reviewer --source-branch -s --target-branch -b --template --title -t' ;;
+  'issue list')
+    switches='--all -A --closed -c --confidential -C'
+    values='--assignee -a --author --created-after --created-before --epic -e --group -g --in
+      --issue-type -t --iteration -i --jq --label -l --milestone -m --not-assignee --not-author
+      --not-label --order --output -O --output-format -F --page -p --per-page -P --repo -R
+      --search --sort -s --updated-after --updated-before' ;;
+  'issue update')
+    case "$1" in ''|*[!0-9]*) echo 'Accepts 1 arg(s), the issue' >&2; exit 1 ;; esac
+    shift
+    switches='--confidential -c --lock-discussion --public -p --remove-estimate
+      --remove-time-spent --unassign --unlock-discussion'
+    values='--assignee -a --attach --description -d --description-file --due-date --estimate
+      --label -l --milestone -m --repo -R --spend --title -t --unlabel -u --weight -w' ;;
   *) echo "Unknown command: $command" >&2; exit 1 ;;
 esac
 has() { for known in $2; do [ "$known" = "$1" ] && return 0; done; return 1; }
-source='' output='' body='' removes=''
+source='' output='' body='' removes='' page=1
 while [ $# -gt 0 ]; do
   if has "$1" "$switches"; then
     [ "$1" = --remove-source-branch ] && removes=yes
@@ -155,7 +283,10 @@ while [ $# -gt 0 ]; do
     [ $# -ge 2 ] || { echo "Flag needs an argument: $1" >&2; exit 1; }
     case "$1" in
       --source-branch|-s) source="$2" ;;
-      --output|-F) output="$2" ;;
+      --output) output="$2" ;;
+      -F) [ "$command" = 'issue list' ] || output="$2" ;;
+      -O) output="$2" ;;
+      --page) page="$2" ;;
       --description|-d) body="$2" ;;
     esac
     shift 2
@@ -163,6 +294,14 @@ while [ $# -gt 0 ]; do
     echo "Unknown flag: $1" >&2; exit 1
   fi
 done
+case "$command" in
+  'issue update') exit 0 ;;
+  'issue list')
+    if [ "$output" != json ]; then echo 'Showing issues'
+    elif [ -e "$here/issues-$page.json" ]; then cat "$here/issues-$page.json"
+    else echo '[]'; fi
+    exit 0 ;;
+esac
 n="${source##*-}"
 url="https://gitlab.example.org/o/r/-/merge_requests/$n"
 if [ "$command" = 'mr list' ]; then
@@ -177,6 +316,142 @@ else
   echo "$url"
 fi"#;
         crate::tickets::tests::fake_cli(dir, "glab", &format!("{first}{script}"))
+    }
+
+    /// Has the [`fake_glab`] in `dir` answer page `page` of the issues with `json`.
+    pub(crate) fn put_page(dir: &Path, page: usize, json: &str) {
+        fs::write(dir.join(format!("issues-{page}.json")), json).unwrap();
+    }
+
+    /// Issues `numbers` as `glab issue list -O json` gives them.
+    fn page(numbers: std::ops::RangeInclusive<u64>) -> String {
+        let issue = |n| format!(r#"{{"iid":{n},"title":"T{n}","description":""}}"#);
+        format!("[{}]", numbers.map(issue).collect::<Vec<_>>().join(","))
+    }
+
+    fn numbers(list: &TicketList) -> Vec<u64> {
+        list.tickets.iter().map(|t| t.number).collect()
+    }
+
+    fn calls(dir: &Path) -> Vec<String> {
+        let log = fs::read_to_string(dir.join("glab-calls.log")).unwrap();
+        log.lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn every_page_of_ready_issues_is_listed_and_each_issue_once() {
+        let dir = temp_dir("pages");
+        let glab = fake_glab(&dir, "");
+        put_page(&dir, 1, &page(1..=100));
+        // Issue 100 moved to the next page, as a new one came while the first was read.
+        put_page(&dir, 2, &page(100..=199));
+        put_page(&dir, 3, &page(200..=201));
+        let list = list_tickets(&glab, &dir, &BTreeSet::new()).unwrap();
+        assert_eq!(numbers(&list), Vec::from_iter(1..=201));
+        let call = |page: usize| {
+            format!("issue list --label ready-for-agent -O json --per-page 100 --page {page}")
+        };
+        assert_eq!(calls(&dir), [call(1), call(2), call(3), call(4)]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_short_page_is_not_taken_for_the_last() {
+        let dir = temp_dir("short-page");
+        let glab = fake_glab(&dir, "");
+        // GitLab left out an issue of the first page that you may not see.
+        put_page(&dir, 1, &page(1..=99));
+        put_page(&dir, 2, &page(150..=150));
+        let list = list_tickets(&glab, &dir, &[150].into()).unwrap();
+        assert_eq!(numbers(&list), Vec::from_iter((1..=99).chain([150])));
+        assert_eq!(list.skips, []);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_list_that_reaches_the_page_limit_is_an_error_not_a_cut_off_list() {
+        let dir = temp_dir("too-many");
+        let glab = fake_glab(&dir, "");
+        for n in 1..=20 {
+            put_page(&dir, n as usize, &page(n * 100 - 99..=n * 100));
+        }
+        let list = list_tickets(&glab, &dir, &BTreeSet::new()).unwrap();
+        assert_eq!(list.tickets.len(), 2000);
+        put_page(&dir, 21, &page(2001..=2001));
+        assert_eq!(
+            list_tickets(&glab, &dir, &BTreeSet::new()).unwrap_err(),
+            "glab issue list still gave ready-for-agent issues after 20 pages of 100, too many \
+             to work: take the label off some"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_issue_may_have_no_description_and_its_epic_is_no_parent() {
+        let dir = temp_dir("fields");
+        let glab = fake_glab(&dir, "");
+        put_page(
+            &dir,
+            1,
+            r###"[{"iid":3,"title":"A","description":null,"epic_iid":7,"epic":{"iid":7}},
+                {"iid":4,"title":"B","description":""},
+                {"iid":5,"title":"C","description":"## Parent\n\nhttps://gitlab.com/g/r/-/work_items/2\n"},
+                {"iid":6,"title":"D"}]"###,
+        );
+        let list = list_tickets(&glab, &dir, &BTreeSet::new()).unwrap();
+        let ticket = |number, title: &str, parents: &[u64]| Ticket {
+            number,
+            title: title.into(),
+            parents: parents.into(),
+            unlabelled: false,
+            open_blockers: None,
+            local: None,
+        };
+        let listed = [
+            ticket(3, "A", &[]),
+            ticket(4, "B", &[]),
+            ticket(5, "C", &[2]),
+            ticket(6, "D", &[]),
+        ];
+        assert_eq!(list.tickets, listed);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_named_issue_that_no_ready_one_is_or_belongs_to_is_refused_without_a_look_up() {
+        let dir = temp_dir("refused");
+        let glab = fake_glab(&dir, "");
+        put_page(
+            &dir,
+            1,
+            r#"[{"iid":4,"title":"B","description":"Part of #2"}]"#,
+        );
+        let list = list_tickets(&glab, &dir, &[2, 4, 9].into()).unwrap();
+        assert_eq!(numbers(&list), [4]);
+        let reason = "#9 isn't an open issue labelled ready-for-agent and no such issue is \
+                      filed under it: on GitLab, Hakoniwa works only labelled ones";
+        assert_eq!(
+            list.skips,
+            [Skip {
+                number: 9,
+                reason: reason.into()
+            }]
+        );
+        assert!(calls(&dir).iter().all(|c| c.starts_with("issue list ")));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_listing_that_fails_names_glab() {
+        let dir = temp_dir("unlisted");
+        let error = |glab: &Path| list_tickets(glab, &dir, &BTreeSet::new()).unwrap_err();
+        assert!(error(Path::new("/no/such/glab")).contains("install glab, the GitLab CLI"));
+        let refused = fake_glab(&dir, "echo '401 Unauthorized' >&2; exit 1");
+        assert_eq!(error(&refused), "glab issue list failed: 401 Unauthorized");
+        let unread = error(&fake_glab(&dir, "echo '<html>'; exit 0"));
+        let why = "couldn't read page 1 of glab's issue list: expected value";
+        assert!(unread.starts_with(why), "{unread}");
+        let _ = fs::remove_dir_all(dir);
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -281,7 +556,11 @@ fi"#;
             &["mr", "list", "--json", "url"],
             &["mr", "create", "--body", "x"],
             &["mr", "create", "--base", "main"],
-            &["issue", "list"],
+            &["issue", "list", "--state", "opened"],
+            &["issue", "list", "--json", "iid"],
+            &["issue", "edit", "5"],
+            &["issue", "update", "--unlabel", "x"],
+            &["issue", "update", "5", "--remove-label", "x"],
         ] {
             let out = Command::new(&glab).args(args).output().unwrap();
             assert!(!out.status.success(), "{args:?}");

@@ -39,7 +39,7 @@ use crate::{
     ship::{Shipper, Tools},
     skills::SkillIndex,
     studio_renderer::{self, IsometricStudioRenderer},
-    tickets::{self, Lister},
+    tickets::Lister,
     ui::{self, UiHitTargets},
     worktrees::Worktrees,
 };
@@ -371,7 +371,7 @@ impl Office {
     }
 }
 
-/// What works in the background: agent runs, git, and GitHub.
+/// What works in the background: agent runs, git, and the forge.
 struct Workers {
     cfg: StudioConfig,
     project: PathBuf,
@@ -393,7 +393,7 @@ impl Workers {
         let project = paths.project.clone();
         Self {
             dispatcher: Dispatcher::new(paths, true).with_cap(cap.clone()),
-            lister: Lister::new(tickets::gh_bin(), project.clone()),
+            lister: Lister::new(Tools::from_env(), project.clone()),
             plans: Keeper::new(),
             shipper: Shipper::new(Tools::from_env()),
             worktrees: Worktrees::with_cap(Tools::from_env(), Some(cap)),
@@ -447,19 +447,25 @@ impl Workers {
     fn list_tickets(
         &self,
         tag: String,
+        forge: Forge,
         named: std::collections::BTreeSet<u64>,
         local: Option<plans::Query>,
     ) {
         match local {
             Some(query) => self.lister.request_local(tag, query),
-            None => self.lister.request(tag, named),
+            None => self.lister.request(tag, forge, named),
         }
     }
 
     fn work_on_ticket(&self, action: TicketAction) {
         let folder_of = |agent: &str| dispatch::agent_folder(&self.cfg, &self.project, agent);
         match action {
-            TicketAction::List { tag, named, local } => self.list_tickets(tag, named, local),
+            TicketAction::List {
+                tag,
+                forge,
+                named,
+                local,
+            } => self.list_tickets(tag, forge, named, local),
             TicketAction::ReadyPlans { tag, project, dir } => self.plans.request(tag, project, dir),
             TicketAction::Prepare { tag, agent } => self.shipper.prepare(tag, folder_of(&agent)),
             TicketAction::Ship {
@@ -779,9 +785,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// What the log says after `/pipeline` on a stage that works issues, in an office opened
-    /// with `studio` in `[studio]`, where `origin` is as given.
-    fn pipeline_on(studio: &str, origin: Option<&str>) -> (Vec<String>, bool) {
+    /// What the log says after `/pipeline` on a stage that works issues, and the forge they are
+    /// asked of, in an office opened with `studio` in `[studio]`, where `origin` is as given.
+    fn pipeline_on(studio: &str, origin: Option<&str>) -> (Vec<String>, Forge) {
         let dir = temp_dir("forge");
         let git = |args: &[&str]| crate::ship::run(Path::new("git"), &dir, args).unwrap();
         git(&["init", "-q"]);
@@ -797,28 +803,33 @@ mod tests {
         let mut office = open_with(cfg, &dir, false, None);
         submit(&mut office, "/pipeline go");
         // Dropped, not carried out: a test must not start the real `gh`.
-        let lists = !office.app.take_run_actions().is_empty();
+        let asked = office
+            .app
+            .take_run_actions()
+            .into_iter()
+            .find_map(|a| match a {
+                RunAction::Ticket(TicketAction::List { forge, .. }) => Some(forge),
+                _ => None,
+            });
         let _ = fs::remove_dir_all(&dir);
         let logs = office.app.logs.iter().map(|l| l.text.clone()).collect();
-        (logs, lists)
+        (logs, asked.expect("no issues asked for"))
     }
 
     #[test]
     fn the_forge_is_the_configured_one_or_else_that_of_origin() {
         let gitlab = Some("git@gitlab.example.org:o/r.git");
         let github = Some("https://github.com/o/r.git");
-        for (studio, origin, lists_issues) in [
-            ("", gitlab, false),
-            ("", github, true),
-            ("", None, true),
-            ("forge = \"github\"", gitlab, true),
-            ("forge = \"gitlab\"", github, false),
-            ("forge = \"gitlab\"", None, false),
+        for (studio, origin, forge) in [
+            ("", gitlab, Forge::Gitlab),
+            ("", github, Forge::Github),
+            ("", None, Forge::Github),
+            ("forge = \"github\"", gitlab, Forge::Github),
+            ("forge = \"gitlab\"", github, Forge::Gitlab),
+            ("forge = \"gitlab\"", None, Forge::Gitlab),
         ] {
-            let (logs, lists) = pipeline_on(studio, origin);
-            assert_eq!(lists, lists_issues, "{studio} {origin:?}: {logs:?}");
-            let told = logs.iter().any(|l| l.contains("can't list on GitLab yet"));
-            assert_eq!(told, !lists_issues, "{studio} {origin:?}: {logs:?}");
+            let (logs, asked) = pipeline_on(studio, origin);
+            assert_eq!(asked, forge, "{studio} {origin:?}: {logs:?}");
             assert!(!logs.iter().any(|l| l.contains("[warn]")), "{logs:?}");
         }
     }
@@ -1147,11 +1158,13 @@ role = "dev"
         let actions = [
             RunAction::Ticket(TicketAction::List {
                 tag: "list".into(),
+                forge: Forge::Github,
                 named: Default::default(),
                 local: None,
             }),
             RunAction::Ticket(TicketAction::List {
                 tag: "local list".into(),
+                forge: Forge::Github,
                 named: Default::default(),
                 local: Some(crate::plans::Query {
                     project: dir.clone(),

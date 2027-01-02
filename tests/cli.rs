@@ -239,6 +239,23 @@ fn a_project_on_gitlab_reads_of_merge_requests() {
 }
 
 #[test]
+fn github_tickets_are_refused_at_startup_when_origin_is_on_gitlab() {
+    let project = Project::new("github-tickets");
+    let toml = "[studio]\ntickets = \"github\"\n";
+    fs::write(project.0.join("office.toml"), toml).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "git@gitlab.example.org:o/r.git"],
+    ] {
+        let mut git = Command::new("git");
+        let done = git.args(args).current_dir(&project.0).status().unwrap();
+        assert!(done.success(), "{args:?}");
+    }
+    let told = "tickets = \"github\" can't be used, as the project is on GitLab";
+    fails(&project, &["-c", "office.toml"], told);
+}
+
+#[test]
 fn metrics_lists_every_pipeline_newest_first() {
     let project = Project::new("metrics-list");
     fails(

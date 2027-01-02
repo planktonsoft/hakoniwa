@@ -2666,8 +2666,11 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":200,"cache":{
                         local: Some(query),
                         ..
                     }) => app.apply_ticket_list(&tag, crate::plans::list_kept(&query)),
-                    RunAction::Ticket(TicketAction::List { tag, named, .. }) => {
-                        let list = crate::tickets::list_tickets(&dir.join("fake-gh"), dir, &named);
+                    RunAction::Ticket(TicketAction::List {
+                        tag, forge, named, ..
+                    }) => {
+                        let list =
+                            crate::tickets::list_issues(&ship_tools(dir), forge, dir, &named);
                         app.apply_ticket_list(&tag, list);
                     }
                     RunAction::Ticket(TicketAction::Prepare { tag, agent }) => {
@@ -3794,6 +3797,51 @@ ship = true
             assert!(calls.contains(&create), "{calls}");
         }
         assert!(calls.contains("Merge in this order: ticket 1, ticket 2. The full suite passed"));
+        assert_speaks_gitlab(&app, &prompts, &calls);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&origin);
+    }
+
+    #[test]
+    fn a_gitlab_projects_issues_are_worked_and_ship_as_merge_requests_that_close_them() {
+        use crate::config::StageStatus::Done;
+        let dir = temp_dir("gitlab-issues");
+        let origin = repo_with_origin(&dir);
+        gh_without_issues(&dir, "");
+        crate::gitlab::tests::fake_glab(&dir, "");
+        crate::gitlab::tests::put_page(
+            &dir,
+            1,
+            r#"[{"iid":12,"title":"Add retry","description":"Part of #7","epic_iid":9},
+                {"iid":11,"title":"Fix login","description":"Part of #7"},
+                {"iid":30,"title":"Not asked for","description":null}]"#,
+        );
+        let toml = on_gitlab(SHIP_LOCAL)
+            .replace("tickets = \"local\"", "")
+            .replace("46000", "51000");
+        let input = "https://gitlab.example.org/o/r/-/work_items/7#note_123 and #9";
+        let (app, prompts) = drive_pipeline(&dir, &toml, input, true);
+        assert_eq!(app.pipeline[0].status, Done, "{:?}", app.logs);
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+
+        assert!(!dir.join("gh.log").exists(), "gh ran");
+        let calls = fs::read_to_string(dir.join("glab-calls.log")).unwrap();
+        for (n, base) in [(11, "main"), (12, "hakoniwa/issue-11")] {
+            let create =
+                format!("mr create --source-branch hakoniwa/issue-{n} --target-branch {base} ");
+            assert!(calls.contains(&create), "{calls}");
+            let description = fs::read_to_string(dir.join(format!("open-{n}"))).unwrap();
+            assert!(
+                description.starts_with(&format!("Closes #{n}.")),
+                "{description}"
+            );
+            let unlabel = format!("issue update {n} --unlabel ready-for-agent");
+            assert!(calls.lines().any(|l| l == unlabel), "{calls}");
+        }
+        // The epic both are in isn't issue 9, which was named and has no ready ticket.
+        let refused = "[warn] tdd: #9 isn't an open issue labelled ready-for-agent";
+        let warned = app.logs.iter().any(|l| l.text.contains(refused));
+        assert!(warned, "{:?}", app.logs);
         assert_speaks_gitlab(&app, &prompts, &calls);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&origin);

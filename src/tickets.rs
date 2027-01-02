@@ -1,10 +1,11 @@
 //! Lists the tickets a `per_ticket` pipeline stage works through (#33): the project's open
-//! GitHub issues labelled `ready-for-agent`, through `gh`. When the chain's input names an
+//! issues labelled `ready-for-agent`, on GitHub through `gh` and on GitLab through
+//! [`crate::gitlab`]. On GitHub, when the chain's input names an
 //! issue none of them covers, it also looks that issue up, to say why it can't be worked
 //! (#165, decided by [`crate::guards`]). With `tickets = "local"` it lists ticket files instead,
 //! which [`crate::plans`] reads.
 //!
-//! The app core never runs `gh`. It asks for a list with
+//! The app core never runs either. It asks for a list with
 //! [`crate::app::TicketAction::List`]; the shell calls [`Lister::request`], and hands
 //! each answer back with [`crate::app::App::apply_ticket_list`].
 
@@ -16,9 +17,11 @@ use std::sync::mpsc;
 use serde::Deserialize;
 
 use crate::app::first_line;
+use crate::forge::Forge;
 use crate::guards::{OPEN_LIMIT, OpenIssue, Record, Skip};
 use crate::issues::parents_of;
 use crate::pipeline::{OpenBlockers, Ticket, choose_tickets, without_tickets};
+use crate::ship::Tools;
 
 /// Overrides the `gh` program Hakoniwa lists tickets with.
 pub const GH_BIN_ENV: &str = "HAKONIWA_GH_BIN";
@@ -86,8 +89,21 @@ impl From<Vec<Ticket>> for TicketList {
     }
 }
 
-/// The ticket list a stage is given: the ready tickets, plus what the guards decided about
-/// each of the `named` issues that none of them is or belongs to. Only a failed ready list
+/// The ticket list a stage is given from the issues of `project` on `forge`.
+pub fn list_issues(
+    tools: &Tools,
+    forge: Forge,
+    project: &Path,
+    named: &BTreeSet<u64>,
+) -> Result<TicketList, String> {
+    match forge {
+        Forge::Github => list_tickets(&tools.gh, project, named),
+        Forge::Gitlab => crate::gitlab::list_tickets(&tools.glab, project, named),
+    }
+}
+
+/// The ticket list a stage is given on GitHub: the ready tickets, plus what the guards decided
+/// about each of the `named` issues that none of them is or belongs to. Only a failed ready list
 /// is an error: a failed look-up skips the issues it concerns.
 pub fn list_tickets(
     gh: &Path,
@@ -354,31 +370,31 @@ fn open_blockers(url: &str, blockers: &[Blocker]) -> OpenBlockers {
     }
 }
 
-/// Lists tickets off the UI thread, from `gh` or from files.
+/// Lists tickets off the UI thread, from the forge or from files.
 pub struct Lister {
-    gh: PathBuf,
+    tools: Tools,
     project: PathBuf,
     tx: mpsc::Sender<(String, Result<TicketList, String>)>,
     rx: mpsc::Receiver<(String, Result<TicketList, String>)>,
 }
 
 impl Lister {
-    pub fn new(gh: PathBuf, project: PathBuf) -> Self {
+    pub fn new(tools: Tools, project: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
-            gh,
+            tools,
             project,
             tx,
             rx,
         }
     }
 
-    /// Starts listing, looking up the `named` issues no ready ticket covers; the answer comes
-    /// back from [`Lister::poll`] with `tag`.
-    pub fn request(&self, tag: String, named: BTreeSet<u64>) {
-        let (gh, project, tx) = (self.gh.clone(), self.project.clone(), self.tx.clone());
+    /// Starts listing the issues on `forge`, with what became of the `named` ones no ready
+    /// ticket covers; the answer comes back from [`Lister::poll`] with `tag`.
+    pub fn request(&self, tag: String, forge: Forge, named: BTreeSet<u64>) {
+        let (tools, project, tx) = (self.tools.clone(), self.project.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send((tag, list_tickets(&gh, &project, &named)));
+            let _ = tx.send((tag, list_issues(&tools, forge, &project, &named)));
         });
     }
 
@@ -855,8 +871,13 @@ echo '[{"number":5,"title":"Spec","labels":[]},{"number":8,"title":"Child","body
     fn the_lister_answers_with_the_requests_tag() {
         let dir = temp_dir("lister");
         let gh = fake_gh(&dir, r#"echo '[{"number":3,"title":"T"}]'"#);
-        let lister = Lister::new(gh, dir.clone());
-        lister.request("pipeline:1:4".into(), BTreeSet::new());
+        let tools = Tools {
+            git: "/no/git".into(),
+            gh,
+            glab: "/no/glab".into(),
+        };
+        let lister = Lister::new(tools, dir.clone());
+        lister.request("pipeline:1:4".into(), Forge::Github, BTreeSet::new());
         let deadline = Instant::now() + Duration::from_secs(10);
         let answers = loop {
             let a = lister.poll();
