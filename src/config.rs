@@ -533,9 +533,9 @@ impl AgentConfig {
 }
 
 impl StudioConfig {
-    /// The folder with local tickets, as configured; `None` when tickets are GitHub issues.
+    /// The folder with local tickets, as configured; `None` when tickets are the forge's issues.
     pub fn local_plans(&self) -> Option<&Path> {
-        (self.tickets == TicketSource::Local).then_some(self.plans_dir.as_path())
+        (self.tickets == Some(TicketSource::Local)).then_some(self.plans_dir.as_path())
     }
 }
 
@@ -565,8 +565,9 @@ pub struct StudioConfig {
     pub permission_mode: PermissionMode,
     pub agents: Vec<AgentConfig>,
     pub pipeline: Vec<PipelineStageConfig>,
-    /// `[studio] tickets`: where a `per_ticket` stage's tickets come from.
-    pub tickets: TicketSource,
+    /// `[studio] tickets`: where a `per_ticket` stage's tickets come from. `None`: the issues of
+    /// the project's own forge.
+    pub tickets: Option<TicketSource>,
     /// `[studio] forge`: where the project is hosted. `None`: its `origin` says.
     pub forge: Option<Forge>,
     /// `[studio] plans_dir`: with local tickets, the folder the features are in, relative to
@@ -581,10 +582,9 @@ pub struct StudioConfig {
 }
 
 /// `tickets`: where a `per_ticket` stage's tickets come from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TicketSource {
     /// The repository's GitHub issues.
-    #[default]
     Github,
     /// The ticket files under `plans_dir`.
     Local,
@@ -823,7 +823,7 @@ impl Default for StudioConfig {
             budget_usd: None,
             max_parallel_runs: None,
             permission_mode: PermissionMode::Default,
-            tickets: TicketSource::Github,
+            tickets: None,
             forge: None,
             plans_dir: PathBuf::from(".scratch"),
             notify: true,
@@ -961,22 +961,36 @@ impl StudioConfig {
         Self::parse_on(text, Forge::default)
     }
 
-    /// Reads `text`. A mistake about shipping is told in the words of the forge it names, or
-    /// else of `origin`'s, which is only looked up for that.
+    /// Reads `text`. Where a check depends on the forge, that is the one `text` names, or else
+    /// `origin`'s, which is only looked up then.
     fn parse_on(text: &str, origin: fn() -> Forge) -> Result<Self, ConfigError> {
         let doc =
             Document::parse(text).map_err(|e| ConfigError::with_cause("TOML syntax error", e))?;
         let mut cfg = Self::default();
         read(SECTIONS, &mut cfg, &doc, "")?;
+        check_tickets(&cfg, origin)?;
         check_shipping(&cfg, origin)?;
         Ok(cfg)
     }
 }
 
-/// The forge of the project Hakoniwa runs in. GitHub when git can't tell: it is only asked to
-/// word an error, which matters more than what git has to say.
+/// The forge of the project Hakoniwa runs in. GitHub when git can't tell, as for the office,
+/// which warns of it when it opens.
 fn origin_forge() -> Forge {
     Forge::of_project(Path::new("git"), Path::new(".")).unwrap_or_default()
+}
+
+/// Refuses `tickets = "github"` for a project on GitLab: `gh` can't list its issues.
+fn check_tickets(cfg: &StudioConfig, origin: fn() -> Forge) -> Result<(), ConfigError> {
+    let wants_github = cfg.tickets == Some(TicketSource::Github);
+    if wants_github && cfg.forge.unwrap_or_else(origin) == Forge::Gitlab {
+        return Err(ConfigError::new(
+            "studio.tickets = \"github\" can't be used, as the project is on GitLab: leave \
+             tickets out to work its GitLab issues, or set it to \"local\" to work ticket files. \
+             If the project is on GitHub, set studio.forge = \"github\"",
+        ));
+    }
+    Ok(())
 }
 
 /// Something a stage that ships its tickets, or asks for a Why, needs.
@@ -1125,7 +1139,7 @@ const STUDIO_KEYS: &[Key<StudioConfig>] = &[
         Ok(())
     },
     |o, t, _| {
-        put(&mut o.tickets, opt_with(t, "tickets", TicketSource::parse)?);
+        o.tickets = opt_with(t, "tickets", TicketSource::parse)?;
         Ok(())
     },
     |o, t, _| {
@@ -2096,6 +2110,34 @@ mod tests {
         ] {
             let e = read(studio).unwrap_err().to_string();
             assert!(e.contains(why), "{studio}: {e}");
+        }
+    }
+
+    #[test]
+    fn github_tickets_are_refused_on_a_gitlab_project_and_nothing_else_is() {
+        let refused = "studio.tickets = \"github\" can't be used, as the project is on GitLab";
+        let github: fn() -> Forge = || Forge::Github;
+        let gitlab: fn() -> Forge = || Forge::Gitlab;
+        for (studio, origin, why) in [
+            ("tickets = \"github\"", gitlab, Some(refused)),
+            (
+                "tickets = \"github\"\nforge = \"gitlab\"",
+                github,
+                Some(refused),
+            ),
+            ("tickets = \"github\"\nforge = \"github\"", gitlab, None),
+            ("tickets = \"github\"", github, None),
+            ("", gitlab, None),
+            ("forge = \"gitlab\"", github, None),
+            ("tickets = \"local\"", gitlab, None),
+        ] {
+            let read = StudioConfig::parse_on(&format!("[studio]\n{studio}\n"), origin);
+            let told = read.err().map(|e| e.to_string());
+            let fits = match (&told, why) {
+                (Some(told), Some(why)) => told.contains(why),
+                (told, why) => told.is_none() && why.is_none(),
+            };
+            assert!(fits, "{studio}: {told:?}");
         }
     }
 

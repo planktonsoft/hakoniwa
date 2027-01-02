@@ -2004,7 +2004,9 @@ mod tests {
                     RunAction::Ticket(TicketAction::ReadyPlans { tag, project, dir }) => {
                         app.apply_plans_ready(&tag, get_ready(&project, &dir))
                     }
-                    RunAction::Ticket(TicketAction::List { tag, named, local }) => {
+                    RunAction::Ticket(TicketAction::List {
+                        tag, named, local, ..
+                    }) => {
                         assert!(named.is_empty());
                         app.apply_ticket_list(&tag, list_kept(&local.unwrap()));
                     }
