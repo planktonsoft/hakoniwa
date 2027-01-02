@@ -12,6 +12,10 @@ Each release's section here becomes its notes on the GitHub release.
 
 - `ship = true` works on GitLab with `tickets = "local"`: each finished ticket is pushed and opened as a merge request with `glab`, stacked or integrated as on GitHub, and its file gets the status `shipped`, the link and the branch. An open merge request for the branch is reused. Merging deletes the ticket's branch, as GitLab only then moves the next stacked merge request on. Lines such as `/merge`, `/approve` or `/close` in a ticket's text, a result or a review are escaped in the description, so GitLab doesn't run them. Log in once with `glab auth login` (`--hostname` for your own GitLab), and set `HAKONIWA_GLAB_BIN` to use a `glab` that isn't on your `PATH`. On a GitLab project, the log, the approval bar, prompts, errors and `hakoniwa metrics` say "merge request". Hakoniwa doesn't work GitLab issues yet. [`examples/gitlab-local-tickets.toml`](examples/gitlab-local-tickets.toml) is a three-agent team to copy (#168).
 
+- A pipeline run whose agent replied, but whose program then exited with a non-zero code, no longer fails the stage at once when the harness reported no error. The approval bar asks: `Y` goes on as if the run had succeeded, with its reviews and shipping, and `N` fails it as before. Twice, Claude Code exited with 1 after finished work, which was then never reviewed or shipped. Neither `permission_mode = "auto"` nor an Always Allow rule answers the question, and a restart asks it again. A reported error such as a usage limit, an empty reply, and a cancelled or killed run still fail. An older Hakoniwa that picks up a pipeline saved while it waits does that run again. In `metrics.jsonl` the question's `phase` is `exited`.
+
+- `runs.jsonl` keeps what the harness's result event said: `is_error`, and Claude Code's `subtype`. So a run that failed by its exit code alone can be told from one that reported an error. Older records still load.
+
 ## [0.11.0] - 2026-12-30
 
 ### Added

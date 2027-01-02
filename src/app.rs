@@ -13,7 +13,7 @@ use crate::{
         TicketSource, WorktreesConfig,
     },
     diff::{DiffLine, DiffResult},
-    dispatch::{RunRecord, RunUpdate},
+    dispatch::{ExitedAfterReply, RunRecord, RunUpdate},
     events::{StudioEvent, WIRE_VERSION, WireDecision},
     forge::Forge,
     guards::{Decision, Skip},
@@ -290,7 +290,7 @@ struct GateAnswers {
 }
 
 /// Each phase that asks you, its question, and what your answer does there. `[A]` answers Y once.
-const GATE_ANSWERS: [GateAnswers; 5] = [
+const GATE_ANSWERS: [GateAnswers; 6] = [
     GateAnswers {
         phase: Phase::Gate,
         ask: App::open_gate,
@@ -320,6 +320,12 @@ const GATE_ANSWERS: [GateAnswers; 5] = [
         ask: App::ask_to_ship_again,
         yes: App::ship_again,
         no: App::give_up_shipping,
+    },
+    GateAnswers {
+        phase: Phase::Exited,
+        ask: App::ask_about_exited_run,
+        yes: App::take_reply_anyway,
+        no: App::give_up_exited_run,
     },
 ];
 
@@ -2030,8 +2036,8 @@ impl App {
             self.record_run(i, update);
         }
         self.log_run_notes(idx, &name, update);
-        if let Some((tag, ok, text)) = tagged_end(update) {
-            self.stage_run_ended(tag, ok, text);
+        if let Some((tag, end)) = tagged_end(update) {
+            self.stage_run_ended(tag, end);
         }
         if let RunUpdate::Finished(rec) = update {
             self.drop_requests_of(rec.run_id.as_deref());
@@ -2706,12 +2712,16 @@ impl App {
     /// `stopped` are the runs that were out when Hakoniwa stopped: they stopped with it.
     fn resume_phase(&mut self, phase: Phase, stopped: Vec<Pending>) {
         match phase {
-            Phase::Main | Phase::Review => self.resume_work(phase, stopped),
-            Phase::Gate | Phase::Hold | Phase::Unlisted | Phase::Unlabelled | Phase::Unshipped => {
-                self.ask_again(phase)
-            }
+            Phase::Main | Phase::Review => self.resume_work(stopped),
+            Phase::Gate
+            | Phase::Hold
+            | Phase::Unlisted
+            | Phase::Unlabelled
+            | Phase::Unshipped
+            | Phase::Exited => self.ask_again(phase),
             Phase::Integrate => self.resume_integration(),
         }
+        self.ask_about_exited_run();
     }
 
     /// Puts the question the chain waited on back in the approval bar.
@@ -2721,8 +2731,9 @@ impl App {
         }
     }
 
-    fn resume_work(&mut self, phase: Phase, stopped: Vec<Pending>) {
-        if phase == Phase::Main && stopped.is_empty() {
+    fn resume_work(&mut self, stopped: Vec<Pending>) {
+        let asking = self.chain.as_ref().map(PipelineState::asking);
+        if asking == Some(Phase::Main) && stopped.is_empty() {
             return self.resume_stage();
         }
         let started = stopped.into_iter().try_for_each(|r| self.run_again(r));
@@ -3240,6 +3251,7 @@ impl App {
             kind: Some(kind),
             ticket,
             folder: folder.clone(),
+            exited: None,
         });
         self.chain_changed = true;
         self.record_event(run);
@@ -3750,6 +3762,7 @@ impl App {
             kind: Some(RunKind::Work),
             ticket: Some(ticket),
             folder: None,
+            exited: None,
         });
         None
     }
@@ -4068,23 +4081,85 @@ impl App {
     }
 
     /// A run the chain started ended.
-    fn stage_run_ended(&mut self, tag: &str, ok: bool, text: Option<String>) {
-        let Some(chain) = &mut self.chain else { return };
-        let Some(pos) = chain.waiting.iter().position(|p| p.tag == tag) else {
+    fn stage_run_ended(&mut self, tag: &str, end: RunEnd) {
+        let Some(run) = self.chain.as_mut().and_then(|c| c.take_ended_run(tag)) else {
             return; // from an earlier chain, or one stopped meanwhile
         };
-        let run = chain.waiting.remove(pos);
         self.chain_changed = true;
+        match end {
+            RunEnd::Done(text) => self.take_reply(run, text),
+            RunEnd::Exited(exited) => self.keep_exited_run(run, exited),
+            RunEnd::Failed(why) => self.give_up_run(&run, &why),
+        }
+    }
+
+    /// Goes on with what a run replied.
+    fn take_reply(&mut self, run: Pending, text: String) {
         let (kind, ticket) = self.run_role(&run);
         let by = self.speaker(&run.agent);
-        if ok {
-            let text = text.unwrap_or_default();
-            self.record_verdict(kind, run.tag, &text);
-            self.stage_run_done(kind, ticket, by, text);
-        } else {
-            let why = text.as_deref().map_or("no reason given", first_line);
-            self.stage_run_failed(kind, ticket, by, why);
-        }
+        self.record_verdict(kind, run.tag, &text);
+        self.stage_run_done(kind, ticket, by, text);
+    }
+
+    fn give_up_run(&mut self, run: &Pending, why: &str) {
+        let (kind, ticket) = self.run_role(run);
+        self.stage_run_failed(kind, ticket, self.speaker(&run.agent), first_line(why));
+    }
+
+    /// Keeps a run that replied but exited badly for you to decide on: failing it would throw
+    /// away work that is done and paid for. It goes behind those that did so before it, as you
+    /// are asked about one at a time.
+    fn keep_exited_run(&mut self, run: Pending, exited: ExitedAfterReply) {
+        let Some(chain) = &mut self.chain else { return };
+        chain.waiting.push(Pending {
+            exited: Some(exited),
+            ..run
+        });
+        self.ask_about_exited_run();
+    }
+
+    /// Asks whether the reply of a run that exited badly counts, unless you are being asked
+    /// already. The chain's other runs go on, but its stage doesn't settle before you answer.
+    fn ask_about_exited_run(&mut self) {
+        let exited = self.chain.as_ref().and_then(PipelineState::exited_run);
+        let Some((run, exited)) = exited.filter(|_| !self.question_is_open()) else {
+            return;
+        };
+        let unit = self.unit_label(self.run_role(run).1);
+        let who = self.speaker(&run.agent).name;
+        let (code, reply) = (exited.code, first_line(&exited.reply));
+        let summary = format!(
+            "Pipeline: {unit}: {who} replied, but the program exited with code {code}. \
+             Go on with the reply? It starts: {reply}"
+        );
+        self.ask(self.find_agent_index(&run.agent), summary);
+    }
+
+    /// Your Y on a run that exited after its reply: it counts as a run that went well.
+    fn take_reply_anyway(&mut self) {
+        let Some((run, exited)) = self.take_exited_run() else {
+            return;
+        };
+        let who = self.speaker(&run.agent).name;
+        let note = format!("going on with {who}'s reply (exit {})", exited.code);
+        self.pipeline_log(self.find_agent_index(&run.agent), note);
+        self.take_reply(run, exited.reply);
+        self.ask_about_exited_run();
+    }
+
+    /// Your N on a run that exited after its reply: it failed, as its exit code says.
+    fn give_up_exited_run(&mut self) {
+        let Some((run, exited)) = self.take_exited_run() else {
+            return;
+        };
+        let why = format!("the program exited with code {}", exited.code);
+        self.give_up_run(&run, &why);
+        self.ask_about_exited_run();
+    }
+
+    fn take_exited_run(&mut self) -> Option<(Pending, ExitedAfterReply)> {
+        self.chain_changed = true;
+        self.chain.as_mut()?.take_exited_run()
     }
 
     /// Records what a reviewer answered in the run tagged `tag`. Other runs give no verdict.
@@ -4935,15 +5010,19 @@ impl App {
     /// Puts the chain's Y/N in the approval bar, with the stage's agent at the gate.
     fn ask_at_gate(&mut self, summary: String) {
         let Some(chain) = &self.chain else { return };
+        self.ask(self.stage_agent(chain.stage).ok(), summary);
+    }
+
+    /// Puts the chain's Y/N in the approval bar, with the agent `agent_idx` at the gate.
+    fn ask(&mut self, agent_idx: Option<usize>, summary: String) {
+        let Some(chain) = &self.chain else { return };
         // Ticket titles and reviews go into it.
         let summary = crate::sanitize::visible(&summary);
-        let i = chain.stage;
         let asked = Event::Asked {
-            stage: self.stages[i].name.clone(),
-            phase: chain.phase,
+            stage: self.stages[chain.stage].name.clone(),
+            phase: chain.asking(),
         };
         self.record_event(asked);
-        let agent_idx = self.stage_agent(i).ok();
         if let Some(idx) = agent_idx {
             self.agents[idx].is_alert = true;
             self.walk_agent(idx, Station::ApprovalGate);
@@ -4968,7 +5047,7 @@ impl App {
     /// Your Y or N on the chain's question, as [`GATE_ANSWERS`] says for its phase. A
     /// phase that asks nothing ignores it.
     fn gate_answered(&mut self, accepted: bool) {
-        let Some(phase) = self.chain.as_ref().map(|c| c.phase) else {
+        let Some(phase) = self.chain.as_ref().map(PipelineState::asking) else {
             return;
         };
         let answers = GATE_ANSWERS.iter().find(|a| a.phase == phase);
@@ -5098,6 +5177,8 @@ impl App {
         self.pipeline_log(None, format!("{name} failed: {why}"));
         self.push_notification(format!("Pipeline {name} failed: {}", first_line(&why)));
         self.cancel_chain_runs();
+        // Another run may have failed while you were asked about one.
+        self.withdraw_question();
         self.end_chain(Outcome::Failed);
     }
 
@@ -5120,12 +5201,17 @@ impl App {
 
     /// Takes back the question the chain waits on, if it asks one now.
     fn withdraw_question(&mut self) {
-        let phase = self.chain.as_ref().map(|c| c.phase);
-        if GATE_ANSWERS.iter().any(|a| Some(a.phase) == phase) {
+        if self.question_is_open() {
             let answer = Answered::Stopped;
             self.record_event(Event::Answered { answer });
             self.withdraw_approval(PIPELINE_GATE);
         }
+    }
+
+    /// Whether a question of the chain's is in the approval bar.
+    fn question_is_open(&self) -> bool {
+        let asks = |r: &ApprovalRequest| r.request_id.as_deref() == Some(PIPELINE_GATE);
+        self.approvals.iter().any(asks)
     }
 
     fn pipeline_status(&mut self) {
@@ -5149,6 +5235,10 @@ impl App {
 
     /// What the chain does now, after "is".
     fn doing(&self, chain: &PipelineState) -> String {
+        if let Some((run, _)) = chain.exited_run() {
+            let who = self.speaker(&run.agent).name;
+            return format!("waiting for you on how {who}'s run ended");
+        }
         let in_turn = self.flow() == Some(Flow::InTurn);
         if in_turn && matches!(chain.phase, Phase::Main | Phase::Hold) {
             shipping_status(chain, self.forge)
@@ -5623,25 +5713,40 @@ fn finished_note(rec: &RunRecord) -> String {
     format!("✗ failed{code}{why}")
 }
 
-/// The tag of a run that ended, whether it went well, and what it said.
-fn tagged_end(update: &RunUpdate) -> Option<(&str, bool, Option<String>)> {
-    match update {
-        RunUpdate::Finished(rec) => rec.tag.as_deref().map(|t| (t, rec.ok, last_words(rec))),
-        RunUpdate::Failed { tag, error, .. } => {
-            tag.as_deref().map(|t| (t, false, Some(error.clone())))
-        }
-        _ => None,
-    }
+/// How a run of the chain ended.
+enum RunEnd {
+    /// It went well, with this reply.
+    Done(String),
+    /// Its agent replied, but its program exited with a non-zero code: you decide.
+    Exited(ExitedAfterReply),
+    /// It failed or was cancelled, for this reason.
+    Failed(String),
 }
 
-fn last_words(rec: &RunRecord) -> Option<String> {
+/// The tag of a run that ended, and how.
+fn tagged_end(update: &RunUpdate) -> Option<(&str, RunEnd)> {
+    let (tag, end) = match update {
+        RunUpdate::Finished(rec) => (&rec.tag, run_end(rec)),
+        RunUpdate::Failed { tag, error, .. } => (tag, RunEnd::Failed(error.clone())),
+        _ => return None,
+    };
+    Some((tag.as_deref()?, end))
+}
+
+fn run_end(rec: &RunRecord) -> RunEnd {
     if rec.ok {
-        rec.result.clone()
-    } else if rec.cancelled {
-        Some("cancelled".to_string())
-    } else {
-        rec.error.clone().or(rec.result.clone())
+        return RunEnd::Done(rec.result.clone().unwrap_or_default());
     }
+    rec.exited_after_reply()
+        .map_or_else(|| RunEnd::Failed(why_failed(rec)), RunEnd::Exited)
+}
+
+fn why_failed(rec: &RunRecord) -> String {
+    if rec.cancelled {
+        return "cancelled".to_string();
+    }
+    let why = rec.error.clone().or(rec.result.clone());
+    why.unwrap_or_else(|| "no reason given".to_string())
 }
 
 /// `scroll` moved by `delta`, kept within `lines`.
@@ -6346,6 +6451,8 @@ role = "reviewer"
             cancelled: false,
             session_id: Some("s1".into()),
             exit_code: Some(0),
+            is_error: None,
+            subtype: None,
             result: Some("All done".into()),
             cost_usd: None,
             cost_estimated: false,
@@ -6356,7 +6463,7 @@ role = "reviewer"
             error: None,
             tag: None,
         };
-        app.apply_run_update(&RunUpdate::Finished(rec.clone()));
+        app.apply_run_update(&RunUpdate::Finished(Box::new(rec.clone())));
         assert_eq!(app.info[0].last_run, Some(rec));
         assert_eq!(app.logs.back().unwrap().agent, Some(0));
     }
@@ -7285,7 +7392,7 @@ role = "Ren"
     }
 
     fn finish(app: &mut App, agent: &str, tag: &str, ok: bool, text: &str) {
-        app.apply_run_update(&crate::dispatch::RunUpdate::Finished(
+        app.apply_run_update(&crate::dispatch::RunUpdate::Finished(Box::new(
             crate::dispatch::RunRecord {
                 v: 1,
                 agent: agent.into(),
@@ -7295,6 +7402,8 @@ role = "Ren"
                 cancelled: false,
                 session_id: None,
                 exit_code: Some(if ok { 0 } else { 1 }),
+                is_error: None,
+                subtype: None,
                 result: ok.then(|| text.to_string()),
                 cost_usd: None,
                 cost_estimated: false,
@@ -7305,7 +7414,7 @@ role = "Ren"
                 error: (!ok).then(|| text.to_string()),
                 tag: Some(tag.into()),
             },
-        ));
+        )));
     }
 
     /// A review that passes.
@@ -7692,7 +7801,7 @@ role = "Ren"
         let mut app = chain_app();
         command(&mut app, "/pipeline fix login");
         let tag = runs_asked(&mut app)[0].2.clone();
-        app.apply_run_update(&crate::dispatch::RunUpdate::Finished(
+        app.apply_run_update(&crate::dispatch::RunUpdate::Finished(Box::new(
             crate::dispatch::RunRecord {
                 v: 1,
                 agent: "dev".into(),
@@ -7702,6 +7811,8 @@ role = "Ren"
                 cancelled: true,
                 session_id: None,
                 exit_code: None,
+                is_error: None,
+                subtype: None,
                 result: None,
                 cost_usd: None,
                 cost_estimated: false,
@@ -7712,7 +7823,7 @@ role = "Ren"
                 error: None,
                 tag: Some(tag),
             },
-        ));
+        )));
         assert_eq!(statuses(&app)[0], Failed);
         assert!(
             app.last_log().contains("Mina's run failed: cancelled"),
@@ -7727,7 +7838,7 @@ role = "Ren"
         command(&mut app, "/pipeline fix login");
         let tag = runs_asked(&mut app)[0].2.clone();
         finish(&mut app, "dev", "pipeline:0:999", true, "stale");
-        app.apply_run_update(&crate::dispatch::RunUpdate::Finished(
+        app.apply_run_update(&crate::dispatch::RunUpdate::Finished(Box::new(
             crate::dispatch::RunRecord {
                 v: 1,
                 agent: "dev".into(),
@@ -7737,6 +7848,8 @@ role = "Ren"
                 cancelled: false,
                 session_id: None,
                 exit_code: Some(0),
+                is_error: None,
+                subtype: None,
                 result: Some("other".into()),
                 cost_usd: None,
                 cost_estimated: false,
@@ -7747,7 +7860,7 @@ role = "Ren"
                 error: None,
                 tag: None,
             },
-        ));
+        )));
         assert_eq!(app.chain.as_ref().unwrap().phase, Phase::Main);
         finish(&mut app, "dev", &tag, true, "Spec.");
         assert_eq!(app.chain.as_ref().unwrap().phase, Phase::Review);
@@ -8573,6 +8686,223 @@ role = "qa"
             let saved = serde_json::to_string(&saved).unwrap();
             assert!(!saved.contains("unshipped"), "{saved}");
             assert!(!saved.contains("ship_error"), "{saved}");
+        }
+    }
+
+    /// Ends a run with a reply its harness reported as a success, and exit code 1.
+    fn reply_and_exit(app: &mut App, agent: &str, tag: &str, text: &str) {
+        end_with_exit_1(app, agent, tag, text, false);
+    }
+
+    fn end_with_exit_1(app: &mut App, agent: &str, tag: &str, text: &str, is_error: bool) {
+        let rec = serde_json::json!({
+            "v": 1, "agent": agent, "prompt": "", "ok": false, "exit_code": 1,
+            "is_error": is_error, "subtype": "success", "result": text, "tag": tag,
+            "error": "[claude-code:unrecognized_model]",
+        });
+        let rec = serde_json::from_value(rec).unwrap();
+        app.apply_run_update(&crate::dispatch::RunUpdate::Finished(Box::new(rec)));
+    }
+
+    #[test]
+    fn a_run_that_exited_after_its_reply_asks_and_your_y_reviews_and_ships_its_work() {
+        let mut app = ship_app();
+        let work = up_to_first_ticket(&mut app);
+        reply_and_exit(&mut app, "dev", &work.2, "Login fixed.\nAll of it.");
+        assert_eq!(statuses(&app), [Done, Active, Pending]);
+        assert_eq!(
+            app.current_approval().unwrap().summary,
+            "Pipeline: #9 Fix login: Mina replied, but the program exited with code 1. \
+             Go on with the reply? It starts: Login fixed."
+        );
+        assert!(app.take_run_actions().is_empty(), "not before you answer");
+        command(&mut app, "/pipeline");
+        let status = "is waiting for you on how Mina's run ended";
+        assert!(app.last_log().contains(status), "{}", app.last_log());
+
+        app.approve(true);
+        assert_eq!(app.approval_count(), 0);
+        let review = runs_asked(&mut app);
+        assert!(review[0].1.contains("All of it."), "the whole reply");
+        // The same for its review: the verdict in the reply counts.
+        reply_and_exit(&mut app, "sec", &review[0].2, PASS);
+        assert!(git_asked(&mut app).is_empty());
+        app.approve(true);
+        assert_eq!(ship_asked(&mut app).1.ticket, "#9");
+    }
+
+    #[test]
+    fn your_y_on_any_run_of_the_loop_goes_on_as_if_it_had_exited_with_0() {
+        let replies = [
+            ("dev", "Done."),
+            ("sec", "Too slow.\nVerdict: block"),
+            ("dev", "Faster now."),
+            ("sec", "A typo.\nVerdict: pass with nits"),
+            ("dev", "Typo fixed."),
+            ("sec", PASS),
+            ("qa", "Tested."),
+        ];
+        // The runs started and what the pipeline recorded, but for the question itself.
+        let loop_with_exit_at = |exits: Option<usize>| {
+            let mut app = loop_app(r#"["security"]"#, "nit_round = true");
+            command(&mut app, "/pipeline add login");
+            let mut asked = Vec::new();
+            for (i, (agent, text)) in replies.into_iter().enumerate() {
+                let runs = runs_asked(&mut app);
+                assert_eq!(runs.len(), 1, "{exits:?} {i}");
+                if exits == Some(i) {
+                    reply_and_exit(&mut app, agent, &runs[0].2, text);
+                    assert_eq!(app.approval_count(), 1, "{i}");
+                    app.approve(true);
+                } else {
+                    finish(&mut app, agent, &runs[0].2, true, text);
+                }
+                asked.extend(runs.into_iter().map(|(agent, prompt, _)| (agent, prompt)));
+            }
+            assert!(app.chain.is_none(), "{exits:?}");
+            let mut story = story(&mut app);
+            story.retain(|s| !s.ends_with(" Exited") && s != "answered Yes");
+            (asked, story, statuses(&app))
+        };
+        let straight = loop_with_exit_at(None);
+        for i in 0..replies.len() {
+            assert_eq!(loop_with_exit_at(Some(i)), straight, "at run {i}");
+        }
+    }
+
+    #[test]
+    fn your_n_on_a_run_that_exited_after_its_reply_fails_the_stage() {
+        let mut app = at_exited();
+        app.approve(false);
+        assert!(app.chain.is_none());
+        assert_eq!(statuses(&app), [Failed, Pending]);
+        assert!(has_log(
+            &app,
+            "[Pipeline] build failed: Mina's run failed: the program exited with code 1"
+        ));
+        assert!(app.take_run_actions().is_empty());
+    }
+
+    #[test]
+    fn a_usage_limit_fails_the_stage_without_a_question() {
+        let mut app = loop_app(r#"["security"]"#, "");
+        command(&mut app, "/pipeline add login");
+        let work = runs_asked(&mut app);
+        let limit = "You've hit your 5-hour limit";
+        end_with_exit_1(&mut app, "dev", &work[0].2, limit, true);
+        assert_eq!(app.approval_count(), 0);
+        assert_eq!(statuses(&app), [Failed, Pending]);
+    }
+
+    #[test]
+    fn a_restart_asks_again_about_a_run_that_exited_after_its_reply_and_starts_nothing() {
+        /// A new app, and how one gets to a work run, whose tag it gives.
+        type UpToWork = (fn() -> App, fn(&mut App) -> String);
+        let apps: [UpToWork; 2] = [
+            (gated_app, |app| {
+                command(app, "/pipeline add login");
+                runs_asked(app)[0].2.clone()
+            }),
+            (ship_app, |app| up_to_first_ticket(app).2),
+        ];
+        for (i, (new_app, up_to_work)) in apps.into_iter().enumerate() {
+            let mut app = new_app();
+            let work = up_to_work(&mut app);
+            reply_and_exit(&mut app, "dev", &work, "Done.");
+            let question = app.current_approval().unwrap().summary.clone();
+
+            let mut app = restarted(&mut app, new_app, &format!("exited-{i}"));
+            assert_eq!(app.approval_count(), 1);
+            assert_eq!(app.current_approval().unwrap().summary, question);
+            assert!(app.take_run_actions().is_empty(), "the work isn't redone");
+            app.approve(true);
+            assert_eq!(runs_asked(&mut app)[0].0, "sec", "its review is next");
+            let saved = app.take_chain_change().unwrap().unwrap();
+            let saved = serde_json::to_string(&saved).unwrap();
+            assert!(!saved.contains("exited"), "{saved}");
+        }
+    }
+
+    #[test]
+    fn two_runs_that_exited_after_their_replies_are_asked_about_one_at_a_time() {
+        let new_app = || loop_app(r#"["security", "qa"]"#, "");
+        let start = || {
+            let mut app = new_app();
+            command(&mut app, "/pipeline add login");
+            step(&mut app, "dev", "Done.");
+            let runs = runs_asked(&mut app);
+            // The one asked second exits first.
+            reply_and_exit(&mut app, "qa", &runs[1].2, PASS);
+            (app, runs[0].2.clone())
+        };
+        let about = |app: &App, who: &str| {
+            assert_eq!(app.approval_count(), 1);
+            let summary = &app.current_approval().unwrap().summary;
+            assert!(summary.contains(&format!("{who} replied")), "{summary}");
+        };
+        let (mut app, kai) = start();
+        about(&app, "Ren");
+        reply_and_exit(&mut app, "sec", &kai, PASS);
+        about(&app, "Ren");
+        let mut app = restarted(&mut app, new_app, "exited-two");
+        about(&app, "Ren");
+        app.approve(true);
+        about(&app, "Kai");
+        assert!(runs_asked(&mut app).is_empty(), "Kai's review isn't in yet");
+        app.approve(true);
+        assert_eq!(app.approval_count(), 0);
+        assert_eq!(runs_asked(&mut app)[0].0, "qa", "the next stage");
+
+        // A restart starts the review that was still out again, next to the question.
+        let (mut app, _) = start();
+        let mut app = restarted(&mut app, new_app, "exited-one-out");
+        about(&app, "Ren");
+        step(&mut app, "sec", PASS);
+        about(&app, "Ren");
+        app.approve(true);
+        assert_eq!(runs_asked(&mut app)[0].0, "qa", "the next stage");
+
+        // Another run that fails ends the stage, and takes the question back.
+        let (mut app, kai) = start();
+        story(&mut app);
+        finish(&mut app, "sec", &kai, false, "no credit");
+        assert_eq!(app.approval_count(), 0);
+        assert_eq!(story(&mut app), ["answered Stopped", "ended Failed"]);
+    }
+
+    #[test]
+    fn in_a_pool_a_run_that_exited_after_its_reply_holds_up_only_its_ticket() {
+        for accept in [true, false] {
+            let mut app = pool_app("");
+            let list = up_to_tickets(&mut app);
+            let tickets = vec![ticket(1, "A"), ticket(2, "B"), ticket(3, "C")];
+            app.apply_ticket_list(&list, Ok(tickets.into()));
+            ready_all(&mut app);
+            let runs = runs_with_folders(&mut app);
+            reply_and_exit(&mut app, "kai", &run_of(&runs, "kai").0, "Did B.");
+            assert_eq!(app.approval_count(), 1);
+            assert!(app.take_run_actions().is_empty(), "#3 waits for an agent");
+
+            // Mina's ticket goes on to its review meanwhile.
+            finish(&mut app, "dev", &run_of(&runs, "dev").0, true, "Did A.");
+            let review = runs_with_folders(&mut app);
+            finish(&mut app, "rev", &run_of(&review, "rev").0, true, PASS);
+            assert_eq!(app.approval_count(), 1);
+            assert_eq!(ready_all(&mut app), [3], "Mina is free for it");
+            runs_with_folders(&mut app);
+
+            app.approve(accept);
+            let next: Vec<_> = runs_asked(&mut app).into_iter().map(|r| r.0).collect();
+            let failed = app.ticket(2).unwrap().failed.clone();
+            if accept {
+                assert_eq!(next, ["rev"]);
+                assert_eq!(failed, None);
+            } else {
+                assert!(next.is_empty(), "{next:?}");
+                let why = "Kai's run failed: the program exited with code 1";
+                assert_eq!(failed.as_deref(), Some(why));
+            }
+            assert!(app.chain.is_some(), "#3 is still out");
         }
     }
 
@@ -13443,6 +13773,7 @@ reviewers = ["ren", "tara"]
             kind: None,
             ticket: None,
             folder: None,
+            exited: None,
         });
         let mut app = loop_app(r#"["security"]"#, "");
         app.resume_pipeline(old);
@@ -13534,7 +13865,7 @@ harness = "claude"
             r#"{"request_id":"req_b","agent":"dev-claude","approval":"Push"}"#,
         ));
         assert_eq!(app.approval_count(), 2);
-        app.apply_run_update(&RunUpdate::Finished(RunRecord {
+        app.apply_run_update(&RunUpdate::Finished(Box::new(RunRecord {
             v: 1,
             agent: "dev-claude".into(),
             run_id: Some("dev-claude-1".into()),
@@ -13543,6 +13874,8 @@ harness = "claude"
             cancelled: true,
             session_id: None,
             exit_code: None,
+            is_error: None,
+            subtype: None,
             result: None,
             cost_usd: None,
             cost_estimated: false,
@@ -13552,7 +13885,7 @@ harness = "claude"
             queued_ms: None,
             error: None,
             tag: None,
-        }));
+        })));
         assert_eq!(
             app.approval_count(),
             1,
@@ -13566,7 +13899,7 @@ harness = "claude"
         use crate::dispatch::{RunRecord, RunUpdate};
         let mut app = team();
         let rec = |ok, cancelled, result: Option<&str>, error: Option<&str>| {
-            RunUpdate::Finished(RunRecord {
+            RunUpdate::Finished(Box::new(RunRecord {
                 v: 1,
                 agent: "dev-claude".into(),
                 run_id: None,
@@ -13575,6 +13908,8 @@ harness = "claude"
                 cancelled,
                 session_id: Some("s1".into()),
                 exit_code: Some(if ok { 0 } else { 2 }),
+                is_error: None,
+                subtype: None,
                 result: result.map(String::from),
                 cost_usd: None,
                 cost_estimated: false,
@@ -13584,7 +13919,7 @@ harness = "claude"
                 queued_ms: None,
                 error: error.map(String::from),
                 tag: None,
-            })
+            }))
         };
         let mut log = |u: RunUpdate| {
             app.apply_run_update(&u);
@@ -14259,6 +14594,8 @@ harness = "claude"
             cancelled: false,
             session_id: None,
             exit_code: Some(0),
+            is_error: None,
+            subtype: None,
             result: None,
             cost_usd,
             cost_estimated: false,
@@ -14269,7 +14606,7 @@ harness = "claude"
             error: None,
             tag: None,
         };
-        (app, RunUpdate::Finished(rec))
+        (app, RunUpdate::Finished(Box::new(rec)))
     }
 
     fn costs(cost: Cost) -> RunUpdate {
@@ -14663,7 +15000,8 @@ harness = "claude"
     /// Each kind of question a pipeline asks, just opened, with how your N ends the pipeline
     /// (`None`: it goes on) and an app like it.
     type Question = (fn() -> App, fn() -> App, Phase, Option<Outcome>);
-    const QUESTIONS: [Question; 8] = [
+    const QUESTIONS: [Question; 9] = [
+        (at_exited, gated_app, Phase::Exited, Some(Outcome::Failed)),
         (at_gate, gated_app, Phase::Gate, Some(Outcome::Stopped)),
         (at_hold, gated_app, Phase::Hold, Some(Outcome::Stopped)),
         (at_conflict, pool, Phase::Hold, Some(Outcome::Stopped)),
@@ -14717,6 +15055,14 @@ harness = "claude"
 
     fn at_gate() -> App {
         reviewed_with(PASS)
+    }
+
+    fn at_exited() -> App {
+        let mut app = gated_app();
+        command(&mut app, "/pipeline add login");
+        let work = runs_asked(&mut app);
+        reply_and_exit(&mut app, "dev", &work[0].2, "Done.");
+        app
     }
 
     fn at_hold() -> App {
