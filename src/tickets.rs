@@ -1,8 +1,7 @@
 //! Lists the tickets a `per_ticket` pipeline stage works through (#33): the project's open
 //! issues labelled `ready-for-agent`, on GitHub through `gh` and on GitLab through
-//! [`crate::gitlab`]. On GitHub, when the chain's input names an
-//! issue none of them covers, it also looks that issue up, to say why it can't be worked
-//! (#165, decided by [`crate::guards`]). With `tickets = "local"` it lists ticket files instead,
+//! [`crate::gitlab`]. When the chain's input names an issue none of them covers, it also looks
+//! that issue up, to say why it can't be worked (#165, decided by [`crate::guards`]). With `tickets = "local"` it lists ticket files instead,
 //! which [`crate::plans`] reads.
 //!
 //! The app core never runs either. It asks for a list with
@@ -18,7 +17,7 @@ use serde::Deserialize;
 
 use crate::app::first_line;
 use crate::forge::Forge;
-use crate::guards::{OPEN_LIMIT, OpenIssue, Record, Skip};
+use crate::guards::{Decision, OPEN_LIMIT, OpenIssue, Record, Skip};
 use crate::issues::parents_of;
 use crate::pipeline::{OpenBlockers, Ticket, choose_tickets, without_tickets};
 use crate::ship::Tools;
@@ -110,25 +109,33 @@ pub fn list_tickets(
     project: &Path,
     named: &BTreeSet<u64>,
 ) -> Result<TicketList, String> {
-    let mut tickets = list_ready(gh, project)?;
-    let missing = without_tickets(named, &choose_tickets(tickets.clone(), named));
-    if missing.is_empty() {
-        return Ok(TicketList {
-            tickets,
-            ..TicketList::default()
-        });
-    }
-    let decision = look_up(gh, project, &missing);
-    tickets.extend(decision.tickets);
-    Ok(TicketList {
-        tickets,
+    let look_up = |missing: &[u64]| look_up(gh, project, missing);
+    Ok(with_named(list_ready(gh, project)?, named, look_up))
+}
+
+/// The `ready` tickets, plus what `look_up` decides about each of the `named` issues that none of
+/// them is or belongs to. It isn't asked when there is none.
+pub(crate) fn with_named(
+    mut ready: Vec<Ticket>,
+    named: &BTreeSet<u64>,
+    look_up: impl FnOnce(&[u64]) -> Decision,
+) -> TicketList {
+    let missing = without_tickets(named, &choose_tickets(ready.clone(), named));
+    let decision = if missing.is_empty() {
+        Decision::default()
+    } else {
+        look_up(&missing)
+    };
+    ready.extend(decision.tickets);
+    TicketList {
+        tickets: ready,
         skips: decision.skips,
         ..TicketList::default()
-    })
+    }
 }
 
 /// What the guards decide about the `missing` issues, from what `gh` says about them.
-fn look_up(gh: &Path, project: &Path, missing: &[u64]) -> crate::guards::Decision {
+fn look_up(gh: &Path, project: &Path, missing: &[u64]) -> Decision {
     let open = match list_open(gh, project) {
         Ok(open) => open,
         Err(e) => {
@@ -136,7 +143,7 @@ fn look_up(gh: &Path, project: &Path, missing: &[u64]) -> crate::guards::Decisio
                 number,
                 reason: e.about_list(number),
             };
-            return crate::guards::Decision {
+            return Decision {
                 tickets: Vec::new(),
                 skips: missing.iter().copied().map(skip).collect(),
             };

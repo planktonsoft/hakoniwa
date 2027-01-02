@@ -3839,7 +3839,7 @@ ship = true
             assert!(calls.lines().any(|l| l == unlabel), "{calls}");
         }
         // The epic both are in isn't issue 9, which was named and has no ready ticket.
-        let refused = "[warn] tdd: #9 isn't an open issue labelled ready-for-agent";
+        let refused = "[warn] tdd: #9 wasn't found";
         let warned = app.logs.iter().any(|l| l.text.contains(refused));
         assert!(warned, "{:?}", app.logs);
         assert_speaks_gitlab(&app, &prompts, &calls);

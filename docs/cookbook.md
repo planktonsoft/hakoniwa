@@ -340,7 +340,9 @@ Leave `tickets` out, and a `per_ticket` stage on a GitLab project works its open
 
 5. Run it: `/pipeline let people reset their password`. For issues you already have, name them or paste a link: `/pipeline --from tdd https://gitlab.com/you/app/-/issues/67` works #67 and the labelled issues filed under it. `/work_items/67` links work too.
 
-Three things differ from GitHub. A named issue without the label is refused instead of asked about. Hakoniwa can't tell what blocks an issue, so it works every labelled one and warns. And an issue belongs to a parent only if its description says so.
+Name an issue that isn't labelled, and Hakoniwa asks whether to work it anyway, as on GitHub, or says why it can't be worked.
+
+Two things differ from GitHub. Hakoniwa doesn't read what blocks a labelled issue, so it works every one and warns. And an issue belongs to a parent only if its description says so.
 
 ### A cross-functional team
 
@@ -446,7 +448,7 @@ It exits 0 on `Y`, 2 on `N`, and 3 when nobody answered. Every event field is in
 | The approval bar asks `couldn't open its pull request: … Try again?` | The ticket is done and reviewed, but git or `gh` failed. Press `v` for the whole reason. Wait out a rate limit, or put the cause right, then press `Y`: only the ship step is repeated. You can also quit and answer after a restart. `N` ends the pipeline, and running it again works the ticket again. |
 | The approval bar asks `… replied, but the program exited with code 1. Go on with the reply?` | The agent finished and its harness reported no error, but its program exited with a non-zero code. Read the reply in its output, and look at its changes. `Y` goes on with its reviews and shipping; `N` fails the run. |
 | `couldn't open its merge request: couldn't find 'glab': …` | Install [`glab`](https://gitlab.com/gitlab-org/cli), or set `HAKONIWA_GLAB_BIN` and start Hakoniwa again. For `glab mr … failed: …`, check that `glab mr list` works in the project folder (`glab auth login` first, with `--hostname` for a GitLab of your own). Then press `Y`: only the ship step is repeated. |
-| `… isn't an open issue labelled ready-for-agent …` on a GitLab project | Label the issue `ready-for-agent`, or reopen it, then press `Y` or run `/pipeline` again. |
+| `couldn't look up #67: …` or `couldn't tell #67's …` on a GitLab project | Check that `glab api graphql -f query='{ currentUser { username } }'` works in the project folder. When it says `GitLab found no such project`, update `glab`: older ones can't fill in the project's path. Or label the issue `ready-for-agent`, which needs no look-up. Then press `Y` or run `/pipeline` again. |
 | `studio.tickets = "github" can't be used, as the project is on GitLab` at startup | Leave `tickets` out to work its GitLab issues, or set `"local"`. If the project isn't on GitLab, set `forge = "github"`. |
 | A `ship` stage fails with `couldn't tell origin's default branch` | Run `git remote set-head origin --auto` in the agent's folder. |
 | The approval bar says `found nothing to work for #67: …` | Each reason says what to fix: label the issue `ready-for-agent`, name its tickets instead of a spec that has sub-issues, or unblock it. `… wasn't in the ready list; try again` means it was labelled meanwhile, or the ready list hit its limit of 200. Then press `Y` to list again. |

@@ -6,6 +6,10 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+### Added
+
+- On a GitLab project, naming an issue without the `ready-for-agent` label works as on GitHub. Hakoniwa looks it up with `glab` and asks whether to work it anyway, or says why it can't be worked: it is closed, blocked, labelled `wontfix`, `needs-info` or `ready-for-human`, or has child items or issues filed under it. It was always refused before. When `glab` fails or GitLab's answer lacks a part, the issue is refused with that reason. Shipping such an issue leaves its labels alone (#169).
+
 ## [0.12.0] - 2027-01-02
 
 Hakoniwa now works with GitLab. This is new, and was tested only with a stand-in for `glab`, not yet on a real GitLab project: try it on a small one first.

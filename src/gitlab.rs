@@ -1,17 +1,18 @@
 //! Works with a project on GitLab through `glab`: what [`crate::tickets`] and [`crate::ship`] ask
 //! of `gh` on GitHub.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Deserialize;
 
-use crate::guards::Skip;
-use crate::pipeline::{Ticket, choose_tickets, without_tickets};
+use crate::app::first_line;
+use crate::guards::{Decision, OpenIssue, Record, Skip, decide};
+use crate::pipeline::Ticket;
 use crate::ship::ShipRequest;
-use crate::tickets::{READY_LABEL, TicketList};
+use crate::tickets::{READY_LABEL, TicketList, with_named};
 
 /// Overrides the `glab` program Hakoniwa works a GitLab project with.
 pub const GLAB_BIN_ENV: &str = "HAKONIWA_GLAB_BIN";
@@ -27,94 +28,325 @@ const PER_PAGE: usize = 100;
 /// that never runs out of them.
 const MAX_PAGES: usize = 20;
 
-/// The ticket list a stage is given: the ready issues, with a refusal of each `named` one that
-/// none of them is or belongs to. Unlike on GitHub, that one is never looked up.
+/// The ticket list a stage is given: the ready issues, plus what the guards decided about each
+/// of the `named` ones that none of them is or belongs to. Only a failed ready list is an error:
+/// a failed look-up skips the issues it concerns.
 pub fn list_tickets(
     glab: &Path,
     project: &Path,
     named: &BTreeSet<u64>,
 ) -> Result<TicketList, String> {
-    let tickets = list_ready(glab, project)?;
-    let missing = without_tickets(named, &choose_tickets(tickets.clone(), named));
-    Ok(TicketList {
-        tickets,
-        skips: missing.into_iter().map(refused).collect(),
-        ..TicketList::default()
-    })
+    let look_up = |missing: &[u64]| look_up(glab, project, missing);
+    Ok(with_named(list_ready(glab, project)?, named, look_up))
 }
 
-/// The refusal of issue `number`, which has no ready ticket.
-fn refused(number: u64) -> Skip {
-    Skip {
-        number,
-        reason: format!(
-            "#{number} isn't an open issue labelled {READY_LABEL} and no such issue is filed \
-             under it: on GitLab, Hakoniwa works only labelled ones"
-        ),
+/// What the guards decide about the `missing` issues, from what `glab` says about them.
+fn look_up(glab: &Path, project: &Path, missing: &[u64]) -> Decision {
+    let mut asked = Asked::about(glab, project, missing);
+    let mut decision = asked.decide();
+    // Every open issue is read only when one of these may still be worked: that takes a call
+    // for each page.
+    if !decision.tickets.is_empty() {
+        decision = match list_open(glab, project) {
+            Ok(open) => {
+                asked.open.extend(open);
+                asked.decide()
+            }
+            Err(e) => without_children_known(decision, &e),
+        };
     }
+    decision.skips.extend(asked.refused);
+    decision.skips.sort_by_key(|s| s.number);
+    decision
 }
 
-/// Every open `ready-for-agent` issue of the project, once each. The list ends at an empty page,
-/// not at a short one: GitLab leaves out of a page the issues you may not see. A list that goes
-/// on past `MAX_PAGES` is an error: working part of a backlog would look like working all of it.
-fn list_ready(glab: &Path, project: &Path) -> Result<Vec<Ticket>, String> {
-    let mut tickets = Vec::new();
-    // One page more than is worked, to see that nothing is on it.
-    for page in 1..=MAX_PAGES + 1 {
-        let found = list_page(glab, project, page)?;
-        if found.is_empty() {
-            return Ok(without_repeats(tickets));
+/// What GitLab said about the issues asked about.
+#[derive(Default)]
+struct Asked {
+    /// The open ones, and later every other open issue after them.
+    open: Vec<OpenIssue>,
+    /// What else it said about each open one.
+    records: BTreeMap<u64, Result<Record, String>>,
+    /// Those its answer alone keeps from being worked.
+    refused: Vec<Skip>,
+}
+
+impl Asked {
+    /// Asks about each of the `missing` issues.
+    fn about(glab: &Path, project: &Path, missing: &[u64]) -> Self {
+        let mut asked = Self::default();
+        for &number in missing {
+            match ask_about(glab, project, number) {
+                Ok((issue, record)) => {
+                    asked.records.insert(number, Ok(record));
+                    asked.open.push(issue);
+                }
+                Err(reason) => asked.refused.push(Skip { number, reason }),
+            }
         }
-        tickets.extend(found);
+        asked
     }
-    Err(format!(
-        "glab issue list still gave {READY_LABEL} issues after {MAX_PAGES} pages of {PER_PAGE}, \
-         too many to work: take the label off some"
-    ))
+
+    /// What the guards decide about the open ones, from what is known so far.
+    fn decide(&self) -> Decision {
+        let numbers: Vec<u64> = self.records.keys().copied().collect();
+        // A list that is cut short never gets here: `list_open` fails then.
+        decide(&numbers, &self.open, false, &self.records)
+    }
 }
 
-/// One page of the open `ready-for-agent` issues.
-fn list_page(glab: &Path, project: &Path, page: usize) -> Result<Vec<Ticket>, String> {
+/// `decision` with its tickets refused, as listing the open issues failed with `error`: one of
+/// them may name such a ticket as its parent.
+fn without_children_known(decision: Decision, error: &str) -> Decision {
+    let refused = decision.tickets.iter().map(|t| Skip {
+        number: t.number,
+        reason: format!(
+            "couldn't list the open issues to check #{}: {}",
+            t.number,
+            first_line(error)
+        ),
+    });
+    Decision {
+        skips: decision.skips.iter().cloned().chain(refused).collect(),
+        tickets: Vec::new(),
+    }
+}
+
+/// Asks for issue `n`. An issue is a work item to GitLab, and only this API tells whether it has
+/// child items or is blocked.
+fn question(n: u64) -> String {
+    format!(
+        "query=query($path: ID!) {{ project(fullPath: $path) {{ workItems(iid: \"{n}\") {{ nodes {{ \
+         state title widgets {{ \
+         ... on WorkItemWidgetDescription {{ description }} \
+         ... on WorkItemWidgetHierarchy {{ hasChildren }} \
+         ... on WorkItemWidgetLinkedItems {{ blocked blockedByCount }} \
+         ... on WorkItemWidgetLabels {{ labels {{ nodes {{ title }} }} }} \
+         }} }} }} }} }}"
+    )
+}
+
+/// What GitLab says about issue `n` when it is open and has no child items, or why it can't be
+/// worked.
+fn ask_about(glab: &Path, project: &Path, n: u64) -> Result<(OpenIssue, Record), String> {
+    // `glab` puts the path of the folder's project in for `:fullpath`.
+    let args = ["-f", &question(n), "-F", "path=:fullpath"];
+    let json = run(glab, project, ["api", "graphql"], &args)
+        .map_err(|e| format!("couldn't look up #{n}: {}", first_line(&e)))?;
+    parse_answer(n, &json)
+}
+
+/// The answer to [`question`] `n`. A part that is missing is a reason too: without it, nobody
+/// knows that the issue may be worked.
+fn parse_answer(n: u64, json: &str) -> Result<(OpenIssue, Record), String> {
+    let item = without_children(n, open_item(n, json)?)?;
+    let issue = OpenIssue {
+        number: n,
+        body: item.widget(|w| w.description.clone()).unwrap_or_default(),
+        labels: item.part(n, "labels", Widget::label_names)?,
+        title: item.title.clone(),
+        parent: None,
+    };
+    let record = Record {
+        pull_request: false,
+        sub_issues: Some(0),
+        blocked_by: Some(item.part(n, "blockers", Widget::open_blockers)?),
+    };
+    Ok((issue, record))
+}
+
+/// The open work item in the answer to [`question`] `n`.
+fn open_item(n: u64, json: &str) -> Result<WorkItem, String> {
+    let item = parse_item(n, json)?;
+    if item.state == "OPEN" {
+        Ok(item)
+    } else {
+        Err(format!("#{n} is {}", item.state.to_lowercase()))
+    }
+}
+
+/// `item` when it has no child items, open or closed.
+fn without_children(n: u64, item: WorkItem) -> Result<WorkItem, String> {
+    if item.part(n, "child items", |w| w.has_children)? {
+        Err(format!("#{n} has or had child items"))
+    } else {
+        Ok(item)
+    }
+}
+
+/// The one work item in the answer to [`question`] `n`.
+fn parse_item(n: u64, json: &str) -> Result<WorkItem, String> {
+    let answer: Answer = serde_json::from_str(json)
+        .map_err(|e| format!("couldn't read GitLab's answer about #{n}: {e}"))?;
+    // An older `glab` escapes the `/` in the path, so GitLab finds no such project.
+    let project = answer.data.project.ok_or_else(|| {
+        format!(
+            "couldn't look up #{n}: GitLab found no such project (an older glab may need an update)"
+        )
+    })?;
+    let item = project.work_items.nodes.into_iter().next();
+    item.ok_or_else(|| format!("#{n} wasn't found"))
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    data: Data,
+}
+
+#[derive(Deserialize)]
+struct Data {
+    project: Option<Project>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Project {
+    work_items: Nodes<WorkItem>,
+}
+
+#[derive(Deserialize)]
+struct Nodes<T> {
+    nodes: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct WorkItem {
+    state: String,
+    title: String,
+    widgets: Vec<Widget>,
+}
+
+impl WorkItem {
+    /// What the first widget that has it says.
+    fn widget<T>(&self, read: impl Fn(&Widget) -> Option<T>) -> Option<T> {
+        self.widgets.iter().find_map(read)
+    }
+
+    /// The same for what must be known about issue `n`, which is called `name`.
+    fn part<T>(
+        &self,
+        n: u64,
+        name: &str,
+        read: impl Fn(&Widget) -> Option<T>,
+    ) -> Result<T, String> {
+        self.widget(read)
+            .ok_or_else(|| format!("couldn't tell #{n}'s {name}: GitLab's answer has none"))
+    }
+}
+
+/// One part of a work item. Each kind has only its own fields, and the others come as `{}`.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Widget {
+    description: Option<String>,
+    has_children: Option<bool>,
+    blocked: Option<bool>,
+    blocked_by_count: Option<u64>,
+    labels: Option<Nodes<Label>>,
+}
+
+#[derive(Deserialize)]
+struct Label {
+    title: String,
+}
+
+impl Widget {
+    fn label_names(&self) -> Option<Vec<String>> {
+        let labels = self.labels.as_ref()?;
+        Some(labels.nodes.iter().map(|l| l.title.clone()).collect())
+    }
+
+    /// How many open items block it. GitLab counts no closed one.
+    fn open_blockers(&self) -> Option<u64> {
+        let count = self.blocked_by_count?;
+        // It is blocked when either says so.
+        Some(count.max(self.blocked?.into()))
+    }
+}
+
+/// Every open `ready-for-agent` issue of the project, once each. A list that goes on past
+/// `MAX_PAGES` is an error: working part of a backlog would look like working all of it.
+fn list_ready(glab: &Path, project: &Path) -> Result<Vec<Ticket>, String> {
+    let issues = list_pages(glab, project, &["--label", READY_LABEL])?.ok_or_else(|| {
+        format!(
+            "glab issue list still gave {READY_LABEL} issues after {MAX_PAGES} pages of \
+             {PER_PAGE}, too many to work: take the label off some"
+        )
+    })?;
+    Ok(without_repeats(issues.into_iter().map(ticket).collect()))
+}
+
+/// Every open issue of the project.
+fn list_open(glab: &Path, project: &Path) -> Result<Vec<OpenIssue>, String> {
+    let issues = list_pages(glab, project, &[])?.ok_or_else(|| {
+        format!("there are more than {MAX_PAGES} pages of {PER_PAGE}, too many to read")
+    })?;
+    Ok(issues.into_iter().map(open_issue).collect())
+}
+
+/// The open issues on every page that `filter` lets through, or `None` when they go on past
+/// `MAX_PAGES`. They end at an empty page, not at a short one: GitLab leaves out of a page the
+/// issues you may not see.
+fn list_pages(glab: &Path, project: &Path, filter: &[&str]) -> Result<Option<Vec<Issue>>, String> {
+    let mut issues = Vec::new();
+    // One page more than is taken, to see that nothing is on it.
+    for page in 1..=MAX_PAGES + 1 {
+        let found = list_page(glab, project, filter, page)?;
+        if found.is_empty() {
+            return Ok(Some(issues));
+        }
+        issues.extend(found);
+    }
+    Ok(None)
+}
+
+/// One page of the open issues that `filter` lets through.
+fn list_page(
+    glab: &Path,
+    project: &Path,
+    filter: &[&str],
+    page: usize,
+) -> Result<Vec<Issue>, String> {
     let (per_page, page) = (PER_PAGE.to_string(), page.to_string());
     // Open is the default. For this command `-F` isn't the JSON flag it is for `glab mr list`.
-    let args = [
-        "--label",
-        READY_LABEL,
-        "-O",
-        "json",
-        "--per-page",
-        &per_page,
-        "--page",
-        &page,
-    ];
-    let json = run(glab, project, ["issue", "list"], &args)?;
-    parse_issues(&json).map_err(|e| format!("couldn't read page {page} of glab's issue list: {e}"))
+    let rest = ["-O", "json", "--per-page", &per_page, "--page", &page];
+    let json = run(glab, project, ["issue", "list"], &[filter, &rest].concat())?;
+    serde_json::from_str(&json)
+        .map_err(|e| format!("couldn't read page {page} of glab's issue list: {e}"))
 }
 
-/// `glab issue list -O json` output.
-fn parse_issues(json: &str) -> Result<Vec<Ticket>, serde_json::Error> {
-    // An issue's epic is left out on purpose: epics are numbered per group, so its number would
-    // be another issue's here.
-    #[derive(Deserialize)]
-    struct Issue {
-        iid: u64,
-        title: String,
-        /// `null` for an issue without one.
-        #[serde(default)]
-        description: Option<String>,
+/// An issue in `glab issue list -O json`. Its epic is left out on purpose: epics are numbered
+/// per group, so its number would be another issue's here.
+#[derive(Deserialize)]
+struct Issue {
+    iid: u64,
+    title: String,
+    /// `null` for an issue without one.
+    #[serde(default)]
+    description: Option<String>,
+}
+
+/// A `ready-for-agent` issue as a ticket.
+fn ticket(issue: Issue) -> Ticket {
+    Ticket {
+        number: issue.iid,
+        title: issue.title,
+        parents: crate::issues::parents_in(issue.description.as_deref().unwrap_or_default()),
+        unlabelled: false,
+        open_blockers: None,
+        local: None,
     }
-    let issues: Vec<Issue> = serde_json::from_str(json)?;
-    Ok(issues
-        .into_iter()
-        .map(|i| Ticket {
-            number: i.iid,
-            title: i.title,
-            parents: crate::issues::parents_in(i.description.as_deref().unwrap_or_default()),
-            unlabelled: false,
-            open_blockers: None,
-            local: None,
-        })
-        .collect())
+}
+
+/// An issue that is only looked at for the parent it names, so without its labels.
+fn open_issue(issue: Issue) -> OpenIssue {
+    OpenIssue {
+        number: issue.iid,
+        title: issue.title,
+        body: issue.description.unwrap_or_default(),
+        labels: Vec::new(),
+        parent: None,
+    }
 }
 
 /// The first of each issue in `tickets`: one moves to the next page when a new issue comes
@@ -239,9 +471,10 @@ pub(crate) mod tests {
     use std::fs;
 
     /// A stand-in for `glab` in `dir` that runs `first`, then knows only the flags of the real
-    /// `glab mr list`, `mr create`, `issue list` and `issue update` (1.141.0), and no other
-    /// command. It logs each call, keeps the merge requests it opens, and lists those that are
-    /// open. Page `n` of the issues is what [`put_page`] wrote, or empty.
+    /// `glab mr list`, `mr create`, `issue list`, `issue update` and `api` (1.141.0), and no
+    /// other command. It logs each call, keeps the merge requests it opens, and lists those that
+    /// are open. Page `n` of the issues is what [`put_page`] wrote, or empty, and GitLab's answer
+    /// about one is what [`put_answer`] wrote, or that there is none.
     pub(crate) fn fake_glab(dir: &Path, first: &str) -> PathBuf {
         let script = r#"
 here="$(dirname "$0")"
@@ -273,10 +506,14 @@ case "$command" in
       --remove-time-spent --unassign --unlock-discussion'
     values='--assignee -a --attach --description -d --description-file --due-date --estimate
       --label -l --milestone -m --repo -R --spend --title -t --unlabel -u --weight -w' ;;
+  'api graphql')
+    switches='--include -i --paginate --silent'
+    values='--field -F --form --header -H --hostname --input --method -X --output --placeholder
+      --raw-field -f' ;;
   *) echo "Unknown command: $command" >&2; exit 1 ;;
 esac
 has() { for known in $2; do [ "$known" = "$1" ] && return 0; done; return 1; }
-source='' output='' body='' removes='' page=1
+source='' output='' body='' removes='' page=1 query='' path=''
 while [ $# -gt 0 ]; do
   if has "$1" "$switches"; then
     [ "$1" = --remove-source-branch ] && removes=yes
@@ -286,7 +523,12 @@ while [ $# -gt 0 ]; do
     case "$1" in
       --source-branch|-s) source="$2" ;;
       --output) output="$2" ;;
-      -F) [ "$command" = 'issue list' ] || output="$2" ;;
+      -F) case "$command" in
+        'issue list') ;;
+        'api graphql') path="$2" ;;
+        *) output="$2" ;;
+      esac ;;
+      -f) query="$2" ;;
       -O) output="$2" ;;
       --page) page="$2" ;;
       --description|-d) body="$2" ;;
@@ -298,6 +540,12 @@ while [ $# -gt 0 ]; do
 done
 case "$command" in
   'issue update') exit 0 ;;
+  'api graphql')
+    [ "$path" = 'path=:fullpath' ] || { echo 'glab: no project path' >&2; exit 1; }
+    n="${query#*iid: \"}"; n="${n%%\"*}"
+    if [ -e "$here/answer-$n.json" ]; then cat "$here/answer-$n.json"
+    else echo '{"data":{"project":{"workItems":{"nodes":[]}}}}'; fi
+    exit 0 ;;
   'issue list')
     if [ "$output" != json ]; then echo 'Showing issues'
     elif [ -e "$here/issues-$page.json" ]; then cat "$here/issues-$page.json"
@@ -323,6 +571,31 @@ fi"#;
     /// Has the [`fake_glab`] in `dir` answer page `page` of the issues with `json`.
     pub(crate) fn put_page(dir: &Path, page: usize, json: &str) {
         fs::write(dir.join(format!("issues-{page}.json")), json).unwrap();
+    }
+
+    /// Has the [`fake_glab`] in `dir` answer a question about issue `n` with `json`.
+    pub(crate) fn put_answer(dir: &Path, n: u64, json: &str) {
+        fs::write(dir.join(format!("answer-{n}.json")), json).unwrap();
+    }
+
+    /// The parts of an open issue that may be worked, as gitlab.com gives them.
+    const DESCRIPTION: &str = r#"{"description":"Part of #3"}"#;
+    const NO_CHILDREN: &str = r#"{"hasChildren":false}"#;
+    const NO_LABELS: &str = r#"{"labels":{"nodes":[]}}"#;
+    const NOT_BLOCKED: &str = r#"{"blocked":false,"blockedByCount":0}"#;
+    const WORKABLE: [&str; 5] = [DESCRIPTION, NO_CHILDREN, NO_LABELS, NOT_BLOCKED, "{}"];
+
+    /// GitLab's answer about an issue with these `widgets`.
+    fn answer(state: &str, widgets: &[&str]) -> String {
+        format!(
+            r#"{{"data":{{"project":{{"workItems":{{"nodes":[{{"state":"{state}","title":"Fix the login","widgets":[{}]}}]}}}}}}}}"#,
+            widgets.join(",")
+        )
+    }
+
+    /// An answer about an open issue that may be worked, but for having `part` in place of `old`.
+    fn with_part(old: &str, part: &str) -> String {
+        answer("OPEN", &WORKABLE.map(|w| if w == old { part } else { w }))
     }
 
     /// Issues `numbers` as `glab issue list -O json` gives them.
@@ -419,27 +692,182 @@ fi"#;
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// The reasons #42 alone, named, isn't worked.
+    fn reasons(glab: &Path, dir: &Path) -> Vec<String> {
+        let list = list_tickets(glab, dir, &[42].into()).unwrap();
+        assert_eq!(list.tickets, [], "{:?}", list.skips);
+        list.skips.into_iter().map(|s| s.reason).collect()
+    }
+
     #[test]
-    fn a_named_issue_that_no_ready_one_is_or_belongs_to_is_refused_without_a_look_up() {
+    fn an_open_issue_that_only_lacks_the_label_becomes_an_unlabelled_ticket() {
+        let dir = temp_dir("unlabelled");
+        // Only the whole list of open issues has anything on it.
+        let none_ready = "case \"$*\" in *--label*) echo \"$*\" >> \"${0%/*}/glab-calls.log\"; \
+                          echo '[]'; exit 0 ;; esac";
+        let glab = fake_glab(&dir, none_ready);
+        put_answer(&dir, 42, &answer("OPEN", &WORKABLE));
+        // Another issue's child, its parent's, and itself, which names its own number.
+        let open = r#"[{"iid":42,"title":"Fix the login","description":"Part of #42"},
+                       {"iid":43,"title":"B","description":"Part of #3"},
+                       {"iid":3,"title":"C","description":null}]"#;
+        put_page(&dir, 1, open);
+        let list = list_tickets(&glab, &dir, &[42].into()).unwrap();
+        let ticket = Ticket {
+            number: 42,
+            title: "Fix the login".into(),
+            parents: [3].into(),
+            unlabelled: true,
+            open_blockers: Some(Default::default()),
+            local: None,
+        };
+        assert_eq!((list.tickets, list.skips), (vec![ticket], vec![]));
+        let asked: Vec<String> = calls(&dir).into_iter().map(|c| c[..11].into()).collect();
+        let (list, api) = ("issue list ", "api graphql");
+        assert_eq!(asked, [list, api, list, list]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_named_issue_that_cant_be_worked_is_refused_with_its_reason() {
         let dir = temp_dir("refused");
         let glab = fake_glab(&dir, "");
+        let labelled = |l: &str| {
+            with_part(
+                NO_LABELS,
+                &format!(r#"{{"labels":{{"nodes":[{{"title":"{l}"}}]}}}}"#),
+            )
+        };
+        for (answer, reason) in [
+            (answer("CLOSED", &WORKABLE), "#42 is closed"),
+            (
+                with_part(NO_CHILDREN, r#"{"hasChildren":true}"#),
+                "#42 has or had child items",
+            ),
+            (
+                with_part(NOT_BLOCKED, r#"{"blocked":true,"blockedByCount":2}"#),
+                "#42 is blocked by 2 open issues",
+            ),
+            // The two never differ on gitlab.com; if they do, it is blocked.
+            (
+                with_part(NOT_BLOCKED, r#"{"blocked":true,"blockedByCount":0}"#),
+                "#42 is blocked by 1 open issue",
+            ),
+            (labelled("wontfix"), "#42 is labelled wontfix"),
+            (labelled("Needs-Info"), "#42 is labelled needs-info"),
+            (
+                labelled("ready-for-human"),
+                "#42 is labelled ready-for-human",
+            ),
+            (
+                labelled("ready-for-agent"),
+                "#42 is labelled ready-for-agent but wasn't in the ready list; try again",
+            ),
+            (
+                with_part(NO_CHILDREN, "{}"),
+                "couldn't tell #42's child items: GitLab's answer has none",
+            ),
+            (
+                with_part(NO_LABELS, r#"{"labels":null}"#),
+                "couldn't tell #42's labels: GitLab's answer has none",
+            ),
+            (
+                with_part(NOT_BLOCKED, r#"{"blocked":false,"blockedByCount":null}"#),
+                "couldn't tell #42's blockers: GitLab's answer has none",
+            ),
+            (
+                with_part(NOT_BLOCKED, r#"{"blocked":null,"blockedByCount":0}"#),
+                "couldn't tell #42's blockers: GitLab's answer has none",
+            ),
+            (
+                r#"{"data":{"project":{"workItems":{"nodes":[]}}}}"#.into(),
+                "#42 wasn't found",
+            ),
+            (
+                r#"{"data":{"project":null}}"#.into(),
+                "couldn't look up #42: GitLab found no such project (an older glab may need an update)",
+            ),
+        ] {
+            put_answer(&dir, 42, &answer);
+            assert_eq!(reasons(&glab, &dir), [reason], "{answer}");
+        }
+        put_answer(&dir, 42, "");
+        let why = reasons(&glab, &dir).remove(0);
+        assert!(
+            why.starts_with("couldn't read GitLab's answer about #42: "),
+            "{why}"
+        );
+        // None of them needed the whole list of open issues.
+        let listed = |c: &String| c.starts_with("issue list") && !c.contains("--label");
+        assert!(!calls(&dir).iter().any(listed));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_question_that_fails_refuses_only_the_issue_it_was_about() {
+        let dir = temp_dir("unanswered");
+        let glab = fake_glab(
+            &dir,
+            "case \"$*\" in *'iid: \"41\"'*) echo 'glab: 502' >&2; exit 1 ;; esac",
+        );
+        put_answer(&dir, 42, &answer("OPEN", &WORKABLE));
+        let list = list_tickets(&glab, &dir, &[41, 42, 43].into()).unwrap();
+        assert_eq!(numbers(&list), [42]);
+        let skip = |number, reason: &str| Skip {
+            number,
+            reason: reason.into(),
+        };
+        let refused = [
+            skip(
+                41,
+                "couldn't look up #41: glab api graphql failed: glab: 502",
+            ),
+            skip(43, "#43 wasn't found"),
+        ];
+        assert_eq!(list.skips, refused);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_issue_is_refused_when_an_open_one_names_it_as_its_parent_or_that_isnt_known() {
+        let dir = temp_dir("children");
+        let whole_list = |then: &str| {
+            let ready = "case \"$*\" in *--label*) echo '[]'; exit 0 ;; 'issue list'*)";
+            fake_glab(&dir, &format!("{ready} {then} ;; esac"))
+        };
+        put_answer(&dir, 42, &answer("OPEN", &WORKABLE));
+        // The child is on the last page that is read.
+        for n in 1..=19 {
+            put_page(&dir, n as usize, &page(n * 100..=n * 100 + 99));
+        }
         put_page(
             &dir,
-            1,
-            r#"[{"iid":4,"title":"B","description":"Part of #2"}]"#,
+            20,
+            r#"[{"iid":9,"title":"B","description":"Part of #42"}]"#,
         );
-        let list = list_tickets(&glab, &dir, &[2, 4, 9].into()).unwrap();
-        assert_eq!(numbers(&list), [4]);
-        let reason = "#9 isn't an open issue labelled ready-for-agent and no such issue is \
-                      filed under it: on GitLab, Hakoniwa works only labelled ones";
-        assert_eq!(
-            list.skips,
-            [Skip {
-                number: 9,
-                reason: reason.into()
-            }]
-        );
-        assert!(calls(&dir).iter().all(|c| c.starts_with("issue list ")));
+        let child = "#42 has open sub-issues, none labelled ready-for-agent";
+        assert_eq!(reasons(&whole_list(":"), &dir), [child]);
+
+        put_page(&dir, 21, &page(9000..=9000));
+        let cut_off = "couldn't list the open issues to check #42: there are more than 20 pages \
+                       of 100, too many to read";
+        assert_eq!(reasons(&whole_list(":"), &dir), [cut_off]);
+
+        let failed = "couldn't list the open issues to check #42: glab issue list failed: 502";
+        let fails = whole_list("echo 502 >&2; exit 1");
+        assert_eq!(reasons(&fails, &dir), [failed]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn named_issues_with_ready_tickets_are_not_looked_up() {
+        let dir = temp_dir("covered");
+        let glab = fake_glab(&dir, "");
+        let ready = r#"[{"iid":4,"title":"B","description":"Part of #2"}]"#;
+        put_page(&dir, 1, ready);
+        let list = list_tickets(&glab, &dir, &[2, 4].into()).unwrap();
+        assert_eq!((numbers(&list), list.skips), (vec![4], vec![]));
+        assert_eq!(calls(&dir).len(), 2, "the page with #4, and the empty one");
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -516,7 +516,7 @@ A `per_ticket` stage can work your `ready-for-agent` issues in four ways:
 | + `[worktrees]` | one at a time | its own worktree | a branch per ticket, or stacked pull requests with `ship` |
 | + `[worktrees]` and a pool (`role = ["mina", "kai"]` or `role = ["dev"]`) | several at once | its own worktree | the tickets merged and tested on `hakoniwa/integration`, plus a separate pull request each with `ship` |
 
-To work one issue rather than the whole backlog, name it: `/pipeline #67`, `/pipeline start issue 67`, `/pipeline issues 12 and 14`, or a link to it. The stage then runs the named issues that are labelled `ready-for-agent`, and the labelled issues filed directly under them: GitHub sub-issues, or issues whose body has the parent under a `## Parent` heading or in a line starting `Part of #67`. A named issue with no such ticket is refused on GitLab (see *GitHub or GitLab*). On GitHub it is looked up, and the log warns why it can't be worked:
+To work one issue rather than the whole backlog, name it: `/pipeline #67`, `/pipeline start issue 67`, `/pipeline issues 12 and 14`, or a link to it. The stage then runs the named issues that are labelled `ready-for-agent`, and the labelled issues filed directly under them: GitHub sub-issues, or issues whose body has the parent under a `## Parent` heading or in a line starting `Part of #67`. A named issue with no such ticket is looked up, and the log warns why it can't be worked. On GitHub the reasons are these (for GitLab's, see *GitHub or GitLab*):
 
 - `couldn't check #n: couldn't see every open issue (1000 or more)`
 - `#n is closed, a pull request, or not found`
@@ -572,8 +572,13 @@ Without `tickets`, a `per_ticket` stage works the issues of the project's own fo
 - Hakoniwa lists them with `glab`, page by page. More than 20 pages of 100 open `ready-for-agent` issues is an error, so a list that is cut off is never worked.
 - `/pipeline` takes a link to an issue in either form, `…/-/issues/67` or `…/-/work_items/67`. A link to an epic names no issue, so `/pipeline` with only that works the whole backlog.
 - An issue's parents are only those its description names, under a `## Parent` heading or in a line starting `Part of #67`. Its epic isn't one: epics are numbered per group, so the epic's number may be another issue's.
-- A named issue without the `ready-for-agent` label isn't looked up or asked about. It is refused, and the log says `#67 isn't an open issue labelled ready-for-agent …`. Label it, then try again.
-- Hakoniwa doesn't read what blocks an issue there. It works each labelled one, lowest number first, and the log warns `couldn't tell whether #n is blocked; working it anyway`. Label an issue only once it can start, or create blockers first and work the issues in one stage, each on top of the last.
+- A named issue with no ready ticket is looked up with `glab api graphql`, and asked about when it only lacks the label, as on GitHub. Otherwise the log warns why it can't be worked:
+  - `#n is closed`, or `#n wasn't found`
+  - `#n has or had child items`, or `#n has open sub-issues, none labelled ready-for-agent` when an open issue names it as its parent
+  - `#n is labelled wontfix` (or `needs-info`, `ready-for-human`), or `#n is labelled ready-for-agent but wasn't in the ready list; try again`
+  - `#n is blocked by k open issues`
+  - `couldn't look up #n: …`, `couldn't tell #n's blockers: …` (or `labels`, `child items`), or `couldn't list the open issues to check #n: …`, which more than 20 pages of 100 open issues also gives. When Hakoniwa can't tell, it doesn't work the issue: label it `ready-for-agent` to have it worked anyway.
+- Hakoniwa doesn't read what blocks an issue that has the label. It works each of them, lowest number first, and the log warns `couldn't tell whether #n is blocked; working it anyway`. Label an issue only once it can start, or create blockers first and work the issues in one stage, each on top of the last.
 - With `ship = true`, an issue's merge request says `Closes #n`, and the issue then loses its `ready-for-agent` label. If the label can't be removed, that is only a warning.
 - **GitLab closes the issue only when the work is merged into the default branch**, and only if the project allows it: *Settings > Repository > Branch defaults > Auto-close referenced issues on default branch*. A stacked merge request targets the branch before it, so merge in order and let GitLab move each one onto the default branch first.
 
