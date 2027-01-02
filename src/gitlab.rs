@@ -156,6 +156,7 @@ fn first_link(json: &str) -> Result<Option<String>, serde_json::Error> {
 
 /// Opens a merge request that says `body`, and returns its link.
 fn create(glab: &Path, dir: &Path, req: &ShipRequest, body: &str) -> Result<String, String> {
+    let description = without_slash_commands(body);
     let args = [
         "--source-branch",
         &req.branch,
@@ -164,7 +165,8 @@ fn create(glab: &Path, dir: &Path, req: &ShipRequest, body: &str) -> Result<Stri
         "--title",
         &req.title,
         "--description",
-        &without_slash_commands(body),
+        // Cut last, as the escaping makes it longer.
+        crate::ship::as_argument(&description),
         // GitLab moves the merge request stacked on this one only when the merge itself
         // deletes the branch.
         "--remove-source-branch",

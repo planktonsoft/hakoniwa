@@ -33,6 +33,16 @@ use crate::why::Reason;
 /// GitHub's limit on a pull request body is 65536 characters; leave room.
 const MAX_BODY_CHARS: usize = 60_000;
 
+/// The most bytes one argument of a program can have. Linux takes 128 KiB, of which one byte
+/// ends the argument, and starts no program with a longer one. That is fewer than
+/// [`MAX_BODY_CHARS`] characters of, say, Thai, at 3 bytes each. Elsewhere only all arguments
+/// together have a limit, which a body is well below.
+const MAX_ARGUMENT_BYTES: usize = if cfg!(target_os = "linux") {
+    128 * 1024 - 1
+} else {
+    usize::MAX
+};
+
 /// One ticket to ship, as the core decided it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShipRequest {
@@ -458,9 +468,21 @@ fn push_branch(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<(), ShipE
     Ok(())
 }
 
+/// As much of the start of `text` as a program takes in one argument.
+pub(crate) fn as_argument(text: &str) -> &str {
+    cut(text, MAX_ARGUMENT_BYTES)
+}
+
+/// The longest start of `text` that has at most `max` bytes and ends between two characters.
+fn cut(text: &str, max: usize) -> &str {
+    let fits = |end: &usize| text.is_char_boundary(*end);
+    let end = (0..=max.min(text.len())).rev().find(fits);
+    &text[..end.unwrap_or(0)]
+}
+
 /// The link to the branch's request on its forge: the open one, or a new one.
 fn open_request(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<String, String> {
-    // GitLab takes more than GitHub does, but a command's argument can't be much longer.
+    // GitLab takes more than GitHub does, but one limit for both is simpler.
     let body: String = req.body.chars().take(MAX_BODY_CHARS).collect();
     match req.forge {
         Forge::Github => pull_request(&tools.gh, dir, req, &body),
@@ -496,7 +518,7 @@ fn pull_request(gh: &Path, dir: &Path, req: &ShipRequest, body: &str) -> Result<
         "--title",
         &req.title,
         "--body",
-        body,
+        as_argument(body),
     ])?;
     // `gh pr create` prints the new pull request's URL last.
     Ok(out.lines().last().unwrap_or("").trim().to_string())
@@ -937,6 +959,58 @@ mod tests {
         assert!(body.contains("Review by Ren:\nName it."));
         assert!(body.contains("Answer by Mina:\né"));
         let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn a_long_body_in_any_script_opens_a_request_on_both_forges() {
+        let (work, mut tools) = repo("long-scripts", "");
+        let root = work.parent().unwrap();
+        tools.glab = crate::gitlab::tests::fake_glab(root, "");
+        // By bytes a character: one, three and four. The last has lines that GitLab's escaping
+        // makes longer.
+        for (n, line) in ["a", "ก", "🏯", "/กกกกก\n"].into_iter().enumerate() {
+            let sent_on = |forge| {
+                let req = ShipRequest {
+                    forge,
+                    branch: format!("hakoniwa/plan-auth-{n}"),
+                    body: line.repeat(MAX_BODY_CHARS),
+                    ..request(12, "main")
+                };
+                open_request(&tools, &work, &req).unwrap();
+            };
+            let whole: String = line
+                .repeat(MAX_BODY_CHARS)
+                .chars()
+                .take(MAX_BODY_CHARS)
+                .collect();
+
+            sent_on(Forge::Github);
+            let log = fs::read_to_string(root.join("gh-calls.log")).unwrap();
+            let (_, sent) = log.rsplit_once("--body ").unwrap();
+            let sent = sent.strip_suffix('\n').unwrap();
+            assert_eq!(sent, cut(&whole, MAX_ARGUMENT_BYTES), "{line:?}");
+
+            sent_on(Forge::Gitlab);
+            let sent = fs::read_to_string(root.join(format!("open-{n}"))).unwrap();
+            let escaped = whole.replace('/', "\\/");
+            assert_eq!(sent, cut(&escaped, MAX_ARGUMENT_BYTES), "{line:?}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_cut_text_is_the_longest_start_that_fits_and_one_that_fits_is_whole() {
+        for text in ["", "abc", "aéกb🏯c", "🏯🏯", "กกก"] {
+            for max in (0..=text.len() + 2).chain([usize::MAX]) {
+                let start = cut(text, max);
+                assert!(text.starts_with(start) && start.len() <= max);
+                let next = text[start.len()..].chars().next();
+                assert!(
+                    next.is_none_or(|c| start.len() + c.len_utf8() > max),
+                    "{text:?} {max}"
+                );
+            }
+        }
     }
 
     #[test]
