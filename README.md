@@ -568,7 +568,7 @@ Without `tickets`, a `per_ticket` stage works the issues of the project's own fo
 
 **GitLab issues** are worked as GitHub's are (see *Working the backlog*), with these differences:
 
-- Hakoniwa lists them with `glab`, page by page. A project with 2,000 or more open `ready-for-agent` issues is an error, as the list might be cut off.
+- Hakoniwa lists them with `glab`, page by page. More than 20 pages of 100 open `ready-for-agent` issues is an error, so a list that is cut off is never worked.
 - `/pipeline` takes a link to an issue in either form, `…/-/issues/67` or `…/-/work_items/67`. A link to an epic names no issue, so `/pipeline` with only that works the whole backlog.
 - An issue's parents are only those its description names, under a `## Parent` heading or in a line starting `Part of #67`. Its epic isn't one: epics are numbered per group, so the epic's number may be another issue's.
 - A named issue without the `ready-for-agent` label isn't looked up or asked about. It is refused, and the log says `#67 isn't an open issue labelled ready-for-agent …`. Label it, then try again.

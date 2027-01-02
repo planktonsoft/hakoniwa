@@ -452,7 +452,6 @@ pub struct App {
     pub home_dir: Option<PathBuf>,
     /// `[worktrees]`: `per_ticket` tickets get worktrees of their own.
     worktrees: Option<WorktreesConfig>,
-    /// `[studio] tickets`.
     /// Where the project is hosted.
     forge: Forge,
     /// `[studio] plans_dir`, when tickets are local.
@@ -2924,9 +2923,9 @@ impl App {
         self.ask_to_list_again();
     }
 
-    /// A ticket list that was no use waits for you: what stops `gh` or `glab` often passes (a rate limit, no
-    /// network), and ending the chain would throw away what the stages before it did. Your Y
-    /// lists again, your N fails the stage.
+    /// A ticket list that was no use waits for you: what stops `gh` or `glab` often passes (a
+    /// rate limit, no network), and ending the chain would throw away what the stages before it
+    /// did. Your Y lists again, your N fails the stage.
     fn ask_to_list_again(&mut self) {
         let stage = self.unit_label(None);
         let Some(chain) = &mut self.chain else { return };

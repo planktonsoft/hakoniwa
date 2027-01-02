@@ -105,9 +105,9 @@ pub fn candidates(missing: &[u64], open: &[OpenIssue], cut_short: bool) -> Vec<u
 ///   still blocks: its work isn't there to build on.
 /// - "before" is the order of `chosen`. A blocker that runs later, or that is itself kept
 ///   from starting, still blocks. Tickets aren't put in another order to suit their blockers.
-/// - when it isn't known what blocks a ticket (an older `gh`, or an issue on GitLab), it is started: its label is a person's word
-///   that it is ready. [`unknown_blockers`] warns of it. (A named issue without the label is
-///   refused then, by [`decide`].)
+/// - when it isn't known what blocks a ticket (an older `gh`, or an issue on GitLab), it is
+///   started: its label is a person's word that it is ready. [`unknown_blockers`] warns of it.
+///   (A named issue without the label is refused then, by [`decide`].)
 /// - the reason counts every open blocker, as GitHub does, also those that would be done.
 pub fn startable(chosen: Vec<Ticket>, stacks: bool) -> Decision {
     let mut decision = Decision::default();

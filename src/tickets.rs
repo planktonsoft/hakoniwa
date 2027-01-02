@@ -102,8 +102,8 @@ pub fn list_issues(
     }
 }
 
-/// The ticket list a stage is given on GitHub: the ready tickets, plus what the guards decided about
-/// each of the `named` issues that none of them is or belongs to. Only a failed ready list
+/// The ticket list a stage is given on GitHub: the ready tickets, plus what the guards decided
+/// about each of the `named` issues that none of them is or belongs to. Only a failed ready list
 /// is an error: a failed look-up skips the issues it concerns.
 pub fn list_tickets(
     gh: &Path,

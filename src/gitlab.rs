@@ -54,22 +54,22 @@ fn refused(number: u64) -> Skip {
     }
 }
 
-/// Every open `ready-for-agent` issue of the project, once each. A list that may be cut off is
-/// an error: working part of a backlog would look like working all of it.
+/// Every open `ready-for-agent` issue of the project, once each. The list ends at an empty page,
+/// not at a short one: GitLab leaves out of a page the issues you may not see. A list that goes
+/// on past `MAX_PAGES` is an error: working part of a backlog would look like working all of it.
 fn list_ready(glab: &Path, project: &Path) -> Result<Vec<Ticket>, String> {
     let mut tickets = Vec::new();
-    for page in 1..=MAX_PAGES {
+    // One page more than is worked, to see that nothing is on it.
+    for page in 1..=MAX_PAGES + 1 {
         let found = list_page(glab, project, page)?;
-        let is_last = found.len() < PER_PAGE;
-        tickets.extend(found);
-        if is_last {
+        if found.is_empty() {
             return Ok(without_repeats(tickets));
         }
+        tickets.extend(found);
     }
     Err(format!(
-        "glab issue list gave {} {READY_LABEL} issues and may have more, too many to work: take \
-         the label off some",
-        MAX_PAGES * PER_PAGE
+        "glab issue list still gave {READY_LABEL} issues after {MAX_PAGES} pages of {PER_PAGE}, \
+         too many to work: take the label off some"
     ))
 }
 
@@ -351,7 +351,20 @@ fi"#;
         let call = |page: usize| {
             format!("issue list --label ready-for-agent -O json --per-page 100 --page {page}")
         };
-        assert_eq!(calls(&dir), [call(1), call(2), call(3)]);
+        assert_eq!(calls(&dir), [call(1), call(2), call(3), call(4)]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_short_page_is_not_taken_for_the_last() {
+        let dir = temp_dir("short-page");
+        let glab = fake_glab(&dir, "");
+        // GitLab left out an issue of the first page that you may not see.
+        put_page(&dir, 1, &page(1..=99));
+        put_page(&dir, 2, &page(150..=150));
+        let list = list_tickets(&glab, &dir, &[150].into()).unwrap();
+        assert_eq!(numbers(&list), Vec::from_iter((1..=99).chain([150])));
+        assert_eq!(list.skips, []);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -362,14 +375,14 @@ fi"#;
         for n in 1..=20 {
             put_page(&dir, n as usize, &page(n * 100 - 99..=n * 100));
         }
+        let list = list_tickets(&glab, &dir, &BTreeSet::new()).unwrap();
+        assert_eq!(list.tickets.len(), 2000);
+        put_page(&dir, 21, &page(2001..=2001));
         assert_eq!(
             list_tickets(&glab, &dir, &BTreeSet::new()).unwrap_err(),
-            "glab issue list gave 2000 ready-for-agent issues and may have more, too many to \
-             work: take the label off some"
+            "glab issue list still gave ready-for-agent issues after 20 pages of 100, too many \
+             to work: take the label off some"
         );
-        put_page(&dir, 20, &page(1901..=1999));
-        let list = list_tickets(&glab, &dir, &BTreeSet::new()).unwrap();
-        assert_eq!(list.tickets.len(), 1999);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -424,7 +437,7 @@ fi"#;
                 reason: reason.into()
             }]
         );
-        assert_eq!(calls(&dir).len(), 1);
+        assert!(calls(&dir).iter().all(|c| c.starts_with("issue list ")));
         let _ = fs::remove_dir_all(dir);
     }
 
