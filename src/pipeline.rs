@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ConfigError, Harness, PipelineStageConfig};
+use crate::dispatch::ExitedAfterReply;
 use crate::forge::Forge;
 use crate::skills::{Skill, SkillIndex, Source};
 use crate::team::{Assigned, ReviewSlot};
@@ -47,6 +48,10 @@ pub enum Phase {
     Unshipped,
     /// A parallel stage's tickets are being merged and tested together.
     Integrate,
+    /// Waiting for Y/N on a run whose agent replied but whose program exited with a non-zero
+    /// code. Only questions name it ([`PipelineState::asking`]): the chain keeps the phase it
+    /// is in, as its other runs go on meanwhile.
+    Exited,
 }
 
 /// A ticket whose branch didn't merge in the integration: it and what it conflicted in.
@@ -132,6 +137,10 @@ pub struct Pending {
     /// the work it is about was done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<std::path::PathBuf>,
+    /// The run ended, with a reply but a non-zero exit code: the chain waits for you to say
+    /// whether the reply counts. An older Hakoniwa doesn't know this, and runs it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exited: Option<ExitedAfterReply>,
 }
 
 /// A reviewer's call, from the `Verdict:` line that ends its reply.
@@ -1074,9 +1083,39 @@ impl PipelineState {
         why.unwrap_or_else(|| format!("couldn't open a {}", forge.request()))
     }
 
+    /// What the chain waits for you to answer, or else where it is.
+    pub fn asking(&self) -> Phase {
+        self.exited_run().map_or(self.phase, |_| Phase::Exited)
+    }
+
+    /// The run you are asked about because it exited after its reply: the first that did.
+    pub fn exited_run(&self) -> Option<(&Pending, &ExitedAfterReply)> {
+        let mut exited = self.waiting.iter();
+        exited.find_map(|run| Some((run, run.exited.as_ref()?)))
+    }
+
+    /// Takes the run that [`Self::exited_run`] names, once you answered.
+    pub fn take_exited_run(&mut self) -> Option<(Pending, ExitedAfterReply)> {
+        let at = self.waiting.iter().position(|run| run.exited.is_some())?;
+        let mut run = self.waiting.remove(at);
+        let exited = run.exited.take()?;
+        Some((run, exited))
+    }
+
+    /// Takes the run tagged `tag`, which ended just now.
+    pub fn take_ended_run(&mut self, tag: &str) -> Option<Pending> {
+        let ended = |run: &Pending| run.tag == tag && run.exited.is_none();
+        let at = self.waiting.iter().position(ended)?;
+        Some(self.waiting.remove(at))
+    }
+
     /// Takes the runs that were out, and those waiting for a worktree, to start them again.
+    /// One that ended and waits for your answer stays.
     pub fn take_runs(&mut self) -> Vec<Pending> {
-        let mut runs = std::mem::take(&mut self.waiting);
+        let (ended, mut runs) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition::<Vec<_>, _>(|run| run.exited.is_some());
+        self.waiting = ended;
         runs.append(&mut self.parked);
         for t in self.tickets.iter_mut().flatten() {
             t.preparing = None;
@@ -2478,6 +2517,7 @@ mod tests {
             kind: Some(RunKind::Review),
             ticket: None,
             folder: Some("/work/.worktrees/team".into()),
+            exited: None,
         });
         save(&path, Some(&s)).unwrap();
         assert_eq!(load(&path).unwrap(), Some(s));
@@ -2560,6 +2600,7 @@ mod tests {
             kind: Some(RunKind::Work),
             ticket: Some(12),
             folder: None,
+            exited: None,
         });
         save(&path, Some(&s)).unwrap();
         let text = fs::read_to_string(&path).unwrap();
@@ -3192,6 +3233,7 @@ mod tests {
             kind: Some(RunKind::Work),
             ticket: Some(1),
             folder: None,
+            exited: None,
         });
         s.parked.push(Pending {
             tag: "p1".into(),
@@ -3200,6 +3242,7 @@ mod tests {
             kind: Some(RunKind::Work),
             ticket: Some(1),
             folder: None,
+            exited: None,
         });
         s.parked.push(Pending {
             tag: "p2".into(),
@@ -3208,6 +3251,7 @@ mod tests {
             kind: Some(RunKind::Work),
             ticket: Some(2),
             folder: None,
+            exited: None,
         });
 
         let for_1 = s.take_parked(1);
@@ -3219,6 +3263,32 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert!(!s.is_out());
         assert_eq!(s.ticket(1).unwrap().preparing, None);
+    }
+
+    #[test]
+    fn a_run_that_exited_after_its_reply_is_saved_and_an_older_state_has_none() {
+        let text = r##"{"v":3,"input":"x","stage":0,"phase":"review","outputs":[],"serial":2,"waiting":[{"tag":"t1","agent":"kai","prompt":"p"},{"tag":"t2","agent":"ren","prompt":"p"}]}"##;
+        let mut s = parse_state(text).unwrap();
+        assert_eq!(s.asking(), Phase::Review);
+        assert!(!serde_json::to_string(&s).unwrap().contains("exited"));
+
+        let exited = ExitedAfterReply {
+            code: 1,
+            reply: "Done.".into(),
+        };
+        s.waiting[1].exited = Some(exited.clone());
+        let mut s = parse_state(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(s.asking(), Phase::Exited);
+        assert_eq!(s.phase, Phase::Review, "the other review goes on");
+
+        // Only the other one starts again, and the ended one can't end a second time.
+        let again: Vec<String> = s.take_runs().into_iter().map(|r| r.tag).collect();
+        assert_eq!(again, ["t1"]);
+        assert!(s.is_out(), "the stage waits for your answer");
+        assert_eq!(s.take_ended_run("t2"), None);
+        let (run, kept) = s.take_exited_run().unwrap();
+        assert_eq!((run.tag.as_str(), run.exited, kept), ("t2", None, exited));
+        assert!(!s.is_out());
     }
 
     #[test]
@@ -3251,6 +3321,7 @@ mod tests {
             kind: Some(RunKind::Review),
             ticket: Some(2),
             folder: None,
+            exited: None,
         });
         s.parked.push(Pending {
             tag: "f1".into(),
@@ -3259,6 +3330,7 @@ mod tests {
             kind: Some(RunKind::Fix),
             ticket: Some(1),
             folder: None,
+            exited: None,
         });
 
         assert!(s.is_working("mina"));
@@ -3276,6 +3348,7 @@ mod tests {
             kind: Some(kind),
             ticket: Some(1),
             folder: None,
+            exited: None,
         };
         let mut s = PipelineState::new("work");
         s.waiting = vec![run("mina", RunKind::Review), run("kai", RunKind::Work)];

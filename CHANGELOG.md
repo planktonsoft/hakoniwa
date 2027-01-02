@@ -14,9 +14,13 @@ Each release's section here becomes its notes on the GitHub release.
 
 - A `per_ticket` stage works a GitLab project's open issues labelled `ready-for-agent`, listed with `glab`, when `tickets` isn't set. With `ship = true`, each gets a merge request that closes it, and then loses the label. GitLab closes an issue only when the work is merged into the default branch, and only if the project allows it. `/pipeline` takes links to GitLab issues (`/-/issues/67` and `/-/work_items/67`). A named issue without the label is refused with a reason, not looked up. Hakoniwa can't tell there what blocks an issue, and warns of it. An issue's parents are those its description names, never its epic. The [cookbook](docs/cookbook.md#work-a-gitlab-projects-issues) has a setup guide with an issue-tracker file to copy (#167).
 
+- `runs.jsonl` keeps what the harness's result event said: `is_error`, and Claude Code's `subtype`. So a run that failed by its exit code alone can be told from one that reported an error. Older records still load.
+
 ### Changed
 
 - `tickets = "github"` on a GitLab project is an error at startup. Without `tickets`, the issues are those of the project's own forge (#167).
+
+- A pipeline run whose agent replied, but whose program then exited with a non-zero code, no longer fails the stage at once when the harness reported no error. The approval bar asks: `Y` goes on as if the run had succeeded, with its reviews and shipping, and `N` fails it as before. Twice, Claude Code exited with 1 after finished work, which was then never reviewed or shipped. Neither `permission_mode = "auto"` nor an Always Allow rule answers the question, and a restart asks it again. A reported error such as a usage limit, an empty reply, and a cancelled or killed run still fail. An older Hakoniwa that picks up a pipeline saved while it waits does that run again. In `metrics.jsonl` the question's `phase` is `exited`.
 
 ## [0.11.0] - 2026-12-30
 

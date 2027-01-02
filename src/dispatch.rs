@@ -370,6 +370,9 @@ fn allow_folder(harness: Harness, args: &mut Vec<String>, dir: &Path) {
 pub struct RunResult {
     pub text: Option<String>,
     pub is_error: bool,
+    /// How Claude Code names the ending (`success`, `error_max_turns`). `success` can come with
+    /// `is_error`, as at a usage limit, so this alone doesn't say that a run went well.
+    pub subtype: Option<String>,
     pub session_id: Option<String>,
     pub cost_usd: Option<f64>,
 }
@@ -646,6 +649,7 @@ const CLAUDE_STREAM: Format = Format {
                 // A run that failed early has no `result`, only its `errors`.
                 text: text(v, &["/result"]).or_else(|| claude_errors(v)),
                 is_error: v["is_error"].as_bool().unwrap_or(false),
+                subtype: text(v, &["/subtype"]),
                 session_id: text(v, &["/session_id"]),
                 cost_usd: v["total_cost_usd"].as_f64(),
             }))
@@ -735,7 +739,7 @@ fn agy_result(result: &Value) -> RunResult {
             .filter(|t| !t.is_empty()),
         is_error,
         session_id: text(result, &["/conversation_id"]),
-        cost_usd: None,
+        ..RunResult::default()
     }
 }
 
@@ -962,6 +966,13 @@ pub struct RunRecord {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// Whether the harness's result event reported an error. `None`: there was no such event,
+    /// or an older Hakoniwa recorded the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+    /// The result event's `subtype`, where the harness gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -998,6 +1009,26 @@ impl RunRecord {
             cost => cost,
         }
     }
+
+    /// A run that wasn't cancelled replied but exited badly when its result event reported no
+    /// error, its reply isn't blank, and only its program's exit code is non-zero. A run without
+    /// a result event, or killed by a signal (so without an exit code), just failed.
+    pub fn exited_after_reply(&self) -> Option<ExitedAfterReply> {
+        let code = self.exit_code.filter(|&code| code != 0)?;
+        let reply = self.result.as_ref().filter(|r| !r.trim().is_empty())?;
+        let reported_well = self.is_error == Some(false) && !self.cancelled;
+        reported_well.then(|| ExitedAfterReply {
+            code,
+            reply: reply.clone(),
+        })
+    }
+}
+
+/// How a run ended whose agent replied, but whose program then exited with a non-zero code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitedAfterReply {
+    pub code: i32,
+    pub reply: String,
 }
 
 /// `runs.jsonl`, next to the events file.
@@ -1188,7 +1219,7 @@ pub enum RunUpdate {
         agent: String,
         usage: UsageDelta,
     },
-    Finished(RunRecord),
+    Finished(Box<RunRecord>),
     /// The run couldn't start.
     Failed {
         agent: String,
@@ -1999,7 +2030,7 @@ impl Dispatcher {
         if let Some(s) = &rec.session_id {
             self.last_session.insert(rec.agent.clone(), s.clone());
         }
-        self.updates.push(RunUpdate::Finished(rec));
+        self.updates.push(RunUpdate::Finished(Box::new(rec)));
     }
 }
 
@@ -2024,7 +2055,9 @@ fn record(mut a: Active, status: Option<ExitStatus>) -> RunRecord {
     let exit_code = status.and_then(|s| s.code());
     let cancelled = a.cancelled_at.is_some();
     let answer = a.answer();
-    let result = a.result.take().unwrap_or_default();
+    let reported = a.result.take();
+    let is_error = reported.as_ref().map(|r| r.is_error);
+    let result = reported.unwrap_or_default();
     let ok = !cancelled && exit_code == Some(0) && !result.is_error;
     let failed = !ok && !cancelled;
     let error = failed.then(|| a.last_errors()).flatten();
@@ -2038,6 +2071,8 @@ fn record(mut a: Active, status: Option<ExitStatus>) -> RunRecord {
         cancelled,
         session_id: a.session_id,
         exit_code,
+        is_error,
+        subtype: result.subtype,
         result: result.text.or(answer),
         cost_usd: result.cost_usd.or(cost),
         cost_estimated: result.cost_usd.is_none() && a.usage.estimated,
@@ -3928,7 +3963,7 @@ prompt = "Run the tests."
         updates
             .iter()
             .filter_map(|u| match u {
-                RunUpdate::Finished(r) => Some(r),
+                RunUpdate::Finished(r) => Some(&**r),
                 _ => None,
             })
             .collect()
@@ -4148,6 +4183,7 @@ prompt = "Run the tests."
             Some(StreamItem::Result(RunResult {
                 text: None,
                 is_error: true,
+                subtype: Some("error_max_turns".into()),
                 session_id: Some("abc".into()),
                 cost_usd: Some(1.5),
             }))
@@ -4866,6 +4902,99 @@ prompt = "Run the tests."
         assert_eq!(rec.exit_code, Some(7));
         assert_eq!(rec.error.as_deref(), Some("no credit"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What `claude` prints last in each case, and how it then ends. The lines are as Claude Code
+    /// 2.1.358 writes them: a usage limit has `is_error`, but still the subtype `success`.
+    #[test]
+    fn the_record_tells_a_bad_exit_after_a_reply_from_a_failure() {
+        let done = r#"{"type":"result","subtype":"success","is_error":false,"result":"All done."}"#;
+        let limit = r#"{"type":"result","subtype":"success","is_error":true,"result":"You've hit your 5-hour limit"}"#;
+        let silent = r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#;
+        let turns = r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#;
+        let said = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Half."}]}}"#;
+        let success = Some("success");
+        let cases = [
+            ("done", done, "exit 0", true, Some(false), success, None),
+            ("exit", done, "exit 1", false, Some(false), success, Some(1)),
+            ("limit", limit, "exit 1", false, Some(true), success, None),
+            (
+                "silent",
+                silent,
+                "exit 1",
+                false,
+                Some(false),
+                success,
+                None,
+            ),
+            (
+                "turns",
+                turns,
+                "exit 1",
+                false,
+                Some(true),
+                Some("error_max_turns"),
+                None,
+            ),
+            ("cut-off", said, "exit 1", false, None, None, None),
+            (
+                "killed",
+                done,
+                "kill -9 $$",
+                false,
+                Some(false),
+                success,
+                None,
+            ),
+        ];
+        for (name, line, end, ok, is_error, subtype, asks) in cases {
+            let dir = temp_dir(&format!("ending-{name}"));
+            let script = format!(
+                "#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\ncat <<'END'\n{line}\nEND\n{end}\n"
+            );
+            let mut paths = paths(&dir);
+            paths.claude_bin = fake_bin(&dir, "ending-claude", &script);
+            let mut d = Dispatcher::new(paths, true);
+            d.submit(spec("mina", "do it"));
+            settle(&mut d, 1);
+            let log = fs::read_to_string(dir.join(".hakoniwa/runs.jsonl")).unwrap();
+            let rec: RunRecord = serde_json::from_str(log.trim()).unwrap();
+            assert_eq!(rec.ok, ok, "{name}");
+            assert_eq!(rec.is_error, is_error, "{name}");
+            assert_eq!(rec.subtype.as_deref(), subtype, "{name}");
+            let code = rec.exited_after_reply().map(|e| e.code);
+            assert_eq!(code, asks, "{name}: {rec:?}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Every combination of what the rule reads: you are asked about exactly the runs where
+    /// nothing but the exit code is wrong.
+    #[test]
+    fn only_an_exit_code_alone_makes_a_run_one_that_exited_after_its_reply() {
+        let older = r#"{"v":1,"agent":"mina","prompt":"p","ok":false}"#;
+        let base: RunRecord = serde_json::from_str(older).unwrap();
+        let mut asked = Vec::new();
+        for cancelled in [false, true] {
+            for exit_code in [None, Some(0), Some(1), Some(143)] {
+                for is_error in [None, Some(false), Some(true)] {
+                    for result in [None, Some(""), Some(" \n"), Some("Done.")] {
+                        let rec = RunRecord {
+                            cancelled,
+                            exit_code,
+                            is_error,
+                            result: result.map(String::from),
+                            ..base.clone()
+                        };
+                        if let Some(e) = rec.exited_after_reply() {
+                            asked.push((cancelled, is_error, e.code, e.reply));
+                        }
+                    }
+                }
+            }
+        }
+        let only = |code| (false, Some(false), code, "Done.".to_string());
+        assert_eq!(asked, [only(1), only(143)]);
     }
 
     #[test]

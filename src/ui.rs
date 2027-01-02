@@ -2183,7 +2183,7 @@ mod tests {
         let mut app = App::from_config(&cfg);
         app.push_log("[Ren] unrelated work".into());
         app.push_log("[Sora] wrote the parser".into());
-        app.apply_run_update(&crate::dispatch::RunUpdate::Finished(
+        app.apply_run_update(&crate::dispatch::RunUpdate::Finished(Box::new(
             crate::dispatch::RunRecord {
                 v: 1,
                 agent: "sora".into(),
@@ -2193,6 +2193,8 @@ mod tests {
                 cancelled: false,
                 session_id: None,
                 exit_code: Some(0),
+                is_error: None,
+                subtype: None,
                 result: Some("\nParser shipped".into()),
                 cost_usd: None,
                 cost_estimated: false,
@@ -2203,7 +2205,7 @@ mod tests {
                 error: None,
                 tag: None,
             },
-        ));
+        )));
         app.set_focus(Some(0));
         app
     }
@@ -3042,7 +3044,7 @@ mod tests {
 
     /// The end of a run of `agent`, with the cost in its record.
     fn ended(agent: &str, cost_usd: Option<f64>) -> RunUpdate {
-        RunUpdate::Finished(RunRecord {
+        RunUpdate::Finished(Box::new(RunRecord {
             v: 1,
             agent: agent.into(),
             run_id: None,
@@ -3051,6 +3053,8 @@ mod tests {
             cancelled: false,
             session_id: None,
             exit_code: Some(0),
+            is_error: None,
+            subtype: None,
             result: None,
             cost_usd,
             cost_estimated: false,
@@ -3060,7 +3064,7 @@ mod tests {
             queued_ms: None,
             error: None,
             tag: None,
-        })
+        }))
     }
 
     /// One agent per harness, each with its harness's name as its id.

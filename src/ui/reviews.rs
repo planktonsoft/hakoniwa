@@ -338,7 +338,7 @@ mod tests {
         let RunAction::Agent(AgentAction::Run { agent, tag, .. }) = action else {
             return None;
         };
-        app.apply_run_update(&RunUpdate::Finished(RunRecord {
+        app.apply_run_update(&RunUpdate::Finished(Box::new(RunRecord {
             v: 1,
             agent: agent.clone(),
             run_id: None,
@@ -347,6 +347,8 @@ mod tests {
             cancelled: false,
             session_id: None,
             exit_code: Some(0),
+            is_error: None,
+            subtype: None,
             result: Some(text.to_string()),
             cost_usd: None,
             cost_estimated: false,
@@ -356,7 +358,7 @@ mod tests {
             queued_ms: None,
             error: None,
             tag,
-        }));
+        })));
         Some(agent)
     }
 
