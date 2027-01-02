@@ -6,6 +6,10 @@ Each release's section here becomes its notes on the GitHub release.
 
 ## [Unreleased]
 
+## [0.12.0] - 2027-01-02
+
+Hakoniwa now works with GitLab. This is new, and was tested only with a stand-in for `glab`, not yet on a real GitLab project: try it on a small one first.
+
 ### Added
 
 - Hakoniwa tells GitLab projects from GitHub ones. A project is on GitLab when the host of `origin` is `gitlab.com` or starts with `gitlab.`, and on GitHub otherwise; `[studio] forge = "github"` or `"gitlab"` overrides that, and any other value is an error at startup. Nothing changes for GitHub projects (#282).
@@ -301,7 +305,8 @@ Each release's section here becomes its notes on the GitHub release.
 - `hakoniwa connect` and `hakoniwa disconnect` for Claude Code and Gemini CLI.
 - Install with Homebrew: `brew install planktonsoft/tap/hakoniwa`.
 
-[Unreleased]: https://github.com/planktonsoft/hakoniwa/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/planktonsoft/hakoniwa/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/planktonsoft/hakoniwa/compare/v0.8.1...v0.9.0
