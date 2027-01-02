@@ -670,11 +670,11 @@ pub struct Ticket {
     /// named it. Left out when false, so files saved by 0.10.0 load unchanged.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unlabelled: bool,
-    /// The open issues GitHub says block it; `None` when it didn't say (an older `gh`, or a
-    /// ticket saved before this was kept).
+    /// The open issues that block it; `None` when that isn't known (an older `gh`, an issue on
+    /// GitLab, or a ticket saved before this was kept).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_blockers: Option<OpenBlockers>,
-    /// What only a ticket read from a file has. `None` for a GitHub issue.
+    /// What only a ticket read from a file has. `None` for an issue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<LocalTicket>,
 }

@@ -10,7 +10,7 @@ office_bg = "assets/office_bg.png"
 auto_spawn_agents = true   # unknown agent ids in events get their own character
 idle_lounge_secs = 120     # seconds without events before an agent rests in the Lounge (0 = never)
 # max_parallel_runs = 4    # most agent runs, setups, teardowns and suites at once (default: half the cores)
-# tickets = "local"        # work the ticket files in plans_dir instead of GitHub issues; once a shipped one is merged, set its Status to done
+# tickets = "local"        # work the ticket files in plans_dir instead of the project's issues; once a shipped one is merged, set its Status to done
 # plans_dir = ".scratch"   # where local specs and tickets are (the default)
 # forge = "gitlab"         # where the project is hosted, "github" or "gitlab" (default: origin's host says)
 # What the runs Hakoniwa starts may do without asking: "default" (Claude asks here before an

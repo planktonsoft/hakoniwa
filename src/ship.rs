@@ -58,8 +58,7 @@ pub struct ShipRequest {
 /// ticket again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Afterwards {
-    /// Nothing: an issue worked unlabelled keeps the labels it has, as does one on GitLab, where
-    /// Hakoniwa doesn't work issues yet.
+    /// Nothing: an issue worked unlabelled keeps the labels it has.
     KeepLabels,
     /// Take the `ready-for-agent` label off this issue.
     RemoveLabel(u64),
@@ -68,10 +67,10 @@ pub enum Afterwards {
 }
 
 impl Afterwards {
-    fn of(ticket: &Ticket, forge: Forge) -> Self {
+    fn of(ticket: &Ticket) -> Self {
         match &ticket.local {
             Some(local) => Self::MarkShipped(local.file.clone()),
-            None if ticket.unlabelled || forge == Forge::Gitlab => Self::KeepLabels,
+            None if ticket.unlabelled => Self::KeepLabels,
             None => Self::RemoveLabel(ticket.number),
         }
     }
@@ -100,7 +99,7 @@ impl ShipRequest {
             },
             body,
             base_branch,
-            afterwards: Afterwards::of(ticket, forge),
+            afterwards: Afterwards::of(ticket),
         }
     }
 }
@@ -340,15 +339,21 @@ pub fn ship(tools: &Tools, dir: &Path, req: &ShipRequest) -> Result<Shipped, Shi
 fn do_afterwards(tools: &Tools, dir: &Path, req: &ShipRequest, url: &str) -> Option<String> {
     match &req.afterwards {
         Afterwards::KeepLabels => None,
-        Afterwards::RemoveLabel(issue) => remove_ready_label(tools, dir, &issue.to_string()),
+        Afterwards::RemoveLabel(issue) => remove_ready_label(tools, dir, req.forge, *issue),
         Afterwards::MarkShipped(file) => mark_shipped(file, req, url),
     }
 }
 
 /// Takes the `ready-for-agent` label off issue `n`; what went wrong, as a warning.
-fn remove_ready_label(tools: &Tools, dir: &Path, n: &str) -> Option<String> {
-    let args = ["issue", "edit", n, "--remove-label", READY_LABEL];
-    let removed = run(&tools.gh, dir, &args);
+fn remove_ready_label(tools: &Tools, dir: &Path, forge: Forge, n: u64) -> Option<String> {
+    let issue = n.to_string();
+    let removed = match forge {
+        Forge::Github => {
+            let args = ["issue", "edit", &issue, "--remove-label", READY_LABEL];
+            run(&tools.gh, dir, &args)
+        }
+        Forge::Gitlab => crate::gitlab::remove_label(&tools.glab, dir, &issue, READY_LABEL),
+    };
     removed
         .err()
         .map(|e| format!("#{n} kept its {READY_LABEL} label: {e}"))
@@ -1101,6 +1106,43 @@ mod tests {
         );
         assert!(warning.contains("no permission"), "{warning}");
         let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn a_gitlab_issue_loses_its_label_only_if_it_had_one_and_a_failure_is_a_warning() {
+        let refuse = "[ \"$2\" = update ] && { echo '403 Forbidden' >&2; exit 1; }";
+        let kept = "#12 kept its ready-for-agent label: glab issue update failed: 403 Forbidden";
+        let update = "issue update 12 --unlabel ready-for-agent";
+        for (first, unlabelled, updates, warning) in [
+            ("", false, &[update][..], None),
+            ("", true, &[], None),
+            // What the fake runs first ends before it logs the call.
+            (refuse, false, &[], Some(kept)),
+        ] {
+            let (work, mut tools) = repo("gitlab-label", "");
+            let root = work.parent().unwrap();
+            tools.glab = crate::gitlab::tests::fake_glab(root, first);
+            prepare(&tools, &work).unwrap();
+            fs::write(work.join("a.txt"), "a\n").unwrap();
+            let ticket = Ticket {
+                unlabelled,
+                ..issue(12)
+            };
+            let body = "Closes #12.".to_string();
+            let why = Reason::NotAsked;
+            let req = ShipRequest::new(Forge::Gitlab, &ticket, body, &why, "main".into());
+            let shipped = ship(&tools, &work, &req).unwrap();
+            let url = "https://gitlab.example.org/o/r/-/merge_requests/12";
+            assert_eq!(shipped.url, url);
+            assert_eq!(shipped.warning.as_deref(), warning);
+            let description = fs::read_to_string(root.join("open-12")).unwrap();
+            assert_eq!(description, "Closes #12.");
+            let calls = fs::read_to_string(root.join("glab-calls.log")).unwrap();
+            let updated: Vec<&str> = calls.lines().filter(|c| c.starts_with("issue")).collect();
+            assert_eq!(updated, updates);
+            assert_eq!(gh_calls(&work), [] as [&str; 0]);
+            let _ = fs::remove_dir_all(root);
+        }
     }
 
     const TICKET: &str = "# 02: Fix #5\n\nCloses #5.\n\n**Status:** ready-for-agent\n";

@@ -1,4 +1,4 @@
-//! Finds the GitHub issues a text refers to: the ones a `/pipeline` input names, the ones a
+//! Finds the issues a text refers to: the ones a `/pipeline` input names, the ones a
 //! ticket's body says it was filed under, and those a text must not refer to on its forge.
 
 use std::collections::BTreeSet;
@@ -108,13 +108,42 @@ fn is_any(word: &str, of: &[&str]) -> bool {
 
 /// The issue `word` refers to, as `#67` or a link.
 fn reference(word: &str) -> Option<u64> {
-    let link = || word.split_once("/issues/").map(|(_, rest)| rest);
-    let rest = word.strip_prefix('#').or_else(link)?;
-    let end = rest
+    match word.strip_prefix('#') {
+        Some(rest) => leading_number(rest),
+        None => linked_issue(word),
+    }
+}
+
+/// What comes before the number in a link to an issue, on GitHub or GitLab.
+const LINK_FOLDERS: [&str; 3] = ["/issues/", "/issues/incident/", "/work_items/"];
+
+/// The issue `word` links to. On GitLab an epic's link may end like an issue's, but epics are
+/// numbered per group: its number would be another issue's here.
+fn linked_issue(word: &str) -> Option<u64> {
+    if is_of_group(word) {
+        return None;
+    }
+    // A group may be called `issues` too, so each place in the link may be the one.
+    LINK_FOLDERS.iter().find_map(|folder| {
+        let mut places = word.match_indices(folder);
+        places.find_map(|(at, _)| leading_number(&word[at + folder.len()..]))
+    })
+}
+
+/// Whether a link is to something of a GitLab group, `gitlab.com/groups/<group>/-/…`, and not
+/// of a project.
+fn is_of_group(link: &str) -> bool {
+    let place = link.split_once("://").map_or(link, |(_, place)| place);
+    let path = place.split_once("/-/").map(|(path, _)| path);
+    path.is_some_and(|path| path.split('/').nth(1) == Some("groups"))
+}
+
+/// The number `text` starts with, unless a word goes on right after it: `#12ab34` is a colour.
+fn leading_number(text: &str) -> Option<u64> {
+    let end = text
         .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    let (number, after) = rest.split_at(end);
-    // `#12ab34` is a colour.
+        .unwrap_or(text.len());
+    let (number, after) = text.split_at(end);
     if after.starts_with(char::is_alphanumeric) {
         return None;
     }
@@ -484,6 +513,37 @@ mod tests {
         for (input, named) in cases {
             let found: Vec<u64> = named_issues(input).into_iter().collect();
             assert_eq!(&found, named, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_gitlab_link_names_its_issue_and_a_link_to_an_epic_none() {
+        const NONE: [u64; 0] = [];
+        let named = |text: &str| Vec::from_iter(named_issues(text));
+        for link in [
+            "https://gitlab.com/g/sub/r/-/issues/67",
+            "https://gitlab.com/g/sub/r/-/issues/67#note_123",
+            "https://gitlab.example.org:8443/g/r/-/work_items/67",
+            "https://gitlab.example.org/g/r/-/work_items/67#note_123",
+            "https://gitlab.com/g/r/-/issues/incident/67",
+            // A group may be called what a link ends with.
+            "https://gitlab.com/issues/r/-/issues/67",
+            "https://gitlab.com/g/groups/-/work_items/67",
+        ] {
+            assert_eq!(named(link), [67], "{link}");
+            assert_eq!(named(&format!("work on {link}, please")), [67], "{link}");
+            assert_eq!(only_issues(link), Some([67].into()), "{link}");
+            assert_eq!(parents_in(&format!("## Parent\n\n{link}")), [67], "{link}");
+        }
+        for epic in [
+            "https://gitlab.com/groups/g/-/epics/67",
+            "https://gitlab.com/groups/g/sub/-/work_items/67",
+            "gitlab.com/groups/g/-/work_items/67#note_123",
+            "g&67",
+        ] {
+            assert_eq!(named(epic), NONE, "{epic}");
+            assert_eq!(parents_in(&format!("## Parent\n\n{epic}")), NONE, "{epic}");
+            assert_eq!(parents_in(&format!("Part of {epic}")), NONE, "{epic}");
         }
     }
 

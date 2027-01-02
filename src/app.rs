@@ -10,7 +10,7 @@ use crate::{
     clock::DateTime,
     config::{
         AgentConfig, Harness, PipelineStageConfig, StageStatus, Station, StudioConfig,
-        TicketSource, WorktreesConfig,
+        WorktreesConfig,
     },
     diff::{DiffLine, DiffResult},
     dispatch::{RunRecord, RunUpdate},
@@ -221,12 +221,13 @@ pub enum AgentAction {
 /// Work with a stage's tickets and their pull requests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TicketAction {
-    /// List the open `ready-for-agent` issues for a `per_ticket` stage, looking up the
-    /// `named` issues none of them covers, and hand the list back with
+    /// List the open `ready-for-agent` issues on `forge` for a `per_ticket` stage, with what
+    /// became of the `named` issues none of them covers, and hand the list back with
     /// [`App::apply_ticket_list`] and this tag. With `local`, list the ticket files it asks
     /// about instead.
     List {
         tag: String,
+        forge: Forge,
         named: BTreeSet<u64>,
         local: Option<crate::plans::Query>,
     },
@@ -451,8 +452,6 @@ pub struct App {
     pub home_dir: Option<PathBuf>,
     /// `[worktrees]`: `per_ticket` tickets get worktrees of their own.
     worktrees: Option<WorktreesConfig>,
-    /// `[studio] tickets`.
-    ticket_source: TicketSource,
     /// Where the project is hosted.
     forge: Forge,
     /// `[studio] plans_dir`, when tickets are local.
@@ -684,7 +683,6 @@ impl App {
             project_dir: PathBuf::from("."),
             home_dir: None,
             worktrees: cfg.worktrees.clone(),
-            ticket_source: cfg.tickets,
             forge: cfg.forge.unwrap_or_default(),
             plans: cfg.local_plans().map(Path::to_path_buf),
             starting: None,
@@ -2558,13 +2556,7 @@ impl App {
             return Err("already starting; /pipeline stop first".into());
         }
         self.check_stages(first)
-            .and_then(|()| self.check_forge(first))
             .map_err(|why| format!("can't start: {why}"))
-    }
-
-    /// Whether the forge has what the stages from `first` on need (see [`crate::forge::check`]).
-    fn check_forge(&self, first: usize) -> Result<(), String> {
-        crate::forge::check(&self.stages[first..], self.ticket_source, self.forge)
     }
 
     /// The folder of local tickets as a full path, when tickets are local.
@@ -2682,18 +2674,13 @@ impl App {
             );
         }
         self.mark_stages(state.first, state.stage);
-        let fits_forge = self.check_forge(state.stage);
         let name = self.stages[state.stage].name.clone();
         self.pipeline_log(None, format!("resuming at {name}"));
         let stopped = state.take_runs();
         let phase = state.phase;
         self.chain = Some(state);
         self.chain_changed = true;
-        match fits_forge {
-            Ok(()) => self.resume_phase(phase, stopped),
-            // Saved before the forge was known, or the config changed since.
-            Err(why) => self.fail_stage(why),
-        }
+        self.resume_phase(phase, stopped);
     }
 
     /// Shows each stage of a chain that started at `first` and is now at `current`.
@@ -2843,8 +2830,12 @@ impl App {
             Some(_) => BTreeSet::new(),
             None => crate::issues::named_issues(&input),
         };
-        self.run_actions
-            .push(RunAction::Ticket(TicketAction::List { tag, named, local }));
+        self.run_actions.push(RunAction::Ticket(TicketAction::List {
+            tag,
+            forge: self.forge,
+            named,
+            local,
+        }));
         let label = crate::tickets::READY_LABEL;
         self.pipeline_log(Some(idx), format!("{stage}: listing {label} tickets"));
     }
@@ -2909,10 +2900,11 @@ impl App {
     }
 
     fn not_listed(&mut self, error: &str) {
-        // Which file is wrong, and how, doesn't fit in what `first_line` keeps.
-        let why = match self.plans {
-            Some(_) => on_one_line(error),
-            None => first_line(error).to_string(),
+        // `gh` says it all in the first line. Which file is wrong, and how, takes more, as may
+        // `glab`'s message, which can come below a heading.
+        let why = match (&self.plans, self.forge) {
+            (None, Forge::Github) => first_line(error).to_string(),
+            _ => on_one_line(error),
         };
         self.ask_about_list(format!("couldn't list tickets: {why}"));
     }
@@ -2931,9 +2923,9 @@ impl App {
         self.ask_to_list_again();
     }
 
-    /// A ticket list that was no use waits for you: what stops `gh` often passes (a rate limit, no
-    /// network), and ending the chain would throw away what the stages before it did. Your Y
-    /// lists again, your N fails the stage.
+    /// A ticket list that was no use waits for you: what stops `gh` or `glab` often passes (a
+    /// rate limit, no network), and ending the chain would throw away what the stages before it
+    /// did. Your Y lists again, your N fails the stage.
     fn ask_to_list_again(&mut self) {
         let stage = self.unit_label(None);
         let Some(chain) = &mut self.chain else { return };
@@ -4608,7 +4600,14 @@ impl App {
         }
         let folders = self.folders_of(t);
         let result = t.result.as_deref().unwrap_or_default();
-        crate::why::reason(result, |text| folders.shorten(text))
+        let why = crate::why::reason(result, |text| folders.shorten(text));
+        match (self.forge, why) {
+            // GitLab reads more forms of a reference than a Why is cleaned of.
+            (Forge::Gitlab, Reason::Given(why)) => {
+                Reason::Given(crate::issues::without_references(Forge::Gitlab, &why))
+            }
+            (_, why) => why,
+        }
     }
 
     /// Says so when `t`, whose work agent `idx` did, ships without the Why it was asked for.
@@ -7798,25 +7797,47 @@ role = "Ren"
 
     const LOCAL: &str = "tickets = \"local\"";
 
-    #[test]
-    fn a_pipeline_that_cant_work_on_gitlab_stops_before_its_first_stage() {
-        for (studio, tdd, why) in [
-            ("", "", "set tickets = \"local\" under [studio]"),
-            ("", "ship = true", "set tickets = \"local\" under [studio]"),
-        ] {
-            let mut app = gitlab_app(studio, tdd);
-            command(&mut app, "/pipeline build the parser");
-            assert!(app.chain.is_none());
-            assert_eq!(app.take_run_actions(), [], "{studio} {tdd}");
-            let log = app.last_log();
-            assert!(log.contains("[Pipeline] can't start: tdd "), "{log}");
-            assert!(log.contains(why), "{log}");
-        }
+    /// The forge whose issues `app` asks for next, and those it names.
+    fn listing_asked(app: &mut App) -> (Forge, Vec<u64>) {
+        let actions = app.take_run_actions();
+        let asked = actions.into_iter().find_map(|a| match a {
+            RunAction::Ticket(TicketAction::List {
+                forge,
+                named,
+                local: None,
+                ..
+            }) => Some((forge, Vec::from_iter(named))),
+            _ => None,
+        });
+        asked.expect("no issues asked for")
     }
 
     #[test]
-    fn a_pipeline_that_needs_nothing_of_gitlab_runs_there() {
-        // It starts after the stage that can't work.
+    fn a_stage_without_a_ticket_source_lists_the_issues_of_the_projects_forge() {
+        let link = "https://gitlab.example.org/g/r/-/work_items/67#note_123";
+        for tdd in ["", "ship = true"] {
+            let mut app = gitlab_app("", tdd);
+            command(&mut app, &format!("/pipeline --from tdd {link}"));
+            assert_eq!(listing_asked(&mut app), (Forge::Gitlab, vec![67]));
+        }
+        let mut app = ticket_app();
+        command(&mut app, "/pipeline --from tdd go");
+        assert_eq!(listing_asked(&mut app), (Forge::Github, vec![]));
+    }
+
+    #[test]
+    fn a_gitlab_listing_that_failed_is_shown_whole() {
+        let mut app = gitlab_app("", "");
+        let list = up_to_tickets(&mut app);
+        let said = "glab issue list failed: ERROR\n\n  401 Unauthorized.";
+        app.apply_ticket_list(&list, Err(said.into()));
+        let asked = "couldn't list tickets: glab issue list failed: ERROR 401 Unauthorized.";
+        assert!(app.last_log().contains(asked), "{}", app.last_log());
+    }
+
+    #[test]
+    fn a_pipeline_that_needs_no_issues_runs_on_gitlab() {
+        // It starts after the stage that works issues.
         let mut app = gitlab_app("", "ship = true");
         command(&mut app, "/pipeline --from test check it");
         assert_eq!(runs_asked(&mut app).len(), 1);
@@ -7832,10 +7853,32 @@ role = "Ren"
         assert_eq!(runs_asked(&mut app).len(), 1);
     }
 
+    #[test]
+    fn a_why_refers_to_no_other_gitlab_issue() {
+        let mut app = gitlab_app("", "ship = true\nwhy = true");
+        let list = up_to_tickets(&mut app);
+        app.apply_ticket_list(&list, Ok(vec![ticket(9, "Fix login")].into()));
+        let tag = prepare_tag(&mut app);
+        let ready = crate::ship::ShipAnswer::Prepared(Ok(prepared_on("main")));
+        app.apply_ship_answer(&tag, ready);
+        let run = runs_asked(&mut app).remove(0);
+        let done = "Done.\n\n## Why\n\nCloses GL-5, [issue:6] and \
+                    https://gitlab.com/g/r/-/work_items/7";
+        finish(&mut app, "dev", &run.2, true, done);
+        step(&mut app, "sec", PASS);
+        let (_, request) = ship_asked(&mut app);
+        assert!(request.body.starts_with("Closes #9."), "{}", request.body);
+        for text in [request.why.as_deref().unwrap(), &request.body] {
+            for reference in ["GL-5", "issue:6", "work_items/7"] {
+                assert!(!text.contains(reference), "{text}");
+            }
+            assert!(text.replace('\u{200b}', "").contains("GL-5"), "{text}");
+        }
+    }
+
     /// `app` on `forge`, up to the ship step of its first ticket, a local one.
     fn shipping_local(mut app: App, forge: Forge) -> (App, String, ShipRequest) {
         app.set_forge(forge);
-        app.ticket_source = TicketSource::Local;
         let list = up_to_tickets(&mut app);
         // Only now, as getting the plans' folder ready would come first.
         app.plans = Some(".scratch".into());
@@ -7950,22 +7993,13 @@ role = "Ren"
     }
 
     #[test]
-    fn a_saved_pipeline_that_cant_work_on_gitlab_fails_instead_of_going_on() {
+    fn a_saved_pipeline_goes_on_with_the_issues_of_the_forge() {
         let mut before = ticket_app();
         up_to_tickets(&mut before);
         let saved = before.chain.clone().unwrap();
         let mut app = gitlab_app("", "");
-        app.resume_pipeline(saved.clone());
-        assert_eq!(app.take_run_actions(), []);
-        assert!(app.chain.is_none());
-        assert!(
-            app.last_log()
-                .contains("tdd failed: tdd needs the project's issues")
-        );
-        // The stages it is past don't matter.
-        let mut app = gitlab_app("", "");
-        app.resume_pipeline(PipelineState { stage: 2, ..saved });
-        assert!(app.chain.is_some());
+        app.resume_pipeline(saved);
+        assert_eq!(listing_asked(&mut app).0, Forge::Gitlab);
     }
 
     #[test]
